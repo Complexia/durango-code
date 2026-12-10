@@ -1604,12 +1604,20 @@ export const discoverAgentModels = async (discoverers = agentModelDiscoverers, o
 // waits for discovery. Listeners hear about every refresh that changes the
 // list, so the renderer can pick it up.
 export const AGENT_MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
+// Antigravity model discovery cold-boots `agy acp` and authenticates against
+// Google's Cloud Code backend; keep background refreshes infrequent so idle
+// dispatch/bot claim polls do not hammer Google's risk engine. Explicit
+// `{ fresh: true }` refreshes (model picker refresh, sign-in/out, CLI update,
+// unknown-model recovery) and `invalidateAgentModelsCache()` always bypass this.
+export const ANTIGRAVITY_MODELS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const ANTIGRAVITY_MODELS_EMPTY_RETRY_MS = 30 * 60 * 1000;
 const AGENT_MODELS_DISK_CACHE_VERSION = 1;
 let agentModelsCacheFile = null;
 let activeAgentModelDiscoverers = agentModelDiscoverers;
 let agentModelsDiskCacheLoad = Promise.resolve();
 let agentModelsDiscoveryPromise = null;
 let discoveredProviderModels = {};
+let discoveredProviderModelsAt = {};
 let cachedAgentModels = null;
 let cachedAgentModelsAt = 0;
 let agentModelsCacheGeneration = 0;
@@ -1680,6 +1688,19 @@ const loadAgentModelsDiskCache = async (filePath) => {
     discoveredProviderModels = loadedProviders;
     cachedAgentModels = buildAgentModels(discoveredProviderModels);
     cachedAgentModelsAt = Math.min(Number(parsed.savedAt) || 0, Date.now());
+    const loadedProviderAt = {};
+    const rawProviderSavedAt =
+      parsed.providerSavedAt && typeof parsed.providerSavedAt === 'object' ? parsed.providerSavedAt : null;
+    for (const providerId of Object.keys(providerCommands)) {
+      if (clearedProvidersSinceBoot.has(providerId)) continue;
+      const savedTs = Number(rawProviderSavedAt?.[providerId]);
+      if (Number.isFinite(savedTs) && savedTs > 0) {
+        loadedProviderAt[providerId] = Math.min(savedTs, Date.now());
+      } else if (loadedProviders[providerId]?.length > 0 && cachedAgentModelsAt > 0) {
+        loadedProviderAt[providerId] = cachedAgentModelsAt;
+      }
+    }
+    discoveredProviderModelsAt = loadedProviderAt;
     const knownCommands = new Set(Object.values(providerCommands));
     for (const [command, available] of Object.entries(
       parsed.availability && typeof parsed.availability === 'object' ? parsed.availability : {}
@@ -1701,6 +1722,7 @@ const saveAgentModelsDiskCache = (providers) => {
     version: AGENT_MODELS_DISK_CACHE_VERSION,
     savedAt: Date.now(),
     providers,
+    providerSavedAt: discoveredProviderModelsAt,
     availability: Object.fromEntries(lastKnownCommandAvailability),
   });
   const write = diskCacheWriteQueue.then(async () => {
@@ -1732,6 +1754,7 @@ export const invalidateAgentModelsCache = () => {
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
   cachedAgentModelsAt = 0;
+  discoveredProviderModelsAt = {};
 };
 
 // Drops a provider's persisted and in-memory discovered catalog (e.g. after
@@ -1748,6 +1771,7 @@ export const clearDiscoveredProviderModels = (providerIds) => {
   let removedAny = false;
   for (const providerId of ids) {
     clearedProvidersSinceBoot.add(providerId);
+    delete discoveredProviderModelsAt[providerId];
     if (providerId in discoveredProviderModels) {
       delete discoveredProviderModels[providerId];
       removedAny = true;
@@ -1766,10 +1790,31 @@ export const clearDiscoveredProviderModels = (providerIds) => {
   }
 };
 
+const providerBackgroundRefreshTtlMs = (providerId, hasDiscovered) => {
+  if (providerId === 'antigravity') {
+    return hasDiscovered ? ANTIGRAVITY_MODELS_CACHE_TTL_MS : ANTIGRAVITY_MODELS_EMPTY_RETRY_MS;
+  }
+  return AGENT_MODELS_CACHE_TTL_MS;
+};
+
+const selectDueDiscoverers = (discoverers, { fresh = false, now = Date.now() } = {}) => {
+  if (fresh) return discoverers;
+  return Object.fromEntries(
+    Object.entries(discoverers).filter(([providerId]) => {
+      const lastAt = Number(discoveredProviderModelsAt[providerId]) || 0;
+      if (lastAt <= 0) return true;
+      const hasDiscovered = Array.isArray(discoveredProviderModels[providerId]) && discoveredProviderModels[providerId].length > 0;
+      return now - lastAt >= providerBackgroundRefreshTtlMs(providerId, hasDiscovered);
+    })
+  );
+};
+
 const refreshAgentModels = ({ fresh = false } = {}) => {
   if (agentModelsDiscoveryPromise) return agentModelsDiscoveryPromise;
   const cacheGeneration = agentModelsCacheGeneration;
-  const discovery = discoverAgentModels(activeAgentModelDiscoverers, {
+  const dueDiscoverers = selectDueDiscoverers(activeAgentModelDiscoverers, { fresh });
+  const queriedProviders = Object.keys(dueDiscoverers);
+  const discovery = discoverAgentModels(dueDiscoverers, {
     fresh,
     previousProviderModels: discoveredProviderModels,
   }).then((blocks) => {
@@ -1779,12 +1824,19 @@ const refreshAgentModels = ({ fresh = false } = {}) => {
     }
     const models = buildAgentModels(providers);
     if (cacheGeneration !== agentModelsCacheGeneration) return models;
+    const now = Date.now();
     const changed = !cachedAgentModels || JSON.stringify(models) !== JSON.stringify(cachedAgentModels);
+    const updatedSlowProvider = queriedProviders.includes('antigravity');
     discoveredProviderModels = providers;
+    for (const providerId of queriedProviders) {
+      discoveredProviderModelsAt[providerId] = now;
+    }
     cachedAgentModels = models;
-    cachedAgentModelsAt = Date.now();
-    if (changed) {
+    cachedAgentModelsAt = now;
+    if (changed || updatedSlowProvider) {
       void saveAgentModelsDiskCache(providers);
+    }
+    if (changed) {
       for (const listener of agentModelsListeners) {
         try {
           listener(models);

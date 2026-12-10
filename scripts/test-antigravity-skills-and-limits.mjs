@@ -227,7 +227,23 @@ await check('readAntigravityLimits handles CLI states cleanly without calling fe
     });
     assert.equal(expired.status, 'expired');
 
-    // 7. Timeout.
+    // 7. Verification required (HTTP 403 VALIDATION_REQUIRED).
+    const verifyRequired = await providerUsageLimits.readAntigravityLimits({
+      env: {},
+      resolveAgyBin: async () => '/usr/local/bin/agy',
+      runCli: async () => ({
+        ok: false,
+        stdout: '',
+        stderr:
+          'PERMISSION_DENIED (code 403): Verify your account to continue. reason: VALIDATION_REQUIRED https://support.google.com/accounts?p=al_alert',
+        timedOut: false,
+      }),
+    });
+    assert.equal(verifyRequired.status, 'error');
+    assert.equal(verifyRequired.code, 'verification-required');
+    assert.match(verifyRequired.detail, /account verification/i);
+
+    // 8. Timeout.
     const timedOut = await providerUsageLimits.readAntigravityLimits({
       env: {},
       resolveAgyBin: async () => '/usr/local/bin/agy',
@@ -240,6 +256,80 @@ await check('readAntigravityLimits handles CLI states cleanly without calling fe
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+await check('providerUsageCacheTtlMs throttles background Antigravity probes and backs off on verification', () => {
+  const t0 = Date.UTC(2026, 11, 10, 9, 0, 0);
+  // Healthy background Antigravity caches for 60 minutes.
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'antigravity',
+      { status: 'ok', at: t0, windows: [{ id: '5h', usedPercent: 25, resetsAt: t0 + 3 * 3600_000 }] },
+      { background: true, now: t0 + 10 * 60_000 }
+    ),
+    providerUsageLimits.ANTIGRAVITY_BACKGROUND_HEALTHY_CACHE_MS
+  );
+  // Near-limit (>=80%) refreshes faster (15 minutes) in background.
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'antigravity',
+      { status: 'ok', at: t0, windows: [{ id: '5h', usedPercent: 85, resetsAt: t0 + 2 * 3600_000 }] },
+      { background: true, now: t0 + 10 * 60_000 }
+    ),
+    providerUsageLimits.ANTIGRAVITY_BACKGROUND_NEAR_LIMIT_CACHE_MS
+  );
+  // Once an exhausted/near-limit window's reset time passes, allow refresh after the 5-minute floor.
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'antigravity',
+      { status: 'ok', at: t0, windows: [{ id: '5h', usedPercent: 100, resetsAt: t0 + 6 * 60_000 }] },
+      { background: true, now: t0 + 7 * 60_000 }
+    ),
+    providerUsageLimits.ANTIGRAVITY_BACKGROUND_MIN_RESET_CACHE_MS
+  );
+  // Verification-required backs off 2 hours in background and 15 minutes interactively.
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'antigravity',
+      { status: 'error', code: 'verification-required', at: t0 },
+      { background: true, now: t0 + 10 * 60_000 }
+    ),
+    providerUsageLimits.ANTIGRAVITY_VERIFICATION_BACKOFF_MS
+  );
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'antigravity',
+      { status: 'error', code: 'verification-required', at: t0 },
+      { background: false, now: t0 + 2 * 60_000 }
+    ),
+    providerUsageLimits.ANTIGRAVITY_INTERACTIVE_VERIFICATION_CACHE_MS
+  );
+  // Signed-out/expired backs off 2 hours in background, but stays 60s interactively.
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'antigravity',
+      { status: 'signed-out', at: t0 },
+      { background: true, now: t0 + 10 * 60_000 }
+    ),
+    providerUsageLimits.ANTIGRAVITY_VERIFICATION_BACKOFF_MS
+  );
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'antigravity',
+      { status: 'ok', at: t0, windows: [] },
+      { background: false, now: t0 + 30_000 }
+    ),
+    60_000
+  );
+  // Other providers keep the 60s cache window even in background.
+  assert.equal(
+    providerUsageLimits.providerUsageCacheTtlMs(
+      'claude',
+      { status: 'ok', at: t0, windows: [] },
+      { background: true, now: t0 + 30_000 }
+    ),
+    60_000
+  );
 });
 
 await check('readProviderUsageLimits reads Antigravity without calling globalThis.fetch', async () => {

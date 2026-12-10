@@ -27,10 +27,13 @@ const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const HTTP_403_MARKER = /\b(?:HTTP\s+403|403\s+Forbidden|code[:\s]+403|status[:\s]+403)\b/i;
 const PERMISSION_DENIED_403 = /\bPERMISSION_DENIED\b[\s\S]*\b403\b|\b403\b[\s\S]*\bPERMISSION_DENIED\b/;
 const ACCOUNT_NOTICE_403 =
-  /\b(?:reason:(?:ACCOUNT_(?:SUSPENDED|DISABLED|RESTRICTED|TERMINATED|LOCKED)|(?:TOS|TERMS_OF_SERVICE)_VIOLATION|BILLING_(?:ACCOUNT_)?(?:DISABLED|SUSPENDED|DELINQUENT|REQUIRED))|ACCOUNT_SUSPENDED|TOS_VIOLATION|TERMS_OF_SERVICE_VIOLATION|BILLING_DISABLED|BILLING_ACCOUNT_DISABLED)\b|(?:account\s+(?:has\s+been\s+|is\s+)?(?:suspended|disabled|restricted|terminated|locked)|violat(?:ed|ing|ion\s+of)\s+(?:the\s+|our\s+)?(?:terms\s+of\s+service|tos|acceptable\s+use)|terms\s+of\s+service\s+(?:violation|suspension|notice)|billing\s+(?:account\s+)?(?:has\s+been\s+|is\s+)?(?:disabled|suspended|delinquent|required|issue))/i;
+  /\b(?:reason:(?:ACCOUNT_(?:SUSPENDED|DISABLED|RESTRICTED|TERMINATED|LOCKED)|(?:TOS|TERMS_OF_SERVICE)_VIOLATION|BILLING_(?:ACCOUNT_)?(?:DISABLED|SUSPENDED|DELINQUENT|REQUIRED)|VALIDATION_REQUIRED)|ACCOUNT_SUSPENDED|TOS_VIOLATION|TERMS_OF_SERVICE_VIOLATION|BILLING_DISABLED|BILLING_ACCOUNT_DISABLED|VALIDATION_REQUIRED)\b|(?:account\s+(?:has\s+been\s+|is\s+)?(?:suspended|disabled|restricted|terminated|locked)|verify\s+your\s+account\s+to\s+continue|violat(?:ed|ing|ion\s+of)\s+(?:the\s+|our\s+)?(?:terms\s+of\s+service|tos|acceptable\s+use)|terms\s+of\s+service\s+(?:violation|suspension|notice)|billing\s+(?:account\s+)?(?:has\s+been\s+|is\s+)?(?:disabled|suspended|delinquent|required|issue))/i;
+const VERIFY_ACTION_HINT =
+  /\b(?:verify(?:\s+your)?\s+account|verification\s+required|validation_required)\b|accounts\.google\.com\/v3\/signin/i;
 const APPEAL_ACTION_HINT =
   /\b(?:appeal|suspend(?:ed|ing)?|suspension|violat(?:e|ed|ing|ion)|terms\s+of\s+service|tos|policy|abuse|restrict(?:ed|ion)|disabled\s+account|account\s+disabled)\b/i;
 const BILLING_ACTION_HINT = /\b(?:billing|credits?|payment|invoice|subscription|plan|wallet|delinquent)\b/i;
+const VALIDATION_URL_FIELD = /\bvalidation_url["']?\s*[:=]\s*["']?(https:\/\/[^\s<>"'`\x00-\x1f\x7f\],}]+)/i;
 const HTTPS_URL_CANDIDATE = /https:\/\/[^\s<>"'`\x00-\x1f\x7f\\]+/gi;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
@@ -255,28 +258,57 @@ const stripTrailingUrlPunctuation = (raw) => {
   return candidate;
 };
 
-const extractSafeHttpsUrl = (text) => {
-  const normalized = String(text ?? '')
+const parseSafeHttpsUrl = (raw) => {
+  const normalized = String(raw ?? '')
+    .trim()
     .replace(/\\\//g, '/')
     .replace(/\\u0026/gi, '&');
-  for (const match of normalized.matchAll(HTTPS_URL_CANDIDATE)) {
-    const index = match.index ?? 0;
-    if (index > 0 && /[A-Za-z0-9_+-]/.test(normalized[index - 1])) continue;
-    if (/(?:javascript|data|vbscript|file):$/i.test(normalized.slice(0, index))) continue;
-    const candidate = stripTrailingUrlPunctuation(match[0]);
-    try {
-      const parsed = new URL(candidate);
-      if (parsed.protocol === 'https:' && parsed.hostname && !parsed.username && !parsed.password) {
-        return parsed.href;
-      }
-    } catch {
-      // Ignore malformed URL candidates and keep scanning.
+  if (!normalized || !/^https:\/\//i.test(normalized)) return null;
+  const candidate = stripTrailingUrlPunctuation(normalized);
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' && parsed.hostname && !parsed.username && !parsed.password) {
+      return parsed.href;
     }
+  } catch {
+    // Ignore malformed URLs.
   }
   return null;
 };
 
-const tryExtractJsonMessage = (source) => {
+const isGenericSupportHelpUrl = (href) => {
+  try {
+    const parsed = new URL(href);
+    return parsed.hostname === 'support.google.com' && !APPEAL_ACTION_HINT.test(parsed.pathname + parsed.search);
+  } catch {
+    return false;
+  }
+};
+
+const sanitizeActionLabel = (raw) => {
+  const cleaned = String(raw ?? '')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned && cleaned.length <= 48 ? cleaned : null;
+};
+
+const extractSafeHttpsUrls = (text) => {
+  const normalized = String(text ?? '')
+    .replace(/\\\//g, '/')
+    .replace(/\\u0026/gi, '&');
+  const urls = [];
+  for (const match of normalized.matchAll(HTTPS_URL_CANDIDATE)) {
+    const index = match.index ?? 0;
+    if (index > 0 && /[A-Za-z0-9_+-]/.test(normalized[index - 1])) continue;
+    if (/(?:javascript|data|vbscript|file):$/i.test(normalized.slice(0, index))) continue;
+    const safeUrl = parseSafeHttpsUrl(match[0]);
+    if (safeUrl) urls.push(safeUrl);
+  }
+  return urls;
+};
+
+const tryExtractJsonErrorPayload = (source) => {
   const text = String(source ?? '');
   let searchFrom = 0;
   while (searchFrom < text.length) {
@@ -314,8 +346,16 @@ const tryExtractJsonMessage = (source) => {
       try {
         const parsed = JSON.parse(text.slice(start, end + 1));
         const nested = parsed?.error?.message ?? parsed?.message;
-        if (typeof nested === 'string' && nested.trim()) {
-          return nested.trim();
+        const details = Array.isArray(parsed?.error?.details)
+          ? parsed.error.details
+          : Array.isArray(parsed?.details)
+            ? parsed.details
+            : [];
+        if ((typeof nested === 'string' && nested.trim()) || details.length > 0) {
+          return {
+            message: typeof nested === 'string' && nested.trim() ? nested.trim() : null,
+            details,
+          };
         }
       } catch {
         // Not valid JSON; keep scanning for the next object.
@@ -324,6 +364,71 @@ const tryExtractJsonMessage = (source) => {
     searchFrom = start + 1;
   }
   return null;
+};
+
+const extractStructuredHttp403Action = (details) => {
+  if (!Array.isArray(details) || details.length === 0) return null;
+  const candidates = [];
+  const pushCandidate = (rawUrl, rawLabel, priority) => {
+    const actionUrl = parseSafeHttpsUrl(rawUrl);
+    if (!actionUrl) return;
+    candidates.push({
+      actionUrl,
+      actionLabel: sanitizeActionLabel(rawLabel),
+      priority,
+      order: candidates.length,
+    });
+  };
+
+  for (const detail of details) {
+    if (!detail || typeof detail !== 'object') continue;
+    const metadata = detail.metadata && typeof detail.metadata === 'object' ? detail.metadata : null;
+    if (metadata) {
+      if (metadata.validation_url) {
+        pushCandidate(metadata.validation_url, metadata.validation_url_link_text || 'Verify your account', 100);
+      }
+      if (metadata.appeal_url) {
+        pushCandidate(metadata.appeal_url, metadata.appeal_url_link_text || 'Review & appeal', 90);
+      }
+      if (metadata.billing_url) {
+        pushCandidate(metadata.billing_url, metadata.billing_url_link_text || 'Manage billing', 85);
+      }
+      if (metadata.validation_learn_more_url) {
+        pushCandidate(metadata.validation_learn_more_url, metadata.validation_learn_more_link_text || 'Learn more', 20);
+      }
+    }
+    if (Array.isArray(detail.links)) {
+      for (const link of detail.links) {
+        if (!link || typeof link !== 'object') continue;
+        const safeUrl = parseSafeHttpsUrl(link.url);
+        if (!safeUrl) continue;
+        const desc = sanitizeActionLabel(link.description);
+        const context = `${safeUrl} ${desc || ''}`;
+        let priority = 15;
+        let fallbackLabel = 'Learn more';
+        if (VERIFY_ACTION_HINT.test(context) && !isGenericSupportHelpUrl(safeUrl)) {
+          priority = 95;
+          fallbackLabel = 'Verify your account';
+        } else if (APPEAL_ACTION_HINT.test(context)) {
+          priority = 88;
+          fallbackLabel = 'Review & appeal';
+        } else if (BILLING_ACTION_HINT.test(context)) {
+          priority = 82;
+          fallbackLabel = 'Manage billing';
+        } else if (!isGenericSupportHelpUrl(safeUrl) && !/^learn\s+more$/i.test(desc || '')) {
+          priority = 50;
+        }
+        pushCandidate(safeUrl, desc || fallbackLabel, priority);
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.priority - a.priority || a.order - b.order);
+  return {
+    actionUrl: candidates[0].actionUrl,
+    actionLabel: candidates[0].actionLabel || 'Learn more',
+  };
 };
 
 const stripPrefixedBracketBlocks = (text, prefixes) => {
@@ -368,7 +473,8 @@ const stripNoiseFromErrorText = (raw) => {
 
 const formatHttp403Notice = (value, apiError) => {
   const apiMessage = apiError ? String(apiError[2] || '').trim() : '';
-  const fromJson = tryExtractJsonMessage(apiMessage) ?? tryExtractJsonMessage(value);
+  const jsonPayload = tryExtractJsonErrorPayload(apiMessage) ?? tryExtractJsonErrorPayload(value);
+  const fromJson = jsonPayload?.message ?? null;
   const rawCandidate = fromJson ?? (apiMessage || value);
   const cleaned = stripNoiseFromErrorText(rawCandidate);
   const message =
@@ -378,11 +484,30 @@ const formatHttp403Notice = (value, apiError) => {
         ? stripNoiseFromErrorText(apiMessage) || 'Antigravity denied this request (HTTP 403).'
         : 'Antigravity denied this request (HTTP 403).';
 
-  const actionUrl = extractSafeHttpsUrl(fromJson || apiMessage) ?? extractSafeHttpsUrl(value);
-  let actionLabel;
-  if (actionUrl) {
+  const structuredAction = extractStructuredHttp403Action(jsonPayload?.details);
+  let actionUrl = structuredAction?.actionUrl ?? null;
+  let actionLabel = structuredAction?.actionLabel;
+
+  if (!actionUrl) {
+    const rawValidationMatch = VALIDATION_URL_FIELD.exec(value);
+    const rawValidationUrl = rawValidationMatch ? parseSafeHttpsUrl(rawValidationMatch[1]) : null;
+    if (rawValidationUrl) {
+      actionUrl = rawValidationUrl;
+      actionLabel = 'Verify your account';
+    }
+  }
+
+  if (!actionUrl) {
+    const candidateUrls = extractSafeHttpsUrls(fromJson || apiMessage);
+    const fallbackUrls = candidateUrls.length > 0 ? candidateUrls : extractSafeHttpsUrls(value);
+    actionUrl = fallbackUrls.find((href) => !isGenericSupportHelpUrl(href)) ?? fallbackUrls[0] ?? null;
+  }
+
+  if (actionUrl && !actionLabel) {
     const context = `${actionUrl} ${message} ${value}`;
-    if (APPEAL_ACTION_HINT.test(context)) {
+    if (VERIFY_ACTION_HINT.test(actionUrl) || (VERIFY_ACTION_HINT.test(context) && !isGenericSupportHelpUrl(actionUrl))) {
+      actionLabel = 'Verify your account';
+    } else if (APPEAL_ACTION_HINT.test(context)) {
       actionLabel = 'Review & appeal';
     } else if (BILLING_ACTION_HINT.test(context)) {
       actionLabel = 'Manage billing';

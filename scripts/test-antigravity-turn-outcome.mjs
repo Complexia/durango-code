@@ -202,6 +202,64 @@ await check('HTTP 403 rejects javascript:/http: URLs and skips to first safe htt
   assert.equal(mixedUrls.actionLabel, 'Review & appeal');
 });
 
+await check('HTTP 403 VALIDATION_REQUIRED surfaces validation_url and Verify your account over Learn more', () => {
+  const verifyUrl =
+    'https://accounts.google.com/v3/signin/continue?plt=abc123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser';
+  const payload =
+    'Verification Required\nPERMISSION_DENIED (code 403): Verify your account to continue.\nHTTP 403 Forbidden\nHeaders: {"Content-Type":["text/event-stream"]}\n\n' +
+    JSON.stringify({
+      error: {
+        code: 403,
+        details: [
+          {
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            domain: 'example.googleapis.com',
+            metadata: {
+              validation_error_message: 'Verify your account to continue.',
+              validation_learn_more_link_text: 'Learn more',
+              validation_learn_more_url: 'https://support.google.com/accounts?p=al_alert',
+              validation_url: verifyUrl.replace(/&/g, '\\u0026'),
+              validation_url_link_text: 'Verify your account',
+            },
+            reason: 'VALIDATION_REQUIRED',
+          },
+          {
+            '@type': 'type.googleapis.com/google.rpc.Help',
+            links: [
+              { description: 'Verify your account', url: verifyUrl },
+              { description: 'Learn more', url: 'https://support.google.com/accounts?p=al_alert' },
+            ],
+          },
+        ],
+        message: 'Verify your account to continue.',
+        status: 'PERMISSION_DENIED',
+      },
+    });
+  const outcome = antigravityFailureFromErrorText(payload);
+  assert.equal(outcome.code, 'http-403');
+  assert.equal(outcome.retryable, false);
+  assert.equal(outcome.brokenSession, false);
+  assert.equal(outcome.message, 'Verify your account to continue.');
+  assert.equal(outcome.actionUrl, verifyUrl);
+  assert.equal(outcome.actionLabel, 'Verify your account');
+
+  // Non-JSON protobuf/Go map fallback with learn-more listed before validation_url.
+  const rawFallback = antigravityFailureFromErrorText(
+    `PERMISSION_DENIED (code 403): Verify your account to continue. metadata:map[validation_learn_more_url:https://support.google.com/accounts?p=al_alert validation_url:${verifyUrl}]`
+  );
+  assert.equal(rawFallback.code, 'http-403');
+  assert.equal(rawFallback.actionUrl, verifyUrl);
+  assert.equal(rawFallback.actionLabel, 'Verify your account');
+
+  // When only the generic support learn-more URL is present, keep Learn more.
+  const learnMoreOnly = antigravityFailureFromErrorText(
+    'PERMISSION_DENIED (code 403): Verify your account to continue. See https://support.google.com/accounts?p=al_alert'
+  );
+  assert.equal(learnMoreOnly.code, 'http-403');
+  assert.equal(learnMoreOnly.actionUrl, 'https://support.google.com/accounts?p=al_alert');
+  assert.equal(learnMoreOnly.actionLabel, 'Learn more');
+});
+
 await check('explicit account-suspension text without Error 403 wrapper still classifies as http-403', () => {
   const outcome = antigravityFailureFromErrorText(
     '\u0012\u0000Your account has been suspended for a Terms of Service violation. Appeal: https://support.google.com/appeal',

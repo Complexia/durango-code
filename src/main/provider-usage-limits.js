@@ -20,6 +20,17 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const GROK_CLI_TIMEOUT_MS = 20_000;
 const ANTIGRAVITY_CLI_TIMEOUT_MS = 20_000;
 const CACHE_MS = 60_000;
+// Background bot quota probes must not cold-boot `agy usage --json` every few
+// minutes 24/7: refresh gently when healthy, faster when near quota or right
+// after a reset window elapses, and back off when Google asks for verification
+// or the account is signed out.
+export const ANTIGRAVITY_BACKGROUND_HEALTHY_CACHE_MS = 60 * 60_000;
+export const ANTIGRAVITY_BACKGROUND_NEAR_LIMIT_CACHE_MS = 15 * 60_000;
+export const ANTIGRAVITY_BACKGROUND_MIN_RESET_CACHE_MS = 5 * 60_000;
+export const ANTIGRAVITY_BACKGROUND_ERROR_CACHE_MS = 30 * 60_000;
+export const ANTIGRAVITY_VERIFICATION_BACKOFF_MS = 2 * 60 * 60_000;
+export const ANTIGRAVITY_INTERACTIVE_VERIFICATION_CACHE_MS = 15 * 60_000;
+const ANTIGRAVITY_NEAR_LIMIT_PERCENT = 80;
 
 const execCommand = async (command, args, timeoutMs = 8000) => {
   try {
@@ -824,6 +835,15 @@ const classifyAntigravityCliFailure = (output, env) => {
       detail: 'Update the Antigravity CLI (agy) to read live plan limits.',
     };
   }
+  const verificationRequired =
+    /\bVALIDATION_REQUIRED\b|verify your account to continue|support\.google\.com\/accounts\?p=al_alert/i.test(output);
+  if (verificationRequired) {
+    return {
+      status: 'error',
+      code: 'verification-required',
+      detail: 'Google requires account verification for Antigravity. Complete verification in your browser, then refresh.',
+    };
+  }
   const authExpired = /token.*expired|session.*expired|sign-?in.*expired|re-?authenticate/i.test(output);
   if (authExpired) {
     return {
@@ -923,13 +943,42 @@ export const clearProviderUsageLimitsCache = (providerIds = Object.keys(readers)
 /** Synchronous non-blocking read of already-cached provider limit reports (never spawns CLIs or HTTP). */
 export const getCachedProviderUsageLimits = () => Object.fromEntries(cache.entries());
 
-/** `{ claude, codex, antigravity, grok }` reports (`at` = when read); cached for a minute unless forced. */
-export const readProviderUsageLimits = async ({ force = false, providers } = {}) =>
+/** Minimum cache window before re-probing a provider's live usage limits. */
+export const providerUsageCacheTtlMs = (providerId, report, { background = false, now = Date.now() } = {}) => {
+  if (providerId !== 'antigravity' || !report) return CACHE_MS;
+  if (report.code === 'verification-required') {
+    return background ? ANTIGRAVITY_VERIFICATION_BACKOFF_MS : ANTIGRAVITY_INTERACTIVE_VERIFICATION_CACHE_MS;
+  }
+  if (!background) return CACHE_MS;
+  if (report.status === 'signed-out' || report.status === 'expired' || report.status === 'unavailable') {
+    return ANTIGRAVITY_VERIFICATION_BACKOFF_MS;
+  }
+  if (report.status !== 'ok') return ANTIGRAVITY_BACKGROUND_ERROR_CACHE_MS;
+  const windows = Array.isArray(report.windows) ? report.windows : [];
+  const fetchedAt = Number(report.at) || 0;
+  let nearLimit = false;
+  for (const window of windows) {
+    const used = Number(window?.usedPercent);
+    if (!Number.isFinite(used) || used < ANTIGRAVITY_NEAR_LIMIT_PERCENT) continue;
+    nearLimit = true;
+    const resetsAt = Number(window?.resetsAt);
+    if (Number.isFinite(resetsAt) && resetsAt > fetchedAt && resetsAt <= now) {
+      return ANTIGRAVITY_BACKGROUND_MIN_RESET_CACHE_MS;
+    }
+  }
+  return nearLimit ? ANTIGRAVITY_BACKGROUND_NEAR_LIMIT_CACHE_MS : ANTIGRAVITY_BACKGROUND_HEALTHY_CACHE_MS;
+};
+
+/** `{ claude, codex, antigravity, grok }` reports (`at` = when read); cached per provider unless forced. */
+export const readProviderUsageLimits = async ({ force = false, background = false, providers } = {}) =>
   Object.fromEntries(
     await Promise.all(
       Object.keys(readers).filter((providerId) => !Array.isArray(providers) || providers.includes(providerId)).map(async (providerId) => {
         const cached = cache.get(providerId);
-        if (!force && cached && Date.now() - cached.at < CACHE_MS) return [providerId, cached];
+        const now = Date.now();
+        if (!force && cached && now - cached.at < providerUsageCacheTtlMs(providerId, cached, { background, now })) {
+          return [providerId, cached];
+        }
         return [providerId, await readOnce(providerId)];
       })
     )

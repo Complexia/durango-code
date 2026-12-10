@@ -745,6 +745,47 @@ assert.deepEqual(
     false,
     'cleared provider block must also be removed from the persisted disk cache'
   );
+
+  // Background model refreshes every 5 minutes must not re-probe Antigravity
+  // until its slower provider TTL elapses, while `{ fresh: true }` and
+  // `invalidateAgentModelsCache()` still trigger an immediate Antigravity probe.
+  let agyCalls = 0;
+  let codexCalls = 0;
+  await configureAgentModelsCache(cacheFile, {
+    discoverers: {
+      antigravity: async () => {
+        agyCalls += 1;
+        return [staleAgy];
+      },
+      codex: async () => {
+        codexCalls += 1;
+        return [cachedCodex];
+      },
+    },
+  });
+  await getAgentModels({ fresh: true });
+  assert.equal(agyCalls, 1, 'fresh discovery should probe Antigravity once');
+  assert.equal(codexCalls, 1, 'fresh discovery should probe Codex once');
+
+  // Advance Date.now() past the 5-minute general TTL, but well inside
+  // Antigravity's 6-hour TTL: Codex refreshes in the background while
+  // Antigravity is skipped.
+  const realDateNow = Date.now;
+  const baseNow = realDateNow();
+  Date.now = () => baseNow + 10 * 60 * 1000;
+  try {
+    await getAgentModels();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(codexCalls, 2, 'general 5-minute TTL should still refresh fast local discoverers');
+    assert.equal(agyCalls, 1, 'Antigravity should skip 5-minute background refreshes inside its 6-hour TTL');
+
+    // Explicit fresh request still bypasses the 6-hour Antigravity TTL.
+    await getAgentModels({ fresh: true });
+    assert.equal(agyCalls, 2, 'explicit fresh refresh must still probe Antigravity immediately');
+  } finally {
+    Date.now = realDateNow;
+  }
+
   await rm(dir, { recursive: true, force: true });
 }
 

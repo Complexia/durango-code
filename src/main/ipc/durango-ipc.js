@@ -370,7 +370,7 @@ export function registerDurangoIpc({
         isBotProviderAllowed(providerId, currentBotSettings.allowedBotProviders)
     );
     if (!enabled.length) return;
-    void readProviderUsageLimits({ providers: enabled }).catch(() => {});
+    void readProviderUsageLimits({ providers: enabled, background: true }).catch(() => {});
   };
   const getBotQuotaHealth = () =>
     computeBotQuotaHealth({
