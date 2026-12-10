@@ -1,21 +1,22 @@
 ---
 name: durango-workspaces
-description: Work safely in a repository that has a durango.toml at its root (Durango Source), where several agents work at once. Use before you edit files, install dependencies, run dev servers or tests that write, or commit in such a repository; when you finish a coding task there (open/auto-land a change); when the user asks to land, promote, or deploy a change; or to pick up an existing open change. Not needed to answer questions, read code, or look things up.
+description: Work safely in a repository that has a durango.toml at its root, where several agents work at once (works with plain Git/GitHub repositories as well as Durango Source). Use before you edit files, install dependencies, run dev servers or tests that write, or commit in such a repository; when running target checks (`ws check`); when finishing a coding task (branch/PR on GitHub or open/auto-land a change on Durango Source); or to pick up an existing open change. Not needed to answer questions, read code, or look things up.
 ---
 
 # Durango workspaces
 
 A repository with a `durango.toml` is shared by several agents at once. Its
 base checkout only tracks `main`: never edit, install, commit, or `git push`
-there. Each task gets its own **workspace**: a detached git worktree under
+there. Each task gets its own **workspace**: an isolated git worktree under
 `~/.durango/ws/<repo>/<name>` with copy-on-write clones of the dependency
-directories and a private port block. Creating one takes a few seconds.
+directories, local env files, and a private port block. Creating one takes a few
+seconds.
 
 ## When to create one
 
 Create the workspace when the task needs to change something: edit files,
 install packages, run a dev server, run tests that write files, or open a
-change. Questions, explanations, code reading, `git log`, and other read-only
+PR/change. Questions, explanations, code reading, `git log`, and other read-only
 look-ups don't need one; answer them from the base checkout.
 
 Skip creating one when you are already in a workspace: your working directory
@@ -25,11 +26,17 @@ names it. Use that one for the whole task and don't make a second.
 ## Start
 
 ```bash
-durango-code ws new fix-sidebar-dots                       # name it after the task; starts from main
-durango-code ws new fix-sidebar-dots --target <target>     # faster in monorepos: clone only the target(s) you need
+# On Durango Source (detached worktree, starts from main on Source):
+durango-code ws new fix-sidebar-dots
+# On GitHub / plain Git (checks out a local branch, starts from latest origin/main):
+durango-code ws new fix-sidebar-dots --branch
+# Monorepos: clone only the durango.toml target(s) you need:
+durango-code ws new fix-sidebar-dots --target <target>
+
 cd "$(durango-code ws path fix-sidebar-dots)"
 ```
 
+- `ds` is an alias for `durango-code` (`ds ws new …`).
 - Do all of the task's work inside the workspace, including installs, dev
   servers and tests. If your shell starts in the base checkout on later turns,
   `cd` back into the workspace (or use its paths) before running anything.
@@ -38,29 +45,21 @@ cd "$(durango-code ws path fix-sidebar-dots)"
   unrelated `node_modules` and `target/` directories. If scope grows later,
   materialize additional dependencies on demand with `durango-code ws deps --target <name>`
   (or `ws deps --all` / `ws deps --dir <subdir>`).
-- Keep long-lived workspaces current before conflicts pile up with
-  `durango-code ws sync` (fast-forwards or rebases onto latest `main`, writing
-  a safety backup commit first; exit `3` reports conflict files).
-- Shared copy-on-write dependency seeds (`~/.durango/seeds/`) warm automatically
-  from lockfile-matched workspaces; you can inspect or refresh them explicitly
-  with `durango-code ws seed status` or `durango-code ws seed refresh [--from-ws <name>]`
-  without ever installing in the base checkout.
-- If `durango-code ws new --help` lists `--no-copy-env`, new workspaces copy
-  local env files such as `.env.local` and `.dev.vars` by default. Pass that
-  flag to skip the copy. If env files are missing from your workspace, use
-  `durango-code env files pull` to restore them from the vault.
+- For long-lived tasks when `main` has moved on, run `durango-code ws sync`
+  inside the workspace to rebase cleanly onto the latest default branch tip
+  (creates a pre-rebase backup commit and exits `3` on conflicts).
+- New workspaces copy local env files such as `.env.local` and `.dev.vars` from
+  the base checkout by default (pass `--no-copy-env` to skip). On Durango Source
+  repos, if env files are missing, run `durango-code env files pull` to restore
+  them from the vault.
 - Ports: use the workspace's block (`$PORT`, `$DURANGO_PORT_<TARGET>` in
   `.durango/ws.env`), never a hard-coded port.
-- To continue an existing open change (yours from an earlier thread, or another
-  agent's): `durango-code ws new <name> --change <id>`. `change amend` and
-  `land` there update that same change.
-- Durango Code puts `durango-code` (alias `ds`) on your `PATH`; don't install
-  it.
-- No checkout of the repository on this machine yet: `durango-code clone <repo>`
-  clones it from Durango Source with its development env files, then start the
-  workspace from that clone.
+- On Durango Source, to continue an existing open change (yours from an earlier
+  thread, or another agent's): `durango-code ws new <name> --change <id>`.
+  `change amend` and `land` there update that same change.
+- If `durango-code` / `ds` is already on your `PATH`, don't reinstall it.
 
-## Run things
+## Run things and check your work
 
 - Long-running dev servers go through the server queue so agents share a few
   slots: `durango-code ws serve <name>` (run it in the background). It waits for
@@ -69,12 +68,35 @@ cd "$(durango-code ws path fix-sidebar-dots)"
   dev servers directly.
 - Commands that finish (tests, typecheck, lint, builds) don't need a slot:
   `durango-code ws run <name> -- <cmd>`, or run them in the workspace directory.
-- Secrets come from the vault, never from committed files:
-  `durango-code run -- <cmd>` injects development values, and
-  `durango-code env files pull` restores the repository's local env files
-  (`.env.local`, `.dev.vars`) from the vault if they are missing.
+- Run affected `durango.toml` target checks locally (works offline on both
+  GitHub and Durango Source repos):
+  ```bash
+  durango-code ws check               # runs `fast` checks for affected targets
+  durango-code ws check --verify      # or `--full` / `--all` / `--target <t>`
+  ```
+- On Durango Source repos with a vault: `durango-code run -- <cmd>` injects
+  development secrets, and `durango-code env files pull` restores missing local
+  env files.
 
-## Finish: open a change (and respect `auto_land`)
+## Finish
+
+How you finish depends on whether the repository uses **GitHub / plain Git** or
+**Durango Source** (check `git config --get orion.cloudrepoid` or `git remote -v`
+if unsure).
+
+### Option A: Plain Git / GitHub repository
+
+1. Run `durango-code ws check` to verify affected `durango.toml` targets pass.
+2. If the workspace is detached (created without `--branch`), create a branch:
+   `git checkout -b <branch-name>`.
+3. Commit your changes, push the branch (`git push -u origin <branch-name>`),
+   and open a pull request if requested (`gh pr create`).
+4. Stop any running dev server (`durango-code ws stop <name>`). Keep the
+   workspace until the PR is merged or the user asks to remove it; clean up
+   merged workspaces with `durango-code ws rm <name>` or
+   `durango-code ws prune --check-main`.
+
+### Option B: Durango Source repository
 
 Finish a coding task by opening a change with `durango-code change create`:
 
@@ -91,20 +113,18 @@ durango-code change amend --description-file /tmp/fix-sidebar-dots.md   # rewrit
     `"all"`), `change create` automatically lands eligible changes to `main`.
     Do **not** pass `--no-auto-land` or tell subagents `"Do NOT land"` unless
     the user explicitly asked to keep changes open for review.
-  - If you need an internal review/fix loop (e.g. a code-review subagent)
-    before merging, either run the review before `change create`, or pass
-    `--no-auto-land` during the review/fix pass and let the change land once
-    the fixes are applied — don't leave reviewed changes parked open unless the
-    user asked.
+  - If you need an internal review/fix loop before merging, either run the
+    review before `change create`, or pass `--no-auto-land` during the
+    review/fix pass and let the change land once the fixes are applied — don't
+    leave reviewed changes parked open unless the user asked.
   - Sensitive changes wait for a passed `review` check (or user approval), and
     one-way-door changes always stay open for explicit user approval.
   - When `auto_land` is `"off"` (or unset), opening the change ends the task —
     don't run `durango-code land` unless the user asks.
 - Write the description like a pull request's, in Markdown: what changes and
-  why (the ask, or the bug and its cause), how it works (approach, key files),
-  how you verified it (tests, typecheck, what you saw running it), and anything
-  risky or worth a close look (migrations, deploy order, follow-ups). Keep it
-  current when an amend changes the approach.
+  why, how it works (approach, key files), how you verified it, and anything
+  risky or worth a close look. Keep it current when an amend changes the
+  approach.
 - Show UI changes with screenshots: `durango-code change attach shot.png` uploads
   them and prints `![…](url)` lines to put in the description.
 - Paths the repository publishes publicly (its `durango.toml` lists them) need
@@ -120,7 +140,7 @@ durango-code change amend --description-file /tmp/fix-sidebar-dots.md   # rewrit
 - Report the change URL exactly as the CLI prints it (and whether it merged or
   remains open awaiting approval/review).
 
-## Landing and production deploys
+### Landing and production deploys (Durango Source)
 
 When a change stayed open (e.g. `auto_land = "off"`, sensitive/one-way-door, or
 held for review) and the user says "land it" / "ship it", run `durango-code land`
@@ -138,35 +158,22 @@ for what they asked:
     ship a prod hotfix (`durango-code deploys hotfix`). Never promote, hotfix,
     or trigger manual releases unless the user asks.
   - `durango-code deploys --changes` shows landed changes ahead of live prod;
-    `durango-code deploys --watch` follows active deploys in the background
-    (never poll a deploy log in a foreground loop).
-- In a Durango Build app (cloned with `durango-code build clone`), landing
-  publishes the app: Durango Source merges the change and deploys the app
-  itself, and `land` waits for that deploy and prints the live URL, or the
-  error (exit 1; the merge stands and the previous release keeps serving;
-  `durango-code logs <deployment-id> --stream build` shows the build log).
-  There is nothing to `deploys --watch`; `durango-code build status` shows
-  the app. A direct `git push` to its `main` is refused.
+    `durango-code deploys --watch` follows active deploys in the background.
 - **Only land the change(s) for this task**: run `durango-code land` (from the
   workspace) or `durango-code land <id> <id>…`. **Never run `durango-code land
-  --all` without explicitly confirming every other open change** — even if the
-  user says "land it all", that means everything in *this* task, not other
-  sessions' unapproved changes. Use `land --cancel <id>` to take one off the
-  train. Never deploy any other way.
+  --all` without explicitly confirming every other open change.** Use
+  `land --cancel <id>` to take one off the train. Never deploy any other way.
 - Land is refused when an added line contains a secret.
-- A stacked workspace lands with `durango-code land <id> <id>…` (bare `land`
-  refuses and lists the ids).
+- A stacked workspace lands with `durango-code land <id> <id>…`.
 - Reverting a merged change: `durango-code change revert <id>` (or
   `durango-code revert r<seq>`) opens a revert change; land it like any other.
-  `durango-code log` lists landed commits with their `r<seq>` numbers, and
-  `durango-code show r<seq>` shows one.
 
 ## Clean up
 
-Keep the workspace until its change is merged or abandoned (the user may ask for
-more edits). `land` removes it after the merge when it holds nothing beyond the
-change and nothing else runs in it (`--keep-workspace` keeps it); if it says it
-kept it, run later commands from the base checkout and leave it. Durango Code
-sweeps finished workspaces periodically, and `durango-code ws prune` (with
-`--dry-run` to see why each stays) does the same by hand. Remove one yourself
-with `durango-code ws rm <name>`.
+Keep the workspace until its PR or change is merged or abandoned (the user may
+ask for more edits). On Durango Source, `land` removes the workspace after the
+merge when it holds nothing beyond the change and nothing else runs in it
+(`--keep-workspace` keeps it). Periodically sweep finished workspaces with
+`durango-code ws prune` (or `durango-code ws prune --check-main` on GitHub
+repos; `--dry-run` shows why each stays), or remove one by hand with
+`durango-code ws rm <name>`.
