@@ -8,14 +8,12 @@ export const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
 // extensions/chrome/manifest.json for unpacked / Developer mode loads.
 export const DURANGO_CHROME_UNPACKED_EXTENSION_ID = 'eniemklcapmpgpcfhakjkaphfnbhamol';
 
-// Set to the 32-character Chrome Web Store extension ID once the extension is
-// uploaded (unlisted or public) to the Chrome Web Store Developer Dashboard.
-// Leaving this empty keeps Settings → Browser use in Load-unpacked fallback mode.
-// Once populated, Durango Code automatically:
+// Chrome Web Store extension ID for "Durango Code Browser Bridge"
+// (published on the Chrome Web Store). Durango Code automatically:
 //   1. Authorizes both the Web Store ID and the unpacked ID in native messaging
 //      manifests (allowed_origins) and the loopback WebSocket bridge.
 //   2. Shows the one-click "Add from Chrome Web Store" button in Settings.
-export const DURANGO_CHROME_WEB_STORE_EXTENSION_ID = '';
+export const DURANGO_CHROME_WEB_STORE_EXTENSION_ID = 'emiijlcnnmmhanekpodogmpomimlmhae';
 
 // Optional explicit Chrome Web Store listing URL. When empty and
 // DURANGO_CHROME_WEB_STORE_EXTENSION_ID is set, the URL is derived automatically.

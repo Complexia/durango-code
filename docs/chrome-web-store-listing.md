@@ -37,8 +37,8 @@ What the packager does automatically:
 - **First-time Chrome Web Store uploads cannot supply a custom `"key"`:** Google rejects a new-item zip containing `"key"`, generates its own signing key pair on Google's servers, and assigns a **new** 32-character Chrome Web Store extension ID.
 - **How Durango Code handles both seamlessly:**
   1. `scripts/package-chrome-extension.mjs` strips `"key"` from the store zip while leaving `extensions/chrome/manifest.json` intact for local unpacked loads.
-  2. `src/shared/chrome-extension-config.js` holds `DURANGO_CHROME_WEB_STORE_EXTENSION_ID` (initially `''`) alongside `DURANGO_CHROME_UNPACKED_EXTENSION_ID`.
-  3. Once you upload the zip to the Chrome Web Store Developer Dashboard and receive the Web Store ID, paste that 32-character ID into `DURANGO_CHROME_WEB_STORE_EXTENSION_ID` in `code/src/shared/chrome-extension-config.js`.
+  2. `src/shared/chrome-extension-config.js` holds `DURANGO_CHROME_WEB_STORE_EXTENSION_ID` (`emiijlcnnmmhanekpodogmpomimlmhae`) alongside `DURANGO_CHROME_UNPACKED_EXTENSION_ID`.
+  3. Direct Chrome Web Store install URL: `https://chromewebstore.google.com/detail/durango-code-browser-bridge/emiijlcnnmmhanekpodogmpomimlmhae`.
   4. Immediately after setting that one constant:
      - Durango Code's auto-installed Native Messaging host manifest (`com.complexia.orion.chrome_bridge`) authorizes **both** the Chrome Web Store ID and the legacy unpacked ID in `allowed_origins`.
      - Durango Code's loopback WebSocket bridge (`src/main/browser/ws-transport.js`) accepts **both** IDs.
@@ -222,9 +222,9 @@ Durango Code Browser Bridge is an open-source (MIT) local companion extension fo
 4. **Copy the new Extension ID** shown in the dashboard URL / Package tab (32 lowercase letters `a`–`p`).
 5. Fill out **Store Listing** (Section 3 above), upload `code/extensions/chrome/icon-128.png` and 1–2 screenshots (1280×800), and fill out **Privacy practices** (Sections 4–6 above) plus reviewer notes (Section 7).
 6. In **Distribution**, set **Visibility → Unlisted** (anyone with the direct link from Durango Code can install in 1 click; not shown in public store search) and click **Submit for review**. *(Expect a few days for manual review because of the `debugger` permission.)*
-7. **Wire the Extension ID into Durango Code:**
-   - Open `code/src/shared/chrome-extension-config.js` and set:
+7. **Wire the Extension ID into Durango Code:** *(Done — `emiijlcnnmmhanekpodogmpomimlmhae`)*
+   - `code/src/shared/chrome-extension-config.js` sets:
      ```js
-     export const DURANGO_CHROME_WEB_STORE_EXTENSION_ID = '<paste-32-char-id-here>';
+     export const DURANGO_CHROME_WEB_STORE_EXTENSION_ID = 'emiijlcnnmmhanekpodogmpomimlmhae';
      ```
    - Ship the desktop update. Durango Code will automatically refresh users' Native Messaging host `allowed_origins` on launch to accept both the new Web Store ID and the existing unpacked ID, and Settings → Browser use will automatically display the **Add from Chrome Web Store** button.

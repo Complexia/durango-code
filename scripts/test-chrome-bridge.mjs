@@ -15,6 +15,7 @@ import vm from 'node:vm';
 
 import {
   DURANGO_CHROME_EXTENSION_ID,
+  DURANGO_CHROME_WEB_STORE_EXTENSION_ID,
   MAX_HOST_TO_EXTENSION_BYTES,
   NATIVE_HOST_NAME,
   buildNativeHostManifest,
@@ -479,9 +480,21 @@ try {
       assert.ok(winBrowsers.some((b) => b.name === 'Chromium'));
       assert.ok(winBrowsers.some((b) => b.name === 'Arc'), 'Arc MSIX user data dir detected on Windows');
 
-      // Dual ID support: Web Store ID + unpacked ID both authorized in manifest and WS server
+      // Default built-in Chrome Web Store ID + unpacked ID are both authorized out of the box
+      assert.equal(DURANGO_CHROME_WEB_STORE_EXTENSION_ID, 'emiijlcnnmmhanekpodogmpomimlmhae');
+      assert.deepEqual(getAllowedChromeExtensionIds({ env: {} }), [
+        DURANGO_CHROME_WEB_STORE_EXTENSION_ID,
+        DURANGO_CHROME_EXTENSION_ID,
+      ]);
+      assert.equal(
+        resolveChromeWebStoreUrl({ env: {} }),
+        `https://chromewebstore.google.com/detail/durango-code-browser-bridge/${DURANGO_CHROME_WEB_STORE_EXTENSION_ID}`
+      );
+
+      // Dual ID support: env-overridden Web Store ID + unpacked ID both authorized in manifest and WS server
       const fakeWebStoreId = 'bcdefghijklmnopabcdefghijklmnopa';
       const dualEnv = { DURANGO_CHROME_WEB_STORE_EXTENSION_ID: fakeWebStoreId };
+      const dualManifestDir = path.join(testRoot, 'dualManifests');
       const allowedDual = getAllowedChromeExtensionIds({ env: dualEnv });
       assert.deepEqual(allowedDual, [fakeWebStoreId, DURANGO_CHROME_EXTENSION_ID]);
       assert.equal(
@@ -493,7 +506,7 @@ try {
         `chrome-extension://${fakeWebStoreId}/`,
         `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}/`,
       ]);
-      // Existing single-ID manifest is treated as stale when a Web Store ID is configured
+      // Existing manifest without the env-configured Web Store ID is treated as stale
       const staleWithCws = getChromeExtensionStatus({
         userDataDir: idemUserData,
         platform: 'linux',
@@ -506,7 +519,7 @@ try {
         false,
         'manifest missing newly configured Web Store ID must trigger refresh'
       );
-      // Re-installing refreshes allowed_origins to include both IDs
+      // Installing with dualEnv writes allowed_origins for both IDs (into a separate dir so idemManifestDir stays on default config)
       const refreshedDual = await installChromeNativeHost({
         userDataDir: idemUserData,
         socketPath: path.join(testRoot, 'idem.sock'),
@@ -514,7 +527,7 @@ try {
         execPath: '/usr/bin/durango-code',
         platform: 'linux',
         env: dualEnv,
-        manifestDirs: [idemManifestDir],
+        manifestDirs: [dualManifestDir],
       });
       assert.equal(refreshedDual.ok, true);
       assert.equal(refreshedDual.changed, true);
@@ -522,7 +535,7 @@ try {
         userDataDir: idemUserData,
         platform: 'linux',
         env: dualEnv,
-        manifestDirs: [idemManifestDir],
+        manifestDirs: [dualManifestDir],
         browserUserDataDirs: [],
       });
       assert.equal(validWithCws.nativeHostInstalled, true);

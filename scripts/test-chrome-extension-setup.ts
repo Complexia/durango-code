@@ -29,10 +29,14 @@ const baseStatus: OrionChromeExtensionStatus = {
   detail: '',
 };
 
-// 1. Initial loading state
+// 1. Initial loading state (defaults to built-in Chrome Web Store URL)
 {
   const vm = deriveChromeExtensionSetupModel(null);
   assert.equal(vm.chipLabel, 'Checking…');
+  assert.equal(
+    vm.webStoreUrl,
+    'https://chromewebstore.google.com/detail/durango-code-browser-bridge/emiijlcnnmmhanekpodogmpomimlmhae'
+  );
   assert.equal(vm.steps.length, 3);
   assert.ok(vm.steps.every((s) => s.state === 'checking'));
 }

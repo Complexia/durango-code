@@ -25,7 +25,10 @@ const formatBrowsers = (browsers: string[] | undefined): string => {
 export const deriveChromeExtensionSetupModel = (
   status: OrionChromeExtensionStatus | null
 ): ChromeSetupViewModel => {
-  const webStoreUrl = (status?.webStoreUrl || '').trim() || resolveChromeWebStoreUrl();
+  const webStoreUrl =
+    status && typeof status.webStoreUrl === 'string'
+      ? status.webStoreUrl.trim()
+      : resolveChromeWebStoreUrl();
 
   if (!status) {
     return {
