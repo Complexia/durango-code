@@ -9800,12 +9800,15 @@ const App: React.FC = () => {
           }
           const accessLabel =
             accessModeOptions.find((option) => option.value === requestedAccessMode)?.label ?? 'Read only';
-          const askedForEdits = dispatch.requestedAccessMode === 'auto-edit' && requestedAccessMode === 'read-only';
+          const accessClampedByMachine =
+            (dispatch.requestedAccessMode === 'full-access' && requestedAccessMode !== 'full-access') ||
+            ((dispatch.requestedAccessMode === 'workspace-write' || dispatch.requestedAccessMode === 'auto-edit') &&
+              requestedAccessMode === 'read-only');
           addMessageToThread(threadId, {
             role: 'system',
             content:
               `${dispatch.origin === 'bot' ? 'Started by' : 'Started remotely from'} ${dispatchSource}${dispatch.sourceUrl ? ` (${dispatch.sourceUrl})` : ''}. ` +
-              `Access: ${accessLabel}${askedForEdits ? ' (this Mac\'s limit for agents started from Durango)' : ''}. ` +
+              `Access: ${accessLabel}${accessClampedByMachine ? ' (this Mac\'s limit for agents started from Durango)' : ''}. ` +
               (dispatch.origin === 'bot'
                 ? 'The prompt came from your bot; review the changes before you ship them.'
                 : dispatch.origin === 'api'

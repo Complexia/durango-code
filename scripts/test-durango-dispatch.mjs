@@ -170,7 +170,7 @@ try {
         { id: 'p1', name: 'futuremail', repoId: 'repo_fm' },
         { id: 'p2', name: 'Billing', repoId: null },
       ],
-      capabilities: ['thread-follow-up', 'model-choice', 'project-notes'],
+      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes'],
       models: [],
     });
     assert.equal(buildMachinePayload({ machineId: 'd', name: '', platform: 'darwin', projects }).projects.length, 3, 'null allowlist = all projects');
@@ -195,12 +195,21 @@ try {
 
   await test('access mode never exceeds the configured ceiling', () => {
     assert.equal(clampDispatchAccessMode('ask', 'full-access'), 'read-only');
+    assert.equal(clampDispatchAccessMode('read-only', 'full-access'), 'read-only');
+    assert.equal(clampDispatchAccessMode('read-only', 'workspace-write'), 'read-only');
+    assert.equal(clampDispatchAccessMode('workspace-write', 'full-access'), 'workspace-write');
+    assert.equal(clampDispatchAccessMode('workspace-write', 'workspace-write'), 'workspace-write');
+    assert.equal(clampDispatchAccessMode('workspace-write', 'read-only'), 'read-only');
+    assert.equal(clampDispatchAccessMode('full-access', 'full-access'), 'full-access');
+    assert.equal(clampDispatchAccessMode('full-access', 'workspace-write'), 'workspace-write');
+    assert.equal(clampDispatchAccessMode('full-access', 'read-only'), 'read-only');
     assert.equal(clampDispatchAccessMode('auto-edit', 'read-only'), 'read-only');
     assert.equal(clampDispatchAccessMode('auto-edit', 'workspace-write'), 'workspace-write');
     assert.equal(clampDispatchAccessMode('auto-edit', 'full-access'), 'full-access', 'auto-edit gets the Mac limit');
     assert.equal(clampDispatchAccessMode('ask', 'workspace-write'), 'read-only');
     assert.equal(clampDispatchAccessMode(null, 'workspace-write'), 'workspace-write');
     assert.equal(clampDispatchAccessMode(null, 'bogus'), 'read-only');
+    assert.equal(clampDispatchAccessMode('bogus', 'full-access'), 'read-only', 'unknown access mode fails closed');
     assert.equal(normalizeDispatchSettings({}).accessMode, 'read-only', 'default is the most conservative mode');
     assert.equal(normalizeDispatchSettings({}).enabled, false, 'off by default');
     assert.equal(normalizeDispatchSettings({}).maxRunning, null, 'no limit by default');
@@ -418,11 +427,11 @@ try {
     assert.ok(canCheckoutDispatch({ origin: 'api', project: { repoId: 'repo_new' } }, null, true), 'API runs clone with this machine sign-in');
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
     );
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], allowedProjectIds: ['p1'], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes'],
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes'],
       "'project-notes': Durango pastes no notes into threads started here"
     );
 
@@ -877,6 +886,13 @@ try {
     const { dispatch: botDispatch } = await client.claimDispatch({ machineId: 'm' });
     assert.equal(botDispatch.bot, 'durango-code', "a cloud bot's task names its bot");
     assert.equal(botDispatch.botId, 'bot_code_1', "a cloud bot's task carries its bot id");
+    for (const mode of ['read-only', 'workspace-write', 'full-access', 'ask', 'auto-edit']) {
+      server.on('POST', '/api/v1/code/dispatches/claim', () => ({
+        json: { dispatch: { id: `d_${mode}`, prompt: 'p', project: { name: 'x' }, accessMode: mode } },
+      }));
+      const { dispatch: canonical } = await client.claimDispatch({ machineId: 'm' });
+      assert.equal(canonical.accessMode, mode, `preserves wire accessMode ${mode}`);
+    }
     server.on('POST', '/api/v1/code/dispatches/x', () => ({ status: 409, json: durangoErrorBody('Another machine claimed this dispatch.', 'claimed_elsewhere') }));
     await assert.rejects(client.reportDispatch('x', { status: 'running' }), (error) => error instanceof DurangoError && error.status === 409 && error.apiCode === 'claimed_elsewhere');
   });

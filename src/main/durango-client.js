@@ -393,6 +393,8 @@ const normalizeBotModelChoices = (value, maxCount = 30) => {
   return choices.length ? choices : null;
 };
 
+const WIRE_DISPATCH_ACCESS_MODES = new Set(['ask', 'auto-edit', 'read-only', 'workspace-write', 'full-access']);
+
 const normalizeDispatch = (dispatch) => {
   if (!dispatch || typeof dispatch !== 'object' || typeof dispatch.id !== 'string' || !dispatch.id) return null;
   const project = dispatch.project && typeof dispatch.project === 'object' ? dispatch.project : {};
@@ -406,7 +408,7 @@ const normalizeDispatch = (dispatch) => {
     modelId: optional(dispatch.modelId),
     /** Provider-agnostic effort ("low" … "max"); the renderer checks it against the turn's model. */
     reasoningEffort: optional(dispatch.reasoningEffort),
-    accessMode: dispatch.accessMode === 'ask' || dispatch.accessMode === 'auto-edit' ? dispatch.accessMode : null,
+    accessMode: WIRE_DISPATCH_ACCESS_MODES.has(dispatch.accessMode) ? dispatch.accessMode : null,
     sourceChat:
       source && typeof source.threadId === 'string'
         ? { threadId: source.threadId, messageId: optional(source.messageId), url: optional(source.url) }

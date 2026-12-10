@@ -1332,7 +1332,7 @@ export type RemoteCommandRequest = {
       /** The new thread's title (a bot's task title). */
       title?: string;
       sourceUrl: string | null;
-      requestedAccessMode: 'ask' | 'auto-edit' | null;
+      requestedAccessMode: 'ask' | 'auto-edit' | 'read-only' | 'workspace-write' | 'full-access' | null;
     };
   };
 };
