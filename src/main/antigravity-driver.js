@@ -13,6 +13,7 @@ import {
   stringifySummary,
   summarizePlanProgress,
 } from './stream-adapters.js';
+import { formatAnsweredQuestions } from './question-format.js';
 import { createWorkspaceBoundary } from './workspace-boundary.js';
 import { antigravityToolLabel } from './antigravity-tool-labels.js';
 import {
@@ -545,6 +546,7 @@ export const createAntigravityAcpDriver = ({
       title: state.title || antigravityToolLabel(state.toolName),
       status: state.status ?? 'running',
     };
+    if (state.toolName) activity.toolName = state.toolName;
     if (state.kind) activity.kind = state.kind;
     if (state.detail) activity.detail = state.detail;
     if (state.input) activity.input = state.input;
@@ -832,6 +834,10 @@ export const createAntigravityAcpDriver = ({
       if (!contentTextApplied && typeof textOut === 'string' && textOut.trim()) {
         state.output = boundCommandText(textOut);
       }
+    }
+
+    if (state.recordedUserAnswers) {
+      state.output = state.recordedUserAnswers;
     }
 
     if (update.status === 'completed') state.status = 'done';
@@ -1182,6 +1188,39 @@ export const createAntigravityAcpDriver = ({
       ...(entry.approval ? { approval: entry.approval } : {}),
     }));
 
+  const recordAnsweredQuestion = (requestId, questions, resolvedAnswers, preferredToolCallId = null) => {
+    const formatted = formatAnsweredQuestions(questions, resolvedAnswers);
+    if (!formatted) return;
+    let targetTool =
+      typeof preferredToolCallId === 'string' && preferredToolCallId ? toolCalls.get(preferredToolCallId) : null;
+    if (!targetTool) {
+      const candidates = [...toolCalls.values()].filter(
+        (entry) => entry.toolName === 'ask_question' || entry.title === 'Question'
+      );
+      targetTool =
+        [...candidates].reverse().find((entry) => entry.status === 'running' && !entry.recordedUserAnswers) ??
+        [...candidates].reverse().find((entry) => !entry.recordedUserAnswers) ??
+        null;
+    }
+    if (targetTool) {
+      targetTool.recordedUserAnswers = formatted;
+      targetTool.output = formatted;
+      targetTool.lastActivityAt = Date.now();
+      emitToolActivity(targetTool, true);
+      return;
+    }
+    callbacks.onActivity({
+      key: `question:${requestId}`,
+      type: 'tool',
+      kind: 'other',
+      toolName: 'ask_question',
+      title: 'Question',
+      ...(questions?.[0]?.question ? { detail: stringifySummary(questions[0].question, 160) } : {}),
+      status: 'done',
+      output: formatted,
+    });
+  };
+
   // `answers`: per question id, the picked labels and/or typed text.
   const answerUserInput = (requestId, answers) => {
     const pending = pendingUserInputs.get(requestId);
@@ -1203,6 +1242,7 @@ export const createAntigravityAcpDriver = ({
         result: { outcome: { outcome: 'selected', optionId: option.optionId } },
       });
       pendingUserInputs.delete(requestId);
+      recordAnsweredQuestion(requestId, pending.questions, { [pending.questionId]: [option.label] }, pending.questionId);
       lastUpdateAt = Date.now();
       callbacks.onUserInput?.();
       if (turnActive && !settling && !ended) {
@@ -1258,6 +1298,7 @@ export const createAntigravityAcpDriver = ({
     // Elicitation form — validate every field against the requested schema
     // before accepting and clearing the pending question.
     const content = {};
+    const displayAnswers = {};
     for (const question of pending.questions) {
       const field = pending.fields.get(question.id);
       const values = Array.isArray(answers[question.id])
@@ -1277,11 +1318,16 @@ export const createAntigravityAcpDriver = ({
         if (field.minLength !== undefined && textValue.length < field.minLength) return false;
         if (field.maxLength !== undefined && textValue.length > field.maxLength) return false;
         content[question.id] = textValue;
+        displayAnswers[question.id] = [textValue];
       } else if (field.kind === 'boolean') {
         const lower = values[0].toLowerCase();
-        if (lower === 'yes' || lower === 'true') content[question.id] = true;
-        else if (lower === 'no' || lower === 'false') content[question.id] = false;
-        else return false;
+        if (lower === 'yes' || lower === 'true') {
+          content[question.id] = true;
+          displayAnswers[question.id] = ['Yes'];
+        } else if (lower === 'no' || lower === 'false') {
+          content[question.id] = false;
+          displayAnswers[question.id] = ['No'];
+        } else return false;
       } else if (field.kind === 'number') {
         const parsed = Number(values[0]);
         if (!Number.isFinite(parsed) || (field.integer && !Number.isInteger(parsed))) return false;
@@ -1290,13 +1336,17 @@ export const createAntigravityAcpDriver = ({
         if (field.exclusiveMinimum !== undefined && parsed <= field.exclusiveMinimum) return false;
         if (field.exclusiveMaximum !== undefined && parsed >= field.exclusiveMaximum) return false;
         content[question.id] = parsed;
+        displayAnswers[question.id] = [String(parsed)];
       } else {
         const picked = [];
+        const pickedLabels = [];
         const typed = [];
         for (const value of values) {
           const option = field.options.find((entry) => entry.label === value || entry.key === value);
-          if (option) picked.push(option.value);
-          else typed.push(value);
+          if (option) {
+            picked.push(option.value);
+            pickedLabels.push(option.label);
+          } else typed.push(value);
         }
         if (typed.length && !field.companionKey) return false;
         if (field.kind === 'multiChoice') {
@@ -1318,10 +1368,12 @@ export const createAntigravityAcpDriver = ({
         if (typed.length && field.companionKey) {
           content[field.companionKey] = typed.join(', ');
         }
+        displayAnswers[question.id] = [...pickedLabels, ...typed];
       }
     }
     write({ jsonrpc: '2.0', id: requestId, result: { action: 'accept', content } });
     pendingUserInputs.delete(requestId);
+    recordAnsweredQuestion(requestId, pending.questions, displayAnswers);
     // The turn continues inside the same prompt.
     lastUpdateAt = Date.now();
     callbacks.onUserInput?.();

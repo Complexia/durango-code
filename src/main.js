@@ -117,7 +117,13 @@ import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-ap
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
 import { configureRemoteControl, fetchRemoteLinkedMedia, fetchRemoteThread, forwardAgentEventToRemote, handleRemoteControlSystemResume, handleRemoteControlSystemSuspend, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
-import { createDurangoWorkspace, inspectDurangoWorkspaceProject } from './main/durango-workspaces.js';
+import {
+  createDurangoWorkspace,
+  findDurangoWorkspace,
+  inspectDurangoWorkspaceProject,
+  listThreadDurangoWorkspaces,
+  lookupDurangoWorkspaceTargets,
+} from './main/durango-workspaces.js';
 import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
@@ -2018,6 +2024,9 @@ app.whenReady().then(async () => {
       installSkillBundleForRemote: (input) => installSkillBundleForRemote(input),
       inspectDurangoWorkspaceProject: (projectPath) => inspectDurangoWorkspaceProject(projectPath),
       createDurangoWorkspace: (input) => createDurangoWorkspace(input),
+      listThreadDurangoWorkspaces: (input) => listThreadDurangoWorkspaces(input),
+      findDurangoWorkspace: (input) => findDurangoWorkspace(input),
+      lookupDurangoWorkspaceTargets: (workspacePath) => lookupDurangoWorkspaceTargets(workspacePath),
       getAppVersion: () => app.getVersion(),
     }).catch((error) => console.error('Could not start remote control', error));
   });

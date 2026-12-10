@@ -751,6 +751,8 @@ export type ThreadDurangoWorkspace = {
   portBase: number;
   portBlock: number;
   createdAt: string;
+  /** Optional target scope passed to `durango-code ws new --target …`. */
+  targets?: string[];
   /**
    * The agent made this workspace itself during a turn (`durango-code ws new`)
    * instead of the app making it before the first one. The thread's sessions

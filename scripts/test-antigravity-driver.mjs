@@ -572,6 +572,44 @@ await check('fake: elicitation question maps labels and free text', async () => 
     action: 'accept',
     content: { q1: '2', q1_other: 'teal, actually' },
   });
+  const qaActivity = agent.events.activities.get('question:e1');
+  assert.ok(qaActivity, 'elicitation answer should record a Question activity with Q&A output');
+  assert.match(qaActivity.output ?? '', /Q: Which color\?/);
+  assert.match(qaActivity.output ?? '', /A: Green, teal, actually/);
+
+  // When an ask_question tool_call is running, elicitation answers attach to it and survive a subsequent empty completion update.
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'ask-call-1',
+    name: 'ask_question',
+    title: 'Question',
+    kind: 'other',
+    status: 'in_progress',
+    rawInput: { questions: [{ question: 'Pick a color?' }] },
+  });
+  agent.ask('e2', 'elicitation/create', {
+    mode: 'form',
+    message: 'Pick a color?',
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        q1: { type: 'string', title: 'Pick a color?', oneOf: [{ const: '1', title: 'Red' }, { const: '2', title: 'Green' }] },
+        q1_other: { type: 'string', title: 'Other' },
+      },
+    },
+  });
+  await tick();
+  agent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'ask-call-1',
+    status: 'completed',
+  });
+  await tick();
+  const attachedQa = agent.events.activities.get('ask-call-1');
+  assert.ok(attachedQa, 'ask_question tool activity should exist');
+  assert.equal(attachedQa.status, 'done');
+  assert.match(attachedQa.output ?? '', /Q: Pick a color\?/);
+  assert.match(attachedQa.output ?? '', /A: Green, teal, actually/);
 });
 
 await check('fake: a steer supersedes the running prompt; only the newest ends the turn', async () => {

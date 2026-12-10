@@ -228,15 +228,21 @@ export const inspectDurangoWorkspaceProject = async (projectPath) => {
   return { ok: true, eligible: true, gitRoot, baseRoot, relativeDir: relativeDir.startsWith('..') ? '' : relativeDir };
 };
 
-const workspaceFromCli = (workspace, relativeDir) => ({
-  name: workspace.name,
-  path: workspace.path,
-  workingDir: relativeDir ? path.join(workspace.path, relativeDir) : workspace.path,
-  repo: workspace.repo,
-  portBase: workspace.portBase,
-  portBlock: workspace.portBlock,
-  createdAt: workspace.createdAt ?? new Date().toISOString(),
-});
+const workspaceFromCli = (workspace, relativeDir) => {
+  const targets = Array.isArray(workspace.targets)
+    ? workspace.targets.filter((target) => typeof target === 'string' && target.trim()).map((target) => target.trim())
+    : [];
+  return {
+    name: workspace.name,
+    path: workspace.path,
+    workingDir: relativeDir ? path.join(workspace.path, relativeDir) : workspace.path,
+    repo: workspace.repo,
+    portBase: workspace.portBase,
+    portBlock: workspace.portBlock,
+    createdAt: workspace.createdAt ?? new Date().toISOString(),
+    ...(targets.length > 0 ? { targets } : {}),
+  };
+};
 
 const normalizeRelDir = (value) =>
   String(value ?? '')
@@ -394,6 +400,7 @@ export const createDurangoWorkspace = async ({
   projectPath,
   name,
   threadId,
+  targets: explicitTargets,
   env,
   cliRunner = runBundledCli,
   cliVersion,
@@ -402,7 +409,13 @@ export const createDurangoWorkspace = async ({
   if (!project.eligible) {
     return { ok: false, error: 'This project is not in a Durango repository (no durango.toml at its root).' };
   }
-  const targets = inferDurangoTargetsForDir(project.baseRoot, project.relativeDir);
+  const normalizedExplicitTargets = Array.isArray(explicitTargets)
+    ? [...new Set(explicitTargets.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()))]
+    : [];
+  const targets =
+    normalizedExplicitTargets.length > 0
+      ? normalizedExplicitTargets
+      : inferDurangoTargetsForDir(project.baseRoot, project.relativeDir);
   const supportsTargets =
     cliVersion !== undefined
       ? cliSupportsWorkspaceTargets(cliVersion)
@@ -430,7 +443,7 @@ export const createDurangoWorkspace = async ({
     let result = await cliRunner(buildArgs(includeTargets), runOpts);
     if (includeTargets && !(result.json?.ok && result.json.workspace)) {
       const errText = bundledCliError(result, '');
-      if (/Unknown option '--target'/i.test(errText)) {
+      if (/Unknown option '--target'|unknown target|no target/i.test(errText)) {
         includeTargets = false;
         result = await cliRunner(buildArgs(false), runOpts);
       }
@@ -492,6 +505,19 @@ export const listThreadDurangoWorkspaces = ({ threadId, projectPath } = {}) => {
     workspaces.push({ ...workspaceFromCli(entry, relativeDir), adopted: true });
   }
   return { ok: true, workspaces };
+};
+
+/** Looks up the scoped `--target` list for a registered workspace path, if any. */
+export const lookupDurangoWorkspaceTargets = (workspacePath) => {
+  if (typeof workspacePath !== 'string' || !workspacePath) return [];
+  const canonical = realpath(workspacePath);
+  const entry = readWorkspaceRegistry().find(
+    (workspace) => typeof workspace?.path === 'string' && workspace.path && realpath(workspace.path) === canonical
+  );
+  if (!entry || !Array.isArray(entry.targets)) return [];
+  return entry.targets
+    .filter((target) => typeof target === 'string' && target.trim())
+    .map((target) => target.trim());
 };
 
 /**

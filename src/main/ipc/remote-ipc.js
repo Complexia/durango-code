@@ -3,14 +3,19 @@ import path from 'node:path';
 import { getCloudRepoLink } from '../../cloud-sync.js';
 import { getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
 import { readThreadsIndex } from '../thread-storage.js';
-import { createDurangoWorkspace, inspectDurangoWorkspaceProject } from '../durango-workspaces.js';
 import {
-  applyGitHandoverState,
-  captureGitHandoverState,
+  createDurangoWorkspace,
+  findDurangoWorkspace,
+  inspectDurangoWorkspaceProject,
+  listThreadDurangoWorkspaces,
+  lookupDurangoWorkspaceTargets,
+} from '../durango-workspaces.js';
+import {
+  applyHandoverGitBundle,
+  captureHandoverGitBundle,
   checkGitHandoverTarget,
   decodeHandoverBundle,
   encodeHandoverBundle,
-  resolveHandoverWorkspaceNameHint,
 } from '../thread-handover-git.js';
 import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote, handoverPreflightRemote, handoverExportFromRemote, handoverImportToRemote, handoverFinalizeRemote } from '../remote-control.js';
 import { remoteThreadSpawner } from '../machine-tools.js';
@@ -278,17 +283,34 @@ export function registerRemoteIpc({
     afterRemoteControlInit(async (_event, input = {}) => {
       const targetMachineId = String(input.targetMachineId ?? '');
       const targetProjectId = String(input.targetProjectId ?? REMOTE_NO_PROJECT_ID);
+      const sourceThreadId = String(input.sourceThreadId ?? '');
+      const projectPath = typeof input.projectPath === 'string' ? input.projectPath : null;
       const workingDir = typeof input.workingDir === 'string' ? input.workingDir : null;
       const thread = input.thread ?? null;
       if (!targetMachineId || !thread) return { ok: false, error: 'Invalid handover parameters.' };
-      const gitState = workingDir ? await captureGitHandoverState(workingDir) : null;
+      const captured = await captureHandoverGitBundle({
+        threadId: sourceThreadId || null,
+        projectPath: projectPath || workingDir,
+        workingDir,
+        durangoWorkspace: input.durangoWorkspace ?? null,
+        durangoWorkspaces: Array.isArray(input.durangoWorkspaces) ? input.durangoWorkspaces : null,
+        messages: Array.isArray(thread.messages) ? thread.messages : null,
+        inspectDurangoProject: inspectDurangoWorkspaceProject,
+        listThreadWorkspaces: listThreadDurangoWorkspaces,
+        findWorkspace: findDurangoWorkspace,
+        lookupWorkspaceTargets: lookupDurangoWorkspaceTargets,
+      });
       const ownName = getRemoteControlState()?.machineName ?? 'This machine';
+      const enrichedThread = captured.primaryWorkspace?.name
+        ? { ...thread, durangoWorkspaceName: captured.primaryWorkspace.name }
+        : thread;
       const bundle = {
         version: 1,
         sourceMachineName: ownName,
-        sourceThreadId: String(input.sourceThreadId ?? ''),
-        thread,
-        git: gitState,
+        sourceThreadId,
+        thread: enrichedThread,
+        git: captured.git,
+        ...(captured.extraWorkspaces.length > 0 ? { extraWorkspaces: captured.extraWorkspaces } : {}),
       };
       let compressed;
       try {
@@ -327,42 +349,32 @@ export function registerRemoteIpc({
       } catch (error) {
         return { ok: false, error: error?.message ?? 'Could not decode thread handover archive.' };
       }
-      let appliedGit = {
+      let applied = {
         ok: true,
         workingDir: localProjectPath,
         branch: bundle.git?.branch ?? null,
         durangoWorkspace: null,
+        durangoWorkspaces: [],
+        gitSummary: null,
         warnings: [],
       };
       if (bundle.git && localProjectPath && localProjectId !== REMOTE_NO_PROJECT_ID) {
-        appliedGit = await applyGitHandoverState(localProjectPath, bundle.git, {
+        applied = await applyHandoverGitBundle(localProjectPath, bundle, {
           inspectDurangoProject: inspectDurangoWorkspaceProject,
           createDurangoWorkspace,
-          workspaceNameHint: resolveHandoverWorkspaceNameHint({
-            durangoWorkspaceName: bundle.thread?.durangoWorkspaceName,
-            branch: bundle.git?.branch,
-            title: bundle.thread?.title,
-          }),
           threadId: typeof input.localThreadId === 'string' ? input.localThreadId : undefined,
         });
-        if (!appliedGit.ok) return appliedGit;
+        if (!applied.ok) return applied;
       }
       return {
         ok: true,
         wasRunning: exported.wasRunning === true,
         sourceMachineName: bundle.sourceMachineName ?? 'Remote',
         thread: bundle.thread,
-        gitSummary: bundle.git
-          ? {
-              branch: appliedGit.branch ?? bundle.git.branch ?? null,
-              unpushedCount: Number(bundle.git.unpushedCount) || 0,
-              changedFileCount: Number(bundle.git.changedFileCount) || 0,
-              dirty: Boolean(bundle.git.dirty),
-              workspaceName: appliedGit.durangoWorkspace?.name ?? null,
-            }
-          : null,
-        durangoWorkspace: appliedGit.durangoWorkspace ?? null,
-        warnings: appliedGit.warnings ?? [],
+        gitSummary: applied.gitSummary,
+        durangoWorkspace: applied.durangoWorkspace ?? null,
+        durangoWorkspaces: applied.durangoWorkspaces ?? [],
+        warnings: applied.warnings ?? [],
       };
     })
   );

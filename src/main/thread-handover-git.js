@@ -18,6 +18,202 @@ export const MAX_HANDOVER_UNTRACKED_FILES = 500;
 export const MAX_HANDOVER_UNPUSHED_COMMITS = 200;
 export const MAX_HANDOVER_ARCHIVE_BYTES = 48 * 1024 * 1024;
 export const MAX_HANDOVER_UNCOMPRESSED_BYTES = 96 * 1024 * 1024;
+const MAX_HANDOVER_CHANGED_FILES_SUMMARY = 50;
+const MAX_HANDOVER_EXTRA_WORKSPACES = 4;
+
+const WS_CLI_EXECUTABLES = new Set(['durango-code', 'ds', 'durango-source', 'orion-cli']);
+const WS_VALUE_FLAGS = new Set(['--from', '--repo', '--change', '--thread', '--project', '--token', '--path', '--target']);
+const WS_WRAPPER_EXECUTABLES = new Set(['env', 'nohup', 'nice', 'command', 'exec', 'time']);
+const WS_WRAPPER_VALUE_FLAGS = {
+  env: new Set(['-u', '-C', '--chdir', '--unset']),
+  nice: new Set(['-n', '--adjustment']),
+};
+const COMMAND_TITLE_PREFIX = /^(?:Command|Bash|Shell)\s*[-—:]\s*/i;
+
+const wsBaseName = (token) => {
+  const idx = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
+  return idx >= 0 ? token.slice(idx + 1) : token;
+};
+
+const splitShellCommands = (text) => {
+  const commands = [];
+  let tokens = [];
+  let current = '';
+  let quote = null;
+  let inToken = false;
+  const pushToken = () => {
+    if (inToken) {
+      tokens.push(current);
+      current = '';
+      inToken = false;
+    }
+  };
+  const pushCommand = () => {
+    pushToken();
+    if (tokens.length > 0) {
+      commands.push(tokens);
+      tokens = [];
+    }
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === '\\' && i + 1 < text.length) {
+        current += text[i + 1];
+        i += 1;
+      } else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+    } else if (ch === '\\' && i + 1 < text.length) {
+      current += text[i + 1];
+      inToken = true;
+      i += 1;
+    } else if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || ch === '\r') {
+      pushCommand();
+      if ((ch === '&' || ch === '|') && text[i + 1] === ch) i += 1;
+    } else if (ch === ' ' || ch === '\t') {
+      pushToken();
+    } else {
+      current += ch;
+      inToken = true;
+    }
+  }
+  pushCommand();
+  return commands;
+};
+
+const parseWsCommandTokens = (tokens) => {
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+      i += 1;
+      continue;
+    }
+    const exe = wsBaseName(token);
+    if (exe === 'timeout' || exe === 'gtimeout') {
+      i += 1;
+      while (i < tokens.length && tokens[i].startsWith('-')) {
+        const flag = tokens[i];
+        i += 1;
+        if ((flag === '-s' || flag === '-k' || flag === '--signal' || flag === '--kill-after') && i < tokens.length) {
+          i += 1;
+        }
+      }
+      if (i < tokens.length) i += 1;
+      continue;
+    }
+    if (WS_WRAPPER_EXECUTABLES.has(exe)) {
+      i += 1;
+      const valueFlags = WS_WRAPPER_VALUE_FLAGS[exe];
+      while (i < tokens.length && tokens[i].startsWith('-')) {
+        const flag = tokens[i];
+        i += 1;
+        if (flag === '--') break;
+        if (valueFlags?.has(flag) && i < tokens.length) i += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  if (i >= tokens.length || !WS_CLI_EXECUTABLES.has(wsBaseName(tokens[i]))) return null;
+  const positionals = [];
+  let skipNext = false;
+  for (let idx = i + 1; idx < tokens.length; idx += 1) {
+    const token = tokens[idx];
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (token === '--') break;
+    if (WS_VALUE_FLAGS.has(token)) {
+      skipNext = true;
+      continue;
+    }
+    if (token.startsWith('-')) continue;
+    positionals.push(token);
+  }
+  const [group, verb, name] = positionals;
+  if (group !== 'ws' && group !== 'workspace') return null;
+  if (!name || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(name)) return null;
+  if (verb === 'new' || verb === 'create') return { action: 'new', name };
+  if (verb === 'rm' || verb === 'remove') return { action: 'rm', name };
+  return null;
+};
+
+const parseWsCommandsInText = (text) => {
+  if (typeof text !== 'string' || !text) return [];
+  const results = [];
+  for (const tokens of splitShellCommands(text)) {
+    const parsed = parseWsCommandTokens(tokens);
+    if (parsed) results.push(parsed);
+  }
+  return results;
+};
+
+/**
+ * Extracts active Durango workspace names created via `durango-code ws new`
+ * (and not later removed with `ws rm`) from a thread's message activities.
+ */
+export const extractWorkspaceNamesFromMessages = (messages) => {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const active = [];
+  const activeSet = new Set();
+  const applyCmd = (cmd) => {
+    if (cmd.action === 'new') {
+      if (!activeSet.has(cmd.name)) {
+        activeSet.add(cmd.name);
+        active.push(cmd.name);
+      }
+    } else if (cmd.action === 'rm') {
+      activeSet.delete(cmd.name);
+      const idx = active.indexOf(cmd.name);
+      if (idx >= 0) active.splice(idx, 1);
+    }
+  };
+  for (const message of messages) {
+    const activities = Array.isArray(message?.activities) ? message.activities : [];
+    for (const activity of activities) {
+      if (!activity || activity.status === 'error') continue;
+      if (typeof activity.exitCode === 'number' && activity.exitCode !== 0) continue;
+      let cmds = [];
+      const rawInput = typeof activity.input === 'string' ? activity.input.trim() : '';
+      if (rawInput) {
+        if (rawInput.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(rawInput);
+            for (const key of ['CommandLine', 'command', 'cmd', 'script']) {
+              if (typeof parsed?.[key] === 'string' && parsed[key].trim()) {
+                cmds = cmds.concat(parseWsCommandsInText(parsed[key]));
+              }
+            }
+          } catch {
+            cmds = parseWsCommandsInText(rawInput);
+          }
+        } else {
+          cmds = parseWsCommandsInText(rawInput);
+        }
+      }
+      if (cmds.length === 0 && typeof activity.detail === 'string' && activity.detail.trim()) {
+        cmds = parseWsCommandsInText(activity.detail);
+      }
+      if (cmds.length === 0 && typeof activity.title === 'string' && activity.title.trim()) {
+        cmds = parseWsCommandsInText(activity.title.replace(COMMAND_TITLE_PREFIX, ''));
+      }
+      for (const cmd of cmds) applyCmd(cmd);
+    }
+  }
+  return active;
+};
 
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_FETCH_TIMEOUT_MS = 20_000;
@@ -103,6 +299,7 @@ export const resolveHandoverWorkspaceNameHint = ({ durangoWorkspaceName, branch,
  */
 export const needsDurangoHandoverWorkspace = (gitState, currentBaseBranch = null) => {
   if (!gitState) return false;
+  if (gitState.fromDurangoWorkspace === true) return true;
   const hasGitMutation = Boolean(
     gitState.stagedPatch ||
       gitState.unstagedPatch ||
@@ -195,45 +392,52 @@ export const captureGitHandoverState = async (workingDir) => {
     }
   }
 
-  // Staged diff (index vs HEAD, or empty tree if unborn).
+  // Capture staged diff, unstaged diff, untracked non-ignored files, and git status in parallel for speed.
   let stagedPatch = null;
-  try {
-    const { stdout } = await git(gitRoot, ['diff', '--cached', '--binary'], {
-      maxBuffer: MAX_HANDOVER_PATCH_BYTES + 1024 * 1024,
-    });
-    if (stdout && Buffer.byteLength(stdout, 'utf8') <= MAX_HANDOVER_PATCH_BYTES) {
-      stagedPatch = stdout;
-    } else if (stdout) {
-      warnings.push('Staged diff exceeded the handover size limit and was omitted.');
-    }
-  } catch (error) {
-    warnings.push(`Could not capture staged changes: ${error?.message ?? String(error)}`);
-  }
-
-  // Unstaged diff (working tree vs index).
   let unstagedPatch = null;
-  try {
-    const { stdout } = await git(gitRoot, ['diff', '--binary'], {
-      maxBuffer: MAX_HANDOVER_PATCH_BYTES + 1024 * 1024,
-    });
-    if (stdout && Buffer.byteLength(stdout, 'utf8') <= MAX_HANDOVER_PATCH_BYTES) {
-      unstagedPatch = stdout;
-    } else if (stdout) {
-      warnings.push('Unstaged diff exceeded the handover size limit and was omitted.');
-    }
-  } catch (error) {
-    warnings.push(`Could not capture unstaged changes: ${error?.message ?? String(error)}`);
-  }
-
-  // Untracked non-ignored files.
   const untrackedFiles = [];
   let untrackedBytes = 0;
   let skippedUntrackedCount = 0;
-  try {
-    const { stdout } = await git(gitRoot, ['ls-files', '--others', '--exclude-standard', '-z'], {
+
+  const [stagedRes, unstagedRes, untrackedListRes, statusEntries] = await Promise.all([
+    git(gitRoot, ['diff', '--cached', '--binary'], {
+      maxBuffer: MAX_HANDOVER_PATCH_BYTES + 1024 * 1024,
+    }).catch((error) => ({ error })),
+    git(gitRoot, ['diff', '--binary'], {
+      maxBuffer: MAX_HANDOVER_PATCH_BYTES + 1024 * 1024,
+    }).catch((error) => ({ error })),
+    git(gitRoot, ['ls-files', '--others', '--exclude-standard', '-z'], {
       maxBuffer: 8 * 1024 * 1024,
-    });
-    const relPaths = stdout.split('\0').filter(Boolean);
+    }).catch((error) => ({ error })),
+    readGitStatusEntries(gitRoot).catch(() => []),
+  ]);
+
+  if (stagedRes?.error) {
+    warnings.push(`Could not capture staged changes: ${stagedRes.error?.message ?? String(stagedRes.error)}`);
+  } else if (stagedRes?.stdout) {
+    if (Buffer.byteLength(stagedRes.stdout, 'utf8') <= MAX_HANDOVER_PATCH_BYTES) {
+      stagedPatch = stagedRes.stdout;
+    } else {
+      warnings.push('Staged diff exceeded the handover size limit and was omitted.');
+    }
+  }
+
+  if (unstagedRes?.error) {
+    warnings.push(`Could not capture unstaged changes: ${unstagedRes.error?.message ?? String(unstagedRes.error)}`);
+  } else if (unstagedRes?.stdout) {
+    if (Buffer.byteLength(unstagedRes.stdout, 'utf8') <= MAX_HANDOVER_PATCH_BYTES) {
+      unstagedPatch = unstagedRes.stdout;
+    } else {
+      warnings.push('Unstaged diff exceeded the handover size limit and was omitted.');
+    }
+  }
+
+  if (untrackedListRes?.error) {
+    warnings.push(
+      `Could not capture untracked files: ${untrackedListRes.error?.message ?? String(untrackedListRes.error)}`
+    );
+  } else {
+    const relPaths = String(untrackedListRes?.stdout ?? '').split('\0').filter(Boolean);
     const resolvedRoot = await fs.realpath(gitRoot).catch(() => path.resolve(gitRoot));
     for (const rawRel of relPaths) {
       if (untrackedFiles.length >= MAX_HANDOVER_UNTRACKED_FILES) {
@@ -276,15 +480,19 @@ export const captureGitHandoverState = async (workingDir) => {
     if (skippedUntrackedCount > 0) {
       warnings.push(`Skipped ${skippedUntrackedCount} untracked file(s) due to size/count/symlink limits.`);
     }
-  } catch (error) {
-    warnings.push(`Could not capture untracked files: ${error?.message ?? String(error)}`);
   }
 
   const dirty = Boolean(stagedPatch || unstagedPatch || untrackedFiles.length > 0);
-  const changedFileCount =
-    (await readGitStatusEntries(gitRoot)
-      .then((entries) => entries.length)
-      .catch(() => 0)) || untrackedFiles.length;
+  const changedFileSet = new Set();
+  for (const entry of statusEntries) {
+    const rel = entry?.relativePath || entry?.path;
+    if (typeof rel === 'string' && rel) changedFileSet.add(rel);
+  }
+  for (const file of untrackedFiles) {
+    if (file?.path) changedFileSet.add(file.path);
+  }
+  const changedFiles = [...changedFileSet].sort().slice(0, MAX_HANDOVER_CHANGED_FILES_SUMMARY);
+  const changedFileCount = Math.max(statusEntries.length, changedFileSet.size);
 
   return {
     branch,
@@ -296,7 +504,168 @@ export const captureGitHandoverState = async (workingDir) => {
     untrackedFiles,
     dirty,
     changedFileCount,
+    changedFiles,
     warnings,
+  };
+};
+
+const canonicalExistingDir = async (dir) => {
+  if (typeof dir !== 'string' || !dir.trim()) return null;
+  try {
+    const stat = await fs.stat(dir);
+    if (!stat.isDirectory()) return null;
+    return await fs.realpath(dir);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Discovers the active Durango workspace(s) belonging to a thread (including
+ * app-managed workspaces, agent-created `adopted` workspaces, workspaces tagged
+ * with `threadId` in `~/.durango/workspaces.json`, and workspaces created via
+ * `durango-code ws new` in thread activities) and snapshots their git state so
+ * unfinished edits transfer seamlessly across machines.
+ */
+export const captureHandoverGitBundle = async ({
+  threadId = null,
+  projectPath = null,
+  workingDir = null,
+  durangoWorkspace = null,
+  durangoWorkspaces = null,
+  messages = null,
+  inspectDurangoProject = null,
+  listThreadWorkspaces = null,
+  findWorkspace = null,
+  lookupWorkspaceTargets = null,
+} = {}) => {
+  const inspection =
+    projectPath && typeof inspectDurangoProject === 'function'
+      ? await inspectDurangoProject(projectPath).catch(() => null)
+      : null;
+
+  if (inspection?.eligible && inspection.baseRoot) {
+    const canonicalBase = await canonicalExistingDir(inspection.baseRoot);
+    const candidates = [];
+    const seenPaths = new Set();
+
+    const addCandidate = async (ws) => {
+      if (!ws || typeof ws !== 'object') return;
+      const rawPath = ws.workingDir || ws.path;
+      const canonical = await canonicalExistingDir(rawPath);
+      if (!canonical) return;
+      if (canonicalBase && canonical === canonicalBase) return;
+      if (ws.repo && canonicalBase) {
+        const wsRepo = await canonicalExistingDir(ws.repo);
+        if (wsRepo && wsRepo !== canonicalBase) return;
+      }
+      if (seenPaths.has(canonical)) {
+        // Never downgrade a primary managed (!adopted) workspace to adopted.
+        const existing = candidates.find((c) => c.canonical === canonical);
+        if (existing && existing.ws.adopted && !ws.adopted) {
+          existing.ws = { ...existing.ws, ...ws, adopted: ws.adopted };
+        }
+        return;
+      }
+      seenPaths.add(canonical);
+      let targets = Array.isArray(ws.targets)
+        ? ws.targets.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim())
+        : [];
+      if (targets.length === 0 && typeof lookupWorkspaceTargets === 'function') {
+        try {
+          const lookedUp = lookupWorkspaceTargets(ws.path || rawPath);
+          if (Array.isArray(lookedUp) && lookedUp.length > 0) targets = lookedUp;
+        } catch {}
+      }
+      candidates.push({
+        canonical,
+        ws: {
+          ...ws,
+          workingDir: ws.workingDir || ws.path,
+          ...(targets.length > 0 ? { targets } : {}),
+        },
+      });
+    };
+
+    if (durangoWorkspace) await addCandidate(durangoWorkspace);
+    if (Array.isArray(durangoWorkspaces)) {
+      for (const ws of durangoWorkspaces) await addCandidate(ws);
+    }
+    if (threadId && typeof listThreadWorkspaces === 'function') {
+      try {
+        const listed = await listThreadWorkspaces({ threadId, projectPath });
+        if (listed?.ok && Array.isArray(listed.workspaces)) {
+          for (const ws of listed.workspaces) await addCandidate(ws);
+        }
+      } catch {}
+    }
+    if (typeof findWorkspace === 'function' && Array.isArray(messages) && messages.length > 0) {
+      const names = extractWorkspaceNamesFromMessages(messages);
+      const knownNames = new Set(candidates.map((c) => c.ws.name).filter(Boolean));
+      const toLookup = names.filter((name) => !knownNames.has(name));
+      if (toLookup.length > 0) {
+        const foundList = await Promise.all(
+          toLookup.map((name) => Promise.resolve(findWorkspace({ projectPath, name })).catch(() => null))
+        );
+        for (const found of foundList) {
+          if (found?.ok && found.workspace) {
+            await addCandidate({ ...found.workspace, adopted: true });
+          }
+        }
+      }
+    }
+
+    if (candidates.length > 0) {
+      const captured = (
+        await Promise.all(
+          candidates.map(async ({ ws }, order) => {
+            const gitState = await captureGitHandoverState(ws.workingDir || ws.path);
+            if (!gitState) return null;
+            const enriched = {
+              ...gitState,
+              fromDurangoWorkspace: true,
+              sourceWorkspaceName: ws.name ?? null,
+              sourceWorkspacePath: ws.workingDir || ws.path,
+              ...(Array.isArray(ws.targets) && ws.targets.length > 0 ? { sourceWorkspaceTargets: ws.targets } : {}),
+            };
+            const hasEdits = Boolean(enriched.dirty || (Number(enriched.unpushedCount) || 0) > 0);
+            const createdMs = Date.parse(ws.createdAt ?? '') || 0;
+            return { ws, git: enriched, hasEdits, managed: !ws.adopted, createdMs, order };
+          })
+        )
+      ).filter(Boolean);
+
+      if (captured.length > 0) {
+        captured.sort((a, b) => {
+          if (a.hasEdits !== b.hasEdits) return a.hasEdits ? -1 : 1;
+          if (a.managed !== b.managed) return a.managed ? -1 : 1;
+          if (a.createdMs !== b.createdMs) return b.createdMs - a.createdMs;
+          return b.order - a.order;
+        });
+        const [primary, ...rest] = captured;
+        const extraWorkspaces = rest
+          .slice(0, MAX_HANDOVER_EXTRA_WORKSPACES)
+          .map(({ ws, git: extraGit }) => ({
+            name: ws.name,
+            sourcePath: ws.workingDir || ws.path,
+            ...(Array.isArray(ws.targets) && ws.targets.length > 0 ? { targets: ws.targets } : {}),
+            git: extraGit,
+          }));
+        return {
+          git: primary.git,
+          extraWorkspaces,
+          primaryWorkspace: primary.ws,
+        };
+      }
+    }
+  }
+
+  const fallbackDir = workingDir || projectPath || null;
+  const gitState = fallbackDir ? await captureGitHandoverState(fallbackDir) : null;
+  return {
+    git: gitState,
+    extraWorkspaces: [],
+    primaryWorkspace: null,
   };
 };
 
@@ -352,6 +721,7 @@ export const applyGitHandoverState = async (
     inspectDurangoProject = null,
     createDurangoWorkspace = null,
     workspaceNameHint = null,
+    workspaceTargets = null,
     threadId = undefined,
   } = {}
 ) => {
@@ -362,6 +732,8 @@ export const applyGitHandoverState = async (
       workingDir: projectPath || null,
       branch: gitState?.branch ?? null,
       durangoWorkspace: null,
+      sourceWorkspacePath: gitState?.sourceWorkspacePath ?? null,
+      changedFiles: Array.isArray(gitState?.changedFiles) ? gitState.changedFiles : [],
       warnings,
     };
   }
@@ -370,10 +742,10 @@ export const applyGitHandoverState = async (
   let durangoWorkspace = null;
 
   // Durango repos must never mutate the shared base checkout: only cut an
-  // isolated workspace when there are local git mutations or a non-base branch
-  // to transfer. Clean handovers on the base branch stay directly on the
-  // project checkout without creating a throwaway workspace or running git
-  // mutations against the shared checkout.
+  // isolated workspace when there are local git mutations, a non-base branch,
+  // or the source thread explicitly worked inside a Durango workspace. Clean
+  // handovers on the base branch stay directly on the project checkout without
+  // creating a throwaway workspace or running git mutations against it.
   if (typeof inspectDurangoProject === 'function' && typeof createDurangoWorkspace === 'function') {
     const info = await inspectDurangoProject(projectPath).catch(() => null);
     if (info?.eligible) {
@@ -390,13 +762,23 @@ export const applyGitHandoverState = async (
           workingDir: projectPath,
           branch: baseBranch ?? gitState.branch ?? null,
           durangoWorkspace: null,
+          sourceWorkspacePath: gitState.sourceWorkspacePath ?? null,
+          changedFiles: Array.isArray(gitState.changedFiles) ? gitState.changedFiles : [],
           warnings,
         };
       }
-      const wsName = sanitizeHandoverWorkspaceName(workspaceNameHint || gitState.branch || 'handover');
+      const wsName = sanitizeHandoverWorkspaceName(
+        workspaceNameHint || gitState.sourceWorkspaceName || gitState.branch || 'handover'
+      );
+      const effectiveTargets = Array.isArray(workspaceTargets) && workspaceTargets.length > 0
+        ? workspaceTargets
+        : Array.isArray(gitState.sourceWorkspaceTargets) && gitState.sourceWorkspaceTargets.length > 0
+          ? gitState.sourceWorkspaceTargets
+          : undefined;
       const created = await createDurangoWorkspace({
         projectPath,
         name: wsName,
+        ...(effectiveTargets ? { targets: effectiveTargets } : {}),
         ...(threadId ? { threadId } : {}),
       });
       if (!created?.ok || !created.workspace) {
@@ -590,6 +972,98 @@ export const applyGitHandoverState = async (
     workingDir,
     branch: effectiveBranch,
     durangoWorkspace,
+    sourceWorkspacePath: gitState.sourceWorkspacePath ?? null,
+    changedFiles: Array.isArray(gitState.changedFiles) ? gitState.changedFiles : [],
+    warnings,
+  };
+};
+
+/**
+ * Applies a full handover git bundle (primary `git` plus any `extraWorkspaces`
+ * from multi-workspace threads) onto `projectPath`, returning the primary
+ * workspace, all created workspaces, a rich `gitSummary`, and any warnings.
+ */
+export const applyHandoverGitBundle = async (
+  projectPath,
+  bundle,
+  {
+    inspectDurangoProject = null,
+    createDurangoWorkspace = null,
+    threadId = undefined,
+  } = {}
+) => {
+  const primaryGit = bundle?.git ?? null;
+  const primaryResult = await applyGitHandoverState(projectPath, primaryGit, {
+    inspectDurangoProject,
+    createDurangoWorkspace,
+    workspaceNameHint: resolveHandoverWorkspaceNameHint({
+      durangoWorkspaceName: primaryGit?.sourceWorkspaceName ?? bundle?.thread?.durangoWorkspaceName,
+      branch: primaryGit?.branch,
+      title: bundle?.thread?.title,
+    }),
+    workspaceTargets: primaryGit?.sourceWorkspaceTargets ?? null,
+    threadId,
+  });
+  if (!primaryResult.ok) return primaryResult;
+
+  const warnings = [...(primaryResult.warnings ?? [])];
+  const durangoWorkspaces = primaryResult.durangoWorkspace ? [primaryResult.durangoWorkspace] : [];
+  const extraWorkspaceSummaries = [];
+
+  const extras = Array.isArray(bundle?.extraWorkspaces) ? bundle.extraWorkspaces.slice(0, MAX_HANDOVER_EXTRA_WORKSPACES) : [];
+  for (const extra of extras) {
+    if (!extra?.git) continue;
+    const appliedExtra = await applyGitHandoverState(projectPath, extra.git, {
+      inspectDurangoProject,
+      createDurangoWorkspace,
+      workspaceNameHint: extra.name || extra.git?.sourceWorkspaceName || 'handover-extra',
+      workspaceTargets: extra.targets ?? extra.git?.sourceWorkspaceTargets ?? null,
+      threadId,
+    });
+    if (!appliedExtra.ok) {
+      warnings.push(
+        `Could not transfer additional workspace "${extra.name ?? 'workspace'}": ${appliedExtra.error ?? 'unknown error'}`
+      );
+      continue;
+    }
+    if (appliedExtra.warnings?.length) warnings.push(...appliedExtra.warnings);
+    if (appliedExtra.durangoWorkspace) {
+      durangoWorkspaces.push({ ...appliedExtra.durangoWorkspace, adopted: true });
+      extraWorkspaceSummaries.push({
+        name: appliedExtra.durangoWorkspace.name,
+        path: appliedExtra.durangoWorkspace.workingDir || appliedExtra.durangoWorkspace.path,
+        sourcePath: extra.sourcePath ?? extra.git?.sourceWorkspacePath ?? null,
+        dirty: Boolean(extra.git?.dirty),
+        changedFileCount: Number(extra.git?.changedFileCount) || 0,
+      });
+    }
+  }
+
+  const gitSummary = primaryGit
+    ? {
+        branch: primaryResult.branch ?? primaryGit.branch ?? null,
+        unpushedCount: Number(primaryGit.unpushedCount) || 0,
+        changedFileCount: Number(primaryGit.changedFileCount) || 0,
+        ...(Array.isArray(primaryResult.changedFiles) && primaryResult.changedFiles.length > 0
+          ? { changedFiles: primaryResult.changedFiles }
+          : {}),
+        dirty: Boolean(primaryGit.dirty),
+        workspaceName: primaryResult.durangoWorkspace?.name ?? null,
+        workspacePath: primaryResult.durangoWorkspace
+          ? primaryResult.durangoWorkspace.workingDir || primaryResult.durangoWorkspace.path
+          : null,
+        ...(primaryResult.sourceWorkspacePath ? { sourceWorkspacePath: primaryResult.sourceWorkspacePath } : {}),
+        ...(extraWorkspaceSummaries.length > 0 ? { extraWorkspaces: extraWorkspaceSummaries } : {}),
+      }
+    : null;
+
+  return {
+    ok: true,
+    workingDir: primaryResult.workingDir,
+    branch: primaryResult.branch,
+    durangoWorkspace: primaryResult.durangoWorkspace ?? null,
+    durangoWorkspaces,
+    gitSummary,
     warnings,
   };
 };

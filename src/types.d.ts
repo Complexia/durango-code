@@ -1246,6 +1246,7 @@ export type RemoteCommandRequest = {
     thread?: HandoverThreadPayload;
     gitSummary?: import('./app/threadHandover').HandoverGitSummary | null;
     durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
+    durangoWorkspaces?: import('./store').ThreadDurangoWorkspace[];
     warnings?: string[];
     /** retryTurn: failed agent-run message id and recovery mode on the host. */
     messageId?: string;
@@ -3683,7 +3684,10 @@ type OrionCodexBrowserIntegrationStatus = {
         targetMachineId: string;
         targetProjectId: string;
         sourceThreadId: string;
+        projectPath?: string | null;
         workingDir?: string | null;
+        durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
+        durangoWorkspaces?: import('./store').ThreadDurangoWorkspace[] | null;
         thread: HandoverThreadPayload;
         autoContinue: boolean;
       }) => Promise<{
@@ -3709,6 +3713,7 @@ type OrionCodexBrowserIntegrationStatus = {
         thread?: HandoverThreadPayload;
         gitSummary?: import('./app/threadHandover').HandoverGitSummary | null;
         durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
+        durangoWorkspaces?: import('./store').ThreadDurangoWorkspace[];
         warnings?: string[];
         error?: string;
       }>;

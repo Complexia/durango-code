@@ -7995,6 +7995,10 @@ const App: React.FC = () => {
           });
         }
         const loaded = (await loadThreadMessages(threadId)) ?? [];
+        const lastAgentMessage = [...loaded].reverse().find((candidate) => candidate.role === 'agent');
+        if (lastAgentMessage) {
+          await syncAgentWorkspace(threadId, lastAgentMessage.id, true).catch(() => {});
+        }
         await flushOrionThreadsSave().catch(() => false);
         const latestState = useOrionStore.getState();
         const freshThread = latestState.threads.find((candidate) => candidate.id === threadId) ?? thread;
@@ -8007,7 +8011,10 @@ const App: React.FC = () => {
           targetMachineId: targetMachine.id,
           targetProjectId: preflight.projectId ?? 'orion:no-project',
           sourceThreadId: threadId,
+          projectPath: projectRef?.path ?? null,
           workingDir,
+          durangoWorkspace: freshThread.durangoWorkspace ?? null,
+          durangoWorkspaces: freshThread.durangoWorkspaces ?? null,
           autoContinue: shouldContinue,
           thread: {
             title: freshThread.title,
@@ -8133,6 +8140,12 @@ const App: React.FC = () => {
           messages: [...normalizedMessages, systemNote],
           ...(pulled.thread?.btwExchanges ? { btwExchanges: pulled.thread.btwExchanges } : {}),
         }));
+        const importedWorkspaces =
+          Array.isArray(pulled.durangoWorkspaces) && pulled.durangoWorkspaces.length > 0
+            ? pulled.durangoWorkspaces
+            : pulled.durangoWorkspace
+              ? [pulled.durangoWorkspace]
+              : undefined;
         updateThread(threadId, {
           remote: undefined,
           status: 'idle',
@@ -8144,7 +8157,7 @@ const App: React.FC = () => {
           pendingForkProviders: undefined,
           pendingResumeContext: resumeContext,
           durangoWorkspace: pulled.durangoWorkspace ?? undefined,
-          durangoWorkspaces: pulled.durangoWorkspace ? [pulled.durangoWorkspace] : undefined,
+          durangoWorkspaces: importedWorkspaces,
         });
         if (shouldContinue) {
           void startTurnForThreadRef.current?.(
@@ -10020,6 +10033,9 @@ const App: React.FC = () => {
           spawnStoppedText: 'Subagent run was stopped by a paired remote machine before completing.',
         });
         if (!stopped) return { ok: false, error: 'No running turn on that thread.' };
+        if (command.handoverTargetName) {
+          await flushOrionThreadsSave().catch(() => false);
+        }
         return { ok: true, threadId };
       }
       if (command.kind === 'steerTurn') {
@@ -10523,7 +10539,13 @@ const App: React.FC = () => {
             : {}),
           ...(incoming.openCodeReasoningEffort ? { openCodeReasoningEffort: incoming.openCodeReasoningEffort } : {}),
           ...(command.durangoWorkspace
-            ? { durangoWorkspace: command.durangoWorkspace, durangoWorkspaces: [command.durangoWorkspace] }
+            ? {
+                durangoWorkspace: command.durangoWorkspace,
+                durangoWorkspaces:
+                  Array.isArray(command.durangoWorkspaces) && command.durangoWorkspaces.length > 0
+                    ? command.durangoWorkspaces
+                    : [command.durangoWorkspace],
+              }
             : {}),
           agentSessionIds: {},
           pendingForkProviders: undefined,

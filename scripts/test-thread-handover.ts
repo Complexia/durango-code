@@ -6,19 +6,24 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   applyGitHandoverState,
+  applyHandoverGitBundle,
   captureGitHandoverState,
+  captureHandoverGitBundle,
   checkGitHandoverTarget,
   decodeHandoverBundle,
   encodeHandoverBundle,
+  extractWorkspaceNamesFromMessages,
   needsDurangoHandoverWorkspace,
   resolveHandoverWorkspaceNameHint,
   sanitizeHandoverRelativePath,
   sanitizeHandoverWorkspaceName,
 } from '../src/main/thread-handover-git.js';
+import { formatAnsweredQuestions } from '../src/main/question-format.js';
 import {
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
   buildHandoverSystemNote,
+  extractAnsweredQuestions,
   nextPendingHandoverState,
   normalizeHandoverMessages,
   resolvePendingHandoverTarget,
@@ -433,6 +438,267 @@ const run = async () => {
     assert.deepEqual(
       resolvePendingHandoverTarget('m-omarchy', stagedLocal, { isStarted: true, isRunning: false }),
       stagedLocal
+    );
+
+    // 8. Adopted / agent-created Durango workspace discovery, target scoping, and snapshot transfer
+    const extractedWsNames = extractWorkspaceNamesFromMessages([
+      {
+        id: 'm-ws-1',
+        role: 'agent',
+        content: '',
+        ts: '2026-01-01T00:00:00.000Z',
+        activities: [
+          {
+            id: 'a-ws-1',
+            type: 'command',
+            title: 'Command - durango-code ws new temp-ws',
+            input: JSON.stringify({ CommandLine: 'durango-code ws new temp-ws && ds ws rm temp-ws' }),
+            status: 'done',
+            ts: '2026-01-01T00:00:01.000Z',
+          },
+          {
+            id: 'a-ws-2',
+            type: 'command',
+            title: 'Command - durango-code ws new feat-iap',
+            input: JSON.stringify({
+              CommandLine:
+                'durango-code ws new feat-iap --target api --target web --target mobile && durango-code ws path feat-iap',
+            }),
+            status: 'done',
+            ts: '2026-01-01T00:00:02.000Z',
+          },
+        ],
+      },
+    ]);
+    assert.deepEqual(extractedWsNames, ['feat-iap']);
+
+    // Simulate a thread started in the clean Durango base checkout where the agent
+    // ran `ws new feat-iap` (adopted workspace) and made unfinished edits there.
+    const adoptedBase = path.join(tmpRoot, 'adopted-base');
+    const adoptedWs = path.join(tmpRoot, 'adopted-ws-feat-iap');
+    await execFileAsync('git', ['clone', bareOrigin, adoptedBase]);
+    await git(adoptedBase, ['worktree', 'add', '--detach', adoptedWs, 'HEAD']);
+    await fs.writeFile(path.join(adoptedWs, 'app.ts'), 'export const v = 42;\n');
+    await fs.writeFile(path.join(adoptedWs, 'iap.swift'), 'import StoreKit\n');
+
+    const capturedAdopted = await captureHandoverGitBundle({
+      threadId: 'thread-iap',
+      projectPath: adoptedBase,
+      workingDir: adoptedBase, // base checkout is clean, simulating threadWorkingDir ignoring adopted ws
+      durangoWorkspace: null, // even before renderer synced durangoWorkspace into store
+      messages: [
+        {
+          id: 'm-iap',
+          role: 'agent',
+          content: 'Created workspace',
+          ts: '2026-01-01T00:00:00.000Z',
+          activities: [
+            {
+              id: 'a-iap',
+              type: 'command',
+              title: 'Command - durango-code ws new feat-iap',
+              input: JSON.stringify({
+                CommandLine: 'durango-code ws new feat-iap --target api --target mobile',
+              }),
+              status: 'done',
+              ts: '2026-01-01T00:00:01.000Z',
+            },
+          ],
+        },
+      ],
+      inspectDurangoProject: async () => ({ eligible: true, baseRoot: adoptedBase }),
+      listThreadWorkspaces: () => ({ ok: true, workspaces: [] }),
+      findWorkspace: async ({ name }) =>
+        name === 'feat-iap'
+          ? {
+              ok: true,
+              workspace: {
+                name: 'feat-iap',
+                path: adoptedWs,
+                workingDir: adoptedWs,
+                repo: adoptedBase,
+                portBase: 3100,
+                portBlock: 10,
+                createdAt: '2026-01-01T00:00:01.000Z',
+                targets: ['api', 'web', 'mobile'],
+              },
+            }
+          : { ok: true, workspace: null },
+    });
+    assert.ok(capturedAdopted.git, 'adopted workspace git state should be captured');
+    assert.equal(capturedAdopted.git.fromDurangoWorkspace, true);
+    assert.equal(capturedAdopted.git.sourceWorkspaceName, 'feat-iap');
+    assert.deepEqual(capturedAdopted.git.sourceWorkspaceTargets, ['api', 'web', 'mobile']);
+    assert.equal(capturedAdopted.git.dirty, true);
+    assert.ok(capturedAdopted.git.changedFiles.includes('app.ts'));
+    assert.ok(capturedAdopted.git.changedFiles.includes('iap.swift'));
+
+    const targetAdoptedBase = path.join(tmpRoot, 'target-adopted-base');
+    const targetAdoptedWs = path.join(tmpRoot, 'target-adopted-ws');
+    await execFileAsync('git', ['clone', bareOrigin, targetAdoptedBase]);
+    let receivedTargetName = '';
+    let receivedTargets: string[] | undefined;
+    const appliedAdopted = await applyHandoverGitBundle(
+      targetAdoptedBase,
+      {
+        version: 1,
+        thread: { title: 'In-App Purchases', durangoWorkspaceName: 'feat-iap' },
+        git: capturedAdopted.git,
+        extraWorkspaces: capturedAdopted.extraWorkspaces,
+      },
+      {
+        inspectDurangoProject: async () => ({ eligible: true, baseRoot: targetAdoptedBase }),
+        createDurangoWorkspace: async ({ name, targets }) => {
+          receivedTargetName = name;
+          receivedTargets = targets;
+          await git(targetAdoptedBase, ['worktree', 'add', '--detach', targetAdoptedWs, 'HEAD']);
+          return {
+            ok: true,
+            workspace: {
+              name,
+              path: targetAdoptedWs,
+              workingDir: targetAdoptedWs,
+              repo: targetAdoptedBase,
+              portBase: 3200,
+              portBlock: 10,
+              createdAt: '2026-01-01T00:01:00.000Z',
+              targets,
+            },
+          };
+        },
+      }
+    );
+    assert.equal(appliedAdopted.ok, true, appliedAdopted.error);
+    assert.equal(receivedTargetName, 'feat-iap');
+    assert.deepEqual(receivedTargets, ['api', 'web', 'mobile']);
+    assert.equal(await fs.readFile(path.join(targetAdoptedWs, 'app.ts'), 'utf8'), 'export const v = 42;\n');
+    assert.equal(await fs.readFile(path.join(targetAdoptedWs, 'iap.swift'), 'utf8'), 'import StoreKit\n');
+    assert.equal(appliedAdopted.gitSummary?.workspaceName, 'feat-iap');
+    assert.equal(appliedAdopted.gitSummary?.workspacePath, targetAdoptedWs);
+    assert.equal(appliedAdopted.gitSummary?.sourceWorkspacePath, adoptedWs);
+
+    // Explicit clean Durango workspace (fromDurangoWorkspace: true) still cuts a workspace on target
+    assert.equal(
+      needsDurangoHandoverWorkspace(
+        { branch: null, dirty: false, unpushedCount: 0, untrackedFiles: [], fromDurangoWorkspace: true },
+        'main'
+      ),
+      true
+    );
+
+    // 9. Answered questions formatting, secret redaction, and preservation in handover context
+    const formattedQA = formatAnsweredQuestions(
+      [
+        { id: 'q1', question: 'How should iOS IAP pricing handle Apple commission?' },
+        { id: 'q2', question: 'What about the US storefront link?' },
+        { id: 'q3', question: 'API secret token?', isSecret: true },
+      ],
+      {
+        q1: ['Markup iOS prices ~20-30% (Pro $6.99/mo)'],
+        q2: ['Keep IAP everywhere AND keep US-only durango.sh link'],
+        q3: ['super-secret-value'],
+      }
+    );
+    assert.ok(formattedQA.includes('Q: How should iOS IAP pricing handle Apple commission?'));
+    assert.ok(formattedQA.includes('A: Markup iOS prices ~20-30% (Pro $6.99/mo)'));
+    assert.ok(formattedQA.includes('A: [redacted]'));
+    assert.ok(!formattedQA.includes('super-secret-value'));
+
+    // Build a message with 25 activities where the answered Question is activity #0 (well outside the last 16)
+    const manyFillerActivities = Array.from({ length: 24 }, (_, idx) => ({
+      id: `fill-${idx}`,
+      type: 'tool' as const,
+      title: `Read file-${idx}.ts`,
+      status: 'done' as const,
+      ts: '2026-01-01T00:00:05.000Z',
+    }));
+    const qaMessages = [
+      { id: 'u1', role: 'user' as const, content: 'Add iOS IAP', ts: '2026-01-01T00:00:00.000Z' },
+      {
+        id: 'a1',
+        role: 'agent' as const,
+        kind: 'agent-run' as const,
+        content: 'Started implementation.',
+        status: 'stopped' as const,
+        ts: '2026-01-01T00:00:01.000Z',
+        activities: [
+          {
+            id: 'q-act-1',
+            type: 'tool' as const,
+            toolName: 'ask_question',
+            title: 'Question',
+            status: 'done' as const,
+            output: formattedQA,
+            ts: '2026-01-01T00:00:02.000Z',
+          },
+          {
+            id: 'q-act-cancelled',
+            type: 'tool' as const,
+            toolName: 'AskUserQuestion',
+            title: 'Tool - AskUserQuestion',
+            status: 'done' as const,
+            output: 'The user input request was cancelled.',
+            ts: '2026-01-01T00:00:03.000Z',
+          },
+          ...manyFillerActivities,
+          {
+            id: 'plan-1',
+            type: 'plan' as const,
+            title: 'Tasks (1/3)',
+            status: 'running' as const,
+            plan: [
+              { content: 'Create Swift StoreKit 2 module', status: 'done' as const },
+              { content: 'Add Convex Apple IAP mutations', status: 'in_progress' as const },
+              { content: 'Wire mobile purchase UI', status: 'pending' as const },
+            ],
+            ts: '2026-01-01T00:00:10.000Z',
+          },
+        ],
+      },
+    ];
+    assert.equal(extractAnsweredQuestions(qaMessages[1]).length, 1);
+
+    const qaRunningCtx = buildHandoverResumeContext(qaMessages, {
+      sourceMachineName: 'MacBook Air',
+      targetMachineName: 'workstation',
+      wasRunning: true,
+      gitSummary: {
+        workspaceName: 'feat-iap',
+        workspacePath: '/home/dev/.durango/ws/app/feat-iap',
+        sourceWorkspacePath: '/Users/dev/.durango/ws/app/feat-iap',
+        dirty: true,
+        changedFileCount: 2,
+        changedFiles: ['server/appleIap.ts', 'mobile/modules/iap/ios/IAPModule.swift'],
+      },
+    });
+    assert.ok(qaRunningCtx.includes('User decisions / answered questions from earlier in this thread'));
+    assert.ok(qaRunningCtx.includes('Markup iOS prices ~20-30% (Pro $6.99/mo)'));
+    assert.ok(qaRunningCtx.includes('Keep IAP everywhere AND keep US-only durango.sh link'));
+    assert.ok(!qaRunningCtx.includes('The user input request was cancelled.'));
+    assert.ok(qaRunningCtx.includes('Workspace: feat-iap (/home/dev/.durango/ws/app/feat-iap)'));
+    assert.ok(qaRunningCtx.includes('Transferred from source workspace: /Users/dev/.durango/ws/app/feat-iap'));
+    assert.ok(qaRunningCtx.includes('server/appleIap.ts'));
+    assert.ok(qaRunningCtx.includes('[in_progress] Add Convex Apple IAP mutations'));
+
+    // Idle handover MUST ALSO preserve answered questions!
+    const qaIdleCtx = buildHandoverResumeContext(qaMessages, {
+      sourceMachineName: 'MacBook Air',
+      targetMachineName: 'workstation',
+      wasRunning: false,
+      gitSummary: { workspaceName: 'feat-iap', dirty: true, changedFileCount: 2 },
+    });
+    assert.ok(qaIdleCtx.includes('Markup iOS prices ~20-30% (Pro $6.99/mo)'));
+    assert.ok(!qaIdleCtx.includes('Recent tool/activity log:'));
+
+    const wsNote = buildHandoverSystemNote({
+      sourceMachineName: 'MacBook Air',
+      targetMachineName: 'workstation',
+      wasRunning: true,
+      gitSummary: { workspaceName: 'feat-iap', dirty: true, changedFileCount: 15 },
+    });
+    assert.equal(
+      wsNote,
+      'Handed over from MacBook Air to workstation · workspace feat-iap · 15 uncommitted changes.'
     );
 
     console.log('test-thread-handover: all assertions passed');

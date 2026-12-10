@@ -18,6 +18,7 @@ import {
   summarizePlanProgress,
 } from './stream-adapters.js';
 import { validQuestionAnswers } from './codex-questions.js';
+import { formatAnsweredQuestions } from './question-format.js';
 import { resolveAttachmentMimeType } from './acp-prompt-blocks.js';
 import {
   DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
@@ -557,6 +558,21 @@ export const createCodexAppServerDriver = ({
     }
     if (!write({ jsonrpc: '2.0', id, result: { answers: Object.fromEntries(entries) } })) return false;
     pendingUserInputs.delete(id);
+    const formattedAnswers = formatAnsweredQuestions(pending.params.questions, answers);
+    if (formattedAnswers) {
+      callbacks.onActivity({
+        key: `question:${id}`,
+        type: 'tool',
+        kind: 'other',
+        toolName: 'request_user_input',
+        title: 'Question',
+        ...(pending.params.questions?.[0]?.question
+          ? { detail: stringifySummary(pending.params.questions[0].question, 160) }
+          : {}),
+        status: 'done',
+        output: formattedAnswers,
+      });
+    }
     callbacks.onUserInput?.();
     return true;
   };

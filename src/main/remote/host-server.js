@@ -78,12 +78,11 @@ import {
 import { handleLinkedFileRead } from './host-linked-files.js';
 import {
   MAX_HANDOVER_ARCHIVE_BYTES,
-  applyGitHandoverState,
-  captureGitHandoverState,
+  applyHandoverGitBundle,
+  captureHandoverGitBundle,
   checkGitHandoverTarget,
   decodeHandoverBundle,
   encodeHandoverBundle,
-  resolveHandoverWorkspaceNameHint,
 } from '../thread-handover-git.js';
 
 // ---------------------------------------------------------------------------
@@ -1667,17 +1666,14 @@ const executeHandoverImport = async (session, { projectId, compressed, autoConti
     workingDir: project?.path ?? null,
     branch: bundle.git?.branch ?? null,
     durangoWorkspace: null,
+    durangoWorkspaces: [],
+    gitSummary: null,
     warnings: [],
   };
   if (bundle.git && project?.path && targetProjectId !== 'orion:no-project') {
-    appliedGit = await applyGitHandoverState(project.path, bundle.git, {
+    appliedGit = await applyHandoverGitBundle(project.path, bundle, {
       inspectDurangoProject: remoteState.deps?.inspectDurangoWorkspaceProject ?? null,
       createDurangoWorkspace: remoteState.deps?.createDurangoWorkspace ?? null,
-      workspaceNameHint: resolveHandoverWorkspaceNameHint({
-        durangoWorkspaceName: bundle.thread?.durangoWorkspaceName,
-        branch: bundle.git?.branch,
-        title: bundle.thread?.title,
-      }),
     });
     if (!appliedGit.ok) {
       return { ok: false, error: appliedGit.error ?? 'Could not apply git state on the target machine.' };
@@ -1700,16 +1696,11 @@ const executeHandoverImport = async (session, { projectId, compressed, autoConti
       thread: bundle.thread,
       autoContinue: Boolean(autoContinue),
       sourceMachineName,
-      gitSummary: bundle.git
-        ? {
-            branch: appliedGit.branch ?? bundle.git.branch ?? null,
-            unpushedCount: Number(bundle.git.unpushedCount) || 0,
-            changedFileCount: Number(bundle.git.changedFileCount) || 0,
-            dirty: Boolean(bundle.git.dirty),
-            workspaceName: appliedGit.durangoWorkspace?.name ?? null,
-          }
-        : null,
+      gitSummary: appliedGit.gitSummary,
       ...(appliedGit.durangoWorkspace ? { durangoWorkspace: appliedGit.durangoWorkspace } : {}),
+      ...(Array.isArray(appliedGit.durangoWorkspaces) && appliedGit.durangoWorkspaces.length > 0
+        ? { durangoWorkspaces: appliedGit.durangoWorkspaces }
+        : {}),
       warnings: appliedGit.warnings ?? [],
       source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
     },
@@ -2554,7 +2545,19 @@ const handleHostRequest = async (session, message) => {
         }
         const project = await resolveHostProjectById(thread.projectId);
         const workingDir = thread.durangoWorkspace?.workingDir ?? thread.durangoWorkspace?.path ?? project?.path ?? null;
-        const gitState = workingDir ? await captureGitHandoverState(workingDir) : null;
+        const threadMessages = Array.isArray(thread.messages) ? thread.messages : [];
+        const captured = await captureHandoverGitBundle({
+          threadId: thread.id,
+          projectPath: project?.path ?? null,
+          workingDir,
+          durangoWorkspace: thread.durangoWorkspace ?? null,
+          durangoWorkspaces: Array.isArray(thread.durangoWorkspaces) ? thread.durangoWorkspaces : null,
+          messages: threadMessages,
+          inspectDurangoProject: remoteState.deps?.inspectDurangoWorkspaceProject ?? null,
+          listThreadWorkspaces: remoteState.deps?.listThreadDurangoWorkspaces ?? null,
+          findWorkspace: remoteState.deps?.findDurangoWorkspace ?? null,
+          lookupWorkspaceTargets: remoteState.deps?.lookupDurangoWorkspaceTargets ?? null,
+        });
         const repoId =
           project?.path && typeof remoteState.deps?.projectRepoIds === 'function'
             ? (await remoteState.deps.projectRepoIds([project]).catch(() => null))?.get?.(project.path) ?? null
@@ -2578,12 +2581,13 @@ const handleHostRequest = async (session, message) => {
             antigravityReasoningEffort: thread.antigravityReasoningEffort,
             openCodeReasoningEffort: thread.openCodeReasoningEffort,
             createdAt: thread.createdAt,
-            messages: Array.isArray(thread.messages) ? thread.messages : [],
+            messages: threadMessages,
             btwExchanges: Array.isArray(thread.btwExchanges) ? thread.btwExchanges : undefined,
             wasRunning,
-            durangoWorkspaceName: thread.durangoWorkspace?.name ?? null,
+            durangoWorkspaceName: captured.primaryWorkspace?.name ?? thread.durangoWorkspace?.name ?? null,
           },
-          git: gitState,
+          git: captured.git,
+          ...(captured.extraWorkspaces.length > 0 ? { extraWorkspaces: captured.extraWorkspaces } : {}),
         };
         const compressed = await encodeHandoverBundle(bundle);
         const projectMeta = project
