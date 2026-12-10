@@ -1612,17 +1612,18 @@ export const createDurangoClient = ({
       };
 
       const sourceBlob = await openAsBlob(sourcePath);
-      const putSlice = async ({ url, start, length, sliceContentType }) => {
+      const putSlice = async ({ url, start, length, sliceContentType, extraSignal }) => {
         const slice = sourceBlob.slice(start, start + length);
         const headers = { 'content-length': String(length) };
         if (sliceContentType) headers['content-type'] = sliceContentType;
+        const baseSignal = buildSignal();
         let response;
         try {
           response = await fetchImpl(new URL(url), {
             method: 'PUT',
             headers,
             body: slice,
-            signal: buildSignal(),
+            signal: extraSignal ? AbortSignal.any([baseSignal, extraSignal]) : baseSignal,
             redirect: 'error',
           });
         } catch (error) {
@@ -1636,7 +1637,7 @@ export const createDurangoClient = ({
             { status: response.status }
           );
         }
-        return response.headers?.get?.('etag') ?? response.headers?.get?.('ETag') ?? '';
+        return (response.headers?.get?.('etag') ?? response.headers?.get?.('ETag') ?? '').trim();
       };
 
       for (let attempt = 0; ; attempt += 1) {
@@ -1704,19 +1705,32 @@ export const createDurangoClient = ({
             if (isMultipart) {
               const totalParts = partUrls.length;
               const results = new Array(totalParts);
+              const abort = new AbortController();
               let nextIndex = 0;
               const worker = async () => {
-                while (nextIndex < totalParts) {
+                while (!abort.signal.aborted && nextIndex < totalParts) {
                   const index = nextIndex;
                   nextIndex += 1;
                   const start = index * partSize;
                   const length = Math.min(partSize, fileInfo.size - start);
-                  const etag = await putSlice({ url: partUrls[index], start, length });
+                  const etag = await putSlice({
+                    url: partUrls[index],
+                    start,
+                    length,
+                    extraSignal: abort.signal,
+                  });
                   results[index] = { partNumber: index + 1, etag };
                 }
               };
-              await Promise.all(Array.from({ length: Math.min(3, totalParts) }, () => worker()));
-              parts = results;
+              try {
+                await Promise.all(Array.from({ length: Math.min(3, totalParts) }, () => worker()));
+              } catch (error) {
+                abort.abort();
+                throw error;
+              }
+              if (results.every((part) => Boolean(part?.etag))) {
+                parts = results;
+              }
             } else {
               await putSlice({
                 url: partUrls[0],
@@ -1726,42 +1740,58 @@ export const createDurangoClient = ({
               });
             }
 
-            const publishUrl = new URL(
-              `/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish`,
-              credential.baseUrl
-            );
-            let completeRes;
-            try {
-              completeRes = await fetchImpl(publishUrl, {
-                method: 'POST',
-                headers: {
-                  authorization: `Bearer ${credential.key}`,
-                  accept: 'application/json',
-                  'content-type': 'application/json',
-                },
-                body: JSON.stringify({
-                  uploadToken,
-                  ...(parts ? { parts } : {}),
-                  ...(trimmedName ? { name: trimmedName } : {}),
-                  ...(trimmedPlace ? { place: trimmedPlace } : {}),
-                  filename: uploadFilename,
-                  ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
-                }),
-                signal: buildSignal(),
-                redirect: 'error',
-              });
-            } catch (error) {
-              throw networkError('Durango', error);
-            }
-            const completeData = await readJson(completeRes);
-            if (!completeRes.ok) {
-              throw new DurangoError(
-                'api',
-                errorMessageFrom(completeData) || `Movie render publish failed (${completeRes.status}).`,
-                { status: completeRes.status, apiCode: errorCodeFrom(completeData) }
+            const resolvedCanvasId =
+              typeof presignData?.canvasId === 'string' && presignData.canvasId.trim()
+                ? presignData.canvasId.trim()
+                : id;
+            const completeBody = JSON.stringify({
+              uploadToken,
+              ...(parts ? { parts } : {}),
+              ...(trimmedName ? { name: trimmedName } : {}),
+              ...(trimmedPlace ? { place: trimmedPlace } : {}),
+              filename: uploadFilename,
+              ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
+            });
+            for (let completeAttempt = 0; ; completeAttempt += 1) {
+              const publishUrl = new URL(
+                `/api/v1/studio/movie/canvases/${encodeURIComponent(resolvedCanvasId)}/publish`,
+                credential.baseUrl
               );
+              let completeRes;
+              try {
+                completeRes = await fetchImpl(publishUrl, {
+                  method: 'POST',
+                  headers: {
+                    authorization: `Bearer ${credential.key}`,
+                    accept: 'application/json',
+                    'content-type': 'application/json',
+                  },
+                  body: completeBody,
+                  signal: buildSignal(),
+                  redirect: 'error',
+                });
+              } catch (error) {
+                throw networkError('Durango', error);
+              }
+              if (completeRes.status === 401) {
+                if (completeAttempt === 0) {
+                  credential = await credentials.refresh(credential.keyId);
+                  continue;
+                }
+                throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
+                  status: 401,
+                });
+              }
+              const completeData = await readJson(completeRes);
+              if (!completeRes.ok) {
+                throw new DurangoError(
+                  'api',
+                  errorMessageFrom(completeData) || `Movie render publish failed (${completeRes.status}).`,
+                  { status: completeRes.status, apiCode: errorCodeFrom(completeData) }
+                );
+              }
+              return completeData ?? {};
             }
-            return completeData ?? {};
           }
         }
 
