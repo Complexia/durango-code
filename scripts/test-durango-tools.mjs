@@ -1469,19 +1469,49 @@ try {
               status: 200,
               headers: { 'content-type': 'video/mp4', 'content-length': '9999' },
             }),
+          (url, init) => {
+            assert.equal(init.method, 'POST');
+            assert.equal(url.pathname, '/api/v1/studio/movie/canvases/cv_2/publish/presign');
+            assert.deepEqual(JSON.parse(init.body), {
+              filename: 'client-upload.mp4',
+              byteSize: moviePayload.length,
+              contentType: 'video/mp4',
+              name: 'Final Render',
+              place: 'replace_cut',
+              expectedRevision: 2,
+            });
+            return json({
+              ok: true,
+              canvasId: 'cv_2',
+              uploadToken: 'pub_tok_desktop',
+              method: 'single',
+              partSize: moviePayload.length,
+              partUrls: ['https://r2.durango.example/put/cv_2'],
+              contentType: 'video/mp4',
+              expiresAt: Date.now() + 60_000,
+            });
+          },
           async (url, init) => {
+            assert.equal(init.method, 'PUT');
+            assert.equal(url.toString(), 'https://r2.durango.example/put/cv_2');
+            assert.equal(init.headers['content-type'], 'video/mp4');
+            assert.equal(init.headers['content-length'], String(moviePayload.length));
+            assert.ok(init.body instanceof Blob, 'presigned publish uses file-backed Blob for exact Content-Length');
+            const received = Buffer.from(await init.body.arrayBuffer());
+            assert.deepEqual(received, moviePayload, 'presigned publish streams exact file bytes');
+            return new Response(null, { status: 200, headers: { etag: '"desktop-etag"' } });
+          },
+          (url, init) => {
             assert.equal(init.method, 'POST');
             assert.equal(url.pathname, '/api/v1/studio/movie/canvases/cv_2/publish');
-            assert.equal(url.searchParams.get('name'), 'Final Render');
-            assert.equal(url.searchParams.get('place'), 'replace_cut');
-            assert.equal(url.searchParams.get('filename'), 'client-upload.mp4');
-            assert.equal(url.searchParams.get('expectedRevision'), '2');
-            assert.equal(init.headers['content-type'], 'application/octet-stream');
-            assert.equal(init.headers['content-length'], String(moviePayload.length));
-            assert.equal(init.duplex, 'half');
-            const chunks = [];
-            for await (const chunk of init.body) chunks.push(Buffer.from(chunk));
-            assert.deepEqual(Buffer.concat(chunks), moviePayload, 'publish streams exact file bytes');
+            assert.equal(init.headers['content-type'], 'application/json');
+            assert.deepEqual(JSON.parse(init.body), {
+              uploadToken: 'pub_tok_desktop',
+              name: 'Final Render',
+              place: 'replace_cut',
+              filename: 'client-upload.mp4',
+              expectedRevision: 2,
+            });
             return json({
               ok: true,
               canvasId: 'cv_2',

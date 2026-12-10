@@ -1,4 +1,4 @@
-import { appendFileSync, createReadStream, createWriteStream, readFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, createWriteStream, openAsBlob, readFileSync } from 'node:fs';
 import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -1561,8 +1561,10 @@ export const createDurangoClient = ({
       }
     },
     /**
-     * Creator Studio Movie Editor: stream a rendered local video file directly
-     * to `POST /api/v1/studio/movie/canvases/:id/publish`.
+     * Creator Studio Movie Editor: upload a rendered local video file directly
+     * to object storage via presigned URLs, then commit it via
+     * `POST /api/v1/studio/movie/canvases/:id/publish` (falling back to direct
+     * streaming on older servers without `/publish/presign`).
      */
     async publishMovieCanvasRender(
       canvasId,
@@ -1581,22 +1583,199 @@ export const createDurangoClient = ({
       if (!fileInfo.isFile() || fileInfo.size <= 0) {
         throw new DurangoError('api', `Render file "${sourcePath}" must be a non-empty file.`);
       }
+      const uploadFilename = (typeof filename === 'string' && filename.trim()) || path.basename(sourcePath);
+      const ext = path.extname(uploadFilename).toLowerCase();
+      const contentType =
+        ext === '.mov'
+          ? 'video/quicktime'
+          : ext === '.webm'
+            ? 'video/webm'
+            : ext === '.mkv'
+              ? 'video/x-matroska'
+              : ext === '.mp4' || ext === '.m4v'
+                ? 'video/mp4'
+                : 'application/octet-stream';
+      const normalizedRevision =
+        expectedRevision !== undefined && expectedRevision !== null && Number.isFinite(Number(expectedRevision))
+          ? Math.trunc(Number(expectedRevision))
+          : undefined;
+      const trimmedName = typeof name === 'string' && name.trim() ? name.trim() : undefined;
+      const trimmedPlace = typeof place === 'string' && place.trim() ? place.trim() : undefined;
+
       const session = await readSession();
       if (!session?.token) throw notSignedIn();
       let credential = await credentials.get();
+
+      const buildSignal = () => {
+        const timeoutSignal = AbortSignal.timeout(timeout);
+        return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+      };
+
+      const sourceBlob = await openAsBlob(sourcePath);
+      const putSlice = async ({ url, start, length, sliceContentType }) => {
+        const slice = sourceBlob.slice(start, start + length);
+        const headers = { 'content-length': String(length) };
+        if (sliceContentType) headers['content-type'] = sliceContentType;
+        let response;
+        try {
+          response = await fetchImpl(new URL(url), {
+            method: 'PUT',
+            headers,
+            body: slice,
+            signal: buildSignal(),
+            redirect: 'error',
+          });
+        } catch (error) {
+          throw networkError('Storage', error);
+        }
+        if (!response.ok) {
+          const detail = await response.text().catch(() => '');
+          throw new DurangoError(
+            'api',
+            `Direct render upload to storage failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`,
+            { status: response.status }
+          );
+        }
+        return response.headers?.get?.('etag') ?? response.headers?.get?.('ETag') ?? '';
+      };
+
       for (let attempt = 0; ; attempt += 1) {
+        const presignUrl = new URL(
+          `/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish/presign`,
+          credential.baseUrl
+        );
+        let presignRes;
+        try {
+          presignRes = await fetchImpl(presignUrl, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${credential.key}`,
+              accept: 'application/json',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              filename: uploadFilename,
+              byteSize: fileInfo.size,
+              contentType,
+              ...(trimmedName ? { name: trimmedName } : {}),
+              ...(trimmedPlace ? { place: trimmedPlace } : {}),
+              ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
+            }),
+            signal: buildSignal(),
+            redirect: 'error',
+          });
+        } catch (error) {
+          throw networkError('Durango', error);
+        }
+
+        if (presignRes.status === 401) {
+          if (attempt === 0) {
+            credential = await credentials.refresh(credential.keyId);
+            continue;
+          }
+          throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
+            status: 401,
+          });
+        }
+
+        if (presignRes.status !== 404 && presignRes.status !== 405) {
+          const presignData = await readJson(presignRes);
+          if (!presignRes.ok) {
+            throw new DurangoError(
+              'api',
+              errorMessageFrom(presignData) || `Movie render presign failed (${presignRes.status}).`,
+              { status: presignRes.status, apiCode: errorCodeFrom(presignData) }
+            );
+          }
+
+          const uploadToken = typeof presignData?.uploadToken === 'string' ? presignData.uploadToken : '';
+          const partUrls = Array.isArray(presignData?.partUrls)
+            ? presignData.partUrls.filter((u) => typeof u === 'string')
+            : [];
+          const partSize = typeof presignData?.partSize === 'number' ? presignData.partSize : fileInfo.size;
+          const isMultipart = presignData?.method === 'multipart' || partUrls.length > 1;
+          const signedContentType =
+            typeof presignData?.contentType === 'string' && presignData.contentType
+              ? presignData.contentType
+              : contentType;
+
+          if (uploadToken && partUrls.length > 0) {
+            let parts;
+            if (isMultipart) {
+              const totalParts = partUrls.length;
+              const results = new Array(totalParts);
+              let nextIndex = 0;
+              const worker = async () => {
+                while (nextIndex < totalParts) {
+                  const index = nextIndex;
+                  nextIndex += 1;
+                  const start = index * partSize;
+                  const length = Math.min(partSize, fileInfo.size - start);
+                  const etag = await putSlice({ url: partUrls[index], start, length });
+                  results[index] = { partNumber: index + 1, etag };
+                }
+              };
+              await Promise.all(Array.from({ length: Math.min(3, totalParts) }, () => worker()));
+              parts = results;
+            } else {
+              await putSlice({
+                url: partUrls[0],
+                start: 0,
+                length: fileInfo.size,
+                sliceContentType: signedContentType,
+              });
+            }
+
+            const publishUrl = new URL(
+              `/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish`,
+              credential.baseUrl
+            );
+            let completeRes;
+            try {
+              completeRes = await fetchImpl(publishUrl, {
+                method: 'POST',
+                headers: {
+                  authorization: `Bearer ${credential.key}`,
+                  accept: 'application/json',
+                  'content-type': 'application/json',
+                },
+                body: JSON.stringify({
+                  uploadToken,
+                  ...(parts ? { parts } : {}),
+                  ...(trimmedName ? { name: trimmedName } : {}),
+                  ...(trimmedPlace ? { place: trimmedPlace } : {}),
+                  filename: uploadFilename,
+                  ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
+                }),
+                signal: buildSignal(),
+                redirect: 'error',
+              });
+            } catch (error) {
+              throw networkError('Durango', error);
+            }
+            const completeData = await readJson(completeRes);
+            if (!completeRes.ok) {
+              throw new DurangoError(
+                'api',
+                errorMessageFrom(completeData) || `Movie render publish failed (${completeRes.status}).`,
+                { status: completeRes.status, apiCode: errorCodeFrom(completeData) }
+              );
+            }
+            return completeData ?? {};
+          }
+        }
+
+        // Fallback for older servers that do not expose /publish/presign.
         const url = new URL(`/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish`, credential.baseUrl);
-        if (typeof name === 'string' && name.trim()) url.searchParams.set('name', name.trim());
-        if (typeof place === 'string' && place.trim()) url.searchParams.set('place', place.trim());
-        const uploadFilename = (typeof filename === 'string' && filename.trim()) || path.basename(sourcePath);
+        if (trimmedName) url.searchParams.set('name', trimmedName);
+        if (trimmedPlace) url.searchParams.set('place', trimmedPlace);
         if (uploadFilename) url.searchParams.set('filename', uploadFilename);
-        if (expectedRevision !== undefined && expectedRevision !== null && Number.isFinite(Number(expectedRevision))) {
-          url.searchParams.set('expectedRevision', String(Math.trunc(Number(expectedRevision))));
+        if (normalizedRevision !== undefined) {
+          url.searchParams.set('expectedRevision', String(normalizedRevision));
         }
         const stream = createReadStream(sourcePath);
         let response;
         try {
-          const timeoutSignal = AbortSignal.timeout(timeout);
           response = await fetchImpl(url, {
             method: 'POST',
             headers: {
@@ -1607,7 +1786,7 @@ export const createDurangoClient = ({
             },
             body: stream,
             duplex: 'half',
-            signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
+            signal: buildSignal(),
             redirect: 'error',
           });
         } catch (error) {
