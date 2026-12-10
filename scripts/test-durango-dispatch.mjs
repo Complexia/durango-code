@@ -872,7 +872,12 @@ try {
       json: { dispatch: { id: 'd', prompt: 'p', project: { id: null, name: 'x', repoId: null }, modelId: '', accessMode: 'weird', sourceChat: null, createdAt: 'now' } },
     }));
     const { dispatch } = await client.claimDispatch({ machineId: 'm' });
-    assert.deepEqual(dispatch, { id: 'd', origin: 'chat', prompt: 'p', project: { id: null, name: 'x', repoId: null }, modelId: null, reasoningEffort: null, accessMode: null, sourceChat: null, threadId: null, sourceLabel: null, bot: null, botId: null, createdAt: 'now' });
+    assert.deepEqual(dispatch, { id: 'd', origin: 'chat', prompt: 'p', project: { id: null, name: 'x', repoId: null }, modelId: null, reasoningEffort: null, accessMode: 'read-only', sourceChat: null, threadId: null, sourceLabel: null, bot: null, botId: null, createdAt: 'now' });
+    server.on('POST', '/api/v1/code/dispatches/claim', () => ({
+      json: { dispatch: { id: 'd_null', prompt: 'p', project: { id: null, name: 'x', repoId: null }, modelId: '', accessMode: null, sourceChat: null, createdAt: 'now' } },
+    }));
+    const { dispatch: nullAccess } = await client.claimDispatch({ machineId: 'm' });
+    assert.equal(nullAccess.accessMode, null, 'explicit null accessMode stays null for follow-ups');
     server.on('POST', '/api/v1/code/dispatches/claim', () => ({
       json: { dispatch: { id: 'd2', origin: 'api', prompt: 'more', project: {}, threadId: 'thread-9', sourceLabel: 'Grok (MCP)' } },
     }));

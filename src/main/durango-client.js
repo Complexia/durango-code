@@ -408,7 +408,12 @@ const normalizeDispatch = (dispatch) => {
     modelId: optional(dispatch.modelId),
     /** Provider-agnostic effort ("low" … "max"); the renderer checks it against the turn's model. */
     reasoningEffort: optional(dispatch.reasoningEffort),
-    accessMode: WIRE_DISPATCH_ACCESS_MODES.has(dispatch.accessMode) ? dispatch.accessMode : null,
+    accessMode:
+      dispatch.accessMode === null || dispatch.accessMode === undefined
+        ? null
+        : WIRE_DISPATCH_ACCESS_MODES.has(dispatch.accessMode)
+          ? dispatch.accessMode
+          : 'read-only',
     sourceChat:
       source && typeof source.threadId === 'string'
         ? { threadId: source.threadId, messageId: optional(source.messageId), url: optional(source.url) }
