@@ -14,8 +14,8 @@ Pull a canvas to get a self-contained local Remotion 4 workspace with all downlo
 Start by discovering the target canvas and pulling it locally:
 
 - Call `list_movie_canvases` to see available canvases (ids, shot/clip counts, durations, URLs).
-- Call `get_movie_canvas` (`canvasId` or `"latest"`) to inspect shots, timeline clips, audio clips, groups, and assets.
-- Call `pull_movie_canvas` (`canvasId` optional, defaults to `"latest"`; optional `dir`, defaults to `~/.durango/movies/<slug>-<shortId>`).
+- Call `get_movie_canvas` (`canvasId`, a pasted `https://durango.sh/studio/movie-editor/<id>` link, or `"latest"`) to inspect shots, timeline clips, audio clips, groups, and assets.
+- Call `pull_movie_canvas` (`canvasId` optional — accepts a raw id, a `durango.sh/studio/movie-editor/<id>` link, or `"latest"`; optional `dir`, defaults to `~/.durango/movies/<slug>-<shortId>`).
   - Scaffolds a Remotion 4 project (`package.json`, `remotion.config.ts`, `tsconfig.json`, `src/index.ts`, `src/Root.tsx`, `src/Cut.tsx`, `public/media/`, `out/`) without overwriting existing edits unless `resetTemplate: true`.
   - Incrementally downloads media into `public/media/` and skips unchanged files on re-pull (pass `force: true` to re-download).
   - Writes `canvas.json` (project state + local media map) and `.durango-movie.json` (canvas link & sync manifest).

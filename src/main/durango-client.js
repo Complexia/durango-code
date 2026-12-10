@@ -1730,7 +1730,7 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
       revision: 2,
       updatedAt: '2026-12-08T12:00:00.000Z',
       summary: { aspect: '16:9', fps: 30, shotCount: 2, clipCount: 1, audioClipCount: 0, duration: 8.5 },
-      url: `${DEFAULT_DURANGO_URL}/studio/movie/mock-canvas-launch-trailer`,
+      url: `${DEFAULT_DURANGO_URL}/studio/movie-editor/mock-canvas-launch-trailer`,
       project: {
         aspect: '16:9',
         fps: 30,
@@ -2186,7 +2186,7 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
         revision: 1,
         updatedAt: new Date().toISOString(),
         summary: { aspect, fps, shotCount: 0, clipCount: 0, audioClipCount: 0, duration: 0 },
-        url: `${DEFAULT_DURANGO_URL}/studio/movie/${id}`,
+        url: `${DEFAULT_DURANGO_URL}/studio/movie-editor/${id}`,
         project: { aspect, fps, shots: [], clips: [], audioClips: [], groups: [] },
         assets: [],
       };

@@ -1419,6 +1419,13 @@ try {
 
     // Canvas ID URL extraction.
     assert.equal(movieCanvasIdFromArgument('latest'), 'latest');
+    assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio/movie-editor/jx7abc123'), 'jx7abc123');
+    assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio/movie-editor/jx7abc123/'), 'jx7abc123');
+    assert.equal(movieCanvasIdFromArgument('<https://durango.sh/studio/movie-editor/jx7abc123>'), 'jx7abc123');
+    assert.equal(movieCanvasIdFromArgument('/studio/movie-editor/jx7abc123'), 'jx7abc123');
+    assert.equal(movieCanvasIdFromArgument('https://durango.sh/movie-editor/jx7abc123'), 'jx7abc123');
+    assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio/movie-editor?canvas=canvas_789'), 'canvas_789');
+    assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio/movie-editor'), '');
     assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio/movie/canvas_123'), 'canvas_123');
     assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio?canvas=canvas_456'), 'canvas_456');
 

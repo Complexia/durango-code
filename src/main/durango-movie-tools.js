@@ -40,14 +40,14 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: 'get_movie_canvas',
-    description: `Inspect a Creator Studio Movie Editor canvas by canvasId or "latest" — returns its summary, shots, timeline clips, audio clips, groups, and downloadable media assets. ${DATA_NOTE}`,
+    description: `Inspect a Creator Studio Movie Editor canvas by canvasId, a durango.sh/studio/movie-editor/<id> link, or "latest" — returns its summary, shots, timeline clips, audio clips, groups, and downloadable media assets. Use this (not the browser) whenever the user pastes a durango.sh/studio/movie-editor/<id> URL. ${DATA_NOTE}`,
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         canvasId: {
           type: 'string',
-          description: 'Movie canvas id, Studio URL, or "latest" (default "latest").',
+          description: 'Movie canvas id, durango.sh/studio/movie-editor/<id> URL, or "latest" (default "latest").',
         },
       },
       additionalProperties: false,
@@ -69,13 +69,13 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'pull_movie_canvas',
     description:
-      'Pull a Creator Studio Movie Editor canvas into a local Remotion 4 workspace: scaffolds starter files (without overwriting existing edits unless resetTemplate is true), incrementally downloads canvas media into public/media/, and writes canvas.json + .durango-movie.json.',
+      'Pull a Creator Studio Movie Editor canvas (by canvasId, durango.sh/studio/movie-editor/<id> link, or "latest") into a local Remotion 4 workspace: scaffolds starter files (without overwriting existing edits unless resetTemplate is true), incrementally downloads canvas media into public/media/, and writes canvas.json + .durango-movie.json.',
     inputSchema: {
       type: 'object',
       properties: {
         canvasId: {
           type: 'string',
-          description: 'Movie canvas id, Studio URL, or "latest" (default "latest").',
+          description: 'Movie canvas id, durango.sh/studio/movie-editor/<id> URL, or "latest" (default "latest").',
         },
         dir: {
           type: 'string',
@@ -96,13 +96,13 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'apply_movie_canvas_ops',
     description:
-      'Apply Movie Editor canvas operations (`ops`) and/or rename a canvas on Creator Studio. Supports optimistic concurrency via `expectedRevision`.',
+      'Apply Movie Editor canvas operations (`ops`) and/or rename a canvas on Creator Studio (accepts a canvasId, durango.sh/studio/movie-editor/<id> link, or "latest"). Supports optimistic concurrency via `expectedRevision`.',
     inputSchema: {
       type: 'object',
       properties: {
         canvasId: {
           type: 'string',
-          description: 'Movie canvas id, Studio URL, or "latest" (default "latest").',
+          description: 'Movie canvas id, durango.sh/studio/movie-editor/<id> URL, or "latest" (default "latest").',
         },
         name: { type: 'string', description: 'Optional new canvas name.' },
         ops: {
@@ -122,7 +122,7 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'publish_movie_render',
     description:
-      'Upload and publish a rendered local video file (.mp4, .mov, .webm, .mkv) back to a live Creator Studio Movie Editor canvas (on the board, appended to the cut, or replacing the cut). Auto-discovers canvasId from .durango-movie.json when omitted.',
+      'Upload and publish a rendered local video file (.mp4, .mov, .webm, .mkv) back to a live Creator Studio Movie Editor canvas (on the board, appended to the cut, or replacing the cut). Accepts a canvasId, durango.sh/studio/movie-editor/<id> link, or "latest"; auto-discovers canvasId from .durango-movie.json when omitted.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -132,7 +132,7 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
         },
         canvasId: {
           type: 'string',
-          description: 'Target movie canvas id or "latest". Omit to auto-discover from .durango-movie.json near filePath (falling back to "latest").',
+          description: 'Target movie canvas id, durango.sh/studio/movie-editor/<id> URL, or "latest". Omit to auto-discover from .durango-movie.json near filePath (falling back to "latest").',
         },
         name: {
           type: 'string',
@@ -168,7 +168,7 @@ export const movieMcpToolDefinitions = (accessModeOrOptions) => {
 /** System-prompt hint for Claude runs (claude-driver.js). */
 export const MOVIE_PROMPT_HINT = [
   '# Creator Studio Movie Editor',
-  'You have direct access to the user\'s Creator Studio Movie Editor canvases through `mcp__orion__list_movie_canvases`, `mcp__orion__get_movie_canvas`, `mcp__orion__create_movie_canvas`, `mcp__orion__pull_movie_canvas`, `mcp__orion__apply_movie_canvas_ops`, and `mcp__orion__publish_movie_render`. Use `pull_movie_canvas` to sync a canvas and its media into a local Remotion 4 workspace, edit and render locally (inspecting stills or launching Remotion Studio to verify), and call `publish_movie_render` to push finished renders straight back onto the live canvas.',
+  'You have direct access to the user\'s Creator Studio Movie Editor canvases through `mcp__orion__list_movie_canvases`, `mcp__orion__get_movie_canvas`, `mcp__orion__create_movie_canvas`, `mcp__orion__pull_movie_canvas`, `mcp__orion__apply_movie_canvas_ops`, and `mcp__orion__publish_movie_render`. When the user pastes a `durango.sh/studio/movie-editor/<id>` link (private to their account), pass it directly as `canvasId` to `get_movie_canvas` or `pull_movie_canvas` instead of opening it in a browser. Use `pull_movie_canvas` to sync a canvas and its media into a local Remotion 4 workspace, edit and render locally (inspecting stills or launching Remotion Studio to verify), and call `publish_movie_render` to push finished renders straight back onto the live canvas.',
 ].join('\n');
 
 const MAX_RESULT_CHARS = 80_000;
@@ -191,17 +191,18 @@ const expandHome = (value) => {
   return raw;
 };
 
-/** Extract a canvas id from a raw id, "latest", or a durango.sh Studio URL. */
+/** Extract a canvas id from a raw id, "latest", or a durango.sh Studio Movie Editor URL. */
 export const movieCanvasIdFromArgument = (value) => {
   const raw = String(value ?? '').trim().replace(/^<(.+)>$/, '$1').trim();
   if (!raw) return '';
-  if (/^https?:\/\//i.test(raw) || raw.startsWith('/studio/')) {
+  if (/^https?:\/\//i.test(raw) || raw.startsWith('/')) {
     try {
       const url = raw.startsWith('/') ? new URL(raw, 'https://durango.sh') : new URL(raw);
       const fromQuery = url.searchParams.get('canvas') || url.searchParams.get('canvasId');
       if (fromQuery?.trim()) return fromQuery.trim();
-      const pathMatch = /^\/studio\/movie\/([^/]+)\/?$/i.exec(url.pathname);
-      if (pathMatch) return decodeURIComponent(pathMatch[1]).trim();
+      const pathMatch = /^\/(?:studio\/)?(?:movie-editor|movie)(?:\/canvases)?\/([^/]+)\/?$/i.exec(url.pathname);
+      if (pathMatch?.[1]) return decodeURIComponent(pathMatch[1]).trim();
+      if (/^\/(?:studio\/)?(?:movie-editor|movie)\/?$/i.test(url.pathname)) return '';
     } catch {
       // Fall through.
     }
@@ -907,6 +908,12 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
       }
 
       case 'apply_movie_canvas_ops': {
+        if (typeof args.canvasId === 'string' && args.canvasId.trim() && !movieCanvasIdFromArgument(args.canvasId)) {
+          return {
+            ok: false,
+            text: 'That Studio URL does not include a canvas id. Open a saved canvas (/studio/movie-editor/<id>) or pass a canvas id.',
+          };
+        }
         const canvasId = movieCanvasIdFromArgument(args.canvasId) || 'latest';
         const hasName = typeof args.name === 'string' && args.name.trim().length > 0;
         const hasOps = Array.isArray(args.ops) && args.ops.length > 0;
@@ -960,6 +967,12 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
           return { ok: false, text: 'publish_movie_render `expectedRevision` must be a non-negative integer.' };
         }
 
+        if (typeof args.canvasId === 'string' && args.canvasId.trim() && !movieCanvasIdFromArgument(args.canvasId)) {
+          return {
+            ok: false,
+            text: 'That Studio URL does not include a canvas id. Open a saved canvas (/studio/movie-editor/<id>) or omit canvasId to auto-detect from .durango-movie.json.',
+          };
+        }
         let targetCanvasId = movieCanvasIdFromArgument(args.canvasId);
         let discoveredFrom = null;
         if (!targetCanvasId) {
