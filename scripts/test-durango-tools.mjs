@@ -1496,9 +1496,9 @@ try {
             assert.equal(url.toString(), 'https://r2.durango.example/put/cv_2');
             assert.equal(init.headers['content-type'], 'video/mp4');
             assert.equal(init.headers['content-length'], String(moviePayload.length));
-            assert.ok(init.body instanceof Blob, 'presigned publish uses file-backed Blob for exact Content-Length');
-            const received = Buffer.from(await init.body.arrayBuffer());
-            assert.deepEqual(received, moviePayload, 'presigned publish streams exact file bytes');
+            assert.ok(Buffer.isBuffer(init.body) || init.body instanceof Uint8Array, 'presigned publish sends exact Buffer slice for deterministic Content-Length');
+            const received = Buffer.from(init.body);
+            assert.deepEqual(received, moviePayload, 'presigned publish sends exact file bytes');
             return new Response(null, { status: 200, headers: { etag: '"desktop-etag"' } });
           },
           (url, init) => {
@@ -1824,6 +1824,140 @@ try {
       );
       assert.equal(cancelled.ok, true);
       assert.equal(cancelSignalAborted, true, 'cancel: true aborts underlying upload signal');
+
+      // Resumable multipart upload: surfaces err.cause & part number, forces fresh connection on retry,
+      // saves completed part ETags across failures, and skips presign + completed parts on resume.
+      {
+        const resumeFile = path.join(nestedOut, 'resumable-master.mp4');
+        const resumePayload = Buffer.concat([
+          Buffer.from('PART_ONE_DATA_16'),
+          Buffer.from('PART_TWO_DATA_16'),
+          Buffer.from('PART_THREE_12!'),
+        ]);
+        await fs.writeFile(resumeFile, resumePayload);
+
+        let presignCalls = 0;
+        let part2Attempts = 0;
+        let failPart2 = true;
+        const putPartsSeen = [];
+        const retryConnectionHeaders = [];
+        let completedPayload = null;
+
+        const resumeFetch = async (url, init = {}) => {
+          const target = new URL(String(url));
+          const urlStr = target.toString();
+          if (target.pathname === '/api/desktop-auth/durango-key') {
+            return json({ key: `dgo_key${1}`, keyId: 'key_1' }, { status: 201 });
+          }
+          if (target.pathname === '/api/v1/studio/movie/canvases/canvas_local_test_99/publish/presign') {
+            presignCalls += 1;
+            return json({
+              ok: true,
+              canvasId: 'canvas_local_test_99',
+              uploadToken: 'tok_1',
+              method: 'multipart',
+              partSize: 16,
+              partUrls: [
+                'https://r2.durango.example/part/1',
+                'https://r2.durango.example/part/2',
+                'https://r2.durango.example/part/3',
+              ],
+              contentType: 'video/mp4',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+            });
+          }
+          if (urlStr.startsWith('https://r2.durango.example/part/')) {
+            const partNum = Number(urlStr.split('/').pop());
+            putPartsSeen.push(partNum);
+            if (partNum === 2) {
+              part2Attempts += 1;
+              if (part2Attempts > 1) retryConnectionHeaders.push(init.headers?.connection);
+              if (failPart2) {
+                const cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+                throw new TypeError('fetch failed', { cause });
+              }
+            }
+            return new Response(null, { status: 200, headers: { etag: `"etag-p${partNum}"` } });
+          }
+          if (target.pathname === '/api/v1/studio/movie/canvases/canvas_local_test_99/publish') {
+            completedPayload = JSON.parse(init.body);
+            return json({
+              ok: true,
+              canvasId: 'canvas_local_test_99',
+              revision: 8,
+              shot: { id: 'shot_resumed', name: 'Resumed Master' },
+              clipId: 'clip_resumed',
+              url: customCanvas.url,
+              duration: 15,
+              width: 1080,
+              height: 1920,
+              aspectRatio: '9:16',
+              hasAudio: true,
+            });
+          }
+          throw new Error(`Unexpected request in resume test: ${init?.method} ${urlStr}`);
+        };
+        let resumeStored = null;
+        const resumeCreds = createDurangoCredentials({
+          readSession: async () => session,
+          readStored: async () => resumeStored,
+          writeStored: async (value) => { resumeStored = value; },
+          removeStored: async () => { resumeStored = null; },
+          webOrigin: () => 'https://durango.example/',
+          deviceName: 'test-mac',
+          getDeviceId: async () => 'device-1',
+          fetchImpl: resumeFetch,
+        });
+        const resumeRawClient = createDurangoClient({
+          credentials: resumeCreds,
+          readSession: async () => session,
+          fetchImpl: resumeFetch,
+          isPackaged: () => true,
+          webOrigin: () => 'https://durango.example/',
+        });
+        const resumeClient = {
+          ...fakeMovieClient,
+          publishMovieCanvasRender: (cid, opts, callOpts) =>
+            resumeRawClient.publishMovieCanvasRender(cid, opts, {
+              ...callOpts,
+              concurrency: 1,
+              maxPartAttempts: 2,
+              retryBaseDelayMs: 1,
+            }),
+        };
+
+        // First call: part 1 succeeds & checkpoints, part 2 exhausts retries with ECONNRESET.
+        const firstTry = await runMovieTool(
+          'publish_movie_render',
+          { filePath: resumeFile, name: 'Resumed Master', place: 'replace_cut' },
+          { accessMode: 'full-access', clientOverride: resumeClient, waitMsOverride: 5000 }
+        );
+        assert.equal(firstTry.ok, false);
+        assert.match(firstTry.text, /Storage upload failed/);
+        assert.doesNotMatch(firstTry.text, /Durango Chat is unreachable/);
+        assert.match(firstTry.text, /part 2\/3/);
+        assert.match(firstTry.text, /ECONNRESET/);
+        assert.match(firstTry.text, /1\/3 parts saved.*resume/);
+        assert.equal(presignCalls, 1);
+        assert.deepEqual(retryConnectionHeaders, ['close'], 'retry opens fresh connection');
+
+        // Second call: part 2 now succeeds; must resume from saved checkpoint without re-presigning or re-uploading part 1.
+        failPart2 = false;
+        putPartsSeen.length = 0;
+        const secondTry = await runMovieTool(
+          'publish_movie_render',
+          { filePath: resumeFile, name: 'Resumed Master', place: 'replace_cut' },
+          { accessMode: 'full-access', clientOverride: resumeClient, waitMsOverride: 5000 }
+        );
+        assert.equal(secondTry.ok, true, `resume succeeded: ${secondTry.text}`);
+        assert.equal(presignCalls, 1, 'resumed upload skips /publish/presign');
+        assert.deepEqual(putPartsSeen, [2, 3], 'resumed upload skips already-uploaded part 1');
+        assert.deepEqual(completedPayload?.parts, [
+          { partNumber: 1, etag: '"etag-p1"' },
+          { partNumber: 2, etag: '"etag-p2"' },
+          { partNumber: 3, etag: '"etag-p3"' },
+        ]);
+      }
     }
     const notesTool = shimTools.find((candidate) => candidate.name === 'project_notes');
     assert.equal(notesTool.description, PROJECT_NOTES_TOOL_DESCRIPTION, 'project_notes description matches project-notes-tool.js');

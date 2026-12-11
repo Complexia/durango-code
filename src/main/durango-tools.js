@@ -109,6 +109,8 @@ export const durangoErrorText = (error) => {
         return `Durango Chat is unavailable: Durango Code is not connected to Durango Chat (${error.message})`;
       case 'network':
         return `Durango Chat is unreachable right now: ${error.message} Try again later.`;
+      case 'storage_network':
+        return `Storage upload failed: ${error.message}`;
       default:
         return `Durango returned an error: ${error.message}`;
     }

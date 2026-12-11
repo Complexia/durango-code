@@ -1,5 +1,5 @@
-import { appendFileSync, createReadStream, createWriteStream, openAsBlob, readFileSync } from 'node:fs';
-import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFileSync, createReadStream, createWriteStream, readFileSync } from 'node:fs';
+import { mkdir, open, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -64,12 +64,47 @@ const notSignedIn = () =>
 
 const isTimeout = (error) => error?.name === 'TimeoutError' || error?.name === 'AbortError';
 
-const networkError = (what, error) =>
+const formatTransportErrorDetail = (error) => {
+  const parts = [];
+  const seen = new Set();
+  let cur = error;
+  for (let depth = 0; depth < 4 && cur && !seen.has(cur); depth += 1) {
+    seen.add(cur);
+    const code = typeof cur?.code === 'string' && cur.code.trim() ? cur.code.trim() : '';
+    const message = typeof cur?.message === 'string' && cur.message.trim() ? cur.message.trim() : '';
+    const piece = code && message && !message.includes(code) ? `${code}: ${message}` : message || code;
+    if (piece && !parts.includes(piece)) parts.push(piece);
+    cur = cur?.cause;
+  }
+  if (parts.length === 0) return String(error);
+  if (parts.length > 1 && /^fetch failed$/i.test(parts[0])) {
+    return `${parts[0]} — ${parts.slice(1).join(' → ')}`;
+  }
+  return parts.join(' → ');
+};
+
+const networkError = (what, error, { code = 'network' } = {}) =>
   new DurangoError(
-    'network',
-    isTimeout(error) ? `${what} timed out.` : `Could not reach ${what} (${error?.message ?? error}).`,
+    code,
+    isTimeout(error) ? `${what} timed out.` : `Could not reach ${what} (${formatTransportErrorDetail(error)}).`,
     { cause: error }
   );
+
+const readExactSlice = async (fileHandle, start, length) => {
+  const buffer = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fileHandle.read(buffer, offset, length - offset, start + offset);
+    if (bytesRead <= 0) {
+      throw new DurangoError(
+        'api',
+        `Unexpected end of file while reading upload slice at offset ${start + offset} (expected ${length} bytes).`
+      );
+    }
+    offset += bytesRead;
+  }
+  return buffer;
+};
 
 const readJson = async (response) => {
   try {
@@ -1578,7 +1613,9 @@ export const createDurangoClient = ({
         completeTimeout = MOVIE_PUBLISH_COMPLETE_TIMEOUT_MS,
         maxPartAttempts = MOVIE_PUBLISH_PART_MAX_ATTEMPTS,
         concurrency = MOVIE_PUBLISH_CONCURRENCY,
-        retryBaseDelayMs = 1_000,
+        retryBaseDelayMs = MOVIE_PUBLISH_RETRY_BASE_DELAY_MS,
+        resumeState,
+        onCheckpoint,
         onProgress,
       } = {}
     ) {
@@ -1668,306 +1705,467 @@ export const createDurangoClient = ({
         }
       };
 
-      const sourceBlob = await openAsBlob(sourcePath);
-      const putSlice = async ({ url, start, length, sliceContentType, extraSignal }) => {
-        const attempts = Math.max(1, Math.trunc(maxPartAttempts) || 1);
-        let lastError;
-        for (let partAttempt = 1; partAttempt <= attempts; partAttempt += 1) {
-          if (signal?.aborted || extraSignal?.aborted) {
-            throw networkError('Storage', signal?.reason ?? extraSignal?.reason ?? new Error('Upload cancelled'));
+      const emitCheckpoint = async (state) => {
+        if (typeof onCheckpoint !== 'function') return;
+        try {
+          await onCheckpoint(state);
+        } catch {
+          // Checkpoint persistence is best-effort and must not abort an active upload.
+        }
+      };
+
+      const fileHandle = await open(sourcePath, 'r');
+      try {
+        const putSlice = async ({ url, start, length, partNumber, totalParts, sliceContentType, extraSignal }) => {
+          const attempts = Math.max(1, Math.trunc(maxPartAttempts) || 1);
+          const partLabel = totalParts > 1 ? `Storage (part ${partNumber}/${totalParts})` : 'Storage';
+          // Read exact part bytes once into a Buffer so Undici sends a deterministic
+          // fixed-length body without lazy Blob.stream() socket/retry fragility.
+          const bodyBuffer = await readExactSlice(fileHandle, start, length);
+          let lastError;
+          for (let partAttempt = 1; partAttempt <= attempts; partAttempt += 1) {
+            if (signal?.aborted || extraSignal?.aborted) {
+              throw networkError(
+                partLabel,
+                signal?.reason ?? extraSignal?.reason ?? new Error('Upload cancelled'),
+                { code: 'storage_network' }
+              );
+            }
+            const headers = { 'content-length': String(length) };
+            if (sliceContentType) headers['content-type'] = sliceContentType;
+            // On retries, force a fresh TCP connection so we don't reuse a wedged/reset keep-alive socket.
+            if (partAttempt > 1) headers.connection = 'close';
+            let response;
+            try {
+              response = await fetchImpl(new URL(url), {
+                method: 'PUT',
+                headers,
+                body: bodyBuffer,
+                signal: buildSignal(partTimeout, extraSignal),
+                redirect: 'error',
+              });
+            } catch (error) {
+              lastError = networkError(partLabel, error, { code: 'storage_network' });
+              if (signal?.aborted || extraSignal?.aborted || partAttempt >= attempts) {
+                throw lastError;
+              }
+              await sleepWithSignal(retryDelayMsFor(partAttempt), extraSignal);
+              continue;
+            }
+            if (!response.ok) {
+              const detail = await response.text().catch(() => '');
+              lastError = new DurangoError(
+                'api',
+                `Direct render upload to ${partLabel.toLowerCase()} failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`,
+                { status: response.status }
+              );
+              if (!isRetryablePartStatus(response.status) || partAttempt >= attempts) {
+                throw lastError;
+              }
+              await sleepWithSignal(
+                retryDelayMsFor(partAttempt, response.headers?.get?.('retry-after')),
+                extraSignal
+              );
+              continue;
+            }
+            return (response.headers?.get?.('etag') ?? response.headers?.get?.('ETag') ?? '').trim();
           }
-          const slice = sourceBlob.slice(start, start + length);
-          const headers = { 'content-length': String(length) };
-          if (sliceContentType) headers['content-type'] = sliceContentType;
-          let response;
+          throw lastError;
+        };
+
+        const parseValidResume = (candidate) => {
+          if (!candidate || typeof candidate !== 'object') return null;
+          const uploadToken = typeof candidate.uploadToken === 'string' ? candidate.uploadToken.trim() : '';
+          const partUrls = Array.isArray(candidate.partUrls)
+            ? candidate.partUrls.filter((u) => typeof u === 'string' && u.length > 0)
+            : [];
+          const partSize = typeof candidate.partSize === 'number' && candidate.partSize > 0 ? candidate.partSize : 0;
+          const expiresAt = typeof candidate.expiresAt === 'number' ? candidate.expiresAt : 0;
+          if (!uploadToken || partUrls.length < 2 || !partSize) return null;
+          if (Math.ceil(fileInfo.size / partSize) !== partUrls.length) return null;
+          // Require at least 5 minutes left on the presigned session before resuming.
+          if (expiresAt > 0 && expiresAt <= Date.now() + 5 * 60 * 1000) return null;
+          const completedMap = {};
+          if (candidate.completedParts && typeof candidate.completedParts === 'object') {
+            for (const [k, v] of Object.entries(candidate.completedParts)) {
+              const pn = Number(k);
+              if (Number.isInteger(pn) && pn >= 1 && pn <= partUrls.length && typeof v === 'string' && v.trim()) {
+                completedMap[pn] = v.trim();
+              }
+            }
+          }
+          if (Object.keys(completedMap).length === 0) return null;
+          return {
+            uploadToken,
+            partUrls,
+            partSize,
+            isMultipart: true,
+            signedContentType:
+              typeof candidate.contentType === 'string' && candidate.contentType ? candidate.contentType : contentType,
+            resolvedCanvasId:
+              typeof candidate.canvasId === 'string' && candidate.canvasId.trim() ? candidate.canvasId.trim() : id,
+            expiresAt,
+            completedMap,
+          };
+        };
+
+        const uploadMultipartAndComplete = async (sessionState, { allowExpiredReset }) => {
+          const {
+            uploadToken,
+            partUrls,
+            partSize,
+            isMultipart,
+            signedContentType,
+            resolvedCanvasId,
+            expiresAt,
+            completedMap,
+          } = sessionState;
+          const totalParts = isMultipart ? partUrls.length : 1;
+          const results = new Array(totalParts);
+          let uploadedBytes = 0;
+          let completedParts = 0;
+          const pendingIndices = [];
+
+          if (isMultipart) {
+            for (let index = 0; index < totalParts; index += 1) {
+              const partNumber = index + 1;
+              const existingEtag = completedMap?.[partNumber];
+              const start = index * partSize;
+              const length = Math.min(partSize, fileInfo.size - start);
+              if (existingEtag) {
+                results[index] = { partNumber, etag: existingEtag };
+                completedParts += 1;
+                uploadedBytes += length;
+              } else {
+                pendingIndices.push(index);
+              }
+            }
+          }
+          const resumedBytes = uploadedBytes;
+          const resumedParts = completedParts;
+
+          emitProgress({
+            phase: 'uploading',
+            uploadedBytes,
+            totalBytes: fileInfo.size,
+            completedParts,
+            totalParts,
+            resumedBytes,
+            resumedParts,
+            canvasId: resolvedCanvasId,
+          });
+
+          const checkpointSnapshot = () => {
+            const completedRecord = {};
+            for (const entry of results) {
+              if (entry?.partNumber && entry?.etag) completedRecord[entry.partNumber] = entry.etag;
+            }
+            return {
+              uploadToken,
+              partUrls,
+              partSize,
+              contentType: signedContentType,
+              canvasId: resolvedCanvasId,
+              expiresAt,
+              completedParts: completedRecord,
+            };
+          };
+
+          let parts;
+          if (isMultipart) {
+            if (completedParts === 0) {
+              await emitCheckpoint(checkpointSnapshot());
+            }
+            const abort = new AbortController();
+            let cursor = 0;
+            const workerCount = Math.min(Math.max(1, Math.trunc(concurrency) || 1), Math.max(1, pendingIndices.length));
+            const worker = async () => {
+              while (!abort.signal.aborted && !signal?.aborted && cursor < pendingIndices.length) {
+                const index = pendingIndices[cursor];
+                cursor += 1;
+                const start = index * partSize;
+                const length = Math.min(partSize, fileInfo.size - start);
+                const etag = await putSlice({
+                  url: partUrls[index],
+                  start,
+                  length,
+                  partNumber: index + 1,
+                  totalParts,
+                  extraSignal: abort.signal,
+                });
+                results[index] = { partNumber: index + 1, etag };
+                completedParts += 1;
+                uploadedBytes += length;
+                await emitCheckpoint(checkpointSnapshot());
+                emitProgress({
+                  phase: 'uploading',
+                  uploadedBytes,
+                  totalBytes: fileInfo.size,
+                  completedParts,
+                  totalParts,
+                  resumedBytes,
+                  resumedParts,
+                  canvasId: resolvedCanvasId,
+                });
+              }
+            };
+            try {
+              if (pendingIndices.length > 0) {
+                await Promise.all(Array.from({ length: workerCount }, () => worker()));
+              }
+            } catch (error) {
+              abort.abort();
+              if (allowExpiredReset && error instanceof DurangoError && (error.status === 403 || error.status === 404)) {
+                await emitCheckpoint(null);
+                return null;
+              }
+              throw error;
+            }
+            if (results.every((part) => Boolean(part?.etag))) {
+              parts = results;
+            }
+          } else {
+            await putSlice({
+              url: partUrls[0],
+              start: 0,
+              length: fileInfo.size,
+              partNumber: 1,
+              totalParts: 1,
+              sliceContentType: signedContentType,
+            });
+            completedParts = 1;
+            uploadedBytes = fileInfo.size;
+            emitProgress({
+              phase: 'uploading',
+              uploadedBytes,
+              totalBytes: fileInfo.size,
+              completedParts,
+              totalParts,
+              resumedBytes: 0,
+              resumedParts: 0,
+              canvasId: resolvedCanvasId,
+            });
+          }
+
+          emitProgress({
+            phase: 'finalizing',
+            uploadedBytes: fileInfo.size,
+            totalBytes: fileInfo.size,
+            completedParts: totalParts,
+            totalParts,
+            resumedBytes,
+            resumedParts,
+            canvasId: resolvedCanvasId,
+          });
+
+          const completeBody = JSON.stringify({
+            uploadToken,
+            ...(parts ? { parts } : {}),
+            ...(trimmedName ? { name: trimmedName } : {}),
+            ...(trimmedPlace ? { place: trimmedPlace } : {}),
+            filename: uploadFilename,
+            ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
+          });
+          for (let completeAttempt = 0; ; completeAttempt += 1) {
+            const publishUrl = new URL(
+              `/api/v1/studio/movie/canvases/${encodeURIComponent(resolvedCanvasId)}/publish`,
+              credential.baseUrl
+            );
+            let completeRes;
+            try {
+              completeRes = await fetchImpl(publishUrl, {
+                method: 'POST',
+                headers: {
+                  authorization: `Bearer ${credential.key}`,
+                  accept: 'application/json',
+                  'content-type': 'application/json',
+                },
+                body: completeBody,
+                signal: buildSignal(completeTimeout),
+                redirect: 'error',
+              });
+            } catch (error) {
+              throw networkError('Durango', error);
+            }
+            if (completeRes.status === 401) {
+              if (completeAttempt === 0) {
+                credential = await credentials.refresh(credential.keyId);
+                continue;
+              }
+              throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
+                status: 401,
+              });
+            }
+            const completeData = await readJson(completeRes);
+            if (!completeRes.ok) {
+              const apiCode = errorCodeFrom(completeData);
+              if (allowExpiredReset && (completeRes.status === 400 || completeRes.status === 404) && apiCode === 'upload_expired') {
+                await emitCheckpoint(null);
+                return null;
+              }
+              throw new DurangoError(
+                'api',
+                errorMessageFrom(completeData) || `Movie render publish failed (${completeRes.status}).`,
+                { status: completeRes.status, apiCode }
+              );
+            }
+            await emitCheckpoint(null);
+            return completeData ?? {};
+          }
+        };
+
+        // Try resuming an unexpired multipart checkpoint before requesting a new presign.
+        const validResume = parseValidResume(resumeState);
+        if (validResume) {
+          const resumedResult = await uploadMultipartAndComplete(validResume, { allowExpiredReset: true });
+          if (resumedResult) return resumedResult;
+        }
+
+        emitProgress({
+          phase: 'presigning',
+          uploadedBytes: 0,
+          totalBytes: fileInfo.size,
+          completedParts: 0,
+          totalParts: 0,
+          resumedBytes: 0,
+          resumedParts: 0,
+          canvasId: id,
+        });
+
+        for (let attempt = 0; ; attempt += 1) {
+          const presignUrl = new URL(
+            `/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish/presign`,
+            credential.baseUrl
+          );
+          let presignRes;
           try {
-            response = await fetchImpl(new URL(url), {
-              method: 'PUT',
-              headers,
-              body: slice,
-              signal: buildSignal(partTimeout, extraSignal),
+            presignRes = await fetchImpl(presignUrl, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${credential.key}`,
+                accept: 'application/json',
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                filename: uploadFilename,
+                byteSize: fileInfo.size,
+                contentType,
+                ...(trimmedName ? { name: trimmedName } : {}),
+                ...(trimmedPlace ? { place: trimmedPlace } : {}),
+                ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
+              }),
+              signal: buildSignal(rpcTimeout),
               redirect: 'error',
             });
           } catch (error) {
-            lastError = networkError('Storage', error);
-            if (signal?.aborted || extraSignal?.aborted || partAttempt >= attempts) {
-              throw lastError;
+            throw networkError('Durango', error);
+          }
+
+          if (presignRes.status === 401) {
+            if (attempt === 0) {
+              credential = await credentials.refresh(credential.keyId);
+              continue;
             }
-            await sleepWithSignal(retryDelayMsFor(partAttempt), extraSignal);
-            continue;
+            throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
+              status: 401,
+            });
+          }
+
+          if (presignRes.status !== 404 && presignRes.status !== 405) {
+            const presignData = await readJson(presignRes);
+            if (!presignRes.ok) {
+              throw new DurangoError(
+                'api',
+                errorMessageFrom(presignData) || `Movie render presign failed (${presignRes.status}).`,
+                { status: presignRes.status, apiCode: errorCodeFrom(presignData) }
+              );
+            }
+
+            const uploadToken = typeof presignData?.uploadToken === 'string' ? presignData.uploadToken : '';
+            const partUrls = Array.isArray(presignData?.partUrls)
+              ? presignData.partUrls.filter((u) => typeof u === 'string')
+              : [];
+            const partSize = typeof presignData?.partSize === 'number' ? presignData.partSize : fileInfo.size;
+            const isMultipart = presignData?.method === 'multipart' || partUrls.length > 1;
+            const signedContentType =
+              typeof presignData?.contentType === 'string' && presignData.contentType
+                ? presignData.contentType
+                : contentType;
+            const resolvedCanvasId =
+              typeof presignData?.canvasId === 'string' && presignData.canvasId.trim()
+                ? presignData.canvasId.trim()
+                : id;
+            const expiresAt =
+              typeof presignData?.expiresAt === 'number' && Number.isFinite(presignData.expiresAt)
+                ? presignData.expiresAt
+                : Date.now() + 11.5 * 60 * 60 * 1000;
+
+            if (uploadToken && partUrls.length > 0) {
+              return await uploadMultipartAndComplete(
+                {
+                  uploadToken,
+                  partUrls,
+                  partSize,
+                  isMultipart,
+                  signedContentType,
+                  resolvedCanvasId,
+                  expiresAt,
+                  completedMap: {},
+                },
+                { allowExpiredReset: false }
+              );
+            }
+          }
+
+          // Fallback for older servers that do not expose /publish/presign.
+          const url = new URL(`/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish`, credential.baseUrl);
+          if (trimmedName) url.searchParams.set('name', trimmedName);
+          if (trimmedPlace) url.searchParams.set('place', trimmedPlace);
+          if (uploadFilename) url.searchParams.set('filename', uploadFilename);
+          if (normalizedRevision !== undefined) {
+            url.searchParams.set('expectedRevision', String(normalizedRevision));
+          }
+          const stream = createReadStream(sourcePath);
+          let response;
+          try {
+            response = await fetchImpl(url, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${credential.key}`,
+                accept: 'application/json',
+                'content-type': 'application/octet-stream',
+                'content-length': String(fileInfo.size),
+              },
+              body: stream,
+              duplex: 'half',
+              signal: buildSignal(partTimeout),
+              redirect: 'error',
+            });
+          } catch (error) {
+            stream.destroy();
+            throw networkError('Durango', error);
+          }
+          const data = await readJson(response);
+          if (response.status === 401) {
+            if (attempt === 0) {
+              credential = await credentials.refresh(credential.keyId);
+              continue;
+            }
+            throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
+              status: 401,
+            });
           }
           if (!response.ok) {
-            const detail = await response.text().catch(() => '');
-            lastError = new DurangoError(
-              'api',
-              `Direct render upload to storage failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`,
-              { status: response.status }
-            );
-            if (!isRetryablePartStatus(response.status) || partAttempt >= attempts) {
-              throw lastError;
-            }
-            await sleepWithSignal(
-              retryDelayMsFor(partAttempt, response.headers?.get?.('retry-after')),
-              extraSignal
-            );
-            continue;
-          }
-          return (response.headers?.get?.('etag') ?? response.headers?.get?.('ETag') ?? '').trim();
-        }
-        throw lastError;
-      };
-
-      emitProgress({
-        phase: 'presigning',
-        uploadedBytes: 0,
-        totalBytes: fileInfo.size,
-        completedParts: 0,
-        totalParts: 0,
-        canvasId: id,
-      });
-
-      for (let attempt = 0; ; attempt += 1) {
-        const presignUrl = new URL(
-          `/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish/presign`,
-          credential.baseUrl
-        );
-        let presignRes;
-        try {
-          presignRes = await fetchImpl(presignUrl, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${credential.key}`,
-              accept: 'application/json',
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({
-              filename: uploadFilename,
-              byteSize: fileInfo.size,
-              contentType,
-              ...(trimmedName ? { name: trimmedName } : {}),
-              ...(trimmedPlace ? { place: trimmedPlace } : {}),
-              ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
-            }),
-            signal: buildSignal(rpcTimeout),
-            redirect: 'error',
-          });
-        } catch (error) {
-          throw networkError('Durango', error);
-        }
-
-        if (presignRes.status === 401) {
-          if (attempt === 0) {
-            credential = await credentials.refresh(credential.keyId);
-            continue;
-          }
-          throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
-            status: 401,
-          });
-        }
-
-        if (presignRes.status !== 404 && presignRes.status !== 405) {
-          const presignData = await readJson(presignRes);
-          if (!presignRes.ok) {
             throw new DurangoError(
               'api',
-              errorMessageFrom(presignData) || `Movie render presign failed (${presignRes.status}).`,
-              { status: presignRes.status, apiCode: errorCodeFrom(presignData) }
+              errorMessageFrom(data) || `Movie render publish failed (${response.status}).`,
+              { status: response.status, apiCode: errorCodeFrom(data) }
             );
           }
-
-          const uploadToken = typeof presignData?.uploadToken === 'string' ? presignData.uploadToken : '';
-          const partUrls = Array.isArray(presignData?.partUrls)
-            ? presignData.partUrls.filter((u) => typeof u === 'string')
-            : [];
-          const partSize = typeof presignData?.partSize === 'number' ? presignData.partSize : fileInfo.size;
-          const isMultipart = presignData?.method === 'multipart' || partUrls.length > 1;
-          const signedContentType =
-            typeof presignData?.contentType === 'string' && presignData.contentType
-              ? presignData.contentType
-              : contentType;
-          const resolvedCanvasId =
-            typeof presignData?.canvasId === 'string' && presignData.canvasId.trim()
-              ? presignData.canvasId.trim()
-              : id;
-
-          if (uploadToken && partUrls.length > 0) {
-            const totalParts = isMultipart ? partUrls.length : 1;
-            let uploadedBytes = 0;
-            let completedParts = 0;
-            emitProgress({
-              phase: 'uploading',
-              uploadedBytes: 0,
-              totalBytes: fileInfo.size,
-              completedParts: 0,
-              totalParts,
-              canvasId: resolvedCanvasId,
-            });
-
-            let parts;
-            if (isMultipart) {
-              const results = new Array(totalParts);
-              const abort = new AbortController();
-              let nextIndex = 0;
-              const workerCount = Math.min(Math.max(1, Math.trunc(concurrency) || 1), totalParts);
-              const worker = async () => {
-                while (!abort.signal.aborted && !signal?.aborted && nextIndex < totalParts) {
-                  const index = nextIndex;
-                  nextIndex += 1;
-                  const start = index * partSize;
-                  const length = Math.min(partSize, fileInfo.size - start);
-                  const etag = await putSlice({
-                    url: partUrls[index],
-                    start,
-                    length,
-                    extraSignal: abort.signal,
-                  });
-                  results[index] = { partNumber: index + 1, etag };
-                  completedParts += 1;
-                  uploadedBytes += length;
-                  emitProgress({
-                    phase: 'uploading',
-                    uploadedBytes,
-                    totalBytes: fileInfo.size,
-                    completedParts,
-                    totalParts,
-                    canvasId: resolvedCanvasId,
-                  });
-                }
-              };
-              try {
-                await Promise.all(Array.from({ length: workerCount }, () => worker()));
-              } catch (error) {
-                abort.abort();
-                throw error;
-              }
-              if (results.every((part) => Boolean(part?.etag))) {
-                parts = results;
-              }
-            } else {
-              await putSlice({
-                url: partUrls[0],
-                start: 0,
-                length: fileInfo.size,
-                sliceContentType: signedContentType,
-              });
-              completedParts = 1;
-              uploadedBytes = fileInfo.size;
-              emitProgress({
-                phase: 'uploading',
-                uploadedBytes,
-                totalBytes: fileInfo.size,
-                completedParts,
-                totalParts,
-                canvasId: resolvedCanvasId,
-              });
-            }
-
-            emitProgress({
-              phase: 'finalizing',
-              uploadedBytes: fileInfo.size,
-              totalBytes: fileInfo.size,
-              completedParts: totalParts,
-              totalParts,
-              canvasId: resolvedCanvasId,
-            });
-
-            const completeBody = JSON.stringify({
-              uploadToken,
-              ...(parts ? { parts } : {}),
-              ...(trimmedName ? { name: trimmedName } : {}),
-              ...(trimmedPlace ? { place: trimmedPlace } : {}),
-              filename: uploadFilename,
-              ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
-            });
-            for (let completeAttempt = 0; ; completeAttempt += 1) {
-              const publishUrl = new URL(
-                `/api/v1/studio/movie/canvases/${encodeURIComponent(resolvedCanvasId)}/publish`,
-                credential.baseUrl
-              );
-              let completeRes;
-              try {
-                completeRes = await fetchImpl(publishUrl, {
-                  method: 'POST',
-                  headers: {
-                    authorization: `Bearer ${credential.key}`,
-                    accept: 'application/json',
-                    'content-type': 'application/json',
-                  },
-                  body: completeBody,
-                  signal: buildSignal(completeTimeout),
-                  redirect: 'error',
-                });
-              } catch (error) {
-                throw networkError('Durango', error);
-              }
-              if (completeRes.status === 401) {
-                if (completeAttempt === 0) {
-                  credential = await credentials.refresh(credential.keyId);
-                  continue;
-                }
-                throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
-                  status: 401,
-                });
-              }
-              const completeData = await readJson(completeRes);
-              if (!completeRes.ok) {
-                throw new DurangoError(
-                  'api',
-                  errorMessageFrom(completeData) || `Movie render publish failed (${completeRes.status}).`,
-                  { status: completeRes.status, apiCode: errorCodeFrom(completeData) }
-                );
-              }
-              return completeData ?? {};
-            }
-          }
+          return data ?? {};
         }
-
-        // Fallback for older servers that do not expose /publish/presign.
-        const url = new URL(`/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish`, credential.baseUrl);
-        if (trimmedName) url.searchParams.set('name', trimmedName);
-        if (trimmedPlace) url.searchParams.set('place', trimmedPlace);
-        if (uploadFilename) url.searchParams.set('filename', uploadFilename);
-        if (normalizedRevision !== undefined) {
-          url.searchParams.set('expectedRevision', String(normalizedRevision));
-        }
-        const stream = createReadStream(sourcePath);
-        let response;
-        try {
-          response = await fetchImpl(url, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${credential.key}`,
-              accept: 'application/json',
-              'content-type': 'application/octet-stream',
-              'content-length': String(fileInfo.size),
-            },
-            body: stream,
-            duplex: 'half',
-            signal: buildSignal(partTimeout),
-            redirect: 'error',
-          });
-        } catch (error) {
-          stream.destroy();
-          throw networkError('Durango', error);
-        }
-        const data = await readJson(response);
-        if (response.status === 401) {
-          if (attempt === 0) {
-            credential = await credentials.refresh(credential.keyId);
-            continue;
-          }
-          throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
-            status: 401,
-          });
-        }
-        if (!response.ok) {
-          throw new DurangoError(
-            'api',
-            errorMessageFrom(data) || `Movie render publish failed (${response.status}).`,
-            { status: response.status, apiCode: errorCodeFrom(data) }
-          );
-        }
-        return data ?? {};
+      } finally {
+        await fileHandle.close().catch(() => {});
       }
     },
   };
@@ -1975,13 +2173,17 @@ export const createDurangoClient = ({
 
 const MEDIA_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const MOVIE_MEDIA_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
-// Multipart uploads have no overall wall-clock cap; each 16 MiB part gets its
-// own generous timeout (handles slow connections down to ~18 KB/s) plus retries.
-const MOVIE_PUBLISH_PART_TIMEOUT_MS = 15 * 60 * 1000;
+// Multipart uploads have no overall wall-clock cap; each 16 MiB part gets a
+// bounded stall timeout (catches wedged sockets fast while still allowing slow
+// links down to ~90 KB/s), 2 concurrent workers (avoids bufferbloat on typical
+// home uplinks), and up to 8 retries (~2–2.5 min transient-outage budget) over
+// fresh connections, with resumable per-part checkpointing.
+const MOVIE_PUBLISH_PART_TIMEOUT_MS = 3 * 60 * 1000;
 const MOVIE_PUBLISH_RPC_TIMEOUT_MS = 60 * 1000;
 const MOVIE_PUBLISH_COMPLETE_TIMEOUT_MS = 10 * 60 * 1000;
-const MOVIE_PUBLISH_PART_MAX_ATTEMPTS = 5;
-const MOVIE_PUBLISH_CONCURRENCY = 4;
+const MOVIE_PUBLISH_PART_MAX_ATTEMPTS = 8;
+const MOVIE_PUBLISH_CONCURRENCY = 2;
+const MOVIE_PUBLISH_RETRY_BASE_DELAY_MS = 1_500;
 
 // ---------------------------------------------------------------------------
 // DURANGO_MOCK=1: fixture client for development, GUI verification and tests.

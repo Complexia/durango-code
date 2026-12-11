@@ -701,9 +701,46 @@ const formatCanvasDetail = (canvas) => {
 const PUBLISH_WAIT_DEFAULT_MS = 120_000;
 const PUBLISH_WAIT_MAX_MS = 150_000;
 const PUBLISH_JOB_RETENTION_MS = 30 * 60 * 1000;
+const PUBLISH_CHECKPOINT_DIR = path.join(os.tmpdir(), 'durango-movie-uploads');
 
 const publishJobs = new Map(); // jobId -> job
 const publishJobsByKey = new Map(); // dedupKey -> jobId
+
+const checkpointPathFor = (dedupKey) => {
+  const digest = crypto.createHash('sha256').update(dedupKey).digest('hex').slice(0, 32);
+  return path.join(PUBLISH_CHECKPOINT_DIR, `${digest}.json`);
+};
+
+const loadPublishCheckpoint = async (dedupKey) => {
+  const file = checkpointPathFor(dedupKey);
+  const data = await readJsonFileSafe(file);
+  if (!data || data.dedupKey !== dedupKey) return null;
+  if (typeof data.expiresAt === 'number' && data.expiresAt > 0 && data.expiresAt <= Date.now() + 5 * 60 * 1000) {
+    await fs.unlink(file).catch(() => {});
+    return null;
+  }
+  return data;
+};
+
+const savePublishCheckpoint = async (dedupKey, state) => {
+  const file = checkpointPathFor(dedupKey);
+  if (!state) {
+    await fs.unlink(file).catch(() => {});
+    return;
+  }
+  await fs.mkdir(PUBLISH_CHECKPOINT_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  await fs.writeFile(
+    tmp,
+    `${JSON.stringify({ ...state, dedupKey, savedAt: Date.now() })}\n`,
+    { encoding: 'utf8', mode: 0o600 }
+  );
+  await fs.rename(tmp, file);
+};
+
+const clearPublishCheckpoint = async (dedupKey) => {
+  await fs.unlink(checkpointPathFor(dedupKey)).catch(() => {});
+};
 
 const pruneFinishedPublishJobs = (now = Date.now()) => {
   for (const [id, job] of publishJobs) {
@@ -766,9 +803,11 @@ const formatPublishProgress = (job) => {
   const details = [
     `${formatBytesHuman(job.uploadedBytes)} / ${formatBytesHuman(job.totalBytes)} (${pct}%)`,
     ...(job.totalParts > 0 ? [`parts ${job.completedParts}/${job.totalParts}`] : []),
+    ...(job.resumedParts > 0 ? [`resumed ${job.resumedParts} parts`] : []),
   ];
-  if (job.uploadedBytes > 0 && elapsedSec >= 1 && job.phase === 'uploading') {
-    const rate = job.uploadedBytes / elapsedSec;
+  const sessionBytes = Math.max(0, job.uploadedBytes - (job.resumedBytes || 0));
+  if (sessionBytes > 0 && elapsedSec >= 1 && job.phase === 'uploading') {
+    const rate = sessionBytes / elapsedSec;
     details.push(`${(rate / (1024 * 1024)).toFixed(2)} MB/s`);
     const remainingBytes = Math.max(0, job.totalBytes - job.uploadedBytes);
     if (rate > 0 && remainingBytes > 0) {
@@ -1109,6 +1148,7 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
             if (publishJobsByKey.get(existing.dedupKey) === existing.jobId) {
               publishJobsByKey.delete(existing.dedupKey);
             }
+            await clearPublishCheckpoint(existing.dedupKey);
             return {
               ok: true,
               text: `Cancelled movie render upload "${existing.fileName}" (jobId: ${existing.jobId}).`,
@@ -1186,6 +1226,7 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
             existingJob.abortController.abort(new Error('Upload cancelled by caller.'));
             publishJobs.delete(existingJob.jobId);
             publishJobsByKey.delete(dedupKey);
+            await clearPublishCheckpoint(dedupKey);
             return {
               ok: true,
               text: `Cancelled movie render upload "${existingJob.fileName}" (jobId: ${existingJob.jobId}).`,
@@ -1197,9 +1238,11 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
         }
 
         if (shouldCancel) {
+          await clearPublishCheckpoint(dedupKey);
           return { ok: false, text: `No active movie render upload found for "${path.basename(resolvedFilePath)}".` };
         }
 
+        const savedCheckpoint = await loadPublishCheckpoint(dedupKey);
         const jobId = `pub_${crypto.randomBytes(6).toString('hex')}`;
         const abortController = new AbortController();
         const job = {
@@ -1209,16 +1252,28 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
           fileName: path.basename(resolvedFilePath),
           totalBytes: fileInfo.size,
           uploadedBytes: 0,
+          resumedBytes: 0,
           completedParts: 0,
+          resumedParts: 0,
           totalParts: 0,
-          phase: 'presigning',
-          resolvedCanvasId: targetCanvasId,
+          hasCheckpoint: Boolean(savedCheckpoint),
+          phase: savedCheckpoint ? 'uploading' : 'presigning',
+          resolvedCanvasId: savedCheckpoint?.canvasId || targetCanvasId,
           startedAt: Date.now(),
           finishedAt: null,
           done: false,
           result: null,
           abortController,
           promise: null,
+        };
+
+        let checkpointWriteChain = Promise.resolve();
+        const queueCheckpointWrite = (state) => {
+          job.hasCheckpoint = Boolean(state);
+          checkpointWriteChain = checkpointWriteChain
+            .then(() => savePublishCheckpoint(dedupKey, state))
+            .catch(() => {});
+          return checkpointWriteChain;
         };
 
         job.promise = (async () => {
@@ -1234,13 +1289,17 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
               },
               {
                 signal: abortController.signal,
+                ...(savedCheckpoint ? { resumeState: savedCheckpoint } : {}),
+                onCheckpoint: (state) => queueCheckpointWrite(state),
                 onProgress: (progress) => {
                   if (progress?.phase) job.phase = progress.phase;
                   if (typeof progress?.uploadedBytes === 'number') job.uploadedBytes = progress.uploadedBytes;
+                  if (typeof progress?.resumedBytes === 'number') job.resumedBytes = progress.resumedBytes;
                   if (typeof progress?.totalBytes === 'number' && progress.totalBytes > 0) {
                     job.totalBytes = progress.totalBytes;
                   }
                   if (typeof progress?.completedParts === 'number') job.completedParts = progress.completedParts;
+                  if (typeof progress?.resumedParts === 'number') job.resumedParts = progress.resumedParts;
                   if (typeof progress?.totalParts === 'number') job.totalParts = progress.totalParts;
                   if (typeof progress?.canvasId === 'string' && progress.canvasId.trim()) {
                     job.resolvedCanvasId = progress.canvasId.trim();
@@ -1248,6 +1307,9 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
                 },
               }
             );
+            await checkpointWriteChain;
+            await clearPublishCheckpoint(dedupKey);
+            job.hasCheckpoint = false;
             job.phase = 'completed';
             job.uploadedBytes = job.totalBytes;
             job.result = {
@@ -1260,12 +1322,15 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
               }),
             };
           } catch (error) {
+            await checkpointWriteChain;
             job.phase = abortController.signal.aborted ? 'cancelled' : 'failed';
-            const partNote =
-              job.totalParts > 0 && job.completedParts > 0 && !abortController.signal.aborted
-                ? ` (after ${job.completedParts}/${job.totalParts} parts)`
-                : '';
-            job.result = { ok: false, text: `${durangoErrorText(error)}${partNote}` };
+            const resumeHint =
+              job.hasCheckpoint && job.totalParts > 0 && job.completedParts > 0 && !abortController.signal.aborted
+                ? ` (${job.completedParts}/${job.totalParts} parts saved — call publish_movie_render again with the same filePath to resume)`
+                : job.totalParts > 0 && job.completedParts > 0 && !abortController.signal.aborted
+                  ? ` (after ${job.completedParts}/${job.totalParts} parts)`
+                  : '';
+            job.result = { ok: false, text: `${durangoErrorText(error)}${resumeHint}` };
           } finally {
             job.done = true;
             job.finishedAt = Date.now();
