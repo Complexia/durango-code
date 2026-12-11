@@ -1562,14 +1562,25 @@ export const createDurangoClient = ({
     },
     /**
      * Creator Studio Movie Editor: upload a rendered local video file directly
-     * to object storage via presigned URLs, then commit it via
+     * to object storage via presigned multipart URLs (no overall time cap, with
+     * per-part retries and live progress reporting), then commit it via
      * `POST /api/v1/studio/movie/canvases/:id/publish` (falling back to direct
      * streaming on older servers without `/publish/presign`).
      */
     async publishMovieCanvasRender(
       canvasId,
       { filePath, name, place, filename, expectedRevision } = {},
-      { signal, timeout = MOVIE_PUBLISH_TIMEOUT_MS } = {}
+      {
+        signal,
+        timeout,
+        partTimeout = timeout ?? MOVIE_PUBLISH_PART_TIMEOUT_MS,
+        rpcTimeout = MOVIE_PUBLISH_RPC_TIMEOUT_MS,
+        completeTimeout = MOVIE_PUBLISH_COMPLETE_TIMEOUT_MS,
+        maxPartAttempts = MOVIE_PUBLISH_PART_MAX_ATTEMPTS,
+        concurrency = MOVIE_PUBLISH_CONCURRENCY,
+        retryBaseDelayMs = 1_000,
+        onProgress,
+      } = {}
     ) {
       const id = str(canvasId).trim() || 'latest';
       const sourcePath = str(filePath).trim();
@@ -1606,39 +1617,114 @@ export const createDurangoClient = ({
       if (!session?.token) throw notSignedIn();
       let credential = await credentials.get();
 
-      const buildSignal = () => {
-        const timeoutSignal = AbortSignal.timeout(timeout);
-        return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+      const buildSignal = (timeoutMs, extraSignal) => {
+        const signals = [];
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) signals.push(AbortSignal.timeout(timeoutMs));
+        if (signal) signals.push(signal);
+        if (extraSignal) signals.push(extraSignal);
+        if (signals.length === 0) return undefined;
+        return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+      };
+
+      const sleepWithSignal = (ms, extraSignal) =>
+        new Promise((resolve, reject) => {
+          if (signal?.aborted) return reject(signal.reason ?? new Error('Aborted'));
+          if (extraSignal?.aborted) return reject(extraSignal.reason ?? new Error('Aborted'));
+          const timer = setTimeout(() => {
+            cleanup();
+            resolve();
+          }, ms);
+          const onAbort = () => {
+            clearTimeout(timer);
+            cleanup();
+            reject(signal?.reason ?? extraSignal?.reason ?? new Error('Aborted'));
+          };
+          const cleanup = () => {
+            signal?.removeEventListener('abort', onAbort);
+            extraSignal?.removeEventListener('abort', onAbort);
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          extraSignal?.addEventListener('abort', onAbort, { once: true });
+        });
+
+      const isRetryablePartStatus = (status) => status === 408 || status === 429 || status >= 500;
+      const retryDelayMsFor = (attemptNumber, retryAfterHeader) => {
+        if (retryAfterHeader) {
+          const secs = Number(retryAfterHeader);
+          if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, 60_000);
+          const at = Date.parse(retryAfterHeader);
+          if (Number.isFinite(at)) return Math.min(Math.max(0, at - Date.now()), 60_000);
+        }
+        const exp = Math.min(30_000, Math.max(0, retryBaseDelayMs) * 2 ** (attemptNumber - 1));
+        return Math.round(exp * (0.75 + Math.random() * 0.5));
+      };
+
+      const emitProgress = (payload) => {
+        if (typeof onProgress !== 'function') return;
+        try {
+          onProgress(payload);
+        } catch {
+          // Never break an upload because a progress listener threw.
+        }
       };
 
       const sourceBlob = await openAsBlob(sourcePath);
       const putSlice = async ({ url, start, length, sliceContentType, extraSignal }) => {
-        const slice = sourceBlob.slice(start, start + length);
-        const headers = { 'content-length': String(length) };
-        if (sliceContentType) headers['content-type'] = sliceContentType;
-        const baseSignal = buildSignal();
-        let response;
-        try {
-          response = await fetchImpl(new URL(url), {
-            method: 'PUT',
-            headers,
-            body: slice,
-            signal: extraSignal ? AbortSignal.any([baseSignal, extraSignal]) : baseSignal,
-            redirect: 'error',
-          });
-        } catch (error) {
-          throw networkError('Storage', error);
+        const attempts = Math.max(1, Math.trunc(maxPartAttempts) || 1);
+        let lastError;
+        for (let partAttempt = 1; partAttempt <= attempts; partAttempt += 1) {
+          if (signal?.aborted || extraSignal?.aborted) {
+            throw networkError('Storage', signal?.reason ?? extraSignal?.reason ?? new Error('Upload cancelled'));
+          }
+          const slice = sourceBlob.slice(start, start + length);
+          const headers = { 'content-length': String(length) };
+          if (sliceContentType) headers['content-type'] = sliceContentType;
+          let response;
+          try {
+            response = await fetchImpl(new URL(url), {
+              method: 'PUT',
+              headers,
+              body: slice,
+              signal: buildSignal(partTimeout, extraSignal),
+              redirect: 'error',
+            });
+          } catch (error) {
+            lastError = networkError('Storage', error);
+            if (signal?.aborted || extraSignal?.aborted || partAttempt >= attempts) {
+              throw lastError;
+            }
+            await sleepWithSignal(retryDelayMsFor(partAttempt), extraSignal);
+            continue;
+          }
+          if (!response.ok) {
+            const detail = await response.text().catch(() => '');
+            lastError = new DurangoError(
+              'api',
+              `Direct render upload to storage failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`,
+              { status: response.status }
+            );
+            if (!isRetryablePartStatus(response.status) || partAttempt >= attempts) {
+              throw lastError;
+            }
+            await sleepWithSignal(
+              retryDelayMsFor(partAttempt, response.headers?.get?.('retry-after')),
+              extraSignal
+            );
+            continue;
+          }
+          return (response.headers?.get?.('etag') ?? response.headers?.get?.('ETag') ?? '').trim();
         }
-        if (!response.ok) {
-          const detail = await response.text().catch(() => '');
-          throw new DurangoError(
-            'api',
-            `Direct render upload to storage failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`,
-            { status: response.status }
-          );
-        }
-        return (response.headers?.get?.('etag') ?? response.headers?.get?.('ETag') ?? '').trim();
+        throw lastError;
       };
+
+      emitProgress({
+        phase: 'presigning',
+        uploadedBytes: 0,
+        totalBytes: fileInfo.size,
+        completedParts: 0,
+        totalParts: 0,
+        canvasId: id,
+      });
 
       for (let attempt = 0; ; attempt += 1) {
         const presignUrl = new URL(
@@ -1662,7 +1748,7 @@ export const createDurangoClient = ({
               ...(trimmedPlace ? { place: trimmedPlace } : {}),
               ...(normalizedRevision !== undefined ? { expectedRevision: normalizedRevision } : {}),
             }),
-            signal: buildSignal(),
+            signal: buildSignal(rpcTimeout),
             redirect: 'error',
           });
         } catch (error) {
@@ -1699,16 +1785,32 @@ export const createDurangoClient = ({
             typeof presignData?.contentType === 'string' && presignData.contentType
               ? presignData.contentType
               : contentType;
+          const resolvedCanvasId =
+            typeof presignData?.canvasId === 'string' && presignData.canvasId.trim()
+              ? presignData.canvasId.trim()
+              : id;
 
           if (uploadToken && partUrls.length > 0) {
+            const totalParts = isMultipart ? partUrls.length : 1;
+            let uploadedBytes = 0;
+            let completedParts = 0;
+            emitProgress({
+              phase: 'uploading',
+              uploadedBytes: 0,
+              totalBytes: fileInfo.size,
+              completedParts: 0,
+              totalParts,
+              canvasId: resolvedCanvasId,
+            });
+
             let parts;
             if (isMultipart) {
-              const totalParts = partUrls.length;
               const results = new Array(totalParts);
               const abort = new AbortController();
               let nextIndex = 0;
+              const workerCount = Math.min(Math.max(1, Math.trunc(concurrency) || 1), totalParts);
               const worker = async () => {
-                while (!abort.signal.aborted && nextIndex < totalParts) {
+                while (!abort.signal.aborted && !signal?.aborted && nextIndex < totalParts) {
                   const index = nextIndex;
                   nextIndex += 1;
                   const start = index * partSize;
@@ -1720,10 +1822,20 @@ export const createDurangoClient = ({
                     extraSignal: abort.signal,
                   });
                   results[index] = { partNumber: index + 1, etag };
+                  completedParts += 1;
+                  uploadedBytes += length;
+                  emitProgress({
+                    phase: 'uploading',
+                    uploadedBytes,
+                    totalBytes: fileInfo.size,
+                    completedParts,
+                    totalParts,
+                    canvasId: resolvedCanvasId,
+                  });
                 }
               };
               try {
-                await Promise.all(Array.from({ length: Math.min(3, totalParts) }, () => worker()));
+                await Promise.all(Array.from({ length: workerCount }, () => worker()));
               } catch (error) {
                 abort.abort();
                 throw error;
@@ -1738,12 +1850,27 @@ export const createDurangoClient = ({
                 length: fileInfo.size,
                 sliceContentType: signedContentType,
               });
+              completedParts = 1;
+              uploadedBytes = fileInfo.size;
+              emitProgress({
+                phase: 'uploading',
+                uploadedBytes,
+                totalBytes: fileInfo.size,
+                completedParts,
+                totalParts,
+                canvasId: resolvedCanvasId,
+              });
             }
 
-            const resolvedCanvasId =
-              typeof presignData?.canvasId === 'string' && presignData.canvasId.trim()
-                ? presignData.canvasId.trim()
-                : id;
+            emitProgress({
+              phase: 'finalizing',
+              uploadedBytes: fileInfo.size,
+              totalBytes: fileInfo.size,
+              completedParts: totalParts,
+              totalParts,
+              canvasId: resolvedCanvasId,
+            });
+
             const completeBody = JSON.stringify({
               uploadToken,
               ...(parts ? { parts } : {}),
@@ -1767,7 +1894,7 @@ export const createDurangoClient = ({
                     'content-type': 'application/json',
                   },
                   body: completeBody,
-                  signal: buildSignal(),
+                  signal: buildSignal(completeTimeout),
                   redirect: 'error',
                 });
               } catch (error) {
@@ -1816,7 +1943,7 @@ export const createDurangoClient = ({
             },
             body: stream,
             duplex: 'half',
-            signal: buildSignal(),
+            signal: buildSignal(partTimeout),
             redirect: 'error',
           });
         } catch (error) {
@@ -1848,7 +1975,13 @@ export const createDurangoClient = ({
 
 const MEDIA_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const MOVIE_MEDIA_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
-const MOVIE_PUBLISH_TIMEOUT_MS = 15 * 60 * 1000;
+// Multipart uploads have no overall wall-clock cap; each 16 MiB part gets its
+// own generous timeout (handles slow connections down to ~18 KB/s) plus retries.
+const MOVIE_PUBLISH_PART_TIMEOUT_MS = 15 * 60 * 1000;
+const MOVIE_PUBLISH_RPC_TIMEOUT_MS = 60 * 1000;
+const MOVIE_PUBLISH_COMPLETE_TIMEOUT_MS = 10 * 60 * 1000;
+const MOVIE_PUBLISH_PART_MAX_ATTEMPTS = 5;
+const MOVIE_PUBLISH_CONCURRENCY = 4;
 
 // ---------------------------------------------------------------------------
 // DURANGO_MOCK=1: fixture client for development, GUI verification and tests.

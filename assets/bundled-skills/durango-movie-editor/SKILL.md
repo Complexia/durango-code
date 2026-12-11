@@ -125,5 +125,6 @@ Once `out/render.mp4` is rendered and verified, push it straight back onto the l
     - `"cut_end"`: add the shot and append it to the end of the timeline cut.
     - `"replace_cut"`: add the shot and replace the timeline cut with it.
   - `expectedRevision`: optional optimistic concurrency guard.
+  - **Large files / slow internet**: uploads stream directly to object storage in retried 16 MiB multipart chunks with no overall time cap. If an upload takes longer than ~2 minutes, `publish_movie_render` keeps uploading in the background and returns a `jobId` with live progress — call `publish_movie_render` again with `{ jobId }` until it finishes instead of downscaling or lowering quality.
 - **CLI equivalent**: `durango-code movie publish out/render.mp4 [--place board|cut_end|replace_cut] [--name "..."]`.
 - **Direct canvas metadata/ops**: for lightweight renames or timeline/shot mutations without rendering a new video, call `apply_movie_canvas_ops` (`canvasId`, `name`, `ops`, `expectedRevision`).

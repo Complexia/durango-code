@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -122,13 +123,13 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'publish_movie_render',
     description:
-      'Upload and publish a rendered local video file (.mp4, .mov, .webm, .mkv) back to a live Creator Studio Movie Editor canvas (on the board, appended to the cut, or replacing the cut). Accepts a canvasId, durango.sh/studio/movie-editor/<id> link, or "latest"; auto-discovers canvasId from .durango-movie.json when omitted.',
+      'Upload and publish a rendered local video file (.mp4, .mov, .webm, .mkv) back to a live Creator Studio Movie Editor canvas (on the board, appended to the cut, or replacing the cut). Uses direct multipart uploads to object storage with automatic per-part retries and no overall time cap, so large files and slow connections succeed without lowering quality. Fast uploads finish in one call; longer uploads continue in the background after waitSeconds (default 120s) and return a jobId with live progress — call publish_movie_render again with { jobId } (or the same filePath) to keep waiting until finished. Accepts a canvasId, durango.sh/studio/movie-editor/<id> link, or "latest"; auto-discovers canvasId from .durango-movie.json when omitted.',
     inputSchema: {
       type: 'object',
       properties: {
         filePath: {
           type: 'string',
-          description: 'Path to the local rendered video file (.mp4, .mov, .webm, or .mkv).',
+          description: 'Path to the local rendered video file (.mp4, .mov, .webm, or .mkv). Required when starting a new upload; optional when polling or cancelling by jobId.',
         },
         canvasId: {
           type: 'string',
@@ -148,8 +149,21 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
           minimum: 0,
           description: 'Optional expected canvas revision for optimistic concurrency.',
         },
+        jobId: {
+          type: 'string',
+          description: 'Background upload jobId returned by an earlier publish_movie_render call; waits for it to finish (or returns updated progress).',
+        },
+        waitSeconds: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 150,
+          description: 'Seconds to wait before returning a progress update while the upload continues in the background (default 120, max 150).',
+        },
+        cancel: {
+          type: 'boolean',
+          description: 'Set true with jobId (or matching filePath) to abort an in-progress background upload.',
+        },
       },
-      required: ['filePath'],
       additionalProperties: false,
     },
   },
@@ -168,7 +182,7 @@ export const movieMcpToolDefinitions = (accessModeOrOptions) => {
 /** System-prompt hint for Claude runs (claude-driver.js). */
 export const MOVIE_PROMPT_HINT = [
   '# Creator Studio Movie Editor',
-  'You have direct access to the user\'s Creator Studio Movie Editor canvases through `mcp__orion__list_movie_canvases`, `mcp__orion__get_movie_canvas`, `mcp__orion__create_movie_canvas`, `mcp__orion__pull_movie_canvas`, `mcp__orion__apply_movie_canvas_ops`, and `mcp__orion__publish_movie_render`. When the user pastes a `durango.sh/studio/movie-editor/<id>` link (private to their account), pass it directly as `canvasId` to `get_movie_canvas` or `pull_movie_canvas` instead of opening it in a browser. Use `pull_movie_canvas` to sync a canvas and its media into a local Remotion 4 workspace, edit and render locally (inspecting stills or launching Remotion Studio to verify), and call `publish_movie_render` to push finished renders straight back onto the live canvas.',
+  'You have direct access to the user\'s Creator Studio Movie Editor canvases through `mcp__orion__list_movie_canvases`, `mcp__orion__get_movie_canvas`, `mcp__orion__create_movie_canvas`, `mcp__orion__pull_movie_canvas`, `mcp__orion__apply_movie_canvas_ops`, and `mcp__orion__publish_movie_render`. When the user pastes a `durango.sh/studio/movie-editor/<id>` link (private to their account), pass it directly as `canvasId` to `get_movie_canvas` or `pull_movie_canvas` instead of opening it in a browser. Use `pull_movie_canvas` to sync a canvas and its media into a local Remotion 4 workspace, edit and render locally (inspecting stills or launching Remotion Studio to verify), and call `publish_movie_render` to push finished renders straight back onto the live canvas (large/slow uploads continue in the background and return a `jobId` with live progress — call `publish_movie_render({ jobId })` again until finished rather than downscaling the video).',
 ].join('\n');
 
 const MAX_RESULT_CHARS = 80_000;
@@ -676,9 +690,137 @@ const formatCanvasDetail = (canvas) => {
 };
 
 // ---------------------------------------------------------------------------
+// Background publish jobs
+//
+// Some agent providers (notably Antigravity) enforce a hard 3-minute per-MCP-
+// call timeout. Running multipart render uploads in an in-process job registry
+// lets `publish_movie_render` finish fast uploads in a single call while letting
+// multi-GB or slow-connection uploads continue uninterrupted in the background,
+// returning live progress every ~2 minutes until complete.
+
+const PUBLISH_WAIT_DEFAULT_MS = 120_000;
+const PUBLISH_WAIT_MAX_MS = 150_000;
+const PUBLISH_JOB_RETENTION_MS = 30 * 60 * 1000;
+
+const publishJobs = new Map(); // jobId -> job
+const publishJobsByKey = new Map(); // dedupKey -> jobId
+
+const pruneFinishedPublishJobs = (now = Date.now()) => {
+  for (const [id, job] of publishJobs) {
+    if (job.done && job.finishedAt && now - job.finishedAt > PUBLISH_JOB_RETENTION_MS) {
+      publishJobs.delete(id);
+      if (publishJobsByKey.get(job.dedupKey) === id) publishJobsByKey.delete(job.dedupKey);
+    }
+  }
+};
+
+const formatBytesHuman = (bytes) => {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value < 0) return '0 B';
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${Math.round(value)} B`;
+};
+
+const formatDurationShort = (seconds) => {
+  const secs = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const rem = secs % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${rem}s`;
+  return `${rem}s`;
+};
+
+const formatPublishSuccess = (result, { resolvedFilePath, targetCanvasId, requestedName, discoveredFrom }) => {
+  const shotId = typeof result?.shot === 'object' ? result.shot?.id : result?.shot;
+  const shotName = typeof result?.shot === 'object' ? result.shot?.name : requestedName;
+  const dimensions =
+    Number.isFinite(Number(result?.width)) && Number.isFinite(Number(result?.height))
+      ? `${result.width}x${result.height}`
+      : null;
+  const lines = [
+    `Published render "${shotName || path.basename(resolvedFilePath)}" to movie canvas ${result?.canvasId || targetCanvasId} (revision: ${result?.revision ?? '?'}).`,
+    [
+      ...(shotId ? [`shotId: ${shotId}`] : []),
+      ...(result?.clipId ? [`clipId: ${result.clipId}`] : []),
+      ...(formatSeconds(result?.duration) ? [`duration: ${formatSeconds(result.duration)}`] : []),
+      ...(dimensions ? [`resolution: ${dimensions}`] : []),
+      ...(result?.aspectRatio ? [`aspectRatio: ${result.aspectRatio}`] : []),
+      ...(typeof result?.hasAudio === 'boolean' ? [`audio: ${result.hasAudio ? 'yes' : 'no'}`] : []),
+    ].join(' · '),
+    ...(discoveredFrom ? [`Canvas resolved from: ${discoveredFrom}`] : []),
+    ...(result?.mediaUrl ? [`Media URL: ${result.mediaUrl}`] : []),
+    ...(result?.url ? [`Canvas URL: ${result.url}`] : []),
+  ].filter(Boolean);
+  return lines.join('\n');
+};
+
+const formatPublishProgress = (job) => {
+  const elapsedSec = Math.max(0.001, (Date.now() - job.startedAt) / 1000);
+  const pct =
+    job.totalBytes > 0
+      ? Math.min(job.phase === 'finalizing' ? 99 : 99, Math.floor((job.uploadedBytes / job.totalBytes) * 100))
+      : 0;
+  const details = [
+    `${formatBytesHuman(job.uploadedBytes)} / ${formatBytesHuman(job.totalBytes)} (${pct}%)`,
+    ...(job.totalParts > 0 ? [`parts ${job.completedParts}/${job.totalParts}`] : []),
+  ];
+  if (job.uploadedBytes > 0 && elapsedSec >= 1 && job.phase === 'uploading') {
+    const rate = job.uploadedBytes / elapsedSec;
+    details.push(`${(rate / (1024 * 1024)).toFixed(2)} MB/s`);
+    const remainingBytes = Math.max(0, job.totalBytes - job.uploadedBytes);
+    if (rate > 0 && remainingBytes > 0) {
+      details.push(`ETA ~${formatDurationShort(remainingBytes / rate)}`);
+    }
+  }
+  details.push(`elapsed ${formatDurationShort(elapsedSec)}`);
+  details.push(`phase: ${job.phase}`);
+  return [
+    `Upload in progress for "${job.fileName}" → canvas ${job.resolvedCanvasId} (jobId: ${job.jobId}).`,
+    `Progress: ${details.join(' · ')}`,
+    `The upload continues in the background — call publish_movie_render with { "jobId": ${JSON.stringify(job.jobId)} } to keep waiting for completion (do not re-encode or lower quality; pass cancel: true to abort).`,
+  ].join('\n');
+};
+
+const waitForPublishJob = async (job, waitMs) => {
+  if (job.done) return true;
+  if (waitMs <= 0) return false;
+  let timer = null;
+  try {
+    await Promise.race([
+      job.promise,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return job.done;
+};
+
+const settleAndConsumeJob = (job) => {
+  publishJobs.delete(job.jobId);
+  if (publishJobsByKey.get(job.dedupKey) === job.jobId) publishJobsByKey.delete(job.dedupKey);
+  return job.result;
+};
+
+const resolveWaitMs = (waitSeconds, waitMsOverride) => {
+  if (typeof waitMsOverride === 'number' && Number.isFinite(waitMsOverride) && waitMsOverride >= 0) {
+    return waitMsOverride;
+  }
+  if (typeof waitSeconds === 'number' && Number.isFinite(waitSeconds) && waitSeconds >= 0) {
+    return Math.min(Math.round(waitSeconds * 1000), PUBLISH_WAIT_MAX_MS);
+  }
+  return PUBLISH_WAIT_DEFAULT_MS;
+};
+
+// ---------------------------------------------------------------------------
 // Tool runner
 
-export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverride } = {}) => {
+export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverride, waitMsOverride } = {}) => {
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
   if (!MOVIE_TOOL_NAMES.includes(name)) {
     return { ok: false, text: `Unknown Movie Editor tool: ${name}` };
@@ -940,8 +1082,45 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
       }
 
       case 'publish_movie_render': {
+        pruneFinishedPublishJobs();
+        const requestedJobId = typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : '';
+        const shouldCancel = args.cancel === true;
+        if (
+          args.waitSeconds !== undefined &&
+          (!Number.isFinite(Number(args.waitSeconds)) || Number(args.waitSeconds) < 0)
+        ) {
+          return { ok: false, text: 'publish_movie_render `waitSeconds` must be a non-negative number.' };
+        }
+        const waitMs = resolveWaitMs(args.waitSeconds, waitMsOverride);
+
+        // Polling, waiting on, or cancelling an existing background upload job by jobId.
+        if (requestedJobId) {
+          const existing = publishJobs.get(requestedJobId);
+          if (!existing) {
+            const activeIds = [...publishJobs.values()].filter((j) => !j.done).map((j) => j.jobId);
+            const hint = activeIds.length ? ` Active jobIds: ${activeIds.join(', ')}.` : '';
+            return { ok: false, text: `No active or recent movie publish job found for jobId "${requestedJobId}".${hint}` };
+          }
+          if (shouldCancel) {
+            if (existing.done) return settleAndConsumeJob(existing);
+            existing.phase = 'cancelled';
+            existing.abortController.abort(new Error('Upload cancelled by caller.'));
+            publishJobs.delete(existing.jobId);
+            if (publishJobsByKey.get(existing.dedupKey) === existing.jobId) {
+              publishJobsByKey.delete(existing.dedupKey);
+            }
+            return {
+              ok: true,
+              text: `Cancelled movie render upload "${existing.fileName}" (jobId: ${existing.jobId}).`,
+            };
+          }
+          const finished = await waitForPublishJob(existing, waitMs);
+          if (finished) return settleAndConsumeJob(existing);
+          return { ok: true, text: formatPublishProgress(existing) };
+        }
+
         if (typeof args.filePath !== 'string' || !args.filePath.trim()) {
-          return { ok: false, text: 'publish_movie_render requires a non-empty `filePath` string.' };
+          return { ok: false, text: 'publish_movie_render requires a non-empty `filePath` (or `jobId` to check an in-progress upload).' };
         }
         const resolvedFilePath = path.resolve(expandHome(args.filePath));
         const ext = path.extname(resolvedFilePath).toLowerCase();
@@ -985,35 +1164,120 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
           }
         }
 
-        const result = await client.publishMovieCanvasRender(targetCanvasId, {
-          filePath: resolvedFilePath,
-          ...(typeof args.name === 'string' && args.name.trim() ? { name: args.name.trim() } : {}),
-          ...(typeof args.place === 'string' ? { place: args.place } : {}),
-          filename: path.basename(resolvedFilePath),
-          ...(args.expectedRevision !== undefined ? { expectedRevision: args.expectedRevision } : {}),
-        });
+        const requestedName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
+        const requestedPlace = typeof args.place === 'string' ? args.place : undefined;
+        const dedupKey = JSON.stringify([
+          resolvedFilePath,
+          fileInfo.size,
+          Math.trunc(fileInfo.mtimeMs),
+          targetCanvasId,
+          requestedName ?? '',
+          requestedPlace ?? '',
+          args.expectedRevision ?? null,
+        ]);
 
-        const shotId = typeof result?.shot === 'object' ? result.shot?.id : result?.shot;
-        const shotName = typeof result?.shot === 'object' ? result.shot?.name : args.name;
-        const dimensions =
-          Number.isFinite(Number(result?.width)) && Number.isFinite(Number(result?.height))
-            ? `${result.width}x${result.height}`
-            : null;
-        const lines = [
-          `Published render "${shotName || path.basename(resolvedFilePath)}" to movie canvas ${result?.canvasId || targetCanvasId} (revision: ${result?.revision ?? '?'}).`,
-          [
-            ...(shotId ? [`shotId: ${shotId}`] : []),
-            ...(result?.clipId ? [`clipId: ${result.clipId}`] : []),
-            ...(formatSeconds(result?.duration) ? [`duration: ${formatSeconds(result.duration)}`] : []),
-            ...(dimensions ? [`resolution: ${dimensions}`] : []),
-            ...(result?.aspectRatio ? [`aspectRatio: ${result.aspectRatio}`] : []),
-            ...(typeof result?.hasAudio === 'boolean' ? [`audio: ${result.hasAudio ? 'yes' : 'no'}`] : []),
-          ].join(' · '),
-          ...(discoveredFrom ? [`Canvas resolved from: ${discoveredFrom}`] : []),
-          ...(result?.mediaUrl ? [`Media URL: ${result.mediaUrl}`] : []),
-          ...(result?.url ? [`Canvas URL: ${result.url}`] : []),
-        ].filter(Boolean);
-        return { ok: true, text: lines.join('\n') };
+        // Deduplicate against an already-running upload for the exact same file & target.
+        const existingJobId = publishJobsByKey.get(dedupKey);
+        const existingJob = existingJobId ? publishJobs.get(existingJobId) : null;
+        if (existingJob) {
+          if (shouldCancel) {
+            if (existingJob.done) return settleAndConsumeJob(existingJob);
+            existingJob.phase = 'cancelled';
+            existingJob.abortController.abort(new Error('Upload cancelled by caller.'));
+            publishJobs.delete(existingJob.jobId);
+            publishJobsByKey.delete(dedupKey);
+            return {
+              ok: true,
+              text: `Cancelled movie render upload "${existingJob.fileName}" (jobId: ${existingJob.jobId}).`,
+            };
+          }
+          const finished = await waitForPublishJob(existingJob, waitMs);
+          if (finished) return settleAndConsumeJob(existingJob);
+          return { ok: true, text: formatPublishProgress(existingJob) };
+        }
+
+        if (shouldCancel) {
+          return { ok: false, text: `No active movie render upload found for "${path.basename(resolvedFilePath)}".` };
+        }
+
+        const jobId = `pub_${crypto.randomBytes(6).toString('hex')}`;
+        const abortController = new AbortController();
+        const job = {
+          jobId,
+          dedupKey,
+          filePath: resolvedFilePath,
+          fileName: path.basename(resolvedFilePath),
+          totalBytes: fileInfo.size,
+          uploadedBytes: 0,
+          completedParts: 0,
+          totalParts: 0,
+          phase: 'presigning',
+          resolvedCanvasId: targetCanvasId,
+          startedAt: Date.now(),
+          finishedAt: null,
+          done: false,
+          result: null,
+          abortController,
+          promise: null,
+        };
+
+        job.promise = (async () => {
+          try {
+            const result = await client.publishMovieCanvasRender(
+              targetCanvasId,
+              {
+                filePath: resolvedFilePath,
+                ...(requestedName ? { name: requestedName } : {}),
+                ...(requestedPlace ? { place: requestedPlace } : {}),
+                filename: path.basename(resolvedFilePath),
+                ...(args.expectedRevision !== undefined ? { expectedRevision: args.expectedRevision } : {}),
+              },
+              {
+                signal: abortController.signal,
+                onProgress: (progress) => {
+                  if (progress?.phase) job.phase = progress.phase;
+                  if (typeof progress?.uploadedBytes === 'number') job.uploadedBytes = progress.uploadedBytes;
+                  if (typeof progress?.totalBytes === 'number' && progress.totalBytes > 0) {
+                    job.totalBytes = progress.totalBytes;
+                  }
+                  if (typeof progress?.completedParts === 'number') job.completedParts = progress.completedParts;
+                  if (typeof progress?.totalParts === 'number') job.totalParts = progress.totalParts;
+                  if (typeof progress?.canvasId === 'string' && progress.canvasId.trim()) {
+                    job.resolvedCanvasId = progress.canvasId.trim();
+                  }
+                },
+              }
+            );
+            job.phase = 'completed';
+            job.uploadedBytes = job.totalBytes;
+            job.result = {
+              ok: true,
+              text: formatPublishSuccess(result, {
+                resolvedFilePath,
+                targetCanvasId,
+                requestedName,
+                discoveredFrom,
+              }),
+            };
+          } catch (error) {
+            job.phase = abortController.signal.aborted ? 'cancelled' : 'failed';
+            const partNote =
+              job.totalParts > 0 && job.completedParts > 0 && !abortController.signal.aborted
+                ? ` (after ${job.completedParts}/${job.totalParts} parts)`
+                : '';
+            job.result = { ok: false, text: `${durangoErrorText(error)}${partNote}` };
+          } finally {
+            job.done = true;
+            job.finishedAt = Date.now();
+          }
+        })();
+
+        publishJobs.set(jobId, job);
+        publishJobsByKey.set(dedupKey, jobId);
+
+        const finished = await waitForPublishJob(job, waitMs);
+        if (finished) return settleAndConsumeJob(job);
+        return { ok: true, text: formatPublishProgress(job) };
       }
 
       default:

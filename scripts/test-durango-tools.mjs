@@ -1736,6 +1736,94 @@ try {
       assert.match(pub.text, /shotId: shot_pub_1/);
       assert.match(pub.text, /clipId: clip_pub_1/);
       assert.match(pub.text, /1920x1080/);
+
+      // Slow/multipart upload continues in background past waitMsOverride, deduplicates
+      // repeated filePath calls, and completes cleanly on follow-up { jobId } poll.
+      let slowPublishStarts = 0;
+      let finishSlowPublish;
+      const slowClient = {
+        ...fakeMovieClient,
+        publishMovieCanvasRender: async (canvasId, opts, { onProgress } = {}) => {
+          slowPublishStarts += 1;
+          onProgress?.({ phase: 'uploading', uploadedBytes: 500, totalBytes: 1000, completedParts: 2, totalParts: 4, canvasId });
+          return await new Promise((resolve) => {
+            finishSlowPublish = () =>
+              resolve({
+                ok: true,
+                canvasId,
+                revision: 7,
+                shot: { id: 'shot_slow_1', name: opts.name || 'slow' },
+                clipId: 'clip_slow_1',
+                url: customCanvas.url,
+                duration: 12,
+                width: 1080,
+                height: 1920,
+                aspectRatio: '9:16',
+                hasAudio: true,
+              });
+          });
+        },
+      };
+      const slowFile = path.join(nestedOut, 'slow-master.mp4');
+      await fs.writeFile(slowFile, Buffer.alloc(1000, 1));
+      const inProgress1 = await runMovieTool(
+        'publish_movie_render',
+        { filePath: slowFile, name: 'Slow Master', place: 'replace_cut' },
+        { accessMode: 'full-access', clientOverride: slowClient, waitMsOverride: 25 }
+      );
+      assert.equal(inProgress1.ok, true);
+      assert.match(inProgress1.text, /Upload in progress/);
+      assert.match(inProgress1.text, /parts 2\/4/);
+      const jobIdMatch = /jobId:\s*(pub_[a-f0-9]+)/.exec(inProgress1.text);
+      assert.ok(jobIdMatch, 'progress text includes jobId');
+      const slowJobId = jobIdMatch[1];
+
+      // Calling again with the same filePath attaches to the existing job instead of restarting.
+      const inProgress2 = await runMovieTool(
+        'publish_movie_render',
+        { filePath: slowFile, name: 'Slow Master', place: 'replace_cut' },
+        { accessMode: 'full-access', clientOverride: slowClient, waitMsOverride: 25 }
+      );
+      assert.equal(inProgress2.ok, true);
+      assert.equal(slowPublishStarts, 1, 'repeated filePath call deduplicates onto active job');
+      assert.match(inProgress2.text, new RegExp(slowJobId));
+
+      finishSlowPublish();
+      const slowDone = await runMovieTool(
+        'publish_movie_render',
+        { jobId: slowJobId },
+        { accessMode: 'full-access', clientOverride: slowClient, waitMsOverride: 1000 }
+      );
+      assert.equal(slowDone.ok, true);
+      assert.match(slowDone.text, /shotId: shot_slow_1/);
+      assert.match(slowDone.text, /1080x1920/);
+
+      // Cancelling an in-progress job aborts the upload signal cleanly.
+      let cancelSignalAborted = false;
+      const cancelClient = {
+        ...fakeMovieClient,
+        publishMovieCanvasRender: async (_canvasId, _opts, { signal } = {}) =>
+          await new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              cancelSignalAborted = true;
+              reject(new Error('aborted'));
+            });
+          }),
+      };
+      const cancelStart = await runMovieTool(
+        'publish_movie_render',
+        { filePath: slowFile, name: 'Cancel Me', place: 'board' },
+        { accessMode: 'full-access', clientOverride: cancelClient, waitMsOverride: 20 }
+      );
+      const cancelJobId = /jobId:\s*(pub_[a-f0-9]+)/.exec(cancelStart.text)?.[1];
+      assert.ok(cancelJobId, 'cancelable job started');
+      const cancelled = await runMovieTool(
+        'publish_movie_render',
+        { jobId: cancelJobId, cancel: true },
+        { accessMode: 'full-access', clientOverride: cancelClient }
+      );
+      assert.equal(cancelled.ok, true);
+      assert.equal(cancelSignalAborted, true, 'cancel: true aborts underlying upload signal');
     }
     const notesTool = shimTools.find((candidate) => candidate.name === 'project_notes');
     assert.equal(notesTool.description, PROJECT_NOTES_TOOL_DESCRIPTION, 'project_notes description matches project-notes-tool.js');
