@@ -1429,7 +1429,44 @@ if (
       ch.destroy();
 
       // M11: fetchRemoteLinkedFile forwards threadId, projectId, baseDirs on chunk 2+!
+      const transfer = await import('../src/main/remote/thread-transfer.js');
+      const session = {};
+      const started = [];
+      let release;
+      const wait = new Promise((resolve) => { release = resolve; });
+      const pulls = ['a', 'a', 'b', 'c'].map((id) =>
+        transfer.withThreadTransfer(session, id, async () => {
+          started.push(id);
+          await wait;
+          if (id === 'b') throw new Error('Interrupted');
+        })
+      );
+      await Promise.resolve();
+      assert.deepEqual(started, ['a', 'b'], 'two distinct threads at a time');
+      release();
+      const settled = await Promise.allSettled(pulls);
+      assert.equal(settled[2].status, 'rejected');
+      assert.deepEqual(started, ['a', 'b', 'a', 'c']);
+      const chunk = Buffer.alloc(stateMod.THREAD_CHUNK_BYTES, 123);
+      transfer.rememberThreadPrefix(session, 'a', [chunk, Buffer.from('old')]);
+      const prefix = transfer.threadPrefix(session, 'a');
+      assert.equal(transfer.threadPrefix({}, 'a'), undefined, 'old sessions do not share prefixes');
+      const grown = Buffer.concat([chunk, Buffer.from('new')]);
+      assert.equal(transfer.matchingThreadOffset(grown, prefix.hashes), chunk.length);
+      assert.equal(transfer.matchingThreadOffset(chunk, prefix.hashes), 0, 'always send the last chunk');
+      grown[0] = 0;
+      assert.equal(transfer.matchingThreadOffset(grown, prefix.hashes), 0, 'early edits invalidate the prefix');
+      transfer.clearThreadPrefixes(session);
+      assert.equal(transfer.threadPrefix(session, 'a'), undefined);
+
       const controllerUploadsMod = await import('../src/main/remote/controller-uploads.js');
+      const oversizeBatch = Array.from({ length: 33 }, (_, id) => ({ uploadId: String(id) }));
+      await assert.rejects(controllerUploadsMod.uploadAttachmentsToHost('host', oversizeBatch), /at most 32/);
+      const fullBatch = { uploads: new Map(oversizeBatch.map(({ uploadId }) => [
+        uploadId, { id: uploadId, done: true, name: 'file.txt', path: 'file.txt' },
+      ])) };
+      assert.throws(() => uploadsMod.resolveUploadedAttachments(fullBatch, oversizeBatch), /at most 32/);
+      assert.equal(uploadsMod.resolveUploadedAttachments(fullBatch, oversizeBatch.slice(0, 32)).length, 32);
       const linkedReqs = [];
       const fullText = 'A'.repeat(16);
       controllerUploadsMod.bindControllerUploadTransport({
@@ -2834,7 +2871,12 @@ if (
         machineId: results.pair.machine?.id,
         threadId: 't-large',
       });
+      const updated = await engine.fetchRemoteThread({
+        machineId: results.pair.machine?.id,
+        threadId: 't-large',
+      });
       results.largeThread = {
+        refreshed: updated.thread?.messages?.at(-1)?.id,
         ok: largeThread.ok,
         error: largeThread.error,
         contentLength: largeThread.thread?.messages?.[0]?.content?.length ?? 0,
@@ -3984,6 +4026,7 @@ if (
     assert.equal(results.thread.thread.messages.length, 2);
     assert.equal(results.largeThread.ok, true, `large thread failed: ${results.largeThread.error}`);
     assert.equal(results.largeThread.contentLength, 9 * 1024 * 1024);
+    assert.equal(results.largeThread.refreshed, 'm-live-update');
     assert.equal(results.missingThread.ok, false);
     assert.equal(results.runTurn.ok, true, `runTurn failed: ${results.runTurn.error}`);
     assert.equal(results.runTurn.threadId, 't-new');

@@ -1,3 +1,4 @@
+import { isThreadsPersistenceBlocked } from './persistence';
 import { adoptRemoteSettings, remoteSettingsOf } from '../app/remoteThreads';
 import type { OrionSliceCreator, OrionState, ProviderId, RemoteThreadListing, Thread } from './types';
 import {
@@ -21,6 +22,9 @@ export type RemoteMirrorsSlice = Pick<OrionState, 'syncRemoteMachineThreads'>;
 
 export const createRemoteMirrorsSlice: OrionSliceCreator<RemoteMirrorsSlice> = (set, get) => ({
   syncRemoteMachineThreads: (machine, listed, { skip, dismissed }) => {
+    // Without the manifest a listing would recreate existing mirrors with
+    // fresh local ids. The next listing after recovery reconciles them.
+    if (isThreadsPersistenceBlocked()) return;
     const removed: string[] = [];
     set((state) => {
       const mirrors = new Map<string, number>();

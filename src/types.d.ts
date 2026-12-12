@@ -1,3 +1,4 @@
+type EditorDraft = { path: string; content: string; savedContent: string };
 type ThemeIpcResult<T> = { ok: true; value: T } | { ok: false; error: string };
 /** A shared theme on durango.sh (src/main/theme-community.js). */
 type CommunityThemeSummary = { slug: string; name: string; version: number; listed: boolean; url: string; installs?: number; author?: string | null };
@@ -1964,7 +1965,12 @@ type OrionCodexBrowserIntegrationStatus = {
        * Every thread's shell plus the stored threads named by `ids` (the open
        * panes), as JSON text. ok:false suppresses thread persistence.
        */
-      loadThreadShells: (input?: { ids?: string[] }) => Promise<{ ok: boolean; value?: string }>;
+      loadThreadShells: (input?: { ids?: string[] }) => Promise<{
+        ok: boolean;
+        value?: string;
+        recovery?: import('./store').ThreadRecord[] | null | false;
+      }>;
+      saveThreadRecoverySync: (patch: Pick<import('./store').ThreadsPatch, 'upserts' | 'deletes'> | null) => boolean;
       /** Blocking quit-time read of one stored thread as JSON text (null: not stored). */
       loadThreadSync: (id: string) => { ok: boolean; value?: string | null };
       /** Stored transcripts by id, in bounded batches, as JSON text. */
@@ -2084,18 +2090,23 @@ type OrionCodexBrowserIntegrationStatus = {
       listFiles: (
         rootPath: string,
         options?: { maxFiles?: number; maxDepth?: number }
-      ) => Promise<Array<{ name: string; relativePath: string; fullPath: string }>>;
+      ) => Promise<{ files: Array<{ name: string; relativePath: string; fullPath: string }>; incomplete: boolean }>;
       readFile: (filePath: string) => Promise<string>;
       readFileResult: (filePath: string) => Promise<
-        { ok: true; content: string } | { ok: false; error?: string }
+        { ok: true; content: string; preview?: 'large' | 'binary' } | { ok: false; error?: string }
       >;
       setWatchedFiles: (filePaths: string[]) => Promise<boolean>;
       openLinkedFile: (input: {
         href: string;
         baseDirs: string[];
-      }) => Promise<{ ok: boolean; path?: string; content?: string; error?: string }>;
-      writeFile: (filePath: string, content: string) => Promise<boolean>;
-      createFile: (filePath: string, content?: string) => Promise<boolean>;
+      }) => Promise<{ ok: boolean; path?: string; content?: string; preview?: 'large' | 'binary'; error?: string }>;
+      writeFile: (filePath: string, content: string, expected: string | null) => Promise<
+        { ok: true } | { ok: false; error: string; conflict?: string | null }
+      >;
+      loadEditorDrafts: () => Promise<EditorDraft[]>;
+      saveEditorDrafts: (drafts: EditorDraft[]) => Promise<void>;
+      confirmEditorClose: (drafts: EditorDraft[]) => boolean;
+      createFile: (filePath: string, content?: string) => Promise<{ ok: true } | { ok: false; error: string }>;
       createDirectory: (dirPath: string) => Promise<boolean>;
       deletePath: (targetPath: string) => Promise<boolean>;
       renamePath: (oldPath: string, newPath: string) => Promise<{ ok: boolean; error?: string }>;
@@ -3696,6 +3707,8 @@ type OrionCodexBrowserIntegrationStatus = {
         projectId?: string;
         durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
         branch?: string | null;
+        continued?: boolean;
+        gitSummary?: import('./app/threadHandover').HandoverGitSummary | null;
         warnings?: string[];
         error?: string;
       }>;
@@ -3732,6 +3745,8 @@ type OrionCodexBrowserIntegrationStatus = {
         wasRunning?: boolean;
         durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
         branch?: string | null;
+        continued?: boolean;
+        gitSummary?: import('./app/threadHandover').HandoverGitSummary | null;
         warnings?: string[];
         error?: string;
       }>;

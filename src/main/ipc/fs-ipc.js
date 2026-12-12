@@ -1,4 +1,5 @@
-import { isPreviewFilePath } from '../../app/codeFiles.ts';
+import { createEditorFile, editorDraftStorage, listGitEditorFiles, readEditorFile, writeEditorFile } from '../editor-files.js';
+import { isPreviewFilePath, MAX_WATCHED_EDITOR_FILES } from '../../app/codeFiles.ts';
 import { app, BrowserWindow, clipboard, ipcMain, dialog, Menu, nativeImage, shell } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -105,7 +106,6 @@ export function registerFsIpc({
     '.cache',
     '.durango',
     'dist',
-    'build',
     'out',
     'target',
     '__pycache__',
@@ -116,7 +116,14 @@ export function registerFsIpc({
   // Fast bounded recursive workspace file list for @file mentions and Cmd+P quick-open.
   ipcMain.handle('fs:listFiles', async (_event, rootPath, options = {}) => {
     try {
-      if (!rootPath || typeof rootPath !== 'string') return [];
+      if (!rootPath || typeof rootPath !== 'string') return { files: [], incomplete: true };
+      let incomplete = false;
+      try {
+        return await listGitEditorFiles(rootPath, options, execFileAsync);
+      } catch (error) {
+        // Non-Git workspace, unavailable Git, or a repository too large to buffer.
+        incomplete = error.code !== 128 && error.code !== 'ENOENT';
+      }
       const maxFiles = Math.min(Math.max(Number(options?.maxFiles) || 5000, 1), 10000);
       const maxDepth = Math.min(Math.max(Number(options?.maxDepth) || 10, 1), 16);
       const results = [];
@@ -128,6 +135,7 @@ export function registerFsIpc({
         try {
           entries = await fs.readdir(dir, { withFileTypes: true });
         } catch {
+          incomplete = true;
           continue;
         }
         entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -135,10 +143,13 @@ export function registerFsIpc({
           const name = entry.name;
           if (entry.isDirectory()) {
             if (
-              depth < maxDepth &&
               !hiddenSystemDirectories.has(name) &&
               !QUICK_OPEN_IGNORED_DIRS.has(name)
             ) {
+              if (depth >= maxDepth) {
+                incomplete = true;
+                continue;
+              }
               queue.push({
                 dir: path.join(dir, name),
                 relPrefix: relPrefix ? `${relPrefix}/${name}` : name,
@@ -155,17 +166,18 @@ export function registerFsIpc({
           }
         }
       }
-      return results;
+      return { files: results, incomplete: incomplete || results.length >= maxFiles };
     } catch (err) {
       console.error('listFiles error', err);
-      return [];
+      return { files: [], incomplete: true };
     }
   });
 
   // Read file content
   ipcMain.handle('fs:readFile', async (_event, filePath) => {
     try {
-      return await fs.readFile(filePath, 'utf-8');
+      const result = await readEditorFile(filePath);
+      return result.preview ? '' : result.content;
     } catch (e) {
       console.error('readFile error', e);
       return '';
@@ -177,7 +189,7 @@ export function registerFsIpc({
   // result-bearing variant for external-change reconciliation.
   ipcMain.handle('fs:readFileResult', async (_event, filePath) => {
     try {
-      return { ok: true, content: await fs.readFile(filePath, 'utf-8') };
+      return { ok: true, ...await readEditorFile(filePath) };
     } catch (error) {
       return { ok: false, error: error?.message ?? String(error) };
     }
@@ -405,7 +417,7 @@ export function registerFsIpc({
     const nextPaths = new Set(
       (Array.isArray(requestedPaths) ? requestedPaths : [])
         .filter((filePath) => typeof filePath === 'string' && filePath.length > 0)
-        .slice(0, 250)
+        .slice(0, MAX_WATCHED_EDITOR_FILES)
         .map((filePath) => path.resolve(filePath))
     );
 
@@ -478,9 +490,7 @@ export function registerFsIpc({
         return {
           ok: true,
           path: candidate,
-          content: isPreviewFilePath(candidate)
-            ? ''
-            : await fs.readFile(candidate, 'utf-8'),
+          ...(isPreviewFilePath(candidate) ? { content: '' } : await readEditorFile(candidate)),
         };
       } catch {
         // Try the next base directory or the path with its source location removed.
@@ -489,34 +499,45 @@ export function registerFsIpc({
     return { ok: false, error: 'The linked file could not be found.' };
   });
 
-  // Write file content
-  ipcMain.handle('fs:writeFile', async (_event, filePath, content) => {
-    try {
-      await fs.writeFile(filePath, content, 'utf-8');
-      invalidateTreeGitStatusCache();
-      return true;
-    } catch (e) {
-      console.error('writeFile error', e);
-      return false;
-    }
+  ipcMain.handle('fs:writeFile', async (_event, filePath, content, expected) => {
+    const result = await writeEditorFile(filePath, content, expected);
+    if (result.ok) invalidateTreeGitStatusCache();
+    return result;
   });
 
-  // Create new file
   ipcMain.handle('fs:createFile', async (_event, filePath, content = '') => {
+    const result = await createEditorFile(filePath, content);
+    if (result.ok) invalidateTreeGitStatusCache();
+    return result;
+  });
+
+  const drafts = editorDraftStorage(path.join(app.getPath('userData'), 'editor-drafts.json'));
+  ipcMain.handle('fs:loadEditorDrafts', () => drafts.load());
+  ipcMain.handle('fs:saveEditorDrafts', (_event, snapshot) => drafts.save(snapshot));
+  // beforeunload cannot wait for an async modal or an in-flight autosave.
+  ipcMain.on('fs:confirmEditorClose', (event, snapshot) => {
     try {
-      await fs.writeFile(filePath, content, 'utf-8');
-      invalidateTreeGitStatusCache();
-      return true;
-    } catch (e) {
-      console.error('createFile error', e);
-      return false;
+      const choice = !snapshot.length ? 0 : dialog.showMessageBoxSync({
+        type: 'question',
+        buttons: ['Keep drafts', 'Cancel', 'Discard changes'],
+        defaultId: 0,
+        cancelId: 1,
+        message: snapshot.length === 1 ? 'Keep your unsaved editor changes?' : 'Keep changes in ' + snapshot.length + ' unsaved files?',
+        detail: 'Kept drafts reopen in Code next time. Your files on disk will stay unchanged.',
+      });
+      if (choice !== 1) drafts.flush(choice === 0 ? snapshot : []);
+      event.returnValue = choice !== 1;
+    } catch (error) {
+      dialog.showErrorBox('Could not save editor drafts', String(error.message));
+      // A failed cleanup of an empty snapshot cannot trap a clean window.
+      event.returnValue = snapshot.length === 0;
     }
   });
 
   // Create directory
   ipcMain.handle('fs:createDirectory', async (_event, dirPath) => {
     try {
-      await fs.mkdir(dirPath, { recursive: true });
+      await fs.mkdir(dirPath);
       invalidateTreeGitStatusCache();
       return true;
     } catch (e) {

@@ -15,8 +15,6 @@ export const getGitStatusKind = (rawStatus) => {
   return null;
 };
 
-export const normalizeGitPath = (value) => value.replace(/^"|"$/g, '').replace(/\\/g, '/');
-
 export const getGitRoot = async (dirPath) => {
   const { stdout } = await execFileAsync('git', [
     '-C',
@@ -30,22 +28,18 @@ export const getGitRoot = async (dirPath) => {
 export const parseGitStatusOutput = (stdout, gitRoot) => {
   const entries = [];
 
-  for (const line of stdout.split('\n')) {
+  // In porcelain -z the destination comes first. The source is a separate
+  // field. Git does no quoting, including for line breaks and literal arrows.
+  const fields = stdout.split('\0');
+  for (let i = 0; i < fields.length; i++) {
+    const line = fields[i];
     if (!line) continue;
     const rawStatus = line.slice(0, 2);
+    if (/[RC]/.test(rawStatus)) i++;
     const kind = getGitStatusKind(rawStatus);
     if (!kind) continue;
-
-    const rawPath = line.slice(3);
-    const relativePath = normalizeGitPath(
-      rawPath.includes(' -> ') ? rawPath.split(' -> ').pop() : rawPath
-    );
-
-    entries.push({
-      kind,
-      relativePath,
-      fullPath: path.resolve(gitRoot, relativePath),
-    });
+    const relativePath = line.slice(3);
+    entries.push({ kind, relativePath, fullPath: path.resolve(gitRoot, relativePath) });
   }
 
   return entries;
@@ -56,9 +50,9 @@ export const readGitStatusEntries = async (gitRoot) => {
     '-C',
     gitRoot,
     'status',
-    '--porcelain=v1',
+    '--porcelain=v1', '-z',
     '--untracked-files=all',
-  ]);
+  ], { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 });
 
   return parseGitStatusOutput(stdout, gitRoot);
 };
@@ -113,6 +107,10 @@ const mapConcurrent = async (items, limit, worker) => {
   return results;
 };
 
+// No file contents retained. ctime protects against editors preserving mtime,
+// inode against rename-saves. Don't cache a read if the file moved under it.
+const signatureCache = new Map();
+const stamp = (s) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 const inspectFileForSnapshot = async (
   filePath,
   { needLineCount = false, maxHashBytes = GIT_MAX_HASH_FILE_BYTES } = {}
@@ -126,15 +124,24 @@ const inspectFileForSnapshot = async (
       return { signature: `stat:${stat.size}:${stat.mtimeMs}`, lineCount: 0 };
     }
 
+    const cached = signatureCache.get(filePath);
+    const version = stamp(stat);
+    if (cached?.version === version && (!needLineCount || cached.lineCount !== null)) return cached;
     const content = await fs.readFile(filePath);
     if (isBinaryBuffer(content)) {
       return { signature: `stat:${stat.size}:${stat.mtimeMs}`, lineCount: 0 };
     }
     const hash = crypto.createHash('sha1').update(content).digest('hex');
-    return {
+    const result = {
+      version,
       signature: `file:${stat.size}:${hash}`,
       lineCount: needLineCount ? countLinesInBuffer(content) : null,
     };
+    if (stamp(await fs.stat(filePath)) === version) {
+      signatureCache.set(filePath, result);
+      if (signatureCache.size > 8192) signatureCache.delete(signatureCache.keys().next().value);
+    }
+    return result;
   } catch (error) {
     if (error?.code === 'ENOENT') return { signature: 'missing', lineCount: 0 };
     return { signature: 'unknown', lineCount: 0 };
@@ -195,14 +202,19 @@ export const readNumstatMap = async (gitRoot) => {
   }
 
   try {
-    const { stdout } = await execFileAsync('git', ['-C', gitRoot, 'diff', '--numstat', 'HEAD']);
-    for (const line of stdout.split('\n')) {
-      if (!line.trim()) continue;
-      const [rawAdditions, rawDeletions, ...pathParts] = line.split('\t');
-      const rawPath = pathParts.join('\t');
-      const relativePath = normalizeGitPath(
-        rawPath.includes(' => ') ? rawPath.split(' => ').pop().replace(/[{}]/g, '') : rawPath
-      );
+    const { stdout } = await execFileAsync('git', ['-C', gitRoot, 'diff', '--numstat', '-z', 'HEAD'],
+      { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 });
+    const fields = stdout.split('\0');
+    for (let i = 0; i < fields.length; i++) {
+      if (!fields[i]) continue;
+      const [rawAdditions, rawDeletions, ...pathParts] = fields[i].split('\t');
+      let relativePath = pathParts.join('\t');
+      if (!relativePath) {
+        // Rename/copy: empty name, old path, new path.
+        i += 2;
+        relativePath = fields[i];
+      }
+      if (!relativePath) continue;
       numstat.set(relativePath, {
         additions: Number.parseInt(rawAdditions, 10) || 0,
         deletions: Number.parseInt(rawDeletions, 10) || 0,

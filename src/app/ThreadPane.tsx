@@ -38,7 +38,8 @@ const splitGridShape = (paneCount: number): { cols: number; rows: number } => {
   if (paneCount === 3) return { cols: 3, rows: 1 };
   if (paneCount === 4) return { cols: 2, rows: 2 };
   if (paneCount === 5) return { cols: 0, rows: 2 }; // 3-over-2 grid; horizontal row resize only
-  return { cols: 3, rows: 2 };
+  if (paneCount === 8) return { cols: 4, rows: 2 };
+  return { cols: 3, rows: paneCount > 6 ? 3 : 2 };
 };
 
 export type ThreadPaneProps = {

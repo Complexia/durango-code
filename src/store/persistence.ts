@@ -1,3 +1,4 @@
+import { getStorageHealth, markThreadLoadFailed, resetStorageHealth, updateStorageHealth } from './storageHealth';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { PersistStorage, StorageValue } from 'zustand/middleware';
 import {
@@ -91,6 +92,7 @@ export const flushOrionStoreSave = async (): Promise<boolean> => {
     clearTimeout(storeSaveTimer);
     storeSaveTimer = null;
   }
+  if (getStorageHealth().settingsUnavailable || blockedLegacyThreads) return false;
   if (storeSaveFlush !== null) return storeSaveFlush;
 
   const flush = (async () => {
@@ -102,14 +104,17 @@ export const flushOrionStoreSave = async (): Promise<boolean> => {
       try {
         saved = await window.orion.saveStore(value);
       } catch (error) {
+        updateStorageHealth({ settingsSaveFailed: true });
         console.warn('Failed to persist orion-storage', error);
         return false;
       }
       if (!saved) {
+        updateStorageHealth({ settingsSaveFailed: true });
         console.warn('Failed to persist orion-storage');
         return false;
       }
 
+      updateStorageHealth({ settingsSaveFailed: false });
       // A newer snapshot may have arrived while this one was being written.
       // Only clear the value that was actually persisted; the loop will drain
       // a replacement before reporting success.
@@ -151,6 +156,7 @@ if (typeof window !== 'undefined') {
     // teardown, and the store carries unsent composer drafts typed (or
     // cleared by a send) moments before quitting. Block on a synchronous
     // write of the newest snapshot when one isn't known to be on disk.
+    if (getStorageHealth().settingsUnavailable || blockedLegacyThreads) return;
     const unsaved = pendingStoreValue !== null || storeSaveFlush !== null;
     const latest = memoryStorage.get(ORION_STORE_NAME);
     if (unsaved && latest !== undefined && window.orion?.saveStoreSync) {
@@ -191,8 +197,14 @@ let clearedThreadsSnapshot: Thread[] | null = null;
 // Set when the threads storage exists but could not be read: the hydrated
 // state then lacks the real threads, and any flush would overwrite the
 // (possibly recoverable) files with that lesser snapshot. All thread
-// persistence stays suppressed until an explicit clearStorage.
+// persistence stays suppressed until a successful retry or explicit clear.
 let threadsPersistenceBlocked = false;
+let blockedLegacyThreads = false;
+let startupSettings: string | null = null;
+let storageGeneration = 0;
+let journalPending = false;
+let journalRevision = 0;
+let journalUnreadable = false;
 
 export const isThreadsPersistenceBlocked = () => threadsPersistenceBlocked;
 
@@ -253,7 +265,11 @@ const parseStorageValue = (value: string | null) =>
 // screen. With no threads directory yet (pre-split builds), the store value's
 // own embedded threads are used as-is and the first threads save migrates
 // them out.
-const withThreadsGrafted = async (value: string | null): Promise<StorageValue<unknown> | null> => {
+const withThreadsGrafted = async (
+  value: string | null,
+  retry = false,
+  generation = storageGeneration
+): Promise<StorageValue<unknown> | null> => {
   if (!window.orion.loadThreadShells) return parseStorageValue(value);
   // A lost/corrupt store file must not take the transcripts with it.
   let parsed: { state: Record<string, unknown>; version?: number };
@@ -276,6 +292,7 @@ const withThreadsGrafted = async (value: string | null): Promise<StorageValue<un
   }
   try {
     const result = await window.orion.loadThreadShells({ ids: paneThreadIdsNamedByStore(parsed.state) });
+    if (generation !== storageGeneration) return null;
     if (!result?.ok || typeof result.value !== 'string') throw new Error('Thread shells read failed.');
     const stored = JSON.parse(result.value) as PersistedThreadShells;
     if (
@@ -286,8 +303,28 @@ const withThreadsGrafted = async (value: string | null): Promise<StorageValue<un
     ) {
       throw new Error('Invalid thread shells response.');
     }
-    if (!stored.present) return parseStorageValue(value);
-    loadedThreadsFromStorage = true;
+    // A thread created in recovery mode should always have a fresh UUID.
+    // Fail closed if an import or sync nevertheless reused a protected id.
+    if (retry && threadsPersistenceBlocked) {
+      const current = threadIndexById(getStore().getState().threads);
+      const protectedShells = stored.present ? stored.shells : Array.isArray(parsed.state.threads) ? parsed.state.threads : [];
+      for (const { id } of protectedShells) {
+        if (current.has(id)) throw new Error('Existing thread id conflicts with local recovery data.');
+        pendingThreadDeletes.delete(id);
+      }
+    }
+    journalUnreadable = result.recovery === false;
+    updateStorageHealth({ journalFailed: journalUnreadable });
+    const recovery = result.recovery || [];
+    if (Array.isArray(result.recovery)) journalPending = true;
+    if (!stored.present && getStorageHealth().settingsUnavailable && !retry) throw new Error('Cannot rule out embedded threads.');
+    // With pre-split settings the store file is the only durable copy
+    // until the first transcript patch commits.
+    blockedLegacyThreads = !stored.present && Array.isArray(parsed.state.threads) && parsed.state.threads.length > 0;
+    if (!stored.present && !recovery.length) {
+      return value === null ? null : parsed;
+    }
+    loadedThreadsFromStorage = stored.present;
     const transcripts: Record<string, ThreadTranscript> = {};
     const records = new Map<string, ThreadRecord>();
     for (const record of stored.threads) {
@@ -304,14 +341,28 @@ const withThreadsGrafted = async (value: string | null): Promise<StorageValue<un
             const record = records.get(shell.id);
             return record ? withStoredSubagentDetails(shell, record) : shell;
           });
-    parsed.state = { ...parsed.state, threads: shells, transcripts };
+    const base = !stored.present && Array.isArray(parsed.state.threads) ? parsed.state.threads : shells;
+    if (recovery.length) {
+      const existing = new Set(base.map((thread) => thread.id));
+      const additions = recovery.filter((record) => !existing.has(record.id));
+      for (const record of additions) dirtyTranscripts.add(record.id);
+      parsed.state = { ...parsed.state, threads: [...additions, ...base], transcripts };
+      pendingThreadOrder = true;
+    } else {
+      parsed.state = { ...parsed.state, threads: base, transcripts };
+    }
     return parsed;
   } catch (error) {
     console.error('Failed to hydrate Orion threads', error);
     // Hydrating without the real threads is survivable, but persisting over
     // them is not.
+    if (generation !== storageGeneration) return null;
+    if (retry) throw error;
     threadsPersistenceBlocked = true;
-    return parseStorageValue(value);
+    blockedLegacyThreads = Array.isArray(parsed.state.threads) && parsed.state.threads.length > 0;
+    startupSettings = value;
+    updateStorageHealth({ historyUnavailable: true });
+    return { ...parsed, state: { ...parsed.state, threads: [], transcripts: {} } };
   }
 };
 
@@ -327,11 +378,18 @@ export const orionStorage: PersistStorage<unknown> = {
       return parseStorageValue(memoryStorage.get(name) ?? null);
     }
 
-    const stored = await window.orion.loadStore();
+    let stored: string | null = null;
+    try {
+      stored = await window.orion.loadStore();
+    } catch (error) {
+      console.warn('Failed to load settings', error);
+      updateStorageHealth({ settingsUnavailable: true });
+    }
     if (stored !== null) memoryStorage.set(name, stored);
     const value = await withThreadsGrafted(stored);
     if (value !== null) return value;
 
+    if (getStorageHealth().settingsUnavailable) return null;
     const legacyValue = window.localStorage.getItem(name);
     if (legacyValue !== null) {
       memoryStorage.set(name, legacyValue);
@@ -383,6 +441,10 @@ export const orionStorage: PersistStorage<unknown> = {
     // An explicit clear discards whatever unreadable storage blocked
     // persistence — new activity may persist fresh snapshots again.
     threadsPersistenceBlocked = false;
+    storageGeneration++;
+    journalPending = journalUnreadable = blockedLegacyThreads = false;
+    startupSettings = null;
+    resetStorageHealth();
 
     if (typeof window === 'undefined' || !window.orion?.clearStore) {
       return;
@@ -619,7 +681,9 @@ const PERSISTED_SOURCE_KEYS = [
   'workspaceSyncSettings',
 ] as const;
 
-let persistedSource: OrionState | null = null;
+// Retaining the entire state here would also retain evicted transcripts
+// until the next settings change.
+let persistedSource: unknown[] | null = null;
 let persistedSettings: unknown = null;
 
 const buildPersistedSettings = (state: OrionState) => ({
@@ -700,10 +764,10 @@ const buildPersistedSettings = (state: OrionState) => ({
 });
 
 export const persistedSettingsOf = (state: OrionState) => {
-  if (persistedSource && PERSISTED_SOURCE_KEYS.every((key) => persistedSource![key] === state[key])) {
+  if (persistedSource && PERSISTED_SOURCE_KEYS.every((key, index) => persistedSource![index] === state[key])) {
     return persistedSettings;
   }
-  persistedSource = state;
+  persistedSource = PERSISTED_SOURCE_KEYS.map((key) => state[key]);
   persistedSettings = buildPersistedSettings(state);
   return persistedSettings;
 };
@@ -953,7 +1017,8 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
   // Saved views outlive their threads on disk, so they get the same
   // treatment: drop dead ids, and drop any view that is no longer a
   // split. Stores written before saved views existed have none.
-  merged.savedViews = pruneSavedViews(Array.isArray(merged.savedViews) ? merged.savedViews : [], merged.threads);
+  const existingViews = Array.isArray(merged.savedViews) ? merged.savedViews : [];
+  merged.savedViews = threadsPersistenceBlocked ? existingViews : pruneSavedViews(existingViews, merged.threads);
   merged.splitViewSettings = {
     ...defaultSplitViewSettings,
     ...merged.splitViewSettings,
@@ -982,7 +1047,7 @@ const scheduleThreadsSave = () => {
   threadsSaveTimer = setTimeout(() => {
     threadsSaveTimer = null;
     flushThreadsSave();
-  }, THREADS_SAVE_MS);
+  }, threadsPersistenceBlocked ? 1000 : THREADS_SAVE_MS);
   (threadsSaveTimer as { unref?: () => void } | null)?.unref?.();
 };
 
@@ -1028,16 +1093,45 @@ const threadsPatchFor = (
   return { patch, sent };
 };
 
+// Emergency path only. The regular store and transcript cache stay dirty
+// until the real save is acknowledged. Never replace the protected history.
+const writeRecovery = (patch: ThreadsPatch | null) => {
+  if (journalUnreadable || (!patch && !journalPending)) return;
+  const upserts = patch?.upserts.filter((thread) => !thread.remote) ?? [];
+  if (patch && !upserts.length && !patch.deletes.length) return;
+  try {
+    if (!window.orion.saveThreadRecoverySync?.(patch ? { upserts, deletes: patch.deletes } : null)) {
+      throw new Error('Thread recovery write was not acknowledged.');
+    }
+    journalRevision++;
+    journalPending = Boolean(patch);
+    updateStorageHealth({ journalFailed: false });
+  } catch (error) {
+    console.warn('Could not update the thread recovery journal', error);
+    if (!patch) journalUnreadable = true;
+    updateStorageHealth({ journalFailed: true });
+  }
+};
+
+const journalUnsavedThreads = () => {
+  const { patch } = threadsPatchFor(dirtyTranscripts, [], pendingThreadDeletes, false);
+  writeRecovery(patch);
+};
+
 export const flushOrionThreadsSave = async (): Promise<boolean> => {
   cancelQueuedThreadsSave();
   if (typeof window === 'undefined' || !window.orion?.saveThreads) return false;
-  if (threadsPersistenceBlocked) return false;
   if (!getStore().persist.hasHydrated()) return false;
+  if (threadsPersistenceBlocked) {
+    journalUnsavedThreads();
+    return false;
+  }
   if (threadsSaveFlush !== null) {
     if (!(await threadsSaveFlush)) return false;
     return flushOrionThreadsSave();
   }
   if (dirtyTranscripts.size === 0 && dirtyShells.size === 0 && pendingThreadDeletes.size === 0 && !pendingThreadOrder) {
+    writeRecovery(null);
     return true;
   }
   const { patch, sent } = threadsPatchFor(dirtyTranscripts, dirtyShells, pendingThreadDeletes, pendingThreadOrder);
@@ -1046,19 +1140,31 @@ export const flushOrionThreadsSave = async (): Promise<boolean> => {
   pendingThreadDeletes.clear();
   pendingThreadOrder = false;
   threadsInFlight = sent;
+  const generation = storageGeneration;
+  const journalAtStart = journalRevision;
   const save = (async () => {
     try {
       const saved = await window.orion.saveThreads(patch);
+      if (generation !== storageGeneration) return false;
       if (!saved) throw new Error('Thread patch was not acknowledged.');
+      if (journalAtStart === journalRevision) writeRecovery(null);
+      updateStorageHealth({ threadSaveFailed: false, journalFailed: journalUnreadable });
       for (const id of sent.transcriptIds) transcriptsWrittenThisSession.add(id);
       loadedThreadsFromStorage = true;
+      if (blockedLegacyThreads) {
+        blockedLegacyThreads = false;
+        void flushOrionStoreSave();
+      }
       return saved;
     } catch (error) {
+      if (generation !== storageGeneration) return false;
+      updateStorageHealth({ threadSaveFailed: true });
       console.warn('Failed to persist Orion threads; retrying', error);
       for (const id of sent.transcriptIds) dirtyTranscripts.add(id);
       for (const id of sent.shellIds) dirtyShells.add(id);
       for (const id of sent.deletes) pendingThreadDeletes.add(id);
       pendingThreadOrder = true;
+      journalUnsavedThreads();
       scheduleThreadsSave();
       return false;
     }
@@ -1096,7 +1202,14 @@ const readStoredThread = async (threadId: string): Promise<ThreadRecord | null> 
       if (!result?.ok || typeof result.value !== 'string') throw new Error('Thread transcript read failed.');
       const batch = JSON.parse(result.value) as PersistedThreadsBatch;
       if (batch?.version !== 2 || !Array.isArray(batch.threads)) throw new Error('Invalid thread batch response.');
-      return batch.threads.find((thread) => thread?.id === threadId) ?? null;
+      const record = batch.threads.find((thread) => thread?.id === threadId) ?? null;
+      if (!record) {
+        // A new, empty shell or remote listing need not have a local file.
+        // A known non-empty local transcript must never become a blank save.
+        const shell = findThread(getStore().getState().threads, threadId);
+        if (shell && !shell.remote && shell.summary.messageCount > 0) throw new Error('Missing thread transcript.');
+      }
+      return record;
     } catch (error) {
       lastError = error;
       if (attempt < TRANSCRIPT_LOAD_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
@@ -1199,11 +1312,13 @@ export const ensureThreadTranscript = (threadId: string): Promise<ThreadTranscri
   if (!findThread(state.threads, threadId)) return Promise.resolve(null);
   const inFlight = transcriptLoads.get(threadId);
   if (inFlight) return inFlight;
+  markThreadLoadFailed(threadId, false);
   const load = (async () => {
     let record: ThreadRecord | null;
     try {
       record = await readStoredThread(threadId);
     } catch (error) {
+      if (findThread(store.getState().threads, threadId)) markThreadLoadFailed(threadId, true);
       retryLoadForPendingOps(threadId);
       throw error;
     }
@@ -1235,6 +1350,25 @@ export const isThreadTranscriptLoaded = (threadId: string) => threadId in getSto
 // How many recently opened threads keep their transcript after they leave
 // the screen, so switching back and forth doesn't reload them.
 const RECENT_TRANSCRIPTS = 20;
+const RECENT_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+// Estimate retained memory for the optional cache, including tool results,
+// attachments and asides. Avoid allocating JSON and only visit each immutable
+// message once, even as the transcript grows. Conservatively count UTF-16.
+const sizeOfObject = new WeakMap<object, number>();
+const retainedBytes = (value: unknown): number => {
+  if (typeof value === 'string') return value.length * 2 + 16;
+  if (!value || typeof value !== 'object') return 8;
+  const cached = sizeOfObject.get(value);
+  if (cached !== undefined) return cached;
+  let size = 32;
+  sizeOfObject.set(value, size);
+  for (const key in value) {
+    size += 16 + retainedBytes((value as Record<string, unknown>)[key]);
+    if (size > RECENT_TRANSCRIPT_BYTES) break;
+  }
+  sizeOfObject.set(value, size);
+  return size;
+};
 const recentThreadIds: string[] = [];
 const touchRecentThread = (threadId: string) => {
   const at = recentThreadIds.indexOf(threadId);
@@ -1263,12 +1397,22 @@ export const holdThreadTranscript = (threadId: string) => {
  * Drops the transcripts nothing needs: not on screen, not running, not among
  * the recently opened, not held, and fully saved. Their shells stay.
  */
-export const evictTranscripts = () => {
+export const evictTranscripts = (recentBytes = RECENT_TRANSCRIPT_BYTES) => {
   if (threadsPersistenceBlocked || !loadedThreadsFromStorage) return;
   const store = getStore();
   const state = store.getState();
-  const keep = new Set([...state.paneThreadIds, ...recentThreadIds]);
+  const keep = new Set(state.paneThreadIds);
   if (state.selectedThreadId) keep.add(state.selectedThreadId);
+  let available = recentBytes;
+  for (const id of recentThreadIds) {
+    const transcript = state.transcripts[id];
+    if (!transcript || keep.has(id) || dirtyTranscripts.has(id) || threadsInFlight?.transcriptIds.has(id)) continue;
+    if (transcriptHolds.has(id) || pendingTranscriptOps.has(id) || findThread(state.threads, id)?.status === 'running') continue;
+    const size = retainedBytes(transcript);
+    if (size > available) continue;
+    available -= size;
+    keep.add(id);
+  }
   const evicted: string[] = [];
   for (const id in state.transcripts) {
     if (keep.has(id) || transcriptHolds.has(id) || pendingTranscriptOps.has(id)) continue;
@@ -1345,6 +1489,81 @@ const pruneOrphanComposerDrafts = () => {
   store.setState({ composerDrafts: kept });
 };
 
+// Re-read only the unavailable files. Hydrate old data separately so a
+// running conversation begun after the failure is never marked interrupted.
+// Keep the live panes, edits and drafts made while the I/O was in flight.
+const recoverStorage = async (generation: number) => {
+  const { settingsUnavailable } = getStorageHealth();
+  const original = settingsUnavailable ? await window.orion.loadStore() : startupSettings;
+  if (generation !== storageGeneration) return;
+  const envelope = await withThreadsGrafted(original, true, generation);
+  if (generation !== storageGeneration) return;
+  const state = getStore().getState();
+  const restored = mergePersistedState(
+    { threads: [], transcripts: {}, ...((envelope?.state ?? {}) as Partial<OrionState>) },
+    state
+  );
+  const current = threadIndexById(state.threads);
+  const missing = restored.threads.filter((thread) => !current.has(thread.id) && !pendingThreadDeletes.has(thread.id));
+  const threads = [...state.threads, ...missing];
+  const transcripts = { ...state.transcripts };
+  for (const { id } of missing) {
+    if (restored.transcripts[id]) transcripts[id] = restored.transcripts[id];
+    if (!loadedThreadsFromStorage) dirtyTranscripts.add(id);
+  }
+  const selected = state.selectedThreadId ?? restored.selectedThreadId;
+  const projectIds = new Set(state.projects.map((project) => project.id));
+  const views = new Set(state.savedViews.map((view) => view.id));
+  const savedViews = [...state.savedViews, ...restored.savedViews.filter((view) => !views.has(view.id))];
+  threadsPersistenceBlocked = false;
+  startupSettings = null;
+  updateStorageHealth({ historyUnavailable: false, settingsUnavailable: false });
+  applyingTranscriptLoad = true;
+  try {
+    getStore().setState({
+      ...(settingsUnavailable ? {
+        ...buildPersistedSettings(restored),
+        projects: [...state.projects, ...restored.projects.filter((project) => !projectIds.has(project.id))],
+        composerDrafts: { ...restored.composerDrafts, ...state.composerDrafts },
+        botDrafts: { ...restored.botDrafts, ...state.botDrafts },
+        selectedProjectId: state.selectedProjectId ?? restored.selectedProjectId,
+      } : {}),
+      threads,
+      transcripts,
+      selectedThreadId: selected && findThread(threads, selected) ? selected : null,
+      paneThreadIds: (state.paneThreadIds.length ? state.paneThreadIds : restored.paneThreadIds)
+        .filter((id) => findThread(threads, id)),
+      savedViews: pruneSavedViews(savedViews, threads),
+    });
+  } finally {
+    applyingTranscriptLoad = false;
+  }
+  settleThreadsFromBeforeSidebarV2();
+  pruneOrphanComposerDrafts();
+  scheduleTranscriptEviction();
+};
+
+export const retryStorage = async () => {
+  if (getStorageHealth().retrying) return;
+  const generation = storageGeneration;
+  updateStorageHealth({ retrying: true });
+  try {
+    if (threadsPersistenceBlocked || journalUnreadable || getStorageHealth().settingsUnavailable) {
+      await recoverStorage(generation);
+    }
+  } catch (error) {
+    console.warn('Storage is still unavailable', error);
+  } finally {
+    if (generation === storageGeneration) {
+      try {
+        await Promise.all([flushOrionThreadsSave(), flushOrionStoreSave()]);
+      } finally {
+        updateStorageHealth({ retrying: false });
+      }
+    }
+  }
+};
+
 const finishThreadsHydration = () => {
   const state = getStore().getState();
   if (!loadedThreadsFromStorage && !threadsPersistenceBlocked) {
@@ -1406,6 +1625,7 @@ export const bindOrionStore = (store: OrionBoundStore) => {
           if (!currentIndex.has(thread.id)) {
             dirtyShells.delete(thread.id);
             dirtyTranscripts.delete(thread.id);
+            markThreadLoadFailed(thread.id, false);
             pendingThreadDeletes.add(thread.id);
           }
         }
@@ -1439,7 +1659,11 @@ export const bindOrionStore = (store: OrionBoundStore) => {
   if (typeof window !== 'undefined') {
     window.addEventListener('beforeunload', () => {
       cancelQueuedThreadsSave();
-      if (threadsPersistenceBlocked || !store.persist.hasHydrated()) return;
+      if (!store.persist.hasHydrated()) return;
+      if (threadsPersistenceBlocked) {
+        journalUnsavedThreads();
+        return;
+      }
       if (window.orion?.saveThreadsSync) {
         const threads = store.getState().threads;
         if (threads === clearedThreadsSnapshot) return;
@@ -1452,7 +1676,13 @@ export const bindOrionStore = (store: OrionBoundStore) => {
         );
         patch.upserts.push(...threadsWithPendingOpsSync());
         if (patch.upserts.length > 0 || patch.shells.length > 0 || patch.deletes.length > 0 || pendingThreadOrder) {
-          window.orion.saveThreadsSync(patch);
+          try {
+            if (window.orion.saveThreadsSync(patch)) writeRecovery(null);
+            else writeRecovery(patch);
+          } catch (error) {
+            console.warn('Could not persist threads before closing', error);
+            writeRecovery(patch);
+          }
         }
       } else {
         flushThreadsSave();

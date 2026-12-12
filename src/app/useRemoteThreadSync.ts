@@ -1,3 +1,4 @@
+import { remoteReadError, setRemoteReadFailure, useRemoteReadFailures } from './remoteThreadErrors';
 import React from 'react';
 import {
   allThreadsLoaded,
@@ -108,7 +109,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   const endedRef = React.useRef(new Set<string>());
   // The storedVersion of each mirror's last fetched copy: an unchanged thread
   // isn't transferred again (most refreshes while a host streams).
-  const versionsRef = React.useRef(new Map<string, string>());
+  const versionsRef = React.useRef(new Map<string, { machineId: string; hostThreadId: string; version: string }>());
   const enabledRef = React.useRef(enabled);
   enabledRef.current = enabled;
   // Back on after being off: nothing here is known current any more.
@@ -123,6 +124,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     enabledRef.current = enabled;
     return () => {
       enabledRef.current = false;
+      useRemoteReadFailures.setState(new Map(), true);
     };
   }, [enabled]);
 
@@ -172,8 +174,30 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     if (!remote?.threadId || !window.orion?.remoteFetchThread) return;
     inflightRef.current.add(threadId);
     let retrySoon = false;
+    const hostThreadId = remote.threadId;
+    const stillCurrent = () => {
+      if (!enabledRef.current || stoppingRef.current.has(threadId)) return false;
+      const latest = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.remote;
+      return latest?.machineId === remote.machineId && latest.threadId === hostThreadId;
+    };
+    const reportFailure = (error?: string) => {
+      if (!stillCurrent() || !openIdsRef.current.has(threadId)) return;
+      setRemoteReadFailure(threadId, {
+        machineId: remote.machineId, hostThreadId, message: remoteReadError(error),
+        retry: () => {
+          if (!stillCurrent()) return;
+          versionsRef.current.delete(threadId);
+          unavailableRef.current.clear();
+          transferRetriesRef.current.delete(threadId);
+          setRemoteReadFailure(threadId);
+          schedule(threadId, 0);
+        },
+      });
+    };
     try {
-      const knownVersion = versionsRef.current.get(threadId);
+      const prior = versionsRef.current.get(threadId);
+      const knownVersion = prior?.machineId === remote.machineId && prior.hostThreadId === hostThreadId
+        ? prior.version : undefined;
       // (A forced refresh dropped the version, so the copy comes whole.)
       const result = await window.orion.remoteFetchThread({
         machineId: remote.machineId,
@@ -182,8 +206,10 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       });
       // Remote control turned off (or the app closing), or a remote Stop
       // started while this fetch was in flight (this copy predates the stop).
-      if (!enabledRef.current || stoppingRef.current.has(threadId)) return;
+      if (!stillCurrent()) return;
       if (result?.ok && result.unchanged) {
+        setRemoteReadFailure(threadId);
+        transferRetriesRef.current.delete(threadId);
         // Just started there and not saved yet: look again soon (for a while).
         const startedAt = startedAtRef.current.get(threadId);
         if (startedAt !== undefined && Date.now() - startedAt < REMOTE_START_GRACE_MS) retrySoon = true;
@@ -197,9 +223,12 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         if (result?.error && /thread transfer expired/i.test(result.error) && openIdsRef.current.has(threadId)) {
           const attempts = (transferRetriesRef.current.get(threadId) ?? 0) + 1;
           transferRetriesRef.current.set(threadId, attempts);
-          if (attempts <= TRANSFER_RETRIES) retrySoon = true;
-          return;
+          if (attempts <= TRANSFER_RETRIES) {
+            retrySoon = true;
+            return;
+          }
         }
+        reportFailure(result?.error);
         // Started here, then deleted there: it isn't running anywhere.
         if (result?.error && /not found on the host/i.test(result.error) && !startedAtRef.current.has(threadId)) {
           const gone = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
@@ -210,6 +239,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       const state = useOrionStore.getState();
       const current = state.threads.find((candidate) => candidate.id === threadId);
       if (current?.remote?.machineId !== remote.machineId || current.remote.threadId !== remote.threadId) return;
+      setRemoteReadFailure(threadId);
       const host = result.thread;
       const mirror = state.transcripts[threadId];
       const startedAt = startedAtRef.current.get(threadId) ?? null;
@@ -228,7 +258,9 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       startedAtRef.current.delete(threadId);
       endedRef.current.delete(threadId);
       transferRetriesRef.current.delete(threadId);
-      if (result.storedVersion) versionsRef.current.set(threadId, result.storedVersion);
+      if (result.storedVersion) {
+        versionsRef.current.set(threadId, { machineId: remote.machineId, hostThreadId, version: result.storedVersion });
+      }
       else versionsRef.current.delete(threadId);
       const hostMessages = Array.isArray(host.messages) ? host.messages : [];
       const { messages, missing } = mapRemoteAttachments(hostMessages, current.remote.attachmentPaths);
@@ -255,7 +287,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
           btwExchanges: host.btwExchanges,
         }));
       }
-      if (missing.length > 0) void fetchAttachmentsRef.current(threadId, remote.machineId, missing);
+      if (missing.length > 0) void fetchAttachmentsRef.current(threadId, remote.machineId, hostThreadId, missing);
       // That machine's model, access and effort for the thread (a model it
       // lacks falls back there), unless changed here since.
       const adopted = adoptRemoteSettings(current, remoteSettingsOf(host));
@@ -348,8 +380,8 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
           }
         }
       }
-    } catch {
-      // Unreachable for now: the next event or poll tries again.
+    } catch (error) {
+      reportFailure(error instanceof Error ? error.message : undefined);
     } finally {
       inflightRef.current.delete(threadId);
       const immediateAgain = immediateAgainRef.current.delete(threadId);
@@ -364,14 +396,14 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   // That machine's attachments in the mirror: fetch a copy of each once, then
   // point the transcript at it.
   const fetchingRef = React.useRef(new Set<string>());
-  // Attachments that machine won't serve (a dropped file referenced where it
-  // is, outside its attachment folder; too large; gone): not asked for again
-  // this session. The transcript still shows their names.
+  // Avoid retrying unavailable attachments on every streaming update. A new
+  // connection or explicit retry clears these failures.
   const unavailableRef = React.useRef(new Set<string>());
-  const fetchAttachmentsRef = React.useRef(async (threadId: string, machineId: string, hostPaths: string[]) => {
+  const fetchAttachmentsRef = React.useRef(async (threadId: string, machineId: string, hostThreadId: string, hostPaths: string[]) => {
     if (!window.orion?.remoteFetchAttachment) return;
     const fetched: Record<string, string> = {};
     for (const hostPath of hostPaths) {
+      if (!enabledRef.current) return;
       const key = `${machineId}:${hostPath}`;
       if (fetchingRef.current.has(key) || unavailableRef.current.has(key)) continue;
       fetchingRef.current.add(key);
@@ -388,12 +420,12 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     if (Object.keys(fetched).length === 0) return;
     const state = useOrionStore.getState();
     const current = state.threads.find((candidate) => candidate.id === threadId);
-    if (current?.remote?.machineId !== machineId) return;
+    if (!enabledRef.current || current?.remote?.machineId !== machineId || current.remote.threadId !== hostThreadId) return;
     const attachmentPaths = { ...current.remote.attachmentPaths, ...fetched };
     state.updateThread(threadId, { remote: { ...current.remote, attachmentPaths } });
     state.updateThreadTranscript(threadId, (transcript) => ({
       ...transcript,
-      messages: mapRemoteAttachments(transcript.messages, fetched).messages,
+      messages: mapRemoteAttachments(transcript.messages, fetched, 'mirror').messages,
     }));
   });
 
@@ -430,10 +462,18 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     .sort()
     .join('|');
 
+  React.useEffect(() => {
+    unavailableRef.current.clear();
+  }, [connectedKey, enabled]);
+
   // Connect to their machines and refresh them whenever the set changes or a
   // machine (re)connects.
   React.useEffect(() => {
     if (!enabled) return;
+    for (const [id, failure] of useRemoteReadFailures.getState()) {
+      if (!watched.some((item) => item.id === id && item.remote?.machineId === failure.machineId &&
+          item.remote.threadId === failure.hostThreadId)) setRemoteReadFailure(id);
+    }
     const machineIds = new Set(watched.map((thread) => thread.remote!.machineId));
     for (const machineId of machineIds) connectThrottled(machineId);
     for (const thread of watched) schedule(thread.id, 0);

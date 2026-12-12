@@ -171,6 +171,9 @@ export const remoteMirrorUpdate = (
  * live at the same path. Such a path shows as a file that isn't there.
  */
 export const REMOTE_ONLY_PATH_PREFIX = 'remote-only:';
+// Mirrors only copy files up to MAX_MIRRORED_ATTACHMENT_BYTES on the host.
+export const REMOTE_COPY_LIMIT_MIB = 100;
+export const remoteAttachmentTooLarge = (size: number) => size > REMOTE_COPY_LIMIT_MIB * 1024 ** 2;
 const hostPathOf = (value: string) =>
   value.startsWith(REMOTE_ONLY_PATH_PREFIX) ? value.slice(REMOTE_ONLY_PATH_PREFIX.length) : value;
 
@@ -181,13 +184,17 @@ const hostPathOf = (value: string) =>
  */
 export const mapRemoteAttachments = (
   messages: Message[],
-  paths: Record<string, string> | undefined
+  paths: Record<string, string> | undefined,
+  source: 'host' | 'mirror' = 'host'
 ): { messages: Message[]; missing: string[] } => {
   const missing = new Set<string>();
   const mapped = messages.map((message) => {
     if (!message.attachments?.length) return message;
     let changed = false;
     const attachments = message.attachments.map((attachment) => {
+      // A later batch must not turn an already-local attachment back into a
+      // remote-only path, including files the user attached while syncing.
+      if (source === 'mirror' && !attachment.path?.startsWith(REMOTE_ONLY_PATH_PREFIX)) return attachment;
       const hostPath = hostPathOf(attachment.path ?? '');
       const local = paths?.[hostPath];
       if (local) {
@@ -196,7 +203,7 @@ export const mapRemoteAttachments = (
         return { ...attachment, path: local };
       }
       if (!hostPath) return attachment;
-      missing.add(hostPath);
+      if (!remoteAttachmentTooLarge(attachment.size)) missing.add(hostPath);
       const remoteOnly = `${REMOTE_ONLY_PATH_PREFIX}${hostPath}`;
       if (remoteOnly === attachment.path) return attachment;
       changed = true;

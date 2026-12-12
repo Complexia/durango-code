@@ -21,7 +21,6 @@ const IGNORED_DIRS = new Set([
   '.cache',
   '.durango',
   'dist',
-  'build',
   'out',
   'target',
   '__pycache__',
@@ -29,13 +28,16 @@ const IGNORED_DIRS = new Set([
   'venv',
 ]);
 
-type CachedFiles = {
-  fetchedAt: number;
+export type WorkspaceFileIndex = {
+  root: string;
   files: WorkspaceFileEntry[];
+  incomplete: boolean;
 };
 
+type CachedFiles = { fetchedAt: number; index: WorkspaceFileIndex };
+
 const cacheByRoot = new Map<string, CachedFiles>();
-const inFlightByRoot = new Map<string, Promise<WorkspaceFileEntry[]>>();
+const inFlightByRoot = new Map<string, Promise<WorkspaceFileIndex>>();
 
 const toPosixRelative = (fullPath: string, root: string): string => {
   const normalizedRoot = root.replace(/[\\/]+$/, '');
@@ -44,11 +46,6 @@ const toPosixRelative = (fullPath: string, root: string): string => {
     if (rest) return rest.replace(/\\/g, '/');
   }
   return fullPath.replace(/\\/g, '/');
-};
-
-const basenameOf = (filePath: string): string => {
-  const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
-  return idx >= 0 ? filePath.slice(idx + 1) : filePath;
 };
 
 const fallbackWalkDirectory = async (root: string): Promise<WorkspaceFileEntry[]> => {
@@ -89,43 +86,35 @@ const fallbackWalkDirectory = async (root: string): Promise<WorkspaceFileEntry[]
 export const fetchWorkspaceFiles = async (
   root: string,
   options?: { force?: boolean }
-): Promise<WorkspaceFileEntry[]> => {
-  if (!root) return [];
+): Promise<WorkspaceFileIndex> => {
+  if (!root) return { root, files: [], incomplete: false };
   const cached = cacheByRoot.get(root);
   if (!options?.force && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
-    return cached.files;
+    return cached.index;
   }
   const existing = inFlightByRoot.get(root);
   if (existing && !options?.force) return existing;
 
-  const task = (async () => {
-    let files: WorkspaceFileEntry[] = [];
+  const task = (async (): Promise<WorkspaceFileIndex> => {
     try {
       if (typeof window !== 'undefined' && typeof window.orion?.listFiles === 'function') {
-        const raw = await window.orion.listFiles(root);
-        if (Array.isArray(raw)) {
-          files = raw.map((item) => {
-            if (typeof item === 'string') {
-              const relativePath = toPosixRelative(item, root);
-              return { relativePath, fullPath: item, name: basenameOf(relativePath) };
-            }
-            const relativePath = item.relativePath.replace(/\\/g, '/');
-            return {
-              relativePath,
-              fullPath: item.fullPath,
-              name: item.name || basenameOf(relativePath),
-            };
-          });
-        }
-      } else {
-        files = await fallbackWalkDirectory(root);
+        const result = await window.orion.listFiles(root);
+        // An older main process may still return the capped array on a hot reload.
+        if (Array.isArray(result)) return { root, files: result, incomplete: result.length >= 5000 };
+        return { root, ...result };
       }
     } catch {
-      files = await fallbackWalkDirectory(root);
+      // Allow quick-open with a legacy bridge or a transient IPC error.
     }
-    cacheByRoot.set(root, { fetchedAt: Date.now(), files });
-    return files;
-  })().finally(() => {
+    return { root, files: await fallbackWalkDirectory(root), incomplete: true };
+  })().then(index => {
+    if (inFlightByRoot.get(root) === task) {
+      cacheByRoot.delete(root);
+      cacheByRoot.set(root, { fetchedAt: Date.now(), index });
+      if (cacheByRoot.size > 5) cacheByRoot.delete(cacheByRoot.keys().next().value!);
+    }
+    return index;
+  }).finally(() => {
     if (inFlightByRoot.get(root) === task) inFlightByRoot.delete(root);
   });
 
@@ -134,8 +123,13 @@ export const fetchWorkspaceFiles = async (
 };
 
 export const invalidateWorkspaceFilesCache = (root?: string) => {
-  if (root) cacheByRoot.delete(root);
-  else cacheByRoot.clear();
+  if (root) {
+    cacheByRoot.delete(root);
+    inFlightByRoot.delete(root);
+  } else {
+    cacheByRoot.clear();
+    inFlightByRoot.clear();
+  }
 };
 
 /** Subsequence fuzzy match score against a filename or path (0 = no match). */
@@ -166,20 +160,16 @@ const subsequenceScore = (haystack: string, needle: string): number => {
   return score;
 };
 
-/**
- * Scores how well a workspace file matches a query (0 = no match).
- * Matches multi-token queries where every token must appear in either the
- * filename or the relative path, rewarding basename hits and prefix/word-start matches.
- */
-export const scoreWorkspaceFile = (file: WorkspaceFileEntry, rawQuery: string): number => {
-  const query = rawQuery.trim().toLowerCase();
-  if (!query) return 1;
-  const tokens = query.split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return 1;
+const normalizedByFile = new WeakMap<WorkspaceFileEntry, { name: string; path: string; normalized?: string }>();
 
-  const lowerName = file.name.toLowerCase();
-  const lowerPath = file.relativePath.toLowerCase();
-  const normalizedPath = normalizeSearchText(file.relativePath);
+/** Reuse path normalization across keystrokes, tokenize only once per query. */
+const scoreTokens = (file: WorkspaceFileEntry, tokens: string[]): number => {
+  let fields = normalizedByFile.get(file);
+  if (!fields) {
+    fields = { name: file.name.toLowerCase(), path: file.relativePath.toLowerCase() };
+    normalizedByFile.set(file, fields);
+  }
+  const { name: lowerName, path: lowerPath } = fields;
   let total = 0;
 
   for (const token of tokens) {
@@ -197,7 +187,7 @@ export const scoreWorkspaceFile = (file: WorkspaceFileEntry, rawQuery: string): 
     } else {
       const nameFuzzy = subsequenceScore(lowerName, token);
       const pathFuzzy = subsequenceScore(lowerPath, token);
-      const normFuzzy = subsequenceScore(normalizedPath, token);
+      const normFuzzy = subsequenceScore(fields.normalized ??= normalizeSearchText(file.relativePath), token);
       best = Math.max(nameFuzzy * 1.4, pathFuzzy * 0.85, normFuzzy * 0.75);
     }
     if (best <= 0) return 0;
@@ -208,6 +198,17 @@ export const scoreWorkspaceFile = (file: WorkspaceFileEntry, rawQuery: string): 
   return total - Math.min(file.relativePath.length * 0.05, 10);
 };
 
+export const scoreWorkspaceFile = (file: WorkspaceFileEntry, rawQuery: string): number => {
+  const query = rawQuery.trim().toLowerCase();
+  return query ? scoreTokens(file, query.split(/\s+/)) : 1;
+};
+
+type RankedFile = { file: WorkspaceFileEntry; score: number };
+const compareRanked = (a: RankedFile, b: RankedFile) =>
+  b.score - a.score ||
+  a.file.relativePath.length - b.file.relativePath.length ||
+  a.file.relativePath.localeCompare(b.file.relativePath);
+
 export const rankWorkspaceFiles = (
   files: readonly WorkspaceFileEntry[],
   query: string,
@@ -217,18 +218,27 @@ export const rankWorkspaceFiles = (
   if (!trimmed) {
     return files.slice(0, limit);
   }
-  const scored: Array<{ file: WorkspaceFileEntry; score: number }> = [];
+  if (limit <= 0) return [];
+  const tokens = trimmed.toLowerCase().split(/\s+/);
+  // A broad match in a monorepo can cover nearly every path. Retain only
+  // the visible results instead of allocating and sorting the entire index.
+  const scored: RankedFile[] = [];
   for (const file of files) {
-    const score = scoreWorkspaceFile(file, trimmed);
-    if (score > 0) scored.push({ file, score });
+    const score = scoreTokens(file, tokens);
+    if (score <= 0 || (scored.length === limit && score < scored[limit - 1].score)) continue;
+    const entry = { file, score };
+    let low = 0;
+    let high = scored.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (compareRanked(entry, scored[mid]) < 0) high = mid;
+      else low = mid + 1;
+    }
+    if (low >= limit) continue;
+    scored.splice(low, 0, entry);
+    if (scored.length > limit) scored.pop();
   }
-  scored.sort(
-    (a, b) =>
-      b.score - a.score ||
-      a.file.relativePath.length - b.file.relativePath.length ||
-      a.file.relativePath.localeCompare(b.file.relativePath)
-  );
-  return scored.slice(0, limit).map((item) => item.file);
+  return scored.map(item => item.file);
 };
 
 export const formatFileMentionToken = (relativePath: string): string =>

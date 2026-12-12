@@ -4,6 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { findThread, isNoProjectId, STEERED_RUN_CAPTION, threadRecordOf, type AgentActivity, type BtwExchange, type Message, type Thread, useOrionStore } from '../store';
 import type { AgentModel } from '../agentCatalog';
 import { agentProviders } from '../agentCatalog';
+import { TranscriptLoading } from './StorageRecovery';
 import { HtmlVisual } from './HtmlVisual';
 import type { McpAppSendMessageResult } from './McpAppVisual';
 import { LazyMcpAppVisual } from './LazyMcpAppVisual';
@@ -13,8 +14,10 @@ const LazySessionImportCard = React.lazy(() =>
   import('./SessionImport').then((mod) => ({ default: mod.SessionImportCard }))
 );
 import { ThemeCard } from './themes/ThemeCard';
-import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker, type AgentRunSegment } from './activity';
+import { ActivitySearchContext, AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker, type AgentRunSegment } from './activity';
 import { AttachmentThumb } from './attachments';
+import { REMOTE_ONLY_PATH_PREFIX, REMOTE_COPY_LIMIT_MIB, remoteAttachmentTooLarge } from './remoteThreads';
+import { useRemoteReadFailures } from './remoteThreadErrors';
 import { RemoteUploadStatus } from './remoteUploads';
 import {
   MarkdownBaseDirContext,
@@ -23,6 +26,8 @@ import {
   StreamingMarkdownContent,
   ThreadReferenceText,
 } from './markdown';
+import { perfStart, measureDesktop } from './desktopPerformance';
+import { highlightMatches } from './threadSearch';
 import { usePendingTurn } from './pendingTurns';
 import {
   pendingRemoteSteerMessage,
@@ -367,8 +372,8 @@ export const RetryableErrorPrompt: React.FC<{
   </div>
 );
 
-const workSinceIso = (messages: Message[], message: Message) => {
-  const since = workStartedAt(messages, message);
+const workSinceIso = (messages: Message[], message: Message, index: number) => {
+  const since = workStartedAt(messages, message, index);
   return Number.isFinite(since) ? new Date(since).toISOString() : undefined;
 };
 
@@ -619,7 +624,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
           <StreamingMarkdownContent key={`text-${segment.startOffset}`} content={segment.text} refLinks />
         ) : null
       )}
-      {thinking && !lastSegment && <ThinkingRow />}
+      {thinking && !lastSegment && <ThinkingRow label={message.preparationStage} />}
       {message.error &&
         (() => {
           if (message.authProviderId && onAuthenticateProvider) {
@@ -834,7 +839,13 @@ export const ChatMessage = React.memo(function ChatMessage({
             <div className="message-attachments">
               {attachments.map((attachment) => (
                 <div key={attachment.id} className="message-attachment" title={attachment.path}>
-                  <AttachmentThumb attachment={attachment} />
+                  {attachment.path?.startsWith(REMOTE_ONLY_PATH_PREFIX) ? (
+                    <span className="attachment-file-thumb">
+                      {remoteAttachmentTooLarge(attachment.size)
+                        ? `On host · over ${REMOTE_COPY_LIMIT_MIB} MiB`
+                        : 'On host'}
+                    </span>
+                  ) : <AttachmentThumb attachment={attachment} />}
                   {/* Still on its way to the machine the thread runs on. */}
                   {message.role === 'user' && attachment.path && (
                     <RemoteUploadStatus path={attachment.path} variant="message" />
@@ -871,6 +882,8 @@ export type AgentRunGroupProps = {
    * recordSteeredMessage in App.tsx). Usually one agent-run.
    */
   parts: Message[];
+  findMessageId?: string;
+  findActivityId?: string;
   /** Each part's /btw asides (same order as `parts`). */
   btwAsides: (BtwExchange[] | undefined)[];
   /** The run's work start (ISO): the user's message it answers, see workStartedAt. */
@@ -910,6 +923,8 @@ export const AgentRunGroup = React.memo(
   function AgentRunGroup({
     parts,
     btwAsides,
+    findMessageId,
+    findActivityId,
     workSince,
     liveRunId,
     steersRead = 0,
@@ -922,7 +937,8 @@ export const AgentRunGroup = React.memo(
     onSelectAnotherModel,
     onSendMcpAppMessage,
   }: AgentRunGroupProps) {
-    const [stepsOpen, setStepsOpen] = useState(false);
+    const [manualSteps, setStepsOpen] = useState(false);
+    const stepsOpen = manualSteps || !!findMessageId;
     const toggleSteps = useCallback(() => setStepsOpen((open) => !open), []);
     const runParts = parts.filter((part) => part.kind === 'agent-run');
     const firstRun = runParts[0];
@@ -944,33 +960,34 @@ export const AgentRunGroup = React.memo(
           if (part.kind === 'agent-run') {
             const first = part === firstRun;
             return (
-              <AgentRunPart
-                key={part.id}
-                message={part}
-                fold={folded ? (part === lastRun ? 'tail' : 'visuals') : 'open'}
-                runRunning={part.status === 'running' || part.id === liveRunId}
-                copyable={!running}
-                btwExchanges={btwAsides[index] ?? NO_BTW_EXCHANGES}
-                renderBtwAside={renderBtwAside}
-                onAuthenticateProvider={onAuthenticateProvider}
-                authenticatingProviderId={part.authProviderId ? authenticatingProviderId : undefined}
-                onContinueRetryableError={part.retryable ? onContinueRetryableError : undefined}
-                retryBusy={part.retryable ? retryBusy : undefined}
-                onSelectAnotherModel={part.suggestModelSwitch ? onSelectAnotherModel : undefined}
-                onSendMcpAppMessage={onSendMcpAppMessage}
-                {...(first && header
-                  ? {
-                      header: true,
-                      headerRunning: running,
-                      headerStartedAt: workSince ?? part.startedAt,
-                      headerCompletedAt: lastRun?.completedAt,
-                      foldable,
-                      stepsOpen,
-                      onToggleSteps: toggleSteps,
-                      statusLine,
-                    }
-                  : {})}
-              />
+              <ActivitySearchContext.Provider key={part.id} value={findMessageId === part.id ? findActivityId : undefined}>
+                <AgentRunPart
+                  message={part}
+                  fold={folded ? (part === lastRun ? 'tail' : 'visuals') : 'open'}
+                  runRunning={part.status === 'running' || part.id === liveRunId}
+                  copyable={!running}
+                  btwExchanges={btwAsides[index] ?? NO_BTW_EXCHANGES}
+                  renderBtwAside={renderBtwAside}
+                  onAuthenticateProvider={onAuthenticateProvider}
+                  authenticatingProviderId={part.authProviderId ? authenticatingProviderId : undefined}
+                  onContinueRetryableError={part.retryable ? onContinueRetryableError : undefined}
+                  retryBusy={part.retryable ? retryBusy : undefined}
+                  onSelectAnotherModel={part.suggestModelSwitch ? onSelectAnotherModel : undefined}
+                  onSendMcpAppMessage={onSendMcpAppMessage}
+                  {...(first && header
+                    ? {
+                        header: true,
+                        headerRunning: running,
+                        headerStartedAt: workSince ?? part.startedAt,
+                        headerCompletedAt: lastRun?.completedAt,
+                        foldable,
+                        stepsOpen,
+                        onToggleSteps: toggleSteps,
+                        statusLine,
+                      }
+                    : {})}
+                />
+              </ActivitySearchContext.Provider>
             );
           }
           steerNumber += 1;
@@ -1151,6 +1168,7 @@ export type TranscriptItem =
       kind: 'run';
       /** The run's first message, in the whole transcript: stable while earlier pages load. */
       key: string;
+      firstPartIndex: number;
       /** Its messages inside the window. */
       parts: Message[];
       /** How many of the steered messages in `parts` the agent reported read. */
@@ -1168,6 +1186,7 @@ export type TranscriptItem =
  * page loads.
  */
 export const groupTranscriptRuns = (messages: Message[], start: number): TranscriptItem[] => {
+  const startTime = perfStart();
   const items: TranscriptItem[] = [];
   const steeredAt = (index: number) => messages[index]?.role === 'user' && isSteer(messages, index);
   const steersLeadIntoRun = (index: number) => {
@@ -1175,7 +1194,16 @@ export const groupTranscriptRuns = (messages: Message[], start: number): Transcr
     while (steeredAt(next)) next += 1;
     return next > index && messages[next]?.kind === 'agent-run';
   };
-  let index = 0;
+  // Only the run crossing the window boundary needs its earlier receipts.
+  let index = Math.min(messages.length, Math.max(0, start));
+  while (index > 0 && index < messages.length) {
+    const previous = messages[index - 1];
+    if (steeredAt(index - 1) ||
+      (previous.kind === 'agent-run' && (steeredAt(index) ||
+        (messages[index].kind === 'agent-run' && previous.statusText === STEERED_RUN_CAPTION)))) {
+      index -= 1;
+    } else break;
+  }
   while (index < messages.length) {
     const first = index;
     const message = messages[index];
@@ -1216,8 +1244,9 @@ export const groupTranscriptRuns = (messages: Message[], start: number): Transcr
       }
       steersRead = Math.max(0, reads - hiddenSteers);
     }
-    items.push({ kind: 'run', key: messages[first].id, parts, steersRead, reportsReads });
+    items.push({ kind: 'run', key: messages[first].id, firstPartIndex: Math.max(first, start), parts, steersRead, reportsReads });
   }
+  measureDesktop('group-runs', startTime);
   return items;
 };
 
@@ -1313,10 +1342,13 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   // machine answers (useRemoteThreadSync). Until then it shows a skeleton,
   // not "Starting agent..." for a run long under way, nor the empty-thread
   // welcome. (A turn started from here already shows its message.)
+  const readFailure = useRemoteReadFailures((failures) => failures.get(threadId));
+  const remoteFailure = readFailure && readFailure.machineId === shell?.remote?.machineId &&
+    readFailure.hostThreadId === shell.remote.threadId ? readFailure : undefined;
   const awaitingRemoteCopy =
     Boolean(shell?.remote?.threadId) &&
     messages.length === 0 &&
-    (isSending || (shell?.summary.messageCount ?? 0) > 0);
+    (Boolean(remoteFailure) || isSending || (shell?.summary.messageCount ?? 0) > 0);
   const latestAgentRun = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index];
@@ -1552,19 +1584,16 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   useEffect(() => {
     const container = chatScrollRef.current;
     if (!container) return;
-    for (const node of container.querySelectorAll<HTMLElement>('[data-transcript-match]')) {
-      node.removeAttribute('data-transcript-match');
-    }
-    if (!findOpen || transcriptSearch.matches.length === 0) return;
+    if (!findOpen || !transcriptSearch.matches.length) return;
     const matchedIds = new Set(transcriptSearch.matches.map((match) => match.messageId));
-    for (const id of matchedIds) {
-      const node = container.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
-      if (!node) continue;
-      node.setAttribute(
-        'data-transcript-match',
-        activeFindMatch?.messageId === id ? 'active' : 'hit'
-      );
+    const marked: HTMLElement[] = [];
+    for (const node of container.querySelectorAll<HTMLElement>('[data-message-id]')) {
+      const id = node.dataset.messageId;
+      if (!id || !matchedIds.has(id)) continue;
+      node.setAttribute('data-transcript-match', activeFindMatch?.messageId === id ? 'active' : 'hit');
+      marked.push(node);
     }
+    return () => marked.forEach((node) => node.removeAttribute('data-transcript-match'));
   }, [activeFindMatch?.messageId, chatScrollRef, findOpen, transcriptSearch.matches, windowStart]);
 
   useEffect(() => {
@@ -1575,6 +1604,11 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- jump only when query changes
   }, [findQuery, findOpen]);
+
+  useEffect(() => {
+    if (!findOpen || !activeFindMatch?.activityId) return;
+    chatScrollRef.current?.querySelector('[data-found-activity]')?.scrollIntoView({ block: 'center' });
+  }, [activeFindMatch?.activityId, activeFindMatch?.messageId, chatScrollRef, findOpen, windowStart]);
 
   const stepFindMatch = useCallback(
     (delta: 1 | -1) => {
@@ -2040,37 +2074,58 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     ]
   );
 
+  const failureBanner = remoteFailure && (
+    <div className="mx-3 my-2 flex shrink-0 items-center gap-3 rounded-lg border border-[var(--border-strong)] px-3 py-2 text-xs text-[var(--text-muted)]" role="status">
+      <span className="min-w-0 flex-1 break-words">
+        {messages.length ? 'Showing the last saved copy. ' : 'Could not load this thread. '}
+        {remoteFailure.message}
+      </span>
+      <button type="button" className="shrink-0 font-medium underline underline-offset-2" onClick={remoteFailure.retry}>
+        Retry
+      </button>
+    </div>
+  );
+
   if (!thread) {
+    if (failureBanner) return <div className="chat-scroll-wrap">{failureBanner}</div>;
     // The transcript loads when the pane opens (store.ts); usually a moment.
     return shell ? (
-      <div
-        className="chat-scroll-wrap chat-transcript-loading"
-        role="status"
-        aria-busy="true"
-        aria-label="Loading conversation"
-      >
-        <div className="chat-scroll">
-          <div className="chat-container">
-            <div className="chat-remote-loading" aria-hidden="true">
-              <span className="chat-remote-loading-bubble" />
-              <span className="chat-remote-loading-line" />
-              <span className="chat-remote-loading-line" />
-              <span className="chat-remote-loading-line short" />
+      <TranscriptLoading threadId={shell.id}>
+        <div
+          className="chat-scroll-wrap chat-transcript-loading"
+          role="status"
+          aria-busy="true"
+          aria-label="Loading conversation"
+        >
+          <div className="chat-scroll">
+            <div className="chat-container">
+              <div className="chat-remote-loading" aria-hidden="true">
+                <span className="chat-remote-loading-bubble" />
+                <span className="chat-remote-loading-line" />
+                <span className="chat-remote-loading-line" />
+                <span className="chat-remote-loading-line short" />
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      </TranscriptLoading>
     ) : null;
   }
 
   return (
     <div className="chat-scroll-wrap">
+      {failureBanner}
       {findOpen && (
         <div
           className="transcript-find-bar"
           role="search"
           aria-label="Find in thread"
         >
+          {activeFindMatch && (
+            <div className="transcript-find-snippet" title={activeFindMatch.snippet}>
+              {highlightMatches(activeFindMatch.snippet, [findQuery.trim().toLowerCase()])}
+            </div>
+          )}
           <Search size={13} className="shrink-0 text-[var(--text-muted)]" />
           <input
             ref={findInputRef}
@@ -2188,7 +2243,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         <MarkdownRemoteContext.Provider value={remoteLinkedFileTarget}>
         <MarkdownBaseDirContext.Provider value={mediaBaseDirs}>
           <div ref={chatContentRef} className="chat-container">
-            {awaitingRemoteCopy && (
+            {awaitingRemoteCopy && !remoteFailure && (
               <div
                 className={`chat-remote-loading${remoteMachineUnreachable ? ' unreachable' : ''}`}
                 role="status"
@@ -2245,10 +2300,12 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                   <AgentRunGroup
                     key={item.key}
                     parts={parts}
+                    findMessageId={activeFindMatch && parts.some((part) => part.id === activeFindMatch.messageId) ? activeFindMatch.messageId : undefined}
+                    findActivityId={activeFindMatch?.activityId}
                     steersRead={item.steersRead}
                     reportsReads={item.reportsReads}
                     btwAsides={parts.map((part) => btwAsidesByAnchor.get(part.id))}
-                    workSince={firstRun ? workSinceIso(messages, firstRun) : undefined}
+                    workSince={firstRun ? workSinceIso(messages, firstRun, item.firstPartIndex + parts.indexOf(firstRun)) : undefined}
                     liveRunId={live ? latestAgentRun.id : undefined}
                     renderBtwAside={renderBtwAside}
                     onAuthenticateProvider={onAuthenticateProvider}

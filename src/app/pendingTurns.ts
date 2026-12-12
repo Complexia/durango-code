@@ -29,6 +29,12 @@ export const pendingTurns = {
     pending.set(threadId, turn);
     emit();
   },
+  stage(threadId: string, label: string) {
+    const turn = pending.get(threadId);
+    if (!turn) return;
+    pending.set(threadId, { ...turn, runMessage: { ...turn.runMessage, preparationStage: label } });
+    emit();
+  },
   /** Removes and returns the thread's placeholders. */
   take(threadId: string): PendingTurn | undefined {
     const turn = pending.get(threadId);
@@ -43,7 +49,7 @@ export const pendingTurns = {
   /** Drops the placeholders, only if they are still `turn` when given. */
   clear(threadId: string, turn?: PendingTurn) {
     const current = pending.get(threadId);
-    if (!current || (turn && current !== turn)) return;
+    if (!current || (turn && current.runMessage.id !== turn.runMessage.id)) return;
     pending.delete(threadId);
     emit();
   },

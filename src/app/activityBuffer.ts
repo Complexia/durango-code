@@ -153,3 +153,44 @@ export class ActivityStreamBuffer {
     return out;
   }
 }
+
+// A large message is expensive to render. Give it a slower cadence without
+// making another pane or a newly started turn wait behind its timer.
+export const chunkFlushDelay = (length: number) =>
+  length < 128_000 ? 60 : length < 512_000 ? 250 : length < 2_000_000 ? 600 : 1500;
+
+export class MessageChunkBuffer {
+  private pending = new Map<string, { text: string; timer: number; deliver: () => void }>();
+
+  constructor(
+    private readonly append: (threadId: string, messageId: string, text: string) => void,
+    private readonly length: (threadId: string, messageId: string) => number,
+    private readonly visible: (threadId: string) => boolean
+  ) {}
+
+  push(threadId: string, messageId: string, chunk: string) {
+    const key = messagePrefix(threadId, messageId);
+    const current = this.pending.get(key);
+    if (current) {
+      current.text += chunk;
+      return;
+    }
+    const delay = Math.max(this.visible(threadId) ? 0 : 120, chunkFlushDelay(this.length(threadId, messageId) + chunk.length));
+    const deliver = () => {
+      const entry = this.pending.get(key);
+      if (entry?.deliver !== deliver) return;
+      this.pending.delete(key);
+      window.clearTimeout(entry.timer);
+      this.append(threadId, messageId, entry.text);
+    };
+    this.pending.set(key, { text: chunk, timer: window.setTimeout(deliver, delay), deliver });
+  }
+
+  flushMessage(threadId: string, messageId: string) {
+    this.pending.get(messagePrefix(threadId, messageId))?.deliver();
+  }
+
+  flushAll() {
+    for (const entry of [...this.pending.values()]) entry.deliver();
+  }
+}

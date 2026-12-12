@@ -44,7 +44,8 @@ export const THREAD_CHUNK_BYTES = 4 * 1024 * 1024;
 // before parsing them, so accepting an arbitrary total would permit unbounded
 // memory growth and request loops.
 export const MAX_THREAD_TRANSFER_BYTES = 64 * 1024 * 1024;
-// Retain at most one serialized transcript per authenticated host session, and
+export const MAX_THREAD_TRANSFERS = 2;
+// Retain at most two serialized transcripts per authenticated host session, and
 // release it if a controller abandons the pull transfer.
 export const THREAD_TRANSFER_TTL_MS = 2 * 60 * 1000;
 export const ENCRYPTED_FRAME_OVERHEAD_BYTES = 8 + 16;
@@ -78,7 +79,7 @@ export const UPLOAD_RESUME_ATTEMPTS = 6;
 export const UNFINISHED_UPLOAD_TTL_MS = 30 * 60 * 1000;
 export const UNCLAIMED_UPLOAD_TTL_MS = 60 * 60 * 1000;
 // What this host supports beyond the base protocol, announced in `welcome`.
-export const HOST_FEATURES = ['uploads2', 'lan', 'health', 'handover'];
+export const HOST_FEATURES = ['uploads2', 'lan', 'health', 'handover', 'checkedHandover', 'threadPrefixes', 'uploads32'];
 // The controller's connection that carries uploads, separate from the one
 // that carries the thread, closes after this long unused.
 export const TRANSFER_SESSION_IDLE_MS = 60_000;
@@ -93,8 +94,9 @@ export const CLIENT_HEARTBEAT_IDLE_MS = 45_000;
 export const CLIENT_HEARTBEAT_TIMEOUT_MS = 5_000;
 export const RESUME_PING_TIMEOUT_MS = 3_000;
 export const MAX_LAN_ADDRESSES = 6;
-// Uploads one session may hold open (unfinished) at once.
-export const MAX_OPEN_UPLOADS = 16;
+// A composer can send one batch of 32, including files staged while typing.
+// These count against one device across sessions until a turn claims them.
+export const MAX_OPEN_UPLOADS = 32;
 // Relay streams have no meaningful source address — the relay is the only peer
 // the socket layer can see. They therefore share one bucket for the per-source
 // connection cap and the failed-handshake rate limit. That is the conservative

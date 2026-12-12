@@ -386,6 +386,9 @@ try {
     const spawnFn = (_cmd, args) => {
       state.argv = args;
       const child = new EventEmitter();
+      // Exercise the virtual-child termination path without a real process.
+      child.pid = null;
+      child.socket = new EventEmitter();
       child.exitCode = null;
       child.signalCode = null;
       child.stdin = new PassThrough();

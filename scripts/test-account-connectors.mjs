@@ -100,8 +100,14 @@ listResponse = {
   await connectors.forRun();
   assert.equal(listCalls, 1);
   clock += 61_000;
-  await connectors.forRun();
+  listDelayMs = 150;
+  const stale = await connectors.forRun();
+  assert.equal(stale.length, 2);
+  // The turn should resolve before the pending refresh. list() joins it.
+  listResponse = { status: 200, body: { connectors: [] } };
+  assert.deepEqual((await connectors.list()).connectors, []);
   assert.equal(listCalls, 2);
+  assert.deepEqual(await connectors.forRun(), []);
 }
 
 // A failing listing never fails the run.
@@ -140,6 +146,21 @@ listResponse = {
   assert.deepEqual(await before, []);
   assert.deepEqual(after, []);
   assert.deepEqual(await connectors.forRun(), []);
+}
+
+// A slow refresh may not hold a turn with a cached listing up to the timeout.
+{
+  let calls = 0;
+  let now = 0;
+  const instance = createAccountConnectors({
+    isSignedIn: async () => true, now: () => now,
+    getClient: () => ({ listConnectors: async () => ++calls === 1 ? { connectors: [] } : new Promise(() => {}) }),
+  });
+  await instance.forRun();
+  now += 61_000;
+  assert.deepEqual(await Promise.race([instance.forRun(), new Promise(resolve => setTimeout(resolve, 80, 'blocked'))]), []);
+  assert.equal(calls, 2);
+  instance.clear();
 }
 
 // Signed out: nothing, and Settings says so.

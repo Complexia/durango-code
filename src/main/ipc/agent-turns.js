@@ -433,6 +433,10 @@ export function registerAgentTurnIpc({
       // MCP servers connected to Orion: every enabled one plus any the thread
       // attached with an @-mention. One-shot asides and reviews keep the
       // provider's own configuration only.
+      // Git only reads the working tree. Overlap it with independent connector
+      // discovery, keeping the baseline before any provider can start editing.
+      const beforeSnapshotPromise = model.providerId === 'claude' && !input.aside
+        ? null : captureGitChangeSnapshot(input.projectPath);
       const orionMcps =
         input.aside || input.codexReview
           ? { servers: [], needsSignIn: [] }
@@ -491,7 +495,7 @@ export function registerAgentTurnIpc({
         return claudeResult;
       }
 
-      const beforeSnapshot = await captureGitChangeSnapshot(input.projectPath);
+      const beforeSnapshot = await beforeSnapshotPromise;
       const jsonMode = sendsJsonEvents(model.providerId);
       const adapter = jsonAdapterForProvider(model.providerId);
       const REASONING_EMIT_INTERVAL_MS = 150;

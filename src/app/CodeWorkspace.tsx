@@ -4,13 +4,16 @@ import { FileText, Folder, FolderOpen, Monitor, RefreshCw, Search, X } from 'luc
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { findProjectById, isNoProjectId, useOrionStore } from '../store';
-import { CodeEditorPane, type CodeEditorPaneHandle } from './CodeEditorPane';
+import { CodeEditorPane } from './CodeEditorPane';
 import {
   isPreviewFilePath,
+  MAX_WATCHED_EDITOR_FILES,
+  prioritizedWatchPaths,
   selectOpenFilePaths,
   selectOpenFileShellSignatures,
   selectWatchedLocalFilePaths,
 } from './codeFiles';
+import { flushEditorBuffers, saveEditorFile } from './editorSession';
 import { guardDirtyFilesClose } from './dirtyFileGuard';
 import { type FileTreeItem, FileTreeNode } from './fileTree';
 import { formatShortcut, hasOpenModalOrPopover, isImeComposingEvent, isPrimaryMod } from './keyboardShortcuts';
@@ -20,7 +23,7 @@ import {
   fetchWorkspaceFiles,
   invalidateWorkspaceFilesCache,
   rankWorkspaceFiles,
-  type WorkspaceFileEntry,
+  type WorkspaceFileIndex,
 } from './workspaceFiles';
 
 type CodeWorkspaceProps = {
@@ -85,7 +88,13 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
   const [treeItems, setTreeItems] = useState<FileTreeItem[]>([]);
   const [treeRefreshToken, setTreeRefreshToken] = useState(0);
   const [explorerFilter, setExplorerFilter] = useState('');
-  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [workspaceIndex, setWorkspaceIndex] = useState<WorkspaceFileIndex | null>(null);
+  const workspaceFiles = workspaceIndex?.root === treeRoot ? workspaceIndex.files : [];
+  const indexNotice = workspaceIndex?.root === treeRoot && workspaceIndex.incomplete ? (
+    <p role="status" className="px-3 py-2 text-xs text-[var(--text-muted)]">
+      Partial results from {workspaceFiles.length.toLocaleString()} indexed files. Open a smaller folder to narrow the search.
+    </p>
+  ) : null;
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
   const [quickOpenQuery, setQuickOpenQuery] = useState('');
   const [quickOpenIndex, setQuickOpenIndex] = useState(0);
@@ -96,7 +105,6 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
   const previousRunningAgentCountRef = useRef(runningAgentCount);
   const previousTurnRefreshTickRef = useRef(turnRefreshTick);
   const treeRefreshTimerRef = useRef<number | null>(null);
-  const codeEditorPaneRef = useRef<CodeEditorPaneHandle>(null);
   const pendingDiskRefreshPathsRef = useRef(new Set<string>());
   const diskRefreshSequenceByPathRef = useRef(new Map<string, number>());
   const { sidebarRef, resizeHandle: sidebarResizeHandle } = useSidebarResize({
@@ -128,16 +136,18 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
   const handleOpenFile = useCallback(
     async (filePath: string) => {
       if (!window.orion) return;
-      const content = isPreviewFilePath(filePath) ? '' : await window.orion.readFile(filePath);
-      openFile(filePath, content);
+      const root = treeRootRef.current;
+      if (isPreviewFilePath(filePath)) return openFile(filePath, '');
+      const result = await window.orion.readFileResult(filePath).catch(() => ({ ok: false as const, error: 'Could not read file.' }));
+      if (root !== useOrionStore.getState().workspacePath) return;
+      if (!result.ok) {
+        toast.error('Could not open file', { description: result.error });
+        return;
+      }
+      openFile(filePath, result.content, { preview: result.preview });
     },
     [openFile]
   );
-
-  useEffect(() => {
-    if (!window.orion?.setWatchedFiles) return;
-    void window.orion.setWatchedFiles(watchedLocalFilePaths);
-  }, [watchedLocalFilePaths]);
 
   const refreshOpenFilePathFromDisk = useCallback(
     (filePath: string) => {
@@ -159,7 +169,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
         return;
       }
 
-      void window.orion.readFileResult(filePath)
+      return window.orion.readFileResult(filePath)
         .then((result) => {
           if (diskRefreshSequenceByPathRef.current.get(filePath) !== sequence) return;
           const latestFile = useOrionStore.getState().openFiles.find((file) => file.path === filePath);
@@ -168,11 +178,14 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
             pendingDiskRefreshPathsRef.current.add(filePath);
             return;
           }
+          if (latestFile !== openFile) return;
           if (!result.ok) {
             toast.error('Could not refresh the externally changed file; the editor content was kept.');
             return;
           }
-          refreshOpenFileFromDisk(filePath, result.content);
+          if (latestFile.content !== result.content || latestFile.preview !== result.preview) {
+            refreshOpenFileFromDisk(filePath, result.content, result.preview);
+          }
         })
         .catch(() => {
           toast.error('Could not refresh the externally changed file; the editor content was kept.');
@@ -206,6 +219,29 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
     return unsubscribe;
   }, [closeFile, refreshOpenFilePathFromDisk]);
 
+  // Reconcile after registration. Code unmounts in Settings and Agents, and
+  // the initial watcher stat alone cannot tell what changed while hidden.
+  const watchedPathsRef = useRef(new Set<string>());
+  const priorityPath = watchedLocalFilePaths.length > MAX_WATCHED_EDITOR_FILES ? activeFilePath : null;
+  useEffect(() => {
+    if (!window.orion?.setWatchedFiles) return;
+    const paths = prioritizedWatchPaths(watchedLocalFilePaths, priorityPath);
+    const next = new Set(paths);
+    let cancelled = false;
+    void window.orion.setWatchedFiles(paths).then(async () => {
+      if (cancelled) return;
+      const added = paths.filter(path => !watchedPathsRef.current.has(path));
+      // Bound simultaneous disk reads and IPC copies on a large remount.
+      for (let i = 0; i < added.length && !cancelled; i += 4) {
+        await Promise.all(added.slice(i, i + 4).map(refreshOpenFilePathFromDisk));
+      }
+      if (!cancelled) watchedPathsRef.current = next;
+    }).catch(() => {
+      if (!cancelled) toast.warning('Could not watch editor files for changes.');
+    });
+    return () => { cancelled = true; };
+  }, [watchedLocalFilePaths, priorityPath, refreshOpenFilePathFromDisk]);
+
   // If a disk change arrived while the user had unsaved edits, keep their
   // buffer. As soon as the tab becomes clean again, adopt the latest disk
   // version instead of leaving the skipped change stale forever.
@@ -223,6 +259,8 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
 
   useEffect(
     () => () => {
+      diskRefreshSequenceByPathRef.current.clear();
+      watchedPathsRef.current.clear();
       void window.orion?.setWatchedFiles([]);
     },
     []
@@ -239,7 +277,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
       void loadRoot(treeRoot);
       if (quickOpenVisible || explorerFilter.trim()) {
         void fetchWorkspaceFiles(treeRoot, { force: true }).then((files) => {
-          if (treeRootRef.current === treeRoot) setWorkspaceFiles(files);
+          if (treeRootRef.current === treeRoot) setWorkspaceIndex(files);
         });
       }
     }
@@ -248,7 +286,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
 
   // Reset filter/quick-open file list when switching workspace root.
   useEffect(() => {
-    setWorkspaceFiles([]);
+    setWorkspaceIndex(null);
     setExplorerFilter('');
     setQuickOpenVisible(false);
     setQuickOpenQuery('');
@@ -259,7 +297,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
     if (!treeRoot || (!quickOpenVisible && !explorerFilter.trim())) return undefined;
     let active = true;
     void fetchWorkspaceFiles(treeRoot).then((files) => {
-      if (active && treeRootRef.current === treeRoot) setWorkspaceFiles(files);
+      if (active && treeRootRef.current === treeRoot) setWorkspaceIndex(files);
     });
     return () => {
       active = false;
@@ -310,46 +348,34 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
       ?.scrollIntoView({ block: 'nearest' });
   }, [quickOpenIndex, quickOpenVisible]);
 
-  const saveFileForGuard = useCallback(async (filePath: string): Promise<boolean> => {
-    if (codeEditorPaneRef.current) {
-      return codeEditorPaneRef.current.saveFile(filePath);
-    }
-    const open = useOrionStore.getState().openFiles.find((file) => file.path === filePath);
-    if (!open || !window.orion) return true;
-    const ok = await window.orion.writeFile(filePath, open.content);
-    if (ok) useOrionStore.getState().markFileSaved(filePath, open.content);
-    else toast.error(`Failed to save ${filePath.split(/[\\/]/).pop() || 'file'}`);
-    return ok;
-  }, []);
-
   const requestCloseFile = useCallback(
     async (filePath: string) => {
-      codeEditorPaneRef.current?.flushBuffers();
+      flushEditorBuffers();
       const target = useOrionStore.getState().openFiles.find((file) => file.path === filePath);
       if (!target) return;
       const decision = await guardDirtyFilesClose({
         files: [target],
-        saveFile: saveFileForGuard,
+        saveFile: saveEditorFile,
       });
       if (decision === 'proceed') closeFile(filePath);
     },
-    [closeFile, saveFileForGuard]
+    [closeFile]
   );
 
   const requestCloseAllFiles = useCallback(
     async (actionLabel?: string): Promise<boolean> => {
-      codeEditorPaneRef.current?.flushBuffers();
+      flushEditorBuffers();
       const currentFiles = useOrionStore.getState().openFiles;
       const decision = await guardDirtyFilesClose({
         files: currentFiles,
-        saveFile: saveFileForGuard,
+        saveFile: saveEditorFile,
         actionLabel,
       });
       if (decision !== 'proceed') return false;
       closeAllFiles();
       return true;
     },
-    [closeAllFiles, saveFileForGuard]
+    [closeAllFiles]
   );
 
   useEffect(() => {
@@ -376,6 +402,11 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
   const handleDeleteTreeItem = useCallback(
     async (item: FileTreeItem) => {
       if (!window.orion) return;
+      const dirty = useOrionStore.getState().openFiles.filter(file => file.isDirty && isPathWithin(file.path, item.path));
+      if (dirty.length) {
+        toast.error('Save or close your unsaved files before deleting ' + item.name + '.');
+        return;
+      }
       const confirmed = await window.orion.confirmDeletePath({
         path: item.path,
         isDirectory: item.isDirectory,
@@ -387,7 +418,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
         return;
       }
       for (const file of useOrionStore.getState().openFiles) {
-        if (isPathWithin(file.path, item.path)) closeFile(file.path);
+        if (!file.isDirty && isPathWithin(file.path, item.path)) closeFile(file.path);
       }
       toast.success(`Deleted ${item.name}`);
       refreshTree();
@@ -397,7 +428,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
 
   const handleTreeItemRenamed = useCallback(
     async (oldPath: string, newPath: string, _isDirectory: boolean) => {
-      codeEditorPaneRef.current?.flushBuffers();
+      flushEditorBuffers();
       const currentOpenFiles = useOrionStore.getState().openFiles;
       const activePathBeforeRename = useOrionStore.getState().activeFilePath;
       const renamedOpenFiles = currentOpenFiles
@@ -412,7 +443,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
       }
       for (const { file, newPath: renamedPath } of renamedOpenFiles) {
         if (file.isDirty) {
-          openFile(renamedPath, file.content);
+          openFile(renamedPath, file.savedContent ?? file.content);
           updateOpenFileContent(renamedPath, file.content);
         } else {
           await handleOpenFile(renamedPath);
@@ -561,6 +592,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
 
           {treeRoot && explorerFilter.trim() && (
             <div className="flex flex-col gap-0.5 px-1.5 py-1">
+              {indexNotice}
               {filteredExplorerFiles.map((file) => {
                 const isActive = file.fullPath === activeFilePath;
                 const dir = file.relativePath.includes('/')
@@ -588,7 +620,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
               })}
               {filteredExplorerFiles.length === 0 && (
                 <div className="px-2 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
-                  No matching files
+                  {workspaceIndex ? 'No matching files' : 'Indexing files…'}
                 </div>
               )}
             </div>
@@ -664,7 +696,6 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
         )}
 
         <CodeEditorPane
-          ref={codeEditorPaneRef}
           onRequestCloseFile={(filePath) => void requestCloseFile(filePath)}
         />
       </div>
@@ -727,6 +758,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
                   Esc
                 </kbd>
               </div>
+              {indexNotice}
               <div ref={quickOpenListRef} role="listbox" className="min-h-0 flex-1 overflow-y-auto p-1.5">
                 {quickOpenMatches.map((file, index) => {
                   const active = index === quickOpenIndex;
@@ -767,7 +799,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
                 })}
                 {quickOpenMatches.length === 0 && (
                   <div className="px-4 py-8 text-center text-[12.5px] text-[var(--text-muted)]">
-                    No matching files in workspace
+                    {workspaceIndex ? 'No matching files in workspace' : 'Indexing files…'}
                   </div>
                 )}
               </div>

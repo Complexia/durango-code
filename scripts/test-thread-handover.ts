@@ -23,6 +23,7 @@ import {
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
   buildHandoverSystemNote,
+  handoverSummary,
   extractAnsweredQuestions,
   nextPendingHandoverState,
   normalizeHandoverMessages,
@@ -594,6 +595,39 @@ const run = async () => {
       ),
       true
     );
+
+    // Six changed workspaces must never silently become a successful five.
+    const workspaces = await Promise.all(Array.from({ length: 6 }, async (_, index) => {
+      const dir = path.join(tmpRoot, `edited-${index}`);
+      await initRepo(dir);
+      await fs.writeFile(path.join(dir, 'work.txt'), String(index));
+      return { name: `edited-${index}`, path: dir };
+    }));
+    const overflow = await captureHandoverGitBundle({
+      projectPath: adoptedBase, durangoWorkspaces: workspaces,
+      inspectDurangoProject: async () => ({ eligible: true, baseRoot: adoptedBase }),
+    });
+    assert.equal(overflow.extraWorkspaces.length, 4);
+    assert.match(overflow.git.warnings[0], /5 of 6 workspaces.*edited-0/);
+    await assert.rejects(encodeHandoverBundle(overflow), /Handover stopped.*5 of 6/);
+    const blocked = await applyHandoverGitBundle(targetDir, overflow);
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /edited-0/);
+    const big = path.join(workspaces[0].path, 'large.dat');
+    await fs.writeFile(big, '');
+    await fs.truncate(big, 6 * 1024 * 1024);
+    const tooLarge = await captureGitHandoverState(workspaces[0].path);
+    assert.match(tooLarge.warnings.join(' '), /large.dat.*5 MiB/);
+    await assert.rejects(encodeHandoverBundle({ git: captured, extraWorkspaces: [{ git: tooLarge }] }), /large.dat/);
+    const brokenTarget = path.join(tmpRoot, 'missing-project');
+    await fs.mkdir(brokenTarget);
+    const incomplete = await applyHandoverGitBundle(brokenTarget, { git: captured });
+    assert.equal(incomplete.ok, false);
+    assert.match(incomplete.error, /source thread was kept/);
+    assert.equal(handoverSummary({
+      workspaceName: 'api', changedFileCount: 3,
+      extraWorkspaces: [{ name: 'ui', path: '/ui', changedFileCount: 2 }],
+    }), '2 workspaces (api, ui) · 5 changed files');
 
     // 9. Answered questions formatting, secret redaction, and preservation in handover context
     const formattedQA = formatAnsweredQuestions(

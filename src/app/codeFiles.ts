@@ -1,3 +1,5 @@
+export const MAX_WATCHED_EDITOR_FILES = 250;
+
 export const isPdfFilePath = (filePath: string | null | undefined) =>
   Boolean(filePath && /\.pdf$/i.test(filePath));
 
@@ -52,6 +54,14 @@ export const selectOpenFileShellSignatures = (state: { openFiles: readonly OpenF
   }
   return cachedOpenFileShellSignatures;
 };
+
+export function prioritizedWatchPaths(paths: readonly string[], active: string | null) {
+  const watched = paths.slice(0, MAX_WATCHED_EDITOR_FILES);
+  if (active && !watched.includes(active) && paths.includes(active)) {
+    watched[watched.length - 1] = active;
+  }
+  return watched;
+}
 
 // Namespaced tab key for files fetched from a paired remote machine, keeping
 // the filename and extension intact while preventing collisions with local paths.

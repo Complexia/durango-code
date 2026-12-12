@@ -39,6 +39,9 @@ const execFileAsync = promisify(execFile);
 // other's work.
 
 const THREAD_SYNC_BATCH = 50;
+const PROJECT_BATCH = 500;
+const UPLOAD_CONCURRENCY = 4;
+let failedUploadPasses = 0;
 const SYNC_DEBOUNCE_MS = 15_000;
 const SYNC_MAX_WAIT_MS = 60_000;
 const CODE_POLL_MS = 60_000;
@@ -198,6 +201,7 @@ const syncOwnerIdentity = (session) => {
 
 const resetAccountScopedState = (ownerId) => {
   syncOwnerId = ownerId;
+  failedUploadPasses = 0;
   serverStateSeeded = false;
   knownThreadStates = new Map();
   serverRemovedThreadIds = new Set();
@@ -662,9 +666,9 @@ const syncSnapshot = async (token, storeState, threads, { ownerId, generation, s
     ledgerDirty = !saved;
   }
 
-  const removedThreadIds = ledger.threadIds.filter((id) => !localThreads.has(id)).slice(0, MAX_REMOVALS_PER_SNAPSHOT);
+  const removedThreadIds = ledger.threadIds.filter((id) => !localThreads.has(id));
   const removedProjectIds = ledger.projectIds.filter((id) => !localProjects.has(id));
-  const restoredThreadIds = [...localThreads].filter((id) => serverRemovedThreadIds.has(id)).slice(0, MAX_REMOVALS_PER_SNAPSHOT);
+  const restoredThreadIds = [...localThreads].filter((id) => serverRemovedThreadIds.has(id));
   const projectsKey = JSON.stringify(projectPayloads);
   const sendProjects = projectsKey !== sentProjectsKey;
   const changes = removedThreadIds.length + removedProjectIds.length + restoredThreadIds.length;
@@ -674,27 +678,39 @@ const syncSnapshot = async (token, storeState, threads, { ownerId, generation, s
   // and those deletions must still be sent once it can apply them.
   let applied = false;
   if (sendProjects || changes > 0) {
-    const response = await api(token, '/api/sync/snapshot', {
-      method: 'POST',
-      signal,
-      body: JSON.stringify({
-        projects: sendProjects ? projectPayloads : [],
-        removedProjectIds,
-        removedThreadIds,
-        restoredThreadIds,
-      }),
-    });
-    ensureCurrentSync(generation, signal);
+    // Project upserts and removals each have their own server limit. Keep the
+    // ledger until all pages acknowledge removals (replays are idempotent).
+    const outgoing = sendProjects ? projectPayloads : [];
+    applied = true;
+    const pages = Math.max(
+      1,
+      Math.ceil(Math.max(outgoing.length, removedProjectIds.length) / PROJECT_BATCH),
+      Math.ceil(Math.max(removedThreadIds.length, restoredThreadIds.length) / MAX_REMOVALS_PER_SNAPSHOT)
+    );
+    for (let page = 0; page < pages; page++) {
+      const i = page * PROJECT_BATCH;
+      const j = page * MAX_REMOVALS_PER_SNAPSHOT;
+      const response = await api(token, '/api/sync/snapshot', {
+        method: 'POST',
+        signal,
+        body: JSON.stringify({
+          projects: outgoing.slice(i, i + PROJECT_BATCH),
+          removedProjectIds: removedProjectIds.slice(i, i + PROJECT_BATCH),
+          removedThreadIds: removedThreadIds.slice(j, j + MAX_REMOVALS_PER_SNAPSHOT),
+          restoredThreadIds: restoredThreadIds.slice(j, j + MAX_REMOVALS_PER_SNAPSHOT),
+        }),
+      });
+      ensureCurrentSync(generation, signal);
+      applied &&= response?.removals === true;
+    }
     sentProjectsKey = projectsKey;
-    applied = response?.removals === true;
     if (applied) {
       for (const id of restoredThreadIds) serverRemovedThreadIds.delete(id);
       for (const id of removedThreadIds) serverRemovedThreadIds.add(id);
     }
   }
 
-  // Ids over the per-snapshot cap, and any the server didn't apply, stay for
-  // the next pass.
+  // Keep unacknowledged removals for replay.
   const sentThreads = new Set(applied ? removedThreadIds : []);
   const nextThreadIds = [...localThreads, ...ledger.threadIds.filter((id) => !localThreads.has(id) && !sentThreads.has(id))];
   const nextProjectIds = applied ? [...localProjects] : [...localProjects, ...removedProjectIds];
@@ -759,6 +775,7 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
     return !known || known.transcriptHash !== syncVersionOf(entry) || known.usageChecked !== true;
   });
   totals.threads = threadIndex.entries.length;
+  let failedUploads = 0;
   for (const group of syncBatches(changed)) {
     ensureCurrentSync(generation, signal);
     const read = await readThreadsToSync(
@@ -799,35 +816,58 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
       }),
     });
 
-    const uploads = Array.isArray(response?.uploads) ? response.uploads : [];
+    ensureCurrentSync(generation, signal);
+    if (!Array.isArray(response?.uploads)) throw new Error('Invalid thread upload response.');
+    const uploads = response.uploads;
     const byThreadId = new Map(batch.map((entry) => [entry.thread.id, entry]));
-    const confirmed = [];
-    for (const upload of uploads) {
-      const entry = byThreadId.get(upload?.threadId);
-      if (!entry || !upload?.url) continue;
-      const put = await fetchForSync(upload.url, {
-        method: 'PUT',
-        body: entry.serialized,
-        signal,
-        headers: { 'content-type': 'application/json' },
-      });
-      if (!put.ok) throw new Error(`Transcript upload failed (${put.status})`);
-      confirmed.push({
-        threadId: entry.thread.id,
-        transcriptHash: entry.hash,
-        transcriptSize: Buffer.byteLength(entry.serialized),
-      });
+    if (uploads.some((upload) => !byThreadId.has(upload?.threadId))) {
+      throw new Error('Unrecognized thread upload response.');
     }
+    const confirmed = [];
+    const failed = new Set();
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < uploads.length && !signal.aborted) {
+        const upload = uploads[cursor++];
+        const entry = byThreadId.get(upload.threadId);
+        if (!entry) continue;
+        try {
+          if (!upload.url) throw new Error('Missing upload URL.');
+          const put = await fetchForSync(upload.url, {
+            method: 'PUT',
+            body: entry.serialized,
+            signal,
+            headers: { 'content-type': 'application/json' },
+          });
+          if (!put.ok) throw new Error('Upload rejected.');
+          confirmed.push({
+            threadId: entry.thread.id,
+            transcriptHash: entry.hash,
+            transcriptSize: Buffer.byteLength(entry.serialized),
+          });
+        } catch {
+          failed.add(entry.thread.id);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(uploads.length, UPLOAD_CONCURRENCY) }, worker));
+    ensureCurrentSync(generation, signal);
     if (confirmed.length > 0) {
-      await api(token, '/api/sync/threads/complete', {
+      const result = await api(token, '/api/sync/threads/complete', {
         method: 'POST',
         signal,
         body: JSON.stringify({ uploads: confirmed }),
       });
+      ensureCurrentSync(generation, signal);
+      if (!result?.ok || (result.confirmed !== undefined && result.confirmed !== confirmed.length)) {
+        throw new Error('The server did not confirm all transcript uploads.');
+      }
     }
-    // Threads whose transcript the server already had (hash match) are synced
-    // too — remember every hash in the batch, not just fresh uploads.
+    failedUploads += failed.size;
+    // Hash matches and acknowledged uploads are complete. Leave every failed
+    // version outstanding so the next pass only asks for those uploads.
     for (const { entry, payload } of payloads) {
+      if (failed.has(entry.thread.id)) continue;
       knownThreadStates.set(entry.thread.id, {
         transcriptHash: entry.hash,
         totalTokens: payload.usage.totalTokens,
@@ -836,6 +876,7 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
     }
     totals.transcriptsUploaded += confirmed.length;
   }
+  return failedUploads;
 };
 
 const getGitRootSafe = async (startPath) => {
@@ -1077,7 +1118,7 @@ const runSyncPass = async (
       signal,
     });
     ensureCurrentSync(generation, signal);
-    await syncThreads(session.token, { ...threadIndex, entries }, { generation, signal });
+    const failedUploads = await syncThreads(session.token, { ...threadIndex, entries }, { generation, signal });
     ensureCurrentSync(generation, signal);
     let codeFailures = [];
     if (settings.syncCode) {
@@ -1112,12 +1153,20 @@ const runSyncPass = async (
     ensureCurrentSync(generation, signal);
 
     const hasCodeError = settings.syncCode && codeFailures.length > 0;
-    lastErrorFromCodeSync = hasCodeError;
+    const errors = [...codeFailures];
+    if (failedUploads) {
+      const retry = ++failedUploadPasses <= 4;
+      if (retry) scheduleSync(Math.min(60_000, 5000 * 2 ** (failedUploadPasses - 1)));
+      errors.unshift(`${failedUploads} transcript upload(s) failed. ${retry ? 'Retrying automatically.' : 'Try Sync now.'}`);
+    } else {
+      failedUploadPasses = 0;
+    }
+    lastErrorFromCodeSync = hasCodeError && !failedUploads;
     setStatus({
       syncing: false,
       lastSyncAt: new Date().toISOString(),
-      lastError: hasCodeError ? codeFailures.join('\n') : null,
-      backfillDone: true,
+      lastError: errors.length ? errors.join('\n') : null,
+      backfillDone: !failedUploads,
       counts: { ...totals },
     });
   } catch (error) {
@@ -1258,6 +1307,7 @@ export const workspaceSyncNow = () => {
   if (!settings.enabled) return Promise.resolve({ ...status });
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = null;
+  failedUploadPasses = 0;
   return runSync({ retryFailedPublishes: true }).then(() => ({ ...status }));
 };
 

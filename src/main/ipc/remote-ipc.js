@@ -12,6 +12,7 @@ import {
 } from '../durango-workspaces.js';
 import {
   applyHandoverGitBundle,
+  handoverCaptureIssue,
   captureHandoverGitBundle,
   checkGitHandoverTarget,
   decodeHandoverBundle,
@@ -312,6 +313,8 @@ export function registerRemoteIpc({
         git: captured.git,
         ...(captured.extraWorkspaces.length > 0 ? { extraWorkspaces: captured.extraWorkspaces } : {}),
       };
+      const issue = handoverCaptureIssue(bundle, targetProjectId !== REMOTE_NO_PROJECT_ID);
+      if (issue) return { ok: false, error: issue };
       let compressed;
       try {
         compressed = await encodeHandoverBundle(bundle);
@@ -349,6 +352,8 @@ export function registerRemoteIpc({
       } catch (error) {
         return { ok: false, error: error?.message ?? 'Could not decode thread handover archive.' };
       }
+      const issue = handoverCaptureIssue(bundle, Boolean(localProjectPath) && localProjectId !== REMOTE_NO_PROJECT_ID);
+      if (issue) return { ok: false, error: issue };
       let applied = {
         ok: true,
         workingDir: localProjectPath,
@@ -398,6 +403,15 @@ export function registerRemoteIpc({
         targetMachineName,
       });
       if (!exported.ok || !exported.compressed) return exported;
+      // A legacy source may package omissions in warnings. Inspect the archive
+      // before forwarding to a host that may not check those warnings itself.
+      try {
+        const bundle = await decodeHandoverBundle(exported.compressed);
+        const issue = handoverCaptureIssue(bundle, targetProjectId !== REMOTE_NO_PROJECT_ID);
+        if (issue) return { ok: false, error: issue };
+      } catch (error) {
+        return { ok: false, error: error?.message ?? 'Could not inspect the handover archive.' };
+      }
       const imported = await handoverImportToRemote({
         machineId: targetMachineId,
         projectId: targetProjectId,

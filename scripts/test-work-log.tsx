@@ -15,7 +15,7 @@ import {
   summarizeActivities,
   summarizePlanEntries,
 } from '../src/app/activity';
-import { ActivityStreamBuffer } from '../src/app/activityBuffer';
+import { ActivityStreamBuffer, MessageChunkBuffer } from '../src/app/activityBuffer';
 import { ChatMessage } from '../src/app/chat';
 import { buildEditedThreadContext, workspaceRemovedResumeContext } from '../src/app/promptContext';
 import { createReasoningStream } from '../src/main/reasoning-stream.js';
@@ -981,3 +981,29 @@ assert.equal(
 }
 
 console.log('work log tests passed');
+
+{
+  const oldWindow = globalThis.window;
+  const timers = new Map<number, () => void>();
+  const delivered: string[] = [];
+  try {
+    Object.assign(globalThis, { window: {
+      setTimeout: (deliver: () => void, delay: number) => { timers.set(delay, deliver); return delay; },
+      clearTimeout: (id: number) => timers.delete(id),
+    } });
+    const chunks = new MessageChunkBuffer((_, id, text) => delivered.push(id + text),
+      (thread) => thread === 'slow' ? 2_000_000 : 0, (thread) => thread !== 'slow');
+    chunks.push('slow', 'a', '1');
+    chunks.push('fast', 'b', '2');
+    chunks.push('fast', 'b', '3');
+    const late = timers.get(1500)!;
+    timers.get(60)!();
+    assert.deepEqual(delivered, ['b23']);
+    chunks.flushAll();
+    late();
+    assert.deepEqual(delivered, ['b23', 'a1']);
+    assert.equal(timers.size, 0);
+  } finally {
+    Object.assign(globalThis, { window: oldWindow });
+  }
+}

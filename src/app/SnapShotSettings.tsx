@@ -14,7 +14,7 @@ export const openSnapShotOutline = async (filePath: string) => {
       return;
     }
     const store = useOrionStore.getState();
-    store.openFile(result.path, result.content);
+    store.openFile(result.path, result.content, { preview: result.preview });
     store.setSettingsOpen(false);
     store.setActiveTab('code');
   } catch {

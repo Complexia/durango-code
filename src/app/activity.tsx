@@ -1001,6 +1001,8 @@ const hasActivityDetails = (activity: AgentActivity) =>
 
 // One step as a single muted line (T3 Code's work log row): icon, what it did,
 // a +N −N or exit chip. Clicking a step with a call or output opens it in place.
+export const ActivitySearchContext = React.createContext<string | undefined>(undefined);
+
 const AgentActivityRow: React.FC<{
   activity: AgentActivity;
   runRunning: boolean;
@@ -1010,10 +1012,12 @@ const AgentActivityRow: React.FC<{
   /** Clickable even without details of its own (the live row opens its group). */
   expandable?: boolean;
   onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
-}> = React.memo(({ activity, runRunning, live = false, open, onToggle, expandable: forceExpandable, onSendMcpAppMessage }) => {
+}> = React.memo(({ activity, runRunning, live = false, open: manuallyOpen, onToggle, expandable: forceExpandable, onSendMcpAppMessage }) => {
   const status = effectiveStatus(activity, runRunning);
   const failed = activityFailed(activity);
   const label = activityLabel(activity);
+  const found = React.useContext(ActivitySearchContext) === activity.id;
+  const open = manuallyOpen || found;
   const expandable = forceExpandable ?? hasActivityDetails(activity);
 
   if (activity.mcpApp) {
@@ -1048,7 +1052,7 @@ const AgentActivityRow: React.FC<{
   const livePreview = isLiveThought ? liveThoughtPreview(activity.detail) : '';
 
   return (
-    <div className={`work-row ${status}${failed ? ' failed' : ''}${open ? ' open' : ''}`}>
+    <div data-found-activity={found || undefined} className={`work-row ${status}${failed ? ' failed' : ''}${open ? ' open' : ''}`}>
       <button
         type="button"
         className="work-row-line"
@@ -1159,7 +1163,9 @@ type ActivityGroupProps = {
 const ActivityGroup = React.memo(
   function ActivityGroup({ activities, runRunning, live }: ActivityGroupProps) {
     const [openRows, toggleRow] = useToggleSet();
-    const [expanded, setExpanded] = useState(false);
+    const [manuallyExpanded, setExpanded] = useState(false);
+    const found = React.useContext(ActivitySearchContext);
+    const expanded = manuallyExpanded || (!!found && activities.some((activity) => activity.id === found));
     const [thoughtExpanded, setThoughtExpanded] = useState(false);
     const toggleLiveThought = useCallback(() => setThoughtExpanded((value) => !value), []);
     const renderRows = () => (
@@ -1360,13 +1366,13 @@ export const AgentActivityCard = React.memo(
 );
 
 /** "Thinking" in the live step's place, so a starting step replaces it in place. */
-export const ThinkingRow: React.FC = () => (
+export const ThinkingRow: React.FC<{ label?: string }> = ({ label = 'Thinking' }) => (
   <div className="work-row thinking">
     <span className="work-row-line">
       <span className="work-row-icon">
         <Brain size={14} />
       </span>
-      <span className="work-row-label live">Thinking</span>
+      <span className="work-row-label live">{label}</span>
     </span>
   </div>
 );

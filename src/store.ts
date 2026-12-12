@@ -43,6 +43,7 @@ export {
   isAgentsPanelVisible,
   isNoProjectId,
   MAX_THREAD_PANES,
+  paneLimit,
   mergeBotNotificationPrefs,
   mergeDesktopControlSettings,
   mergeDurangoBotsSettings,

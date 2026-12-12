@@ -18,7 +18,7 @@ export const THREAD_SEARCH_INDEX_REFRESH_MS = 150;
 
 const RECENT_THREAD_LIMIT = 12;
 const RESULT_LIMIT = 50;
-const THREAD_RESULT_LIMIT = 40;
+const SEARCH_BATCH = 16;
 
 export type SearchQuery = {
   /** Distinct normalized words; every one must match for a result to count. */
@@ -111,12 +111,8 @@ const normalizedMessageText = (message: Message) => {
 const REMOTE_SCORES_TTL_MS = 30_000;
 type RemoteTokenScores = { fetchedAt: number; scores: Map<string, number> };
 const remoteBodyScores = new Map<string, RemoteTokenScores>();
-// The tokens each open search still wants, by search, and the request in
-// flight. Main runs one scan at a time and a newer request supersedes the one
-// in flight, so every request carries every token any open search still
-// lacks, not just the new ones: a superseded request's tokens that still
-// matter are always in the request that replaced it, and nothing has to be
-// asked again (or could loop).
+// Main runs one scan at a time. A newer search supersedes the scan,
+// rebuilding the queue from all open surfaces so none loses its tokens.
 const activeSearchTokens = new Map<string, readonly string[]>();
 let remoteBodyRequest: { tokens: ReadonlySet<string> } | null = null;
 const remoteExcerpts = new Map<string, string | null>();
@@ -134,24 +130,26 @@ const subscribeRemote = (listener: () => void) => {
   };
 };
 
-const fresh = (entry: RemoteTokenScores | undefined) =>
-  Boolean(entry && Date.now() - entry.fetchedAt < REMOTE_SCORES_TTL_MS);
+const fresh = (entry: RemoteTokenScores | undefined, asOf: number) =>
+  Boolean(entry && asOf - entry.fetchedAt < REMOTE_SCORES_TTL_MS);
 
-const missingRemoteTokens = () => {
+const missingRemoteTokens = (asOf: number) => {
   const missing = new Set<string>();
   for (const tokens of activeSearchTokens.values()) {
     // Main doesn't score tokens over 200 characters (a pasted path or URL).
     for (const token of tokens) {
-      if (token.length >= 2 && token.length <= 200 && !fresh(remoteBodyScores.get(token))) missing.add(token);
+      if (token.length >= 2 && token.length <= 200 && !fresh(remoteBodyScores.get(token), asOf)) missing.add(token);
     }
   }
   return [...missing];
 };
 
-const sendRemoteBodyRequest = (retryIfSupersededElsewhere = true) => {
-  const wanted = missingRemoteTokens();
+// A slow scan can outlive the cache TTL. Keep a single freshness cutoff
+// throughout pagination so later pages cannot invalidate earlier pages.
+const sendRemoteBodyRequest = (retryIfSupersededElsewhere = true, asOf = Date.now()) => {
+  const wanted = missingRemoteTokens(asOf).slice(0, SEARCH_BATCH);
   if (wanted.length === 0 || typeof window === 'undefined' || !window.orion?.searchThreads) return;
-  // The request in flight already asks for all of them.
+  // Other active searches may need additional pages after this one.
   if (remoteBodyRequest && wanted.every((token) => remoteBodyRequest!.tokens.has(token))) return;
   const request = { tokens: new Set(wanted) };
   remoteBodyRequest = request;
@@ -163,7 +161,7 @@ const sendRemoteBodyRequest = (retryIfSupersededElsewhere = true) => {
         // when it is still the newest request): ask once more.
         if (result && 'superseded' in result && remoteBodyRequest === request && retryIfSupersededElsewhere) {
           remoteBodyRequest = null;
-          sendRemoteBodyRequest(false);
+          sendRemoteBodyRequest(false, asOf);
         }
         return;
       }
@@ -181,7 +179,20 @@ const sendRemoteBodyRequest = (retryIfSupersededElsewhere = true) => {
         });
       }
       scored.forEach((token, index) => remoteBodyScores.set(token, { fetchedAt, scores: byToken[index] }));
+      if (remoteBodyScores.size > 128) {
+        const active = new Set([...activeSearchTokens.values()].flat());
+        for (const token of remoteBodyScores.keys()) {
+          if (remoteBodyScores.size <= 128) break;
+          if (!active.has(token)) remoteBodyScores.delete(token);
+        }
+      }
       bumpRemoteRevision();
+      // Continue only when main completed this entire page. Skipped tokens
+      // must not cause an automatic retry loop.
+      if (remoteBodyRequest === request && scored.length === SEARCH_BATCH) {
+        remoteBodyRequest = null;
+        sendRemoteBodyRequest(true, asOf);
+      }
     })
     .catch(() => {})
     .finally(() => {
@@ -208,6 +219,10 @@ const excerptKey = (threadId: string, tokens: readonly string[]) => `${threadId}
 
 /** Ask main for search-result excerpts of threads whose transcript isn't loaded. */
 export const requestRemoteExcerpts = (items: Array<{ threadId: string; tokens: string[] }>) => {
+  if (items.length > 100) {
+    for (let index = 0; index < items.length; index += 100) requestRemoteExcerpts(items.slice(index, index + 100));
+    return;
+  }
   const wanted = items.filter((item) => {
     const key = excerptKey(item.threadId, item.tokens);
     return !remoteExcerpts.has(key) && !remoteExcerptsPending.has(key);
@@ -234,14 +249,16 @@ export const requestRemoteExcerpts = (items: Array<{ threadId: string; tokens: s
  * Re-renders when main answers a transcript search, and asks it about
  * `tokens`. Searches pass the result to their memos so they re-score.
  */
-export const useRemoteThreadSearch = (tokens: readonly string[]) => {
-  const revision = useSyncExternalStore(subscribeRemote, () => remoteRevision, () => remoteRevision);
+const noSearchSubscription = () => () => {};
+export const useRemoteThreadSearch = (tokens: readonly string[], enabled = true) => {
+  const revision = useSyncExternalStore(enabled ? subscribeRemote : noSearchSubscription, () => remoteRevision, () => remoteRevision);
   const searchId = useId();
   const key = tokens.join(' ');
   useEffect(() => {
-    requestRemoteBodyScores(tokens, searchId);
+    if (enabled) requestRemoteBodyScores(tokens, searchId);
+    else releaseRemoteBodyScores(searchId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, searchId]);
+  }, [enabled, key, searchId]);
   useEffect(() => () => releaseRemoteBodyScores(searchId), [searchId]);
   return revision;
 };
@@ -266,13 +283,12 @@ export type ThreadSearchEntry = {
 type CachedThreadSearchEntry = {
   projectName: string;
   projectPath: string;
-  transcript: ThreadTranscript | undefined;
   entry: ThreadSearchEntry;
 };
 
 // Shared by every search surface (sidebar, composer @-mentions) and kept
 // across opens, so an unchanged thread is never indexed twice.
-const threadEntryCache = new WeakMap<Thread, CachedThreadSearchEntry>();
+const threadEntryCache = new WeakMap<ThreadTranscript, CachedThreadSearchEntry>();
 
 // Recent results need metadata and one excerpt, not a transcript index.
 const buildThreadSearchSummary = (
@@ -296,12 +312,12 @@ export const getThreadSearchEntry = (
   projectPath: string
 ): ThreadSearchEntry => {
   const transcript = useOrionStore.getState().transcripts?.[thread.id];
-  const cached = threadEntryCache.get(thread);
+  const cached = transcript && threadEntryCache.get(transcript);
   if (
     cached &&
     cached.projectName === projectName &&
     cached.projectPath === projectPath &&
-    cached.transcript === transcript
+    cached.entry.thread === thread
   ) {
     return cached.entry;
   }
@@ -310,7 +326,7 @@ export const getThreadSearchEntry = (
     messages: transcript?.messages ?? null,
     body: transcript ? transcript.messages.map(normalizedMessageText) : null,
   };
-  threadEntryCache.set(thread, { projectName, projectPath, transcript, entry });
+  if (transcript) threadEntryCache.set(transcript, { projectName, projectPath, entry });
   return entry;
 };
 
@@ -410,6 +426,7 @@ export const highlightMatches = (text: string, tokens: readonly string[]): React
   const lower = text.toLowerCase();
   const ranges: Array<[number, number]> = [];
   for (const token of tokens) {
+    if (!token) continue;
     for (let index = lower.indexOf(token); index !== -1 && ranges.length < 24; index = lower.indexOf(token, index + token.length)) {
       if (token.length > 1 || isWordStart(lower, index)) ranges.push([index, index + token.length]);
     }
@@ -556,7 +573,7 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- transcripts: entries read them
   }, [hasQuery, projectById, threads, transcripts]);
 
-  const results = useMemo<SearchResult[]>(() => {
+  const allResults = useMemo<SearchResult[]>(() => {
     if (!hasQuery) {
       return threadEntries
         .map((entry) => ({ kind: 'thread', key: `thread:${entry.thread.id}`, score: 0, entry }));
@@ -582,11 +599,15 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
       if (score > 0) threadMatches.push({ kind: 'thread', key: `thread:${entry.thread.id}`, score, entry });
     }
     threadMatches.sort(compareThreadSearchResults);
-    matches.push(...threadMatches.slice(0, THREAD_RESULT_LIMIT));
-    return matches.sort((a, b) => b.score - a.score).slice(0, RESULT_LIMIT);
+    matches.push(...threadMatches);
+    return matches.sort((a, b) => b.score - a.score);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- remoteRevision: scores read main's answers
   }, [hasQuery, parsedQuery, projectEntries, remoteRevision, threadEntries, threadStats]);
 
+  const [requestedPage, setPage] = useState(0);
+  const page = Math.min(requestedPage, Math.max(0, Math.ceil(allResults.length / RESULT_LIMIT) - 1));
+  const offset = page * RESULT_LIMIT;
+  const results = useMemo(() => allResults.slice(offset, offset + RESULT_LIMIT), [allResults, offset]);
   // Excerpts of listed threads whose transcript isn't loaded come from main.
   useEffect(() => {
     requestExcerptsFor(
@@ -595,7 +616,11 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
     );
   }, [parsedQuery, results]);
 
-  useEffect(() => setActiveIndex(0), [parsedQuery]);
+  useEffect(() => setPage(0), [parsedQuery]);
+  useEffect(() => {
+    setActiveIndex(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [parsedQuery, page]);
 
   useEffect(() => {
     listRef.current
@@ -614,7 +639,8 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
     if (event.nativeEvent.isComposing) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setActiveIndex((index) => Math.min(index + 1, results.length - 1));
+      if (activeIndex === RESULT_LIMIT - 1 && offset + results.length < allResults.length) setPage(page + 1);
+      else setActiveIndex((index) => Math.max(0, Math.min(index + 1, results.length - 1)));
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       setActiveIndex((index) => Math.max(index - 1, 0));
@@ -691,6 +717,13 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
           <div className="thread-search-empty">{hasQuery ? 'No matches' : 'No threads yet'}</div>
         )}
       </div>
+      {allResults.length > RESULT_LIMIT && (
+        <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--text-secondary)]">
+          <button type="button" className="disabled:opacity-40" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
+          <span aria-live="polite">{offset + 1}–{offset + results.length} of {allResults.length}</span>
+          <button type="button" className="disabled:opacity-40" disabled={offset + results.length >= allResults.length} onClick={() => setPage(page + 1)}>Next</button>
+        </div>
+      )}
     </div>
   );
 });

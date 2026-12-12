@@ -361,7 +361,7 @@ export const captureGitHandoverState = async (workingDir) => {
       const { stdout: countOut } = await git(gitRoot, countArgs, { timeout: 10_000 });
       unpushedCount = Number.parseInt(countOut.trim(), 10) || 0;
     } catch {
-      unpushedCount = 0;
+      warnings.push('Could not verify unpushed commits. Check Git history and retry.');
     }
     if (unpushedCount > 0 && unpushedCount <= MAX_HANDOVER_UNPUSHED_COMMITS) {
       const tmpFile = path.join(os.tmpdir(), `durango-handover-${crypto.randomUUID()}.bundle`);
@@ -398,6 +398,11 @@ export const captureGitHandoverState = async (workingDir) => {
   const untrackedFiles = [];
   let untrackedBytes = 0;
   let skippedUntrackedCount = 0;
+  const skippedNames = [];
+  const skipFile = (name) => {
+    skippedUntrackedCount += 1;
+    if (skippedNames.length < 4) skippedNames.push(name);
+  };
 
   const [stagedRes, unstagedRes, untrackedListRes, statusEntries] = await Promise.all([
     git(gitRoot, ['diff', '--cached', '--binary'], {
@@ -409,7 +414,10 @@ export const captureGitHandoverState = async (workingDir) => {
     git(gitRoot, ['ls-files', '--others', '--exclude-standard', '-z'], {
       maxBuffer: 8 * 1024 * 1024,
     }).catch((error) => ({ error })),
-    readGitStatusEntries(gitRoot).catch(() => []),
+    readGitStatusEntries(gitRoot).catch(() => {
+      warnings.push('Could not inspect changed files. Check Git status and retry.');
+      return [];
+    }),
   ]);
 
   if (stagedRes?.error) {
@@ -441,29 +449,29 @@ export const captureGitHandoverState = async (workingDir) => {
     const resolvedRoot = await fs.realpath(gitRoot).catch(() => path.resolve(gitRoot));
     for (const rawRel of relPaths) {
       if (untrackedFiles.length >= MAX_HANDOVER_UNTRACKED_FILES) {
-        skippedUntrackedCount += 1;
+        skipFile(rawRel);
         continue;
       }
       const rel = sanitizeHandoverRelativePath(rawRel);
-      if (!rel) continue;
+      if (!rel) { skipFile(rawRel); continue; }
       const absPath = path.resolve(gitRoot, rel);
       try {
         const lstat = await fs.lstat(absPath);
         if (lstat.isSymbolicLink() || !lstat.isFile()) {
-          skippedUntrackedCount += 1;
+          skipFile(rawRel);
           continue;
         }
         const realFile = await fs.realpath(absPath);
         if (!realFile.startsWith(`${resolvedRoot}${path.sep}`)) {
-          skippedUntrackedCount += 1;
+          skipFile(rawRel);
           continue;
         }
         if (lstat.size > MAX_HANDOVER_UNTRACKED_FILE_BYTES) {
-          warnings.push(`Skipped large untracked file ${rel} (${Math.round(lstat.size / (1024 * 1024))} MB).`);
+          skipFile(`${rel} (over ${MAX_HANDOVER_UNTRACKED_FILE_BYTES / 1024 ** 2} MiB)`);
           continue;
         }
         if (untrackedBytes + lstat.size > MAX_HANDOVER_UNTRACKED_TOTAL_BYTES) {
-          skippedUntrackedCount += 1;
+          skipFile(rawRel);
           continue;
         }
         const buf = await fs.readFile(absPath);
@@ -474,11 +482,11 @@ export const captureGitHandoverState = async (workingDir) => {
           ...(process.platform !== 'win32' && (lstat.mode & 0o111) !== 0 ? { executable: true } : {}),
         });
       } catch {
-        skippedUntrackedCount += 1;
+        skipFile(rawRel);
       }
     }
     if (skippedUntrackedCount > 0) {
-      warnings.push(`Skipped ${skippedUntrackedCount} untracked file(s) due to size/count/symlink limits.`);
+      warnings.push(`Skipped ${skippedUntrackedCount} untracked file(s) including ${skippedNames.join(", ")}. Check permissions, symlinks and limits (${MAX_HANDOVER_UNTRACKED_FILES} files, ${MAX_HANDOVER_UNTRACKED_TOTAL_BYTES / 1024 ** 2} MiB total).`);
     }
   }
 
@@ -549,11 +557,14 @@ export const captureHandoverGitBundle = async ({
     const candidates = [];
     const seenPaths = new Set();
 
-    const addCandidate = async (ws) => {
+    const addCandidate = async (ws, active = false) => {
       if (!ws || typeof ws !== 'object') return;
       const rawPath = ws.workingDir || ws.path;
       const canonical = await canonicalExistingDir(rawPath);
-      if (!canonical) return;
+      if (!canonical) {
+        if (active) throw new Error(`Could not read the active workspace ${ws.name || rawPath}. Check the path and retry.`);
+        return;
+      }
       if (canonicalBase && canonical === canonicalBase) return;
       if (ws.repo && canonicalBase) {
         const wsRepo = await canonicalExistingDir(ws.repo);
@@ -587,7 +598,7 @@ export const captureHandoverGitBundle = async ({
       });
     };
 
-    if (durangoWorkspace) await addCandidate(durangoWorkspace);
+    if (durangoWorkspace) await addCandidate(durangoWorkspace, true);
     if (Array.isArray(durangoWorkspaces)) {
       for (const ws of durangoWorkspaces) await addCandidate(ws);
     }
@@ -616,11 +627,15 @@ export const captureHandoverGitBundle = async ({
     }
 
     if (candidates.length > 0) {
+      const unreadable = [];
       const captured = (
         await Promise.all(
           candidates.map(async ({ ws }, order) => {
             const gitState = await captureGitHandoverState(ws.workingDir || ws.path);
-            if (!gitState) return null;
+            if (!gitState) {
+              unreadable.push(ws.name || ws.path || ws.workingDir);
+              return null;
+            }
             const enriched = {
               ...gitState,
               fromDurangoWorkspace: true,
@@ -643,6 +658,15 @@ export const captureHandoverGitBundle = async ({
           return b.order - a.order;
         });
         const [primary, ...rest] = captured;
+        const omitted = rest.slice(MAX_HANDOVER_EXTRA_WORKSPACES);
+        if (omitted.length || unreadable.length) {
+          const names = [...omitted.map(({ ws }) => ws.name || ws.path || ws.workingDir), ...unreadable];
+          primary.git.warnings.unshift(
+            `Captured ${captured.length - omitted.length} of ${candidates.length} workspaces. ` +
+            `Omitted ${names.slice(0, 5).join(', ')}${names.length > 5 ? '…' : ''}. ` +
+            (omitted.length ? `Finish or detach workspaces until at most ${MAX_HANDOVER_EXTRA_WORKSPACES + 1} remain.` : 'Check workspace access.')
+          );
+        }
         const extraWorkspaces = rest
           .slice(0, MAX_HANDOVER_EXTRA_WORKSPACES)
           .map(({ ws, git: extraGit }) => ({
@@ -657,9 +681,13 @@ export const captureHandoverGitBundle = async ({
           primaryWorkspace: primary.ws,
         };
       }
+      throw new Error(`Could not read any workspace for handover. Check access to ${unreadable.slice(0, 5).join(', ')}.`);
     }
   }
 
+  if (durangoWorkspace?.workingDir || durangoWorkspace?.path) {
+    throw new Error('Could not inspect the active workspace. Check the project and retry.');
+  }
   const fallbackDir = workingDir || projectPath || null;
   const gitState = fallbackDir ? await captureGitHandoverState(fallbackDir) : null;
   return {
@@ -695,7 +723,8 @@ export const checkGitHandoverTarget = async (
   } catch {
     return { ok: true, isDurangoRepo: false, isGitRepo: false };
   }
-  const entries = await readGitStatusEntries(gitRoot).catch(() => []);
+  const entries = await readGitStatusEntries(gitRoot).catch(() => null);
+  if (!entries) return { ok: false, error: 'Could not verify the destination working tree. Check Git status and retry.' };
   const targetBranch = await getCurrentGitBranch(gitRoot).catch(() => null);
   const needsBranchSwitch = Boolean(branch && targetBranch && branch !== targetBranch);
   if (entries.length > 0 && (hasGitChanges || needsBranchSwitch)) {
@@ -722,6 +751,7 @@ export const applyGitHandoverState = async (
     createDurangoWorkspace = null,
     workspaceNameHint = null,
     workspaceTargets = null,
+    requireWorkspace = false,
     threadId = undefined,
   } = {}
 ) => {
@@ -805,6 +835,9 @@ export const applyGitHandoverState = async (
     }
   }
 
+  if (requireWorkspace && !durangoWorkspace) {
+    return { ok: false, error: 'Multiple workspaces require a workspace-enabled destination project.' };
+  }
   let gitRoot;
   try {
     gitRoot = await getGitRoot(workingDir);
@@ -823,7 +856,8 @@ export const applyGitHandoverState = async (
   const currentTargetBranch = await getCurrentGitBranch(gitRoot).catch(() => null);
   const needsBranchSwitch = Boolean(gitState.branch && currentTargetBranch && gitState.branch !== currentTargetBranch);
   if (!durangoWorkspace && (hasGitMutation || needsBranchSwitch)) {
-    const existingDirty = await readGitStatusEntries(gitRoot).catch(() => []);
+    const existingDirty = await readGitStatusEntries(gitRoot).catch(() => null);
+    if (!existingDirty) return { ok: false, error: 'Could not verify the destination working tree. Check Git status and retry.' };
     if (existingDirty.length > 0) {
       return {
         ok: false,
@@ -865,6 +899,7 @@ export const applyGitHandoverState = async (
   }
 
   // 2. Checkout branch / HEAD commit safely.
+  const notes = [];
   let effectiveBranch = currentTargetBranch;
   if (headAvailable && gitState.headSha) {
     const desiredBranch =
@@ -876,7 +911,7 @@ export const applyGitHandoverState = async (
         const sameOrAncestor = await gitIsAncestor(gitRoot, `refs/heads/${desiredBranch}`, gitState.headSha);
         if (!sameOrAncestor) {
           targetBranch = `${desiredBranch}-handover-${gitState.headSha.slice(0, 7)}`;
-          warnings.push(
+          notes.push(
             `Local branch "${desiredBranch}" had divergent commits on target; checked out "${targetBranch}" instead.`
           );
         }
@@ -908,12 +943,11 @@ export const applyGitHandoverState = async (
       }
     }
   } else if (gitState.headSha) {
-    warnings.push(
-      `Commit ${gitState.headSha.slice(0, 7)} was not found on the target repository; applied working tree changes onto ${
-        currentTargetBranch ?? 'current HEAD'
-      }.`
-    );
+    warnings.push(`Commit ${gitState.headSha.slice(0, 7)} is missing on the destination. Push or fetch it first.`);
   }
+  // The incoming diffs are relative to the captured commit. Never replay
+  // them onto a fallback branch or continue after a conflicted application.
+  if (warnings.length) return { ok: true, workingDir, durangoWorkspace, warnings };
 
   // 3. Apply staged diff into index & working tree.
   if (typeof gitState.stagedPatch === 'string' && gitState.stagedPatch.length > 0) {
@@ -937,6 +971,8 @@ export const applyGitHandoverState = async (
     }
   }
 
+  if (warnings.length) return { ok: true, workingDir, durangoWorkspace, warnings };
+
   // 4. Apply unstaged diff into working tree.
   if (typeof gitState.unstagedPatch === 'string' && gitState.unstagedPatch.length > 0) {
     const tmpPatch = path.join(os.tmpdir(), `durango-handover-unstaged-${crypto.randomUUID()}.patch`);
@@ -958,19 +994,24 @@ export const applyGitHandoverState = async (
     }
   }
 
+  if (warnings.length) return { ok: true, workingDir, durangoWorkspace, warnings };
+
   // 5. Write untracked files safely inside gitRoot.
   if (Array.isArray(gitState.untrackedFiles) && gitState.untrackedFiles.length > 0) {
     const resolvedRoot = await fs.realpath(gitRoot).catch(() => path.resolve(gitRoot));
     for (const file of gitState.untrackedFiles) {
       const rel = sanitizeHandoverRelativePath(file?.path);
-      if (!rel || typeof file?.contentBase64 !== 'string') continue;
+      if (!rel || typeof file?.contentBase64 !== 'string') {
+        warnings.push('Could not restore an invalid untracked file.');
+        continue;
+      }
       const destPath = path.resolve(resolvedRoot, rel);
-      if (!destPath.startsWith(`${resolvedRoot}${path.sep}`)) continue;
       try {
+        if (!destPath.startsWith(`${resolvedRoot}${path.sep}`)) throw new Error('Invalid destination path.');
         const buf = Buffer.from(file.contentBase64, 'base64');
-        if (buf.length > MAX_HANDOVER_UNTRACKED_FILE_BYTES) continue;
+        if (buf.length > MAX_HANDOVER_UNTRACKED_FILE_BYTES) throw new Error('File too large.');
         await fs.mkdir(path.dirname(destPath), { recursive: true });
-        await fs.writeFile(destPath, buf);
+        await fs.writeFile(destPath, buf, { flag: 'wx' });
         if (file.executable && process.platform !== 'win32') {
           await fs.chmod(destPath, 0o755).catch(() => {});
         }
@@ -983,6 +1024,7 @@ export const applyGitHandoverState = async (
   return {
     ok: true,
     workingDir,
+    notes,
     branch: effectiveBranch,
     durangoWorkspace,
     claimedFromSpare,
@@ -1007,6 +1049,8 @@ export const applyHandoverGitBundle = async (
     threadId = undefined,
   } = {}
 ) => {
+  const issue = handoverCaptureIssue(bundle, Boolean(projectPath));
+  if (issue) return { ok: false, error: issue };
   const primaryGit = bundle?.git ?? null;
   const primaryResult = await applyGitHandoverState(projectPath, primaryGit, {
     inspectDurangoProject,
@@ -1017,31 +1061,35 @@ export const applyHandoverGitBundle = async (
       title: bundle?.thread?.title,
     }),
     workspaceTargets: primaryGit?.sourceWorkspaceTargets ?? null,
+    requireWorkspace: Boolean(bundle.extraWorkspaces?.length),
     threadId,
   });
   if (!primaryResult.ok) return primaryResult;
 
-  const warnings = [...(primaryResult.warnings ?? [])];
+  const incomplete = (reason) => ({
+    ok: false,
+    error: `Handover stopped. ${reason} Check for partial changes on the destination before retrying. The source thread was kept.`,
+  });
+  if (primaryResult.warnings?.length) return incomplete(primaryResult.warnings.join(' '));
+  const warnings = [...(primaryResult.notes ?? [])];
   const durangoWorkspaces = primaryResult.durangoWorkspace ? [primaryResult.durangoWorkspace] : [];
   const extraWorkspaceSummaries = [];
 
-  const extras = Array.isArray(bundle?.extraWorkspaces) ? bundle.extraWorkspaces.slice(0, MAX_HANDOVER_EXTRA_WORKSPACES) : [];
+  const extras = bundle.extraWorkspaces ?? [];
   for (const extra of extras) {
-    if (!extra?.git) continue;
     const appliedExtra = await applyGitHandoverState(projectPath, extra.git, {
       inspectDurangoProject,
       createDurangoWorkspace,
       workspaceNameHint: extra.name || extra.git?.sourceWorkspaceName || 'handover-extra',
       workspaceTargets: extra.targets ?? extra.git?.sourceWorkspaceTargets ?? null,
+      requireWorkspace: true,
       threadId,
     });
-    if (!appliedExtra.ok) {
-      warnings.push(
-        `Could not transfer additional workspace "${extra.name ?? 'workspace'}": ${appliedExtra.error ?? 'unknown error'}`
-      );
-      continue;
+    if (!appliedExtra.ok || appliedExtra.warnings?.length || !appliedExtra.durangoWorkspace) {
+      const detail = appliedExtra.error || appliedExtra.warnings?.join(' ') || 'Workspace creation failed.';
+      return incomplete(`Could not transfer workspace "${extra.name ?? 'workspace'}". ${detail}`);
     }
-    if (appliedExtra.warnings?.length) warnings.push(...appliedExtra.warnings);
+    if (appliedExtra.notes?.length) warnings.push(...appliedExtra.notes);
     if (appliedExtra.durangoWorkspace) {
       durangoWorkspaces.push({ ...appliedExtra.durangoWorkspace, adopted: true });
       extraWorkspaceSummaries.push({
@@ -1050,6 +1098,7 @@ export const applyHandoverGitBundle = async (
         sourcePath: extra.sourcePath ?? extra.git?.sourceWorkspacePath ?? null,
         dirty: Boolean(extra.git?.dirty),
         changedFileCount: Number(extra.git?.changedFileCount) || 0,
+        unpushedCount: Number(extra.git?.unpushedCount) || 0,
       });
     }
   }
@@ -1084,15 +1133,42 @@ export const applyHandoverGitBundle = async (
   };
 };
 
+// Enforce at both ends. Older peers may send archives with capture warnings,
+// and older receivers would otherwise resume even with omitted source changes.
+export const handoverCaptureIssue = (bundle, hasProject = true) => {
+  const extras = bundle.extraWorkspaces ?? [];
+  if (!Array.isArray(extras) || extras.length > MAX_HANDOVER_EXTRA_WORKSPACES ||
+      extras.some((extra) => !extra?.git) || (extras.length && !bundle.git)) {
+    return `Incomplete workspace archive. Transfer at most ${MAX_HANDOVER_EXTRA_WORKSPACES + 1} workspaces.`;
+  }
+  const states = [bundle.git, ...extras.map((extra) => extra.git)].filter(Boolean);
+  for (const state of states) {
+    const label = state.sourceWorkspaceName ? `${state.sourceWorkspaceName} — ` : '';
+    if (state.warnings?.length) {
+      return `Handover stopped. ${label}${state.warnings.slice(0, 4).join(' ')} Resolve the omissions on the source and retry.`;
+    }
+    if ((state.unpushedCount > 0 && !state.bundleBase64) ||
+        (state.dirty && !state.stagedPatch && !state.unstagedPatch && !state.untrackedFiles?.length)) {
+      return `Handover stopped. ${label}Missing local changes. Commit and push on the source, then retry.`;
+    }
+    if (!hasProject && (state.dirty || state.unpushedCount || state.fromDurangoWorkspace)) {
+      return 'Choose a destination project to receive the workspace and local changes.';
+    }
+  }
+  return null;
+};
+
 /** Serializes and gzips a handover bundle into a Buffer under MAX_HANDOVER_ARCHIVE_BYTES. */
 export const encodeHandoverBundle = async (bundle) => {
+  const issue = handoverCaptureIssue(bundle);
+  if (issue) throw new Error(issue);
   const json = Buffer.from(JSON.stringify(bundle), 'utf8');
   if (json.length > MAX_HANDOVER_UNCOMPRESSED_BYTES) {
-    throw new Error('Handover bundle is too large to transfer.');
+    throw new Error(`Handover exceeds ${MAX_HANDOVER_UNCOMPRESSED_BYTES / 1024 ** 2} MiB. Push changes or shorten the thread and retry.`);
   }
   const compressed = await gzipAsync(json, { level: 6 });
   if (compressed.length > MAX_HANDOVER_ARCHIVE_BYTES) {
-    throw new Error('Compressed handover bundle exceeds the transfer size limit.');
+    throw new Error(`Compressed handover exceeds ${MAX_HANDOVER_ARCHIVE_BYTES / 1024 ** 2} MiB. Push changes or shorten the thread and retry.`);
   }
   return compressed;
 };

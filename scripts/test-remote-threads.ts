@@ -4,6 +4,7 @@
 //
 //   bun scripts/test-remote-threads.ts
 import assert from 'node:assert/strict';
+import { remoteReadError, setRemoteReadFailure, useRemoteReadFailures } from '../src/app/remoteThreadErrors';
 import {
   adoptRemoteSettings,
   classifyRemoteStopOutcome,
@@ -116,7 +117,11 @@ console.log('ok  refreshes wait for a just-started turn and keep this machine’
   );
   assert.deepEqual(missing, ['/host/attachments/b-log.txt']);
   // Fetched later: the remote-only path becomes the copy.
-  const later = mapRemoteAttachments(mapped, { '/host/attachments/b-log.txt': '/local/b-log.txt' });
+  const later = mapRemoteAttachments(mapped, { '/host/attachments/b-log.txt': '/local/b-log.txt' }, 'mirror');
+  assert.equal(later.messages[0].attachments?.[0].path, '/local/shot.png');
+  const large = mapRemoteAttachments([message('u2', { attachments: [{ ...other, size: 101 * 1024 ** 2 }] })], {});
+  assert.deepEqual(large.missing, [], 'over-limit files are never requested');
+  assert.match(large.messages[0].attachments?.[0].path, /^remote-only:/);
   assert.equal(later.messages[0].attachments?.[1].path, '/local/b-log.txt');
   assert.equal(mapped[1], messages[1], 'messages without attachments are untouched');
   console.log('ok  mirrored attachments point at this machine’s copies');
@@ -343,3 +348,13 @@ console.log('ok  refreshes wait for a just-started turn and keep this machine’
 }
 
 console.log('All remote-threads tests passed.');
+
+assert.match(remoteReadError('This thread is too large to transfer safely.'), /64 MiB.*host/);
+assert.equal(remoteReadError('Remote control is disabled.'), 'Remote control is disabled.');
+setRemoteReadFailure('test', {
+  machineId: 'remote', hostThreadId: 'source', message: 'Read failed', retry: () => setRemoteReadFailure('test'),
+});
+const failure = useRemoteReadFailures.getState().get('test');
+assert.equal(failure?.message, 'Read failed');
+failure?.retry();
+assert.equal(useRemoteReadFailures.getState().size, 0);

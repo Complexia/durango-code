@@ -71,6 +71,8 @@ import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution';
 // the editor means neither package enters the renderer's startup graph.
 loader.config({ monaco });
 
+export { DiffEditor } from '@monaco-editor/react';
+
 export default function MonacoEditor(props: EditorProps) {
   return <Editor {...props} />;
 }

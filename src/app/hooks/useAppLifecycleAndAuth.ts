@@ -1,3 +1,4 @@
+import { measureDesktop } from '../desktopPerformance';
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { toast } from 'sonner';
 import {
@@ -20,6 +21,8 @@ import type {
   WhatsNewState,
   WorkspaceSyncStatus,
 } from '../appTypes';
+import { guardDirtyFilesClose } from '../dirtyFileGuard';
+import { saveEditorFile } from '../editorSession';
 import { removeBootSkeleton } from '../bootSkeleton';
 import { useBotRefLinks } from '../botRefLinks';
 import { dispatchProjectsPayload } from '../durangoDispatch';
@@ -164,7 +167,10 @@ export function useAppLifecycleAndAuth({
   }, []);
   useEffect(() => {
     // Runs after the hydrated frame commits: the real sidebar is underneath.
-    if (storeHydrated) removeBootSkeleton();
+    if (storeHydrated) {
+      removeBootSkeleton();
+      measureDesktop('hydrated', 0);
+    }
   }, [storeHydrated]);
 
   const refreshDetectedProviders = useCallback(
@@ -676,6 +682,12 @@ export function useAppLifecycleAndAuth({
   const cancelRestartToUpdate = useCallback(() => setRestartToUpdateConfirmOpen(false), []);
   const confirmRestartToUpdate = useCallback(async () => {
     setRestartToUpdateConfirmOpen(false);
+    // Updater teardown starts before beforeunload can veto the restart.
+    const { openFiles, closeFile } = useOrionStore.getState();
+    if (await guardDirtyFilesClose({ files: openFiles, actionLabel: 'restarting', saveFile: saveEditorFile }) !== 'proceed') return;
+    for (const file of openFiles) {
+      if (file.isDirty && useOrionStore.getState().openFiles.includes(file)) closeFile(file.path);
+    }
     setAppUpdateBusy(true);
     try {
       // Stays busy on success: the app is on its way out. Only a restart that

@@ -497,6 +497,8 @@ export type Message = {
   kind?: 'text' | 'agent-run' | 'claude-background-intervention';
   status?: 'running' | 'done' | 'error' | 'stopped';
   statusText?: string;
+  /** Only on the temporary composer placeholder. */
+  preparationStage?: string;
   command?: string;
   activities?: AgentActivity[];
   startedAt?: string;
@@ -1036,6 +1038,9 @@ export type OpenFileRemote = {
 };
 
 export type OpenFile = {
+  /** Exact disk text when the tab first became dirty. Survives unmount and recovery. */
+  savedContent?: string;
+  preview?: 'binary' | 'large';
   path: string;
   content: string;
   isDirty: boolean;
@@ -1157,6 +1162,7 @@ export type SavedView = {
 };
 
 export type SplitViewSettings = {
+  largeGrid?: boolean;
   /**
    * Record every split into the sidebar's Saved views section as it is formed.
    * Off means splits are never written down: closing one loses it, which is the
@@ -1409,12 +1415,12 @@ export interface OrionState {
 
   setWorkspacePath: (path: string | null) => void;
 
-  openFile: (path: string, content: string, options?: { remote?: OpenFileRemote }) => void;
+  openFile: (path: string, content: string, options?: { remote?: OpenFileRemote; preview?: OpenFile["preview"] }) => void;
   closeFile: (path: string) => void;
   setActiveFile: (path: string) => void;
   updateOpenFileContent: (path: string, content: string) => void;
-  markFileSaved: (path: string, content?: string) => void;
-  refreshOpenFileFromDisk: (path: string, content?: string) => void;
+  markFileSaved: (path: string, content?: string, latest?: string) => void;
+  refreshOpenFileFromDisk: (path: string, content?: string, preview?: OpenFile["preview"]) => void;
   closeAllFiles: () => void;
 }
 

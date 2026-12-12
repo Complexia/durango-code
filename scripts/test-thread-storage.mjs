@@ -17,6 +17,8 @@ try {
     readThreadsIndex,
     readThreadsBatch,
     readThreadRawSync,
+    readThreadRecovery,
+    saveThreadRecoverySync,
     readThreadShells,
     readThreadsByIds,
     readThreadsForSync,
@@ -73,6 +75,30 @@ try {
   assert.deepEqual(index.entries.map((entry) => entry.id), [first.id, second.id]);
   assert.equal(index.entries[1].messageCount, 1);
   assert.ok(index.entries.every((entry) => entry.shellHash && entry.transcriptHash), 'each thread is a shell plus a transcript');
+
+  // Recovery writes never touch the manifest or mutate a conflicting record.
+  const fresh = { ...first, id: 'new-during-failure' };
+  const conflicting = { ...first, messages: [...first.messages, { content: 'unsaved' }] };
+  saveThreadRecoverySync({ upserts: [fresh, first, second], deletes: [] });
+  assert.deepEqual(await readThreadRecovery(), [fresh], 'already committed versions are not recovered twice');
+  saveThreadRecoverySync({ upserts: [conflicting], deletes: [] });
+  const recovered = await readThreadRecovery();
+  assert.equal(recovered.length, 2);
+  assert.match(recovered[1].id, /^recovered-/);
+  assert.deepEqual(recovered[1].messages, conflicting.messages);
+  assert.deepEqual(await readAllThreads(), [first, second]);
+  const newerCopy = { ...recovered[1], title: 'Changed while recovering', accessMode: 'read-only' };
+  saveThreadRecoverySync({ upserts: [newerCopy], deletes: [] });
+  assert.deepEqual(await readThreadRecovery(), [fresh, newerCopy], 'repeated recovery cannot duplicate a local copy');
+  saveThreadRecoverySync({ upserts: [], deletes: [first.id, newerCopy.id] });
+  assert.deepEqual(await readThreadRecovery(), [fresh]);
+  saveThreadRecoverySync(null);
+  assert.equal(await readThreadRecovery(), null);
+  const recoveryPath = getThreadsFilePath() + '.recovery';
+  await fs.writeFile(recoveryPath, 'unreadable');
+  assert.throws(() => saveThreadRecoverySync({ upserts: [fresh], deletes: [] }));
+  assert.equal(await fs.readFile(recoveryPath, 'utf8'), 'unreadable');
+  await fs.unlink(recoveryPath);
 
   const secondPath = transcriptPath(index.entries[1]);
   const secondBefore = await fs.readFile(secondPath, 'utf8');
@@ -131,6 +157,14 @@ try {
     deletes: [],
     order: [second.id, third.id, fourth.id, fifth.id, oversized.id],
   });
+  const { prepareTranscript } = await import('../src/main/transcript-serializer.js');
+  const unicode = { messages: [{ content: 'héllo 🌎' }], btwExchanges: [] };
+  assert.equal(await prepareTranscript(unicode), null, 'small writes stay inline');
+  const prepared = await prepareTranscript(unicode, 1024 * 1024);
+  const serialized = JSON.stringify(unicode);
+  assert.equal(Buffer.from(prepared.raw).toString(), serialized);
+  assert.equal(prepared.bytes, Buffer.byteLength(serialized));
+  assert.equal(prepared.hash, crypto.createHash('sha256').update(serialized).digest('hex'));
   const allIds = [second.id, third.id, fourth.id, fifth.id, oversized.id];
   const packed = JSON.parse(await readThreadsBatch({ ids: allIds, maxBytes: 2_048 }));
   assert.ok(packed.threads.length > 1, 'small transcripts should share a batch');
@@ -642,7 +676,7 @@ try {
   assert.ok(names.includes(uncommitted), 'a fresh unreferenced file is kept: it may belong to a save in flight');
   assert.ok(names.includes('stray.123.transcript.tmp'), 'temp files of writes in flight are left alone');
   assert.ok(!names.includes(staleTemp), 'a temp file an old failed write left is removed');
-  assert.ok(names.some((name) => /\.[0-9a-f]{64}\.search$/.test(name)), 'search texts are built');
+  assert.ok(names.some((name) => /\.[0-9a-f]{64}\.v2\.search$/.test(name)), 'search texts are built');
   // Running again changes nothing.
   resetThreadStorageStateForTests();
   assert.deepEqual(await readThreadsIndex(), JSON.parse(JSON.stringify(migrated)), 'the migration runs once');

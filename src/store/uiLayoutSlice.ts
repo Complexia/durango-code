@@ -58,13 +58,14 @@ export const createUiLayoutSlice: OrionSliceCreator<UiLayoutSlice> = (set, get) 
     const remote = options?.remote;
     const existing = get().openFiles.find((f) => f.path === path);
     if (existing) {
-      if (remote) {
+      if (!existing.isDirty && (remote || existing.content !== content || existing.preview !== options?.preview)) {
         set((state) => ({
           openFiles: state.openFiles.map((candidate) =>
             candidate.path === path
               ? {
                   ...candidate,
                   content,
+                  preview: options?.preview,
                   isDirty: false,
                   remote,
                   diskRevision: (candidate.diskRevision ?? 0) + 1,
@@ -81,7 +82,7 @@ export const createUiLayoutSlice: OrionSliceCreator<UiLayoutSlice> = (set, get) 
     set((state) => ({
       openFiles: [
         ...state.openFiles,
-        { path, content, isDirty: false, diskRevision: 0, ...(remote ? { remote } : {}) },
+        { path, content, isDirty: false, diskRevision: 0, ...(options?.preview ? { preview: options.preview } : {}), ...(remote ? { remote } : {}) },
       ],
       activeFilePath: path,
     }));
@@ -103,28 +104,31 @@ export const createUiLayoutSlice: OrionSliceCreator<UiLayoutSlice> = (set, get) 
   updateOpenFileContent: (path, content) =>
     set((state) => {
       const file = state.openFiles.find((candidate) => candidate.path === path);
-      if (!file || (file.isDirty && file.content === content)) return state;
+      if (!file || file.remote || file.preview || (file.isDirty && file.content === content)) return state;
       return {
         openFiles: state.openFiles.map((candidate) =>
-          candidate.path === path ? { ...candidate, content, isDirty: true } : candidate
+          candidate.path === path ? { ...candidate, savedContent: candidate.savedContent ?? candidate.content, content, isDirty: true } : candidate
         ),
       };
     }),
 
-  markFileSaved: (path, content) =>
+  markFileSaved: (path, content, latest) =>
     set((state) => {
       const file = state.openFiles.find((candidate) => candidate.path === path);
       if (!file) return state;
       const nextContent = content ?? file.content;
-      if (!file.isDirty && file.content === nextContent) return state;
+      const changed = latest !== undefined && latest !== nextContent;
+      if (!changed && !file.isDirty && file.content === nextContent) return state;
       return {
         openFiles: state.openFiles.map((candidate) =>
-          candidate.path === path ? { ...candidate, content: nextContent, isDirty: false } : candidate
+          candidate.path === path
+            ? { ...candidate, content: latest ?? nextContent, isDirty: changed, savedContent: changed ? nextContent : undefined }
+            : candidate
         ),
       };
     }),
 
-  refreshOpenFileFromDisk: (path, content) =>
+  refreshOpenFileFromDisk: (path, content, preview) =>
     set((state) => {
       const file = state.openFiles.find((candidate) => candidate.path === path);
       // External writes may refresh clean tabs, but must never replace an
@@ -136,6 +140,7 @@ export const createUiLayoutSlice: OrionSliceCreator<UiLayoutSlice> = (set, get) 
             ? {
                 ...candidate,
                 content: content ?? candidate.content,
+                preview,
                 diskRevision: (candidate.diskRevision ?? 0) + 1,
               }
             : candidate

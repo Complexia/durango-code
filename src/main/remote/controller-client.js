@@ -1,3 +1,4 @@
+import { clearThreadPrefixes, hashChunk, rememberThreadPrefix, threadPrefix, withThreadTransfer } from './thread-transfer.js';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import {
@@ -96,6 +97,7 @@ export const closeClientSession = (key, reason) => {
   const session = remoteState.clientSessions.get(key);
   if (!session) return;
   remoteState.clientSessions.delete(key);
+  clearThreadPrefixes(session);
   clearSessionTimers(session);
   if (reason) session.lastError = reason;
   session.abortController?.abort(new Error(reason ?? 'Disconnected.'));
@@ -1568,6 +1570,7 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     session.antigravityHealth = sanitizeRemoteAntigravityHealth(welcome.health?.antigravity);
     while (beforeRouter.length > 0) routeMessage(beforeRouter.shift());
     channel.onClose(() => {
+      clearThreadPrefixes(session);
       clearSessionTimers(session);
       if (remoteState.clientSessions.get(key) === session) {
         remoteState.clientSessions.delete(key);
@@ -1692,87 +1695,106 @@ export const fetchRemoteThread = async ({ machineId, threadId, knownVersion } = 
   try {
     const targetMachineId = String(machineId ?? '');
     const targetThreadId = String(threadId ?? '');
-    const chunks = [];
-    let expectedOffset;
-    let expectedVersion;
-    let expectedBytes;
-    let storedVersion;
-    let pendingUserActions;
-    let sidebarState;
-    for (;;) {
-      const response = await clientRequest(targetMachineId, {
-        t: 'thread',
-        threadId: targetThreadId,
-        threadChunking: true,
-        ...(expectedOffset === undefined && typeof knownVersion === 'string' && knownVersion
-          ? { knownVersion: knownVersion.slice(0, 200) }
-          : {}),
-        ...(expectedOffset === undefined ? {} : { threadOffset: expectedOffset }),
-        ...(expectedVersion === undefined ? {} : { threadVersion: expectedVersion }),
-      });
-      if (!response.ok) return { ok: false, error: response.error ?? 'Thread fetch failed.' };
-      if (expectedOffset === undefined && typeof response.storedVersion === 'string') {
-        storedVersion = response.storedVersion.slice(0, 200);
-      }
-      if (response.unchanged === true && expectedOffset === undefined) {
-        return { ok: true, unchanged: true, storedVersion };
-      }
-      // Ordinary and older hosts return the complete thread in one response.
-      if (expectedOffset === undefined && Array.isArray(response.pendingUserActions)) {
-        pendingUserActions = response.pendingUserActions;
-      }
-      // Absent from older hosts: the mirror then keeps what listings say.
-      if (expectedOffset === undefined) sidebarState = sanitizeThreadSidebarState(response.sidebarState) ?? undefined;
-      const extras = () => ({
-        ...(storedVersion ? { storedVersion } : {}),
-        ...(pendingUserActions ? { pendingUserActions } : {}),
-        ...(sidebarState ? { sidebarState } : {}),
-      });
-      if (response.thread !== undefined && expectedOffset === undefined) {
-        return { ok: true, thread: response.thread, ...extras() };
-      }
-      if (
-        typeof response.threadChunk !== 'string' ||
-        !Number.isSafeInteger(response.threadOffset) ||
-        response.threadOffset !== (expectedOffset ?? 0) ||
-        typeof response.threadVersion !== 'string' ||
-        !Number.isSafeInteger(response.threadBytes) ||
-        response.threadBytes <= 0 ||
-        response.threadBytes > MAX_THREAD_TRANSFER_BYTES ||
-        (expectedVersion !== undefined && response.threadVersion !== expectedVersion) ||
-        (expectedBytes !== undefined && response.threadBytes !== expectedBytes)
-      ) {
-        throw new Error('The host sent an invalid thread chunk.');
-      }
-      const chunk = Buffer.from(response.threadChunk, 'base64');
-      if (chunk.length === 0 || chunk.length > THREAD_CHUNK_BYTES) {
-        throw new Error('The host sent an invalid thread chunk.');
-      }
-      chunks.push(chunk);
-      expectedVersion = response.threadVersion;
-      expectedBytes = response.threadBytes;
-      const receivedBytes = response.threadOffset + chunk.length;
-      if (response.nextThreadOffset === null) {
-        if (receivedBytes !== expectedBytes) throw new Error('The host sent an incomplete thread.');
-        let thread;
-        try {
-          thread = JSON.parse(Buffer.concat(chunks, expectedBytes).toString('utf8'));
-        } catch {
-          throw new Error('The host sent a malformed thread.');
-        }
-        return { ok: true, thread, ...extras() };
-      }
-      if (
-        !Number.isSafeInteger(response.nextThreadOffset) ||
-        response.nextThreadOffset !== receivedBytes ||
-        response.nextThreadOffset >= expectedBytes
-      ) {
-        throw new Error('The host sent an invalid thread chunk.');
-      }
-      expectedOffset = response.nextThreadOffset;
-    }
+    const session = await ensureClientSession(targetMachineId);
+    return await withThreadTransfer(session, targetThreadId, () => pullThread(session, targetThreadId, knownVersion));
   } catch (error) {
     return clientErrorResult(error);
+  }
+};
+
+const pullThread = async (session, targetThreadId, knownVersion) => {
+  const incremental = session.hostFeatures.has('threadPrefixes');
+  const prefix = incremental ? threadPrefix(session, targetThreadId) : null;
+  const chunks = [];
+  let expectedOffset;
+  let expectedVersion;
+  let expectedBytes;
+  let storedVersion;
+  let pendingUserActions;
+  let sidebarState;
+  for (;;) {
+    const response = await sendSessionRequest(session, {
+      t: 'thread',
+      threadId: targetThreadId,
+      threadChunking: true,
+      ...(incremental && expectedOffset === undefined ? { threadChunkHashes: prefix?.hashes ?? [] } : {}),
+      ...(expectedOffset === undefined && typeof knownVersion === 'string' && knownVersion
+        ? { knownVersion: knownVersion.slice(0, 200) }
+        : {}),
+      ...(expectedOffset === undefined ? {} : { threadOffset: expectedOffset }),
+      ...(expectedVersion === undefined ? {} : { threadVersion: expectedVersion }),
+    }, REQUEST_TIMEOUT_MS);
+    if (!response.ok) return { ok: false, error: response.error ?? 'Thread fetch failed.' };
+    if (expectedOffset === undefined && typeof response.storedVersion === 'string') {
+      storedVersion = response.storedVersion.slice(0, 200);
+    }
+    if (response.unchanged === true && expectedOffset === undefined) {
+      return { ok: true, unchanged: true, storedVersion };
+    }
+    // Ordinary and older hosts return the complete thread in one response.
+    if (expectedOffset === undefined && Array.isArray(response.pendingUserActions)) {
+      pendingUserActions = response.pendingUserActions;
+    }
+    // Absent from older hosts: the mirror then keeps what listings say.
+    if (expectedOffset === undefined) sidebarState = sanitizeThreadSidebarState(response.sidebarState) ?? undefined;
+    const extras = () => ({
+      ...(storedVersion ? { storedVersion } : {}),
+      ...(pendingUserActions ? { pendingUserActions } : {}),
+      ...(sidebarState ? { sidebarState } : {}),
+    });
+    if (response.thread !== undefined && expectedOffset === undefined) {
+      clearThreadPrefixes(session, targetThreadId);
+      return { ok: true, thread: response.thread, ...extras() };
+    }
+    if (expectedOffset === undefined && prefix && response.threadOffset > 0 &&
+        response.threadOffset <= prefix.bytes && response.threadOffset % THREAD_CHUNK_BYTES === 0) {
+      expectedOffset = response.threadOffset;
+      chunks.push(...prefix.chunks.slice(0, expectedOffset / THREAD_CHUNK_BYTES));
+    }
+    if (
+      typeof response.threadChunk !== 'string' ||
+      !Number.isSafeInteger(response.threadOffset) ||
+      response.threadOffset !== (expectedOffset ?? 0) ||
+      typeof response.threadVersion !== 'string' ||
+      !Number.isSafeInteger(response.threadBytes) ||
+      response.threadBytes <= 0 ||
+      response.threadBytes > MAX_THREAD_TRANSFER_BYTES ||
+      (expectedVersion !== undefined && response.threadVersion !== expectedVersion) ||
+      (expectedBytes !== undefined && response.threadBytes !== expectedBytes)
+    ) {
+      throw new Error('The host sent an invalid thread chunk.');
+    }
+    const chunk = Buffer.from(response.threadChunk, 'base64');
+    if (chunk.length === 0 || chunk.length > THREAD_CHUNK_BYTES) {
+      throw new Error('The host sent an invalid thread chunk.');
+    }
+    chunks.push(chunk);
+    expectedVersion = response.threadVersion;
+    expectedBytes = response.threadBytes;
+    const receivedBytes = response.threadOffset + chunk.length;
+    if (response.nextThreadOffset === null) {
+      if (receivedBytes !== expectedBytes) throw new Error('The host sent an incomplete thread.');
+      let thread;
+      try {
+        const joined = Buffer.concat(chunks, expectedBytes);
+        if (incremental && hashChunk(joined) !== expectedVersion) throw new Error('Snapshot mismatch.');
+        thread = JSON.parse(joined.toString('utf8'));
+      } catch {
+        throw new Error('The host sent a malformed thread.');
+      }
+      if (incremental && remoteState.clientSessions.get(session.key) === session) {
+        rememberThreadPrefix(session, targetThreadId, chunks);
+      }
+      return { ok: true, thread, ...extras() };
+    }
+    if (
+      !Number.isSafeInteger(response.nextThreadOffset) ||
+      response.nextThreadOffset !== receivedBytes ||
+      response.nextThreadOffset >= expectedBytes
+    ) {
+      throw new Error('The host sent an invalid thread chunk.');
+    }
+    expectedOffset = response.nextThreadOffset;
   }
 };
 
@@ -2535,6 +2557,11 @@ export const handoverImportToRemote = async ({
   const targetMachineId = String(machineId ?? '');
   const buf = Buffer.isBuffer(compressed) ? compressed : Buffer.from(compressed);
   try {
+    const session = await ensureClientSession(targetMachineId);
+    const checked = session.hostFeatures.has('checkedHandover');
+    if (autoContinue && !checked) {
+      return { ok: false, error: 'Update Durango Code on the destination before continuing automatically.' };
+    }
     let response;
     if (buf.length <= HANDOVER_CHUNK_BYTES) {
       response = await clientRequest(
@@ -2600,13 +2627,19 @@ export const handoverImportToRemote = async ({
           'Target machine could not import the thread.',
       };
     }
+    const warnings = Array.isArray(response.warnings) ? response.warnings : [];
+    if (!checked && warnings.length) {
+      return { ok: false, error: `Check the imported copy on the destination. ${warnings.join(' ')} The source was kept.` };
+    }
     return {
       ok: true,
       threadId: response.threadId,
       projectId: response.projectId ?? projectId,
       durangoWorkspace: response.durangoWorkspace ?? null,
       branch: response.branch ?? null,
-      warnings: Array.isArray(response.warnings) ? response.warnings : [],
+      gitSummary: response.gitSummary ?? null,
+      continued: Boolean(autoContinue && !response.error),
+      warnings: response.error ? [`Continue manually. ${response.error}`, ...warnings] : warnings,
     };
   } catch (error) {
     return clientErrorResult(error);

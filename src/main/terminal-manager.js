@@ -1,3 +1,4 @@
+import { boundedInteger } from './desktop-performance.js';
 import { ipcMain } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -26,7 +27,7 @@ export function registerTerminalManager({
   // disposal without risking epoch reuse.
   const terminalSessionEpochs = new Map();
   let nextTerminalSessionEpoch = 0;
-  const TERMINAL_SCROLLBACK_LIMIT = 400_000; // chars kept for reattach replay
+  const TERMINAL_SCROLLBACK_LIMIT = boundedInteger(process.env.DURANGO_TERMINAL_REPLAY_CHARS, 400_000, 32_000, 4_000_000); // chars kept for reattach replay
   const TERMINAL_DATA_FLUSH_MS = 16;
   const TERMINAL_DATA_MAX_BUFFERED_CHARS = 64 * 1024;
   const TERMINAL_SESSION_WATCHER_PREFIX_BYTES = 64 * 1024;

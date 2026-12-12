@@ -379,8 +379,8 @@ export const handleLinkedFileRead = async (message) => {
           tooLarge: true,
           error:
             preview || mediaOnly
-              ? 'The linked file is too large to preview remotely.'
-              : 'The linked file is too large to open remotely.',
+              ? `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB preview limit. Open it on the host.`
+              : `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB text limit. Open it on the host.`,
         };
       }
       if (offset > stats.size) {

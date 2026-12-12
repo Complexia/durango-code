@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { prepareTranscript } from './transcript-serializer.js';
+import { writeFileAtomicSync } from './atomic-write.js';
 import fs from 'node:fs/promises';
 import {
   closeSync,
@@ -34,7 +36,7 @@ import {
 //
 //   <id>.<shellHash>.shell.json            the shell: every field but the transcript
 //   <id>.<transcriptHash>.transcript.json  { messages, btwExchanges? }
-//   <id>.<transcriptHash>.search           normalized search text, one line per message
+//   <id>.<transcriptHash>.v2.search           normalized search text, one line per message
 //   manifest.json                          { version: 3, revision, entries }
 //
 // (<id> is the thread id in base64url.) The manifest is the commit point:
@@ -67,7 +69,7 @@ let initializingStorage = false;
 const encodeId = (id) => Buffer.from(id, 'utf8').toString('base64url');
 const shellFileName = (id, hash) => `${encodeId(id)}.${hash}.shell.json`;
 const transcriptFileName = (id, hash) => `${encodeId(id)}.${hash}.transcript.json`;
-const searchFileName = (id, hash) => `${encodeId(id)}.${hash}.search`;
+const searchFileName = (id, hash) => `${encodeId(id)}.${hash}.v2.search`;
 // Version 2's combined thread file (kept only for a thread that couldn't be
 // read during the migration: see unreadableFile).
 const legacyThreadFileName = (id, hash) => `${encodeId(id)}.${hash}.json`;
@@ -757,11 +759,11 @@ const writeVersionFileSync = (filePath, raw, suffix) => {
 // The files of a whole thread (shell and transcript), and its entry.
 // When `previous` is provided, skip rewriting a version file whose content
 // hash already matches the committed version (unless it was flagged damaged).
-const splitThread = (thread, directory, previous = null) => {
+const splitThread = (thread, directory, previous = null, prepared = null) => {
   const shell = threadShellOf(thread);
   const transcript = transcriptOfThread(thread);
   const shellFile = serializedShell(shell);
-  const transcriptFile = serializedTranscript(transcript);
+  const transcriptFile = prepared ?? serializedTranscript(transcript);
   const shellName = shellFileName(shell.id, shellFile.hash);
   const transcriptName = transcriptFileName(shell.id, transcriptFile.hash);
   const files = [];
@@ -1266,7 +1268,7 @@ let sweepScheduled = false;
 let sweepTimer = null;
 const UNREFERENCED_SWEEP_DELAY_MS = 15_000;
 const THREAD_FILE =
-  /^(?:[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:shell\.json|transcript\.json|search|json|json\.search)|manifest\.[0-9a-f]{2}\.[0-9a-f]{64}\.json)$/;
+  /^(?:[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:shell\.json|transcript\.json|(?:v2\.)?search|json|json\.search)|manifest\.[0-9a-f]{2}\.[0-9a-f]{64}\.json)$/;
 // Files this young may belong to a save that has written them but not yet
 // committed the manifest that names them; a later launch sweeps them if
 // they really are leftovers.
@@ -1797,7 +1799,11 @@ const isCommittedManifest = (manifest) => {
 async function* patchWrites(normalized, manifest) {
   const byId = entriesById(manifest);
   const directory = getThreadsDirectoryPath();
-  for (const thread of normalized.upserts) yield splitThread(thread, directory, byId.get(thread.id) ?? null);
+  for (const thread of normalized.upserts) {
+    const previous = byId.get(thread.id) ?? null;
+    const prepared = await prepareTranscript(transcriptOfThread(thread), previous?.transcriptBytes);
+    yield splitThread(thread, directory, previous, prepared);
+  }
   for (const shell of normalized.shells) {
     const previous = byId.get(shell.id);
     let storedShell = null;
@@ -1830,7 +1836,17 @@ function* patchWritesSync(normalized, manifest) {
   }
 }
 
-export const writeThreadsPatch = (patch) => serialized(() => writeThreadsPatchNow(patch));
+// A quit-time flush can finish before an older async save even gets to
+// read its base manifest (e.g. queued behind cleanup). The manifest then
+// already contains the newer data and a hash comparison alone cannot tell.
+// Track only sync commits that overlap a queued or running async save.
+const outstandingWrites = new Set();
+export const writeThreadsPatch = (patch) => {
+  const pending = { superseded: new Set(), syncCommitted: false };
+  outstandingWrites.add(pending);
+  return serialized(() => writeThreadsPatchNow(patch, pending))
+    .finally(() => outstandingWrites.delete(pending));
+};
 
 const REBASE_ATTEMPTS = 5;
 
@@ -1852,10 +1868,20 @@ const rebasePatch = (normalized, base, current) => {
   };
 };
 
-const writeThreadsPatchNow = async (patch) => {
+const writeThreadsPatchNow = async (patch, pending) => {
   let normalized = normalizePatch(patch);
   for (let attempt = 1; ; attempt += 1) {
     const manifest = await ensureManifest({ create: true });
+    if (pending.syncCommitted) {
+      const keep = (id) => !pending.superseded.has(id);
+      normalized = {
+        upserts: normalized.upserts.filter((thread) => keep(thread.id)),
+        shells: normalized.shells.filter((shell) => keep(shell.id)),
+        deletes: normalized.deletes.filter(keep),
+        order: null,
+      };
+      pending.syncCommitted = false;
+    }
     const metadata = [];
     for await (const write of patchWrites(normalized, manifest)) {
       for (const file of write.files) await writeVersionFile(file.path, file.raw, file.suffix);
@@ -1865,7 +1891,7 @@ const writeThreadsPatchNow = async (patch) => {
     // were computed from. If a synchronous save committed while these files
     // were written, rebase: its threads keep its (newer) state, and the rest
     // of this patch is computed again on top of it.
-    if (!isCommittedManifest(manifest)) {
+    if (pending.syncCommitted || !isCommittedManifest(manifest)) {
       if (attempt >= REBASE_ATTEMPTS) throw new Error('Orion thread storage kept changing during a save.');
       normalized = rebasePatch(normalized, manifest, readManifestFileSync());
       continue;
@@ -1885,7 +1911,12 @@ export const writeThreadsPatchSync = (patch) => {
     metadata.push(write.entry);
   }
   const updated = nextManifest(manifest, normalized, metadata);
-  commitManifestSync(updated, manifest, touchedIdsOf(normalized));
+  const touched = touchedIdsOf(normalized);
+  commitManifestSync(updated, manifest, touched);
+  for (const pending of outstandingWrites) {
+    pending.syncCommitted = true;
+    for (const id of touched) pending.superseded.add(id);
+  }
   return updated;
 };
 
@@ -2202,6 +2233,78 @@ export const searchThreadExcerpts = async ({ items = [] } = {}) => {
   return excerpts;
 };
 
+// Only used when a save failed or hydration couldn't read the manifest.
+// This file lives outside the threads directory. It never creates, removes
+// or mutates a file in the protected store. Merge with an earlier session's
+// recovery data even if this session started without access to its history.
+const recoveryPath = () => getThreadsFilePath() + '.recovery';
+const parseRecovery = (raw) => {
+  const journal = JSON.parse(raw);
+  if (journal?.version !== 1 || !Array.isArray(journal.records)) throw new Error('Invalid thread recovery journal.');
+  for (const record of journal.records) {
+    if (!Array.isArray(assertThread(record).messages)) throw new Error('Invalid thread recovery record.');
+  }
+  return journal.records;
+};
+
+export const saveThreadRecoverySync = (patch) => {
+  const file = recoveryPath();
+  if (patch === null) {
+    rmSync(file, { force: true });
+    return;
+  }
+  let prior = [];
+  try {
+    prior = parseRecovery(readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error; // never replace an unreadable journal
+  }
+  const records = new Map(prior.map((thread) => [thread.id, thread]));
+  for (const record of patch.upserts) {
+    if (!record.remote) records.set(assertThread(record).id, record);
+  }
+  for (const id of patch.deletes) records.delete(id);
+  if (!records.size) {
+    if (prior.length) rmSync(file, { force: true });
+    return;
+  }
+  writeFileAtomicSync(file, JSON.stringify({ version: 1, records: [...records.values()] }), { mode: 0o600, durable: true });
+};
+
+// A crash between committing a save and removing the journal must never
+// duplicate that conversation. If a different version already exists, keep
+// both, detaching the copy from any provider session, dispatch or subagent.
+export const readThreadRecovery = async () => {
+  let records;
+  try {
+    records = parseRecovery(await fs.readFile(recoveryPath(), 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const byId = entriesById(await ensureManifest());
+  // A failed attempt to save a recovered copy may have journaled that
+  // copy too. Its latest local version wins over the original snapshot.
+  const recovered = new Map();
+  for (const record of records) {
+    const existing = byId.get(record.id);
+    if (!existing) {
+      recovered.set(record.id, record);
+      continue;
+    }
+    const { hash } = serializedTranscript(transcriptOfThread(record));
+    if (existing.transcriptHash === hash) continue;
+    const id = 'recovered-' + sha256(record.id + ':' + hash);
+    if (byId.has(id) || recovered.has(id)) continue;
+    recovered.set(id, {
+      id, projectId: record.projectId, title: 'Recovered · ' + record.title,
+      status: record.status, modelId: record.modelId, accessMode: record.accessMode,
+      createdAt: record.createdAt, ...transcriptOfThread(record),
+    });
+  }
+  return [...recovered.values()];
+};
+
 export const clearThreadsStorage = async () => {
   initializingStorage = false;
   manifestCache = null;
@@ -2219,6 +2322,7 @@ export const clearThreadsStorage = async () => {
     fs.rm(getThreadsDirectoryPath(), { recursive: true, force: true }),
     fs.rm(getThreadsFilePath(), { force: true }),
     fs.rm(backupPath(), { force: true }),
+    fs.rm(recoveryPath(), { force: true }),
   ]);
 };
 

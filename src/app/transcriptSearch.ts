@@ -1,8 +1,10 @@
+import { perfStart, measureDesktop } from './desktopPerformance';
 import type { Message } from '../store';
 
 export type TranscriptMatch = {
   messageId: string;
   messageIndex: number;
+  activityId?: string;
   role: Message['role'];
   /** Number of occurrences of the query inside this message. */
   occurrences: number;
@@ -47,6 +49,11 @@ const buildSnippet = (text: string, matchIndex: number, queryLength: number): st
   return `${start > 0 ? '…' : ''}${raw}${end < text.length ? '…' : ''}`;
 };
 
+// Stream updates replace the live message. Keep only a small result for
+// the last query per immutable message, never a copy of the full text.
+const matchCache = new WeakMap<Message, { query: string; match: TranscriptMatch | null }>();
+const outlineCache = new WeakMap<Message, TurnOutlineEntry>();
+
 /**
  * Searches across ALL loaded messages in a thread (including turns outside the
  * currently rendered transcript window).
@@ -58,16 +65,28 @@ export const findTranscriptMatches = (
   const query = rawQuery.trim().toLowerCase();
   if (!query) return { matches: [], totalOccurrences: 0 };
 
+  const startTime = perfStart();
   const matches: TranscriptMatch[] = [];
   let totalOccurrences = 0;
 
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index];
+    const cached = matchCache.get(message);
+    if (cached?.query === query) {
+      if (cached.match) {
+        totalOccurrences += cached.match.occurrences;
+        matches.push(cached.match.messageIndex === index ? cached.match : { ...cached.match, messageIndex: index });
+      }
+      continue;
+    }
     const text = messageTranscriptSearchableText(message);
     if (!text) continue;
     const lower = text.toLowerCase();
     const firstIdx = lower.indexOf(query);
-    if (firstIdx === -1) continue;
+    if (firstIdx === -1) {
+      matchCache.set(message, { query, match: null });
+      continue;
+    }
 
     let count = 0;
     let cursor = firstIdx;
@@ -76,15 +95,22 @@ export const findTranscriptMatches = (
       cursor = lower.indexOf(query, cursor + query.length);
     }
     totalOccurrences += count;
-    matches.push({
+    const activityId = message.activities?.find((activity) =>
+      [activity.title, activity.detail, activity.diff?.path, activity.output].some((s) => s?.toLowerCase().includes(query))
+    )?.id;
+    const match = {
+      activityId,
       messageId: message.id,
       messageIndex: index,
       role: message.role,
       occurrences: count,
       snippet: buildSnippet(text, firstIdx, query.length),
-    });
+    };
+    matchCache.set(message, { query, match });
+    matches.push(match);
   }
 
+  measureDesktop('find', startTime);
   return { matches, totalOccurrences };
 };
 
@@ -113,6 +139,11 @@ export const extractTurnOutline = (messages: readonly Message[]): TurnOutlineEnt
     const message = messages[index];
     if (message.role !== 'user') continue;
     turnNumber += 1;
+    const cached = outlineCache.get(message);
+    if (cached && cached.messageIndex === index && cached.turnNumber === turnNumber) {
+      entries.push(cached);
+      continue;
+    }
     const normalized = message.content.replace(/\s+/g, ' ').trim();
     const attachmentSummary =
       !normalized && message.attachments?.length
@@ -120,13 +151,15 @@ export const extractTurnOutline = (messages: readonly Message[]): TurnOutlineEnt
         : '';
     const base = normalized || attachmentSummary || '(empty prompt)';
     const preview = base.length > 96 ? `${base.slice(0, 95)}…` : base;
-    entries.push({
+    const entry = {
       messageId: message.id,
       messageIndex: index,
       turnNumber,
       preview,
       ts: message.ts,
-    });
+    };
+    outlineCache.set(message, entry);
+    entries.push(entry);
   }
   return entries;
 };

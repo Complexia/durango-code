@@ -16,6 +16,8 @@ export type ConfirmDialogOptions = {
   title: string;
   description?: React.ReactNode;
   detail?: string;
+  customBody?: React.ReactNode;
+  focusCancel?: boolean;
   checkbox?: ConfirmDialogCheckbox;
   confirmLabel?: string;
   /** Optional third action button rendered between Cancel and Confirm (e.g. "Discard"). */
@@ -119,6 +121,8 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   title,
   description,
   detail,
+  customBody,
+  focusCancel,
   checkbox,
   confirmLabel = 'Confirm',
   secondaryLabel,
@@ -144,7 +148,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
 
   useEffect(() => {
     restoreFocusRef.current = document.activeElement as HTMLElement | null;
-    confirmRef.current?.focus();
+    (focusCancel ? cancelRef : confirmRef).current?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -182,7 +186,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       restoreFocusRef.current?.focus?.();
       restoreFocusRef.current = null;
     };
-  }, []);
+  }, [focusCancel]);
 
   const hasBody = Boolean(description) || Boolean(detail);
   const confirmButtonClass =
@@ -204,6 +208,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         aria-labelledby={titleId}
         aria-describedby={hasBody ? descriptionId : undefined}
         data-testid={testId}
+        style={customBody ? { maxWidth: 'min(1080px, 94vw)' } : undefined}
         className="w-full max-w-[440px] rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[color-mix(in_srgb,var(--bg-elevated)_92%,var(--bg-base))] px-[22px] pb-[18px] pt-[22px] text-[var(--text-primary)] [box-shadow:var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)] backdrop-blur-xl animate-[modal-in_200ms_var(--ease-out)_both]"
       >
         <h2
@@ -226,6 +231,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
             )}
           </div>
         )}
+        {customBody}
         {checkbox && (
           <label
             htmlFor={checkboxId}

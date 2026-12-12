@@ -37,6 +37,10 @@ const savedDrafts = {
 
 const batchGate = deferred<void>();
 const threadSaves: unknown[] = [];
+let readFails = failedBackfill;
+let saveFails = false;
+let recovery: { upserts: Array<{ id: string; messages: Array<{ content: string }> }> } | null = null;
+const getRecovery = () => recovery;
 const storeSaves: string[] = [];
 const syncStoreSaves: string[] = [];
 const unloadListeners: Array<() => void> = [];
@@ -62,10 +66,11 @@ const bridge = {
   },
   clearStore: async () => true,
   loadThreadShells: async () =>
-    failedBackfill
+    readFails
       ? { ok: false }
       : {
           ok: true,
+          recovery: [...(recovery?.upserts ?? []), ...(failedBackfill ? [thread('from-previous-session')] : [])],
           value: JSON.stringify({
             version: 2,
             present: true,
@@ -84,7 +89,12 @@ const bridge = {
       }),
     };
   },
+  saveThreadRecoverySync: (patch: typeof recovery) => {
+    recovery = structuredClone(patch);
+    return true;
+  },
   saveThreads: async (patch: unknown) => {
+    if (saveFails) return false;
     threadSaves.push(patch);
     return true;
   },
@@ -115,6 +125,53 @@ if (failedBackfill) {
     ['fresh', 'gone', 'later'],
     "a thread that failed to load keeps its draft (it isn't known to be deleted)"
   );
+  const { getStorageHealth } = await import('../src/store/storageHealth');
+  const { flushOrionThreadsSave, retryStorage } = await import('../src/store/persistence');
+  assert.ok(getStorageHealth().historyUnavailable);
+  const current = useOrionStore.getState;
+  const id = current().createThread(project.id, 'Started during failure');
+  current().addMessageToThread(id, { role: 'user', content: 'Keep this' });
+  current().updateThread(id, { status: 'running' });
+  assert.equal(await flushOrionThreadsSave(), false);
+  assert.equal(threadSaves.length, 0);
+  assert.equal(getRecovery()?.upserts[0].messages[0].content, 'Keep this');
+  await retryStorage();
+  assert.ok(getStorageHealth().historyUnavailable);
+  assert.equal(threadSaves.length, 0, 'failed retry must not write the incomplete state');
+  readFails = false;
+  saveFails = true;
+  await retryStorage();
+  assert.equal(getStorageHealth().historyUnavailable, false);
+  assert.ok(getStorageHealth().threadSaveFailed);
+  assert.ok(getRecovery());
+  assert.deepEqual(current().threads.map((t) => t.id), [id, 'from-previous-session', 'fresh', 'later']);
+  assert.equal(current().selectedThreadId, id);
+  assert.equal(current().threads[0].status, 'running', 'live work is never marked interrupted');
+  assert.deepEqual(Object.keys(drafts()).sort(), ['fresh', 'later']);
+  saveFails = false;
+  await retryStorage();
+  assert.equal(getRecovery(), null);
+  assert.equal(threadSaves.length, 1);
+  assert.deepEqual((threadSaves[0] as { upserts: { id: string }[] }).upserts.map((t) => t.id), [id, 'from-previous-session']);
+  // A settings read error must not let defaults replace the user's file.
+  const loadSettings = bridge.loadStore;
+  bridge.loadStore = async () => { throw new Error('Settings unavailable'); };
+  await useOrionStore.persist.rehydrate();
+  const writesBefore = storeSaves.length;
+  current().setActiveTab('code');
+  assert.ok(getStorageHealth().settingsUnavailable);
+  assert.equal(await flushOrionStoreSave(), false);
+  assert.equal(storeSaves.length, writesBefore);
+  bridge.loadStore = loadSettings;
+  const saveSettings = bridge.saveStore;
+  bridge.saveStore = async () => false;
+  await retryStorage();
+  assert.equal(getStorageHealth().settingsUnavailable, false);
+  assert.ok(getStorageHealth().settingsSaveFailed);
+  bridge.saveStore = saveSettings;
+  await retryStorage();
+  assert.equal(getStorageHealth().settingsSaveFailed, false);
+  assert.equal(storeSaves.length, writesBefore + 1);
   console.log('Composer draft persistence checks passed (failed backfill).');
   process.exit(0);
 }

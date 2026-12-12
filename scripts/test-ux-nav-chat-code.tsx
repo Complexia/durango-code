@@ -297,6 +297,8 @@ import type { AgentActivity, Message } from '../src/store';
     ['m1', 'm2', 'm3']
   );
   assert.ok(found.totalOccurrences >= 4);
+  assert.equal(findTranscriptMatches(messages, 'src/auth').matches[0].activityId, 'a1');
+  assert.equal(findTranscriptMatches(messages.slice(1), 'src/auth').matches[0].messageIndex, 0);
 
   // Expanding windowStartId when matched turn lies before currentWindowStart.
   assert.equal(computeExpandedWindowStartId(messages, 2, 0), 'm1');

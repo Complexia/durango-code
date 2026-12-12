@@ -1,3 +1,4 @@
+import { StorageRecoveryBanner, useStorageStartupBlocked } from './app/StorageRecovery';
 import React, {
   useState,
   useEffect,
@@ -66,7 +67,7 @@ import {
   findProjectById,
   isAgentsPanelVisible,
   isNoProjectId,
-  MAX_THREAD_PANES,
+  paneLimit,
   settleThreadsForSidebarV2,
   threadSidebarStateOf,
   type ThreadSidebarState,
@@ -114,6 +115,7 @@ import { Toaster, toast } from 'sonner';
 import { CommandPalette } from './app/CommandPalette';
 import { isPreviewFilePath } from './app/codeFiles';
 import { guardDirtyFilesClose } from './app/dirtyFileGuard';
+import { saveEditorFile, startEditorRecovery } from './app/editorSession';
 import {
   formatShortcut,
   hasOpenModalOrPopover,
@@ -188,6 +190,7 @@ import {
   type PendingUserAction,
 } from './app/threadLists';
 import { UserActionCards } from './app/UserActions';
+import { perfStart, traceDispatch, traceFirstText } from './app/desktopPerformance';
 import { SplitPanesGrid, ThreadPane } from './app/ThreadPane';
 import { PaneErrorBoundary } from './app/PaneErrorBoundary';
 import { tabsForThread, useBrowserTabs, useCloseTabsOfFinishedThreads, useThreadParents, type BrowserTab } from './app/useBrowserTabs';
@@ -206,7 +209,7 @@ import { createComposerDraftController } from './app/composerDraft';
 import { ModelPickerPopover } from './app/ModelPickerPopover';
 import { isInsideModelInfoTooltip } from './app/modelInfoTooltip';
 import { goalStatusLabels, goalSummaryLine, goalUsageSummary } from './app/activity';
-import { ActivityStreamBuffer, type ActivityInput } from './app/activityBuffer';
+import { ActivityStreamBuffer, MessageChunkBuffer, type ActivityInput } from './app/activityBuffer';
 import {
   activeThreadReasoningEffort,
   claimRemoteSideEffect,
@@ -243,6 +246,7 @@ import {
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
   buildHandoverSystemNote,
+  handoverSummary,
   nextPendingHandoverState,
   normalizeHandoverMessages,
   resolvePendingHandoverTarget,
@@ -1607,7 +1611,12 @@ const App: React.FC = () => {
     refreshAgentModels,
   });
 
-  const showOnboardingModal = storeHydrated && !onboardingCompleted;
+  useEffect(() => {
+    if (storeHydrated) return startEditorRecovery();
+  }, [storeHydrated]);
+
+  const storageStartupBlocked = useStorageStartupBlocked();
+  const showOnboardingModal = storeHydrated && !storageStartupBlocked && !onboardingCompleted;
   const [showOnboardingSettingsHint, setShowOnboardingSettingsHint] = useState(false);
   const startedFreshRef = useRef(false);
   const userPickedModelRef = useRef(false);
@@ -3945,24 +3954,13 @@ const App: React.FC = () => {
   // Streamed chunks and incremental activity deltas can arrive many times per
   // second; buffer them briefly so each token doesn't trigger a full store
   // update (and a store persist).
-  const chunkBuffers = useRef(
-    new Map<string, { threadId: string; messageId: string; text: string; baseLen: number }>()
-  );
+  const [chunkBuffers] = useState(() => new MessageChunkBuffer(
+    appendToThreadMessage,
+    (threadId, messageId) => loadedMessages(threadId)?.find((message) => message.id === messageId)?.content.length ?? 0,
+    (threadId) => useOrionStore.getState().paneThreadIds.includes(threadId)
+  ));
   const activityBuffer = useRef(new ActivityStreamBuffer());
-  const chunkFlushTimer = useRef<number | null>(null);
-
-  // Every flush re-renders the transcript, and rendering a message touches its
-  // whole content string — V8 materializes an O(length) copy each time. At a
-  // fixed 60ms cadence that alone balloons the renderer's memory on long turns
-  // (hundreds of MB/s of churn by the time a transcript reaches a few MB), so
-  // large messages flush progressively less often. Values are a compromise
-  // between streaming smoothness and that per-flush cost.
-  const chunkFlushDelay = (contentLen: number) => {
-    if (contentLen < 128_000) return 60;
-    if (contentLen < 512_000) return 250;
-    if (contentLen < 2_000_000) return 600;
-    return 1500;
-  };
+  const activityTimer = useRef<number | null>(null);
 
   // Desktop notification when a thread finishes. Suppressed while the user is
   // already looking at that thread in any visible pane. Sound rides on the OS
@@ -4048,16 +4046,9 @@ const App: React.FC = () => {
     };
   }, [notifyThreadFinished, updateThread]);
 
-  const flushTextChunkBuffers = useCallback(() => {
-    if (chunkBuffers.current.size === 0) return;
-    const buffered = Array.from(chunkBuffers.current.values());
-    chunkBuffers.current.clear();
-    for (const { threadId, messageId, text } of buffered) {
-      if (text) appendToThreadMessage(threadId, messageId, text);
-    }
-  }, [appendToThreadMessage]);
-
   const flushActivityBuffers = useCallback(() => {
+    if (activityTimer.current !== null) window.clearTimeout(activityTimer.current);
+    activityTimer.current = null;
     const entries = activityBuffer.current.drainAll();
     for (const { threadId, messageId, activity } of entries) {
       addActivityToThreadMessage(threadId, messageId, activity);
@@ -4065,21 +4056,24 @@ const App: React.FC = () => {
   }, [addActivityToThreadMessage]);
 
   const flushChunkBuffers = useCallback(() => {
-    if (chunkFlushTimer.current !== null) {
-      window.clearTimeout(chunkFlushTimer.current);
-      chunkFlushTimer.current = null;
-    }
-    flushTextChunkBuffers();
+    chunkBuffers.flushAll();
     flushActivityBuffers();
-  }, [flushActivityBuffers, flushTextChunkBuffers]);
+  }, [chunkBuffers, flushActivityBuffers]);
+
+  useEffect(() => flushIntoStoreBeforeUnload(flushChunkBuffers), [flushChunkBuffers]);
+
+  const enqueueTextChunk = useCallback((threadId: string, messageId: string, text: string) => {
+    for (const entry of activityBuffer.current.drainMessage(threadId, messageId)) {
+      addActivityToThreadMessage(threadId, messageId, entry.activity);
+    }
+    chunkBuffers.push(threadId, messageId, text);
+  }, [addActivityToThreadMessage, chunkBuffers]);
 
   const enqueueBufferedActivity = useCallback(
     (threadId: string, messageId: string, activity: ActivityInput) => {
       // Flush buffered text first so the activity anchors after the text
       // that streamed before it (contentOffset), not before it.
-      if (chunkBuffers.current.size > 0) {
-        flushTextChunkBuffers();
-      }
+      chunkBuffers.flushMessage(threadId, messageId);
       const hasExistingKey = Boolean(
         activity.key &&
           loadedMessages(threadId)
@@ -4093,11 +4087,11 @@ const App: React.FC = () => {
         }
         return;
       }
-      if (chunkFlushTimer.current === null) {
-        chunkFlushTimer.current = window.setTimeout(flushChunkBuffers, 60);
+      if (activityTimer.current === null) {
+        activityTimer.current = window.setTimeout(flushActivityBuffers, 60);
       }
     },
-    [addActivityToThreadMessage, flushChunkBuffers, flushTextChunkBuffers]
+    [addActivityToThreadMessage, chunkBuffers, flushActivityBuffers]
   );
 
   // Threads running on another machine: that machine's agent makes the
@@ -4367,36 +4361,7 @@ const App: React.FC = () => {
         unboundNativeSubagents.current.delete(key);
 
         if (event.type === 'subagent-chunk' && event.chunk) {
-          // Flush any pending activities for this subagent message so their
-          // contentOffset anchors before the incoming text.
-          if (activityBuffer.current.hasPendingForMessage(target.threadId, target.messageId)) {
-            for (const entry of activityBuffer.current.drainMessage(target.threadId, target.messageId)) {
-              addActivityToThreadMessage(entry.threadId, entry.messageId, entry.activity);
-            }
-          }
-          // Same buffered flush as main-run chunks: subagent transcripts tail
-          // per-line and a mounted child transcript pays the same O(content)
-          // render cost per update as the main one.
-          const bufferKey = `sub:${target.threadId}:${target.messageId}`;
-          let buffer = chunkBuffers.current.get(bufferKey);
-          if (buffer) {
-            buffer.text += event.chunk;
-          } else {
-            buffer = {
-              threadId: target.threadId,
-              messageId: target.messageId,
-              text: event.chunk,
-              baseLen:
-                loadedMessages(target.threadId)?.find((m) => m.id === target.messageId)?.content.length ?? 0,
-            };
-            chunkBuffers.current.set(bufferKey, buffer);
-          }
-          if (chunkFlushTimer.current === null) {
-            chunkFlushTimer.current = window.setTimeout(
-              flushChunkBuffers,
-              chunkFlushDelay(buffer.baseLen + buffer.text.length)
-            );
-          }
+          enqueueTextChunk(target.threadId, target.messageId, event.chunk);
         } else if (event.type === 'subagent-activity' && event.activity) {
           enqueueBufferedActivity(target.threadId, target.messageId, event.activity);
         } else if (info) {
@@ -4605,32 +4570,8 @@ const App: React.FC = () => {
       }
 
       if (event.type === 'chunk' && event.chunk) {
-        // Flush any pending activities for this message so their contentOffset
-        // anchors before the incoming text.
-        if (activityBuffer.current.hasPendingForMessage(tracked.threadId, tracked.messageId)) {
-          for (const entry of activityBuffer.current.drainMessage(tracked.threadId, tracked.messageId)) {
-            addActivityToThreadMessage(entry.threadId, entry.messageId, entry.activity);
-          }
-        }
-        let buffer = chunkBuffers.current.get(event.runId);
-        if (buffer) {
-          buffer.text += event.chunk;
-        } else {
-          buffer = {
-            threadId: tracked.threadId,
-            messageId: tracked.messageId,
-            text: event.chunk,
-            baseLen:
-              loadedMessages(tracked.threadId)?.find((m) => m.id === tracked.messageId)?.content.length ?? 0,
-          };
-          chunkBuffers.current.set(event.runId, buffer);
-        }
-        if (chunkFlushTimer.current === null) {
-          chunkFlushTimer.current = window.setTimeout(
-            flushChunkBuffers,
-            chunkFlushDelay(buffer.baseLen + buffer.text.length)
-          );
-        }
+        traceFirstText(event.runId);
+        enqueueTextChunk(tracked.threadId, tracked.messageId, event.chunk);
       }
 
       if (event.type === 'done') {
@@ -4816,6 +4757,7 @@ const App: React.FC = () => {
     appendToBtwExchange,
     clearActiveRun,
     enqueueBufferedActivity,
+    enqueueTextChunk,
     flushChunkBuffers,
     notifyThreadFinished,
     resolveUtilityTurn,
@@ -4905,28 +4847,21 @@ const App: React.FC = () => {
       // never when main explicitly returned `null` for a read-only skill.
       const separator = skill.path.includes('\\') && !skill.path.includes('/') ? '\\' : '/';
       const skillFile = skill.skillFile !== undefined ? skill.skillFile : `${skill.path}${separator}SKILL.md`;
-      let content: string;
-      try {
-        content = await window.orion.readFile(skillFile);
-      } catch (error) {
-        toast.error(`Could not open ${skill.name}/SKILL.md`, {
-          description: error instanceof Error ? error.message : String(error),
-        });
+      const result = await window.orion.readFileResult(skillFile)
+        .catch(() => ({ ok: false as const, error: 'Could not read file' }));
+      if (!result.ok) {
+        toast.error('Could not open ' + skill.name + '/SKILL.md', { description: result.error });
         return;
       }
-      const dirtyFiles = useOrionStore.getState().openFiles.filter((file) => file.isDirty);
-      if (dirtyFiles.length > 0) {
-        const confirmed = await confirmDialog({
-          title: 'Discard unsaved changes?',
-          description: `Open ${skill.name} and discard unsaved changes in ${dirtyFiles.length} file${dirtyFiles.length === 1 ? '' : 's'}?`,
-          confirmLabel: 'Discard and open',
-          tone: 'danger',
-        });
-        if (!confirmed) return;
-      }
+      const decision = await guardDirtyFilesClose({
+        files: useOrionStore.getState().openFiles,
+        actionLabel: 'opening ' + skill.name,
+        saveFile: saveEditorFile,
+      });
+      if (decision !== 'proceed') return;
       setWorkspacePath(skill.path);
       closeAllFiles();
-      useOrionStore.getState().openFile(skillFile, content);
+      useOrionStore.getState().openFile(skillFile, result.content, { preview: result.preview });
       setSettingsOpen(false);
       setActiveTab('code');
     },
@@ -4942,15 +4877,7 @@ const App: React.FC = () => {
       const decision = await guardDirtyFilesClose({
         files: currentFiles,
         actionLabel,
-        saveFile: async (filePath) => {
-          if (!window.orion) return true;
-          const file = useOrionStore.getState().openFiles.find((entry) => entry.path === filePath);
-          if (!file) return true;
-          const ok = await window.orion.writeFile(filePath, file.content);
-          if (ok) useOrionStore.getState().markFileSaved(filePath, file.content);
-          else toast.error(`Failed to save ${filePath.split(/[\\/]/).pop() || 'file'}`);
-          return ok;
-        },
+        saveFile: saveEditorFile,
       });
       return decision === 'proceed';
     },
@@ -5026,6 +4953,7 @@ const App: React.FC = () => {
           : trimmed;
 
       let content = '';
+      let preview: 'binary' | 'large' | undefined;
       if (!isPreviewFilePath(resolvedPath)) {
         const result = await window.orion.readFileResult(resolvedPath).catch(() => ({ ok: false as const, error: 'Could not read file' }));
         if (!result.ok) {
@@ -5033,6 +4961,7 @@ const App: React.FC = () => {
           return;
         }
         content = result.content;
+        preview = result.preview;
       }
 
       if (baseRoot && workspacePath !== baseRoot) {
@@ -5041,7 +4970,7 @@ const App: React.FC = () => {
         setWorkspacePath(baseRoot);
         closeAllFiles();
       }
-      useOrionStore.getState().openFile(resolvedPath, content);
+      useOrionStore.getState().openFile(resolvedPath, content, { preview });
       setSettingsOpen(false);
       setActiveTab('code');
     },
@@ -5413,6 +5342,7 @@ const App: React.FC = () => {
         preserveRemoteHop?: boolean;
       }
     ): Promise<ThreadTurnStartResult> => {
+      const preparationStart = perfStart();
       const omitUserMessage = turnOptions?.omitUserMessage === true;
       const isContinuation = turnOptions?.continuation === true || continuationTurnsRef.current.has(threadId);
       const initialActivities = turnOptions?.initialActivities;
@@ -5438,6 +5368,7 @@ const App: React.FC = () => {
       // A first turn in a Durango repository creates the thread's workspace
       // before anything runs: a session recorded against the project directory
       // could not be resumed from inside the workspace afterwards.
+      pendingTurns.stage(threadId, 'Preparing workspace…');
       const workspaceSetup = await ensureThreadDurangoWorkspace(threadId, promptText);
       if (!workspaceSetup.ok) return { ok: false, error: workspaceSetup.error };
       if (isCancelled()) return { ok: false, error: 'Cancelled.' };
@@ -5503,6 +5434,7 @@ const App: React.FC = () => {
         // read_thread runs in main and reads the on-disk transcript snapshot.
         // Persist all live renderer threads before exposing those ids so a
         // just-created or just-updated reference is immediately readable.
+        pendingTurns.stage(threadId, 'Saving linked threads…');
         if (!(await flushOrionThreadsSave())) {
           return {
             ok: false,
@@ -5525,6 +5457,7 @@ const App: React.FC = () => {
         state.durangoSettings?.includeProfileMemory === true &&
         !thread.agentSessionIds?.[providerId]
       ) {
+        pendingTurns.stage(threadId, 'Loading memory…');
         durangoMemoryBlock = await fetchDurangoProfileMemoryBlock();
         if (isCancelled()) return { ok: false, error: 'Cancelled.' };
         state = useOrionStore.getState();
@@ -5788,6 +5721,7 @@ const App: React.FC = () => {
         updateThread(threadId, { status: 'idle' });
         return { ok: false, error: 'Cancelled.' };
       }
+      traceDispatch(runId, preparationStart);
       const startup = window.orion
         .runAgentTurn({
           runId,
@@ -5976,6 +5910,7 @@ const App: React.FC = () => {
         async () => {
           // The turn reads and grows the transcript: load it first (threads
           // started from elsewhere may not be open) and keep it loaded.
+          pendingTurns.stage(threadId, 'Loading conversation…');
           const release = holdThreadTranscript(threadId);
           try {
             if (turnOptions?.shouldCancel?.()) return { ok: false as const, error: 'Cancelled.' };
@@ -7939,8 +7874,18 @@ const App: React.FC = () => {
         return { ok: false, error: message };
       }
     }
+    if (targetMachine && (autoContinue || thread.status === 'running') && !targetMachine.features?.includes('checkedHandover')) {
+      const error = `Update Durango Code on ${targetMachine.name} before continuing automatically.`;
+      toast.error(error);
+      return { ok: false, error };
+    }
     if (sourceRemote) {
       const sourceEntry = remoteMachines.find((candidate) => candidate.id === sourceRemote.machineId);
+      if ((autoContinue || thread.status === 'running') && !sourceEntry?.features?.includes('checkedHandover')) {
+        const error = `Update Durango Code on ${sourceRemote.machineName} before continuing automatically.`;
+        toast.error(error);
+        return { ok: false, error };
+      }
       if (sourceEntry && sourceEntry.status !== 'connected') {
         const message = `${sourceEntry.name} must be online to move this thread.`;
         toast.error(message);
@@ -7990,21 +7935,25 @@ const App: React.FC = () => {
         if (wasRunning) {
           await stopThreadTree({
             rootThreadId: threadId,
-            stoppedText: `Handed over to ${targetMachine.name}.`,
+            stoppedText: `Paused for handover to ${targetMachine.name}.`,
             spawnStoppedText: `Subagent stopped for handover to ${targetMachine.name}.`,
           });
         }
-        const loaded = (await loadThreadMessages(threadId)) ?? [];
+        const loaded = await loadThreadMessages(threadId);
+        if (!loaded) throw new Error('Could not load the transcript. Reopen the thread and retry.');
         const lastAgentMessage = [...loaded].reverse().find((candidate) => candidate.role === 'agent');
         if (lastAgentMessage) {
           await syncAgentWorkspace(threadId, lastAgentMessage.id, true).catch(() => {});
         }
-        await flushOrionThreadsSave().catch(() => false);
+        if (!(await flushOrionThreadsSave())) throw new Error('Could not save the source thread. Retry after saving.');
         const latestState = useOrionStore.getState();
-        const freshThread = latestState.threads.find((candidate) => candidate.id === threadId) ?? thread;
+        const freshThread = latestState.threads.find((candidate) => candidate.id === threadId);
+        if (!freshThread || freshThread.remote || freshThread.status === 'running') {
+          throw new Error('The source thread changed while preparing the handover. Retry when idle.');
+        }
         const freshTranscript = latestState.transcripts[threadId];
         const workingDir = projectRef && project ? threadWorkingDir(freshThread, project) : null;
-        const normalizedMessages = normalizeHandoverMessages(loaded, targetMachine.name);
+        const normalizedMessages = normalizeHandoverMessages(freshTranscript?.messages ?? loaded, targetMachine.name);
         const shouldContinue = !forUserPrompt && (autoContinue || wasRunning);
 
         const transferred = await window.orion?.remoteHandoverToMachine?.({
@@ -8041,6 +7990,7 @@ const App: React.FC = () => {
           toast.error(`Could not hand over to ${targetMachine.name}`, { description: error });
           return { ok: false, error };
         }
+        const continued = shouldContinue && transferred.continued !== false;
         const hostThreadId = transferred.threadId;
         // Drop any duplicate mirror that a background listing may have imported first.
         for (const duplicate of useOrionStore.getState().threads) {
@@ -8055,7 +8005,7 @@ const App: React.FC = () => {
         }
         clearPendingHandover(threadId);
         updateThread(threadId, {
-          status: shouldContinue ? 'running' : freshThread.status === 'running' ? 'idle' : freshThread.status,
+          status: continued ? 'running' : freshThread.status,
           agentSessionIds: {},
           pendingForkProviders: undefined,
           pendingResumeContext: undefined,
@@ -8069,11 +8019,11 @@ const App: React.FC = () => {
             hostSettings: remoteSettingsOf(freshThread),
           },
         });
-        if (shouldContinue) remoteThreadSync.markStarted(threadId);
+        if (continued) remoteThreadSync.markStarted(threadId);
         if (!forUserPrompt) remoteThreadSync.refreshSoon(threadId, { force: true });
         toast.success(
           shouldContinue ? `Handed over to ${targetMachine.name}` : `Switched thread to ${targetMachine.name}`,
-          transferred.warnings?.length ? { description: transferred.warnings[0] } : undefined
+          { description: handoverSummary(transferred.gitSummary, transferred.warnings) }
         );
         return { ok: true };
       }
@@ -8117,15 +8067,6 @@ const App: React.FC = () => {
           gitSummary: pulled.gitSummary,
           warnings,
         });
-        // Prevent the old remote thread from re-appearing as a duplicate mirror.
-        dismissRemoteThread(sourceRemote.machineId, sourceRemote.threadId);
-        void window.orion
-          ?.remoteHandoverFinalize?.({
-            machineId: sourceRemote.machineId,
-            threadId: sourceRemote.threadId,
-            targetMachineName: localMachineName,
-          })
-          .catch(() => {});
         remoteThreadSync.clearStarted(threadId);
         remoteActiveRunsRef.current.delete(threadId);
         const localEdits = new Set(sourceRemote.localEditedSettings ?? []);
@@ -8159,6 +8100,18 @@ const App: React.FC = () => {
           durangoWorkspace: pulled.durangoWorkspace ?? undefined,
           durangoWorkspaces: importedWorkspaces,
         });
+        if (!(await flushOrionThreadsSave())) {
+          throw new Error('Could not save the imported thread. The source copy is still available. Check local storage before continuing.');
+        }
+        // Prevent the old remote thread from re-appearing as a duplicate mirror.
+        dismissRemoteThread(sourceRemote.machineId, sourceRemote.threadId);
+        void window.orion
+          ?.remoteHandoverFinalize?.({
+            machineId: sourceRemote.machineId,
+            threadId: sourceRemote.threadId,
+            targetMachineName: localMachineName,
+          })
+          .catch(() => {});
         if (shouldContinue) {
           void startTurnForThreadRef.current?.(
             threadId,
@@ -8178,7 +8131,7 @@ const App: React.FC = () => {
         }
         toast.success(
           shouldContinue ? `Handed over to ${localMachineName}` : `Switched thread to ${localMachineName}`,
-          warnings.length ? { description: warnings[0] } : undefined
+          { description: handoverSummary(pulled.gitSummary, warnings) }
         );
         return { ok: true };
       }
@@ -8202,7 +8155,7 @@ const App: React.FC = () => {
           return { ok: false, error };
         }
         const newHostThreadId = moved.threadId;
-        const effectiveRunning = !forUserPrompt && (shouldContinue || (stopIfRunning && moved.wasRunning === true));
+        const effectiveRunning = moved.continued !== false && !forUserPrompt && (shouldContinue || (stopIfRunning && moved.wasRunning === true));
         dismissRemoteThread(sourceRemote.machineId, sourceRemote.threadId);
         for (const duplicate of useOrionStore.getState().threads) {
           if (
@@ -8233,7 +8186,7 @@ const App: React.FC = () => {
         if (!forUserPrompt) remoteThreadSync.refreshSoon(threadId, { force: true });
         toast.success(
           effectiveRunning ? `Handed over to ${targetMachine.name}` : `Switched thread to ${targetMachine.name}`,
-          moved.warnings?.length ? { description: moved.warnings[0] } : undefined
+          { description: handoverSummary(moved.gitSummary, moved.warnings) }
         );
         return { ok: true };
       }
@@ -8332,6 +8285,17 @@ const App: React.FC = () => {
         isRunning: threadCurrentlyRunning,
       }
     );
+    const uploadDestination = activePendingHandover ? activePendingHandover.machineId : selectedThread.remote?.machineId;
+    if (uploadDestination && draftAttachments.length > 16) {
+      const host = remoteMachines.find((candidate) => candidate.id === uploadDestination);
+      const maximum = host?.features?.includes('uploads32') ? 32 : 16;
+      if (draftAttachments.length > maximum) {
+        toast.error(`Send at most ${maximum} attachments at a time to ${host?.name ?? 'this machine'}.`, {
+          description: 'Remove some files and send them in a follow-up.',
+        });
+        return;
+      }
+    }
     if (activePendingHandover) {
       const submittedThreadId = selectedThreadId;
       let targetMachine: RemoteMachineEntry | null = null;
@@ -10023,7 +9987,7 @@ const App: React.FC = () => {
           return { ok: true, threadId };
         }
         const stoppedText = command.handoverTargetName
-          ? `Handed over to ${command.handoverTargetName}.`
+          ? `Paused for handover to ${command.handoverTargetName}.`
           : `Stopped remotely${
               command.source?.machineName ? ` from ${command.source.machineName}` : ''
             }.`;
@@ -10033,8 +9997,8 @@ const App: React.FC = () => {
           spawnStoppedText: 'Subagent run was stopped by a paired remote machine before completing.',
         });
         if (!stopped) return { ok: false, error: 'No running turn on that thread.' };
-        if (command.handoverTargetName) {
-          await flushOrionThreadsSave().catch(() => false);
+        if (command.handoverTargetName && !(await flushOrionThreadsSave())) {
+          return { ok: false, error: 'Could not save the paused thread. Retry after saving.' };
         }
         return { ok: true, threadId };
       }
@@ -10575,7 +10539,7 @@ const App: React.FC = () => {
               ok: true,
               threadId: newThreadId,
               projectId: project.id,
-              error: started?.error,
+              error: started?.error || 'The imported thread could not start automatically.',
             };
           }
         }
@@ -11242,7 +11206,8 @@ const App: React.FC = () => {
     threadViewContext,
     threads,
   ]);
-  const splitFull = threadPanes.length >= MAX_THREAD_PANES;
+  const maxPanes = paneLimit(splitViewSettings);
+  const splitFull = threadPanes.length >= maxPanes;
 
   // With nothing open the Agents panel shows a fresh composer, not a "Select
   // a thread" placeholder. New-agent reuses an untouched draft (sidebar v2),
@@ -12600,7 +12565,7 @@ const App: React.FC = () => {
               <Columns3 size={18} />
               <span>
                 {splitFull
-                  ? `Split view is full — ${MAX_THREAD_PANES} panes is the limit`
+                  ? `Split view is full — ${maxPanes} panes is the limit`
                   : threadPanes.length === 0
                     ? 'Drop to open this thread'
                     : 'Drop to open beside the current view'}
@@ -13365,7 +13330,9 @@ const App: React.FC = () => {
         </div>
       </div>
 
-      {!settingsOpen && (availableProviderUpdates.length > 0 || providerUpdatesRunning) && (
+      <StorageRecoveryBanner />
+
+      {!settingsOpen && !storageStartupBlocked && (availableProviderUpdates.length > 0 || providerUpdatesRunning) && (
         <div className="provider-update-banner" role="status">
           <button
             type="button"

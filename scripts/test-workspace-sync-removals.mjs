@@ -184,7 +184,25 @@ assert.equal(local.size, 0);
 assert.equal(server.get('t1').removed, true);
 assert.equal(server.get('o2').removed, false);
 
+projects = Array.from({ length: 501 }, (_, i) => ({ id: 'proj' + i, name: 'Test', path: '' }));
+await restarted.workspaceSyncNow();
+assert.deepEqual(snapshots.slice(-2).map((body) => body.projects.length), [500, 1]);
+projects = [];
+await restarted.workspaceSyncNow();
+assert.deepEqual(snapshots.slice(-2).map((body) => body.removedProjectIds.length), [500, 1]);
+
 restarted.configureWorkspaceSync({ enabled: false });
 restarted.shutdownWorkspaceSync();
+const largeLedger = JSON.parse(await fs.readFile(ledgerPath, 'utf8'));
+largeLedger.accounts.user.threadIds = Array.from({ length: 20_001 }, (_, i) => 'deleted-' + i);
+for (const id of largeLedger.accounts.user.threadIds) server.set(id, { removed: false });
+await fs.writeFile(ledgerPath, JSON.stringify(largeLedger));
+const many = await import('../src/main/workspace-sync.js?many');
+many.initWorkspaceSync(deps);
+many.configureWorkspaceSync({ enabled: true, syncCode: false });
+await many.workspaceSyncNow();
+assert.deepEqual(snapshots.slice(-2).map(body => body.removedThreadIds.length), [20_000, 1]);
+assert.ok(server.get('deleted-20000').removed);
+many.shutdownWorkspaceSync();
 await fs.rm(directory, { recursive: true, force: true });
 console.log('Workspace sync removal checks passed.');

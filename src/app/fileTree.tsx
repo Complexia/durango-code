@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, FileText, Folder } from 'lucide-react';
 import { toast } from 'sonner';
+import { invalidateWorkspaceFilesCache } from './workspaceFiles';
 
 // Simple recursive file tree component
 export interface FileTreeItem {
@@ -223,17 +224,18 @@ export const FileTreeNode: React.FC<{
   const submitCreate = async () => {
     const kind = creating;
     const name = createValue.trim();
-    setCreating(null);
     if (!kind || !name || /[/\\]/.test(name)) return;
     const newPath = await window.orion.join(item.path, name);
-    const ok =
+    const result =
       kind === 'file'
         ? await window.orion.createFile(newPath)
-        : await window.orion.createDirectory(newPath);
-    if (!ok) {
-      toast.error(`Could not create ${kind === 'file' ? 'file' : 'folder'}`);
+        : { ok: await window.orion.createDirectory(newPath), error: 'Could not create folder. Check the name and permissions.' };
+    if (!result.ok) {
+      toast.error(result.error || `Could not create ${kind === 'file' ? 'file' : 'folder'}`);
       return;
     }
+    setCreating(null);
+    if (rootPath) invalidateWorkspaceFilesCache(rootPath);
     await reloadChildren();
     if (kind === 'file') onFileClick(newPath);
   };

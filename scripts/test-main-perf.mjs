@@ -8,6 +8,9 @@ import {
   captureGitChangeSnapshot,
   getFileSignature,
   getLineCount,
+  parseGitStatusOutput,
+  readNumstatMap,
+  readGitStatusEntries,
   summarizeChangedFilesWithSnapshot,
 } from '../src/main/git-utils.js';
 import {
@@ -87,6 +90,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
 
+    const names = ['café.ts', 'space -> copy.ts', 'a\tb.ts', 'multiline\nfile.ts'];
+    assert.deepEqual(parseGitStatusOutput('R  café.ts\0old.ts\0?? space -> copy.ts\0', repoDir).map(e => e.relativePath), names.slice(0,2));
+    for (const name of names) await fs.writeFile(path.join(repoDir, name), 'initial\n');
+    assert.deepEqual((await readGitStatusEntries(repoDir)).map(e => e.relativePath).sort(), [...names].sort());
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'names'], { cwd: repoDir });
+    for (const name of names) await fs.appendFile(path.join(repoDir, name), 'more\n');
+    const stats = await readNumstatMap(repoDir);
+    for (const name of names) assert.equal(stats.get(name)?.additions, 1);
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'updated names'], { cwd: repoDir });
     const baseFile = path.join(repoDir, 'base.txt');
     await fs.writeFile(baseFile, 'line1\nline2\n', 'utf8');
     execFileSync('git', ['add', 'base.txt'], { cwd: repoDir, stdio: 'ignore' });

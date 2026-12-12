@@ -183,6 +183,40 @@ inFlight[1].resolve({ ok: true, tokens: ['alpha'], scores: {} });
 await settle();
 releaseRemoteBodyScores('paste-again');
 
+assert.deepEqual(parseSearchQuery('Résumé 東京 Привет').tokens, ['resume', '東京', 'привет']);
+inFlight.length = 0;
+const words = Array.from({ length: 18 }, (_, i) => 'token' + i);
+requestRemoteBodyScores(words, 'long');
+assert.deepEqual(inFlight[0].tokens, words.slice(0, 16));
+inFlight[0].resolve({ ok: true, tokens: inFlight[0].tokens, scores: {} });
+await settle();
+assert.deepEqual(inFlight[1].tokens, words.slice(16));
+inFlight[1].resolve({ ok: true, tokens: inFlight[1].tokens, scores: {} });
+await settle();
+assert.equal(inFlight.length, 2);
+releaseRemoteBodyScores('long');
+
+// A scan lasting longer than the score TTL must still terminate.
+inFlight.length = 0;
+const realNow = Date.now;
+try {
+  let now = realNow();
+  Date.now = () => now;
+  const slowWords = Array.from({ length: 33 }, (_, i) => 'slowword' + i);
+  requestRemoteBodyScores(slowWords, 'slow');
+  for (let i = 0; i < 3; i++) {
+    const page = inFlight[i];
+    assert.deepEqual(page.tokens, slowWords.slice(16 * i, 16 * (i + 1)));
+    now += 31_000;
+    page.resolve({ ok: true, tokens: page.tokens, scores: {} });
+    await settle();
+  }
+  assert.equal(inFlight.length, 3);
+} finally {
+  Date.now = realNow;
+  releaseRemoteBodyScores('slow');
+}
+
 // Warming search before the first keystroke goes to main once per window.
 warmSearchIndex();
 warmSearchIndex();

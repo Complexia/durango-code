@@ -11,6 +11,8 @@
 // the same name wins.
 
 const CACHE_MS = 60_000;
+const REFRESH_AFTER_MS = 45_000;
+const MAX_STALE_MS = 5 * CACHE_MS;
 // How long a turn waits for a listing it has no cached copy of.
 const RUN_WAIT_MS = 4_000;
 
@@ -45,11 +47,21 @@ export const createAccountConnectors = ({
   };
 
   const current = async ({ fresh = false, waitMs } = {}) => {
-    if (!(await isSignedIn())) {
+    const requested = generation;
+    const signedIn = await isSignedIn();
+    if (requested !== generation) return null;
+    if (!signedIn) {
       cached = null;
       return null;
     }
-    if (!fresh && cached && now() - cached.at < CACHE_MS) return cached.value;
+    if (!fresh && cached) {
+      const age = now() - cached.at;
+      if (age >= 0 && age < MAX_STALE_MS && (age < CACHE_MS || waitMs !== undefined)) {
+        if (age >= REFRESH_AFTER_MS) void load().catch(() => {});
+        return cached.value;
+      }
+      if (age < 0 || age >= MAX_STALE_MS) cached = null;
+    }
     const pending = load();
     if (waitMs === undefined) return pending;
     // A turn takes the last good list over waiting on a slow refresh.
@@ -58,7 +70,8 @@ export const createAccountConnectors = ({
       timer = setTimeout(() => resolve(cached?.value ?? null), waitMs);
     });
     try {
-      return await Promise.race([pending.catch(() => cached?.value ?? null), deadline]);
+      const value = await Promise.race([pending.catch(() => cached?.value ?? null), deadline]);
+      return requested === generation ? value : null;
     } finally {
       clearTimeout(timer);
     }
@@ -85,6 +98,7 @@ export const createAccountConnectors = ({
      * `taken` are the names already in use (Durango Code's own servers).
      */
     async forRun({ taken = [] } = {}) {
+      const requested = generation;
       let value;
       try {
         value = await current({ waitMs: runWaitMs });
@@ -92,7 +106,7 @@ export const createAccountConnectors = ({
         console.warn('Durango connectors unavailable for this run:', error?.message ?? error);
         return [];
       }
-      if (!value?.connectors?.length) return [];
+      if (requested !== generation || !value?.connectors?.length) return [];
       const used = new Set(taken);
       const servers = [];
       for (const connector of value.connectors) {

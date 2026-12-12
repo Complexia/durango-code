@@ -1,3 +1,4 @@
+import { boundedInteger } from './desktop-performance.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -229,7 +230,7 @@ const THREAD_CALL_RESULT_MAX_CHARS = 280_000;
 export const BOT_REPLY_MESSAGES_MAX = 30;
 /** The id of a reply's `index`-th message before its final answer (Durango's botReplyMessageId). */
 export const botReplyMessageId = (replyMessageId, index) => `${replyMessageId}_m${String(index).padStart(2, '0')}`;
-export const BOT_MAX_LANES = 3;
+export const BOT_MAX_LANES = boundedInteger(process.env.DURANGO_BOT_LANES, 3, 1, 8);
 export const BOT_MCP_SERVER = 'durango_bot';
 export const BOT_PROGRESS_THROTTLE_MS = 1_000;
 export const BOT_CLAIM_WAIT_MS = 25_000;

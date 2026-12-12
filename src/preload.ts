@@ -76,6 +76,7 @@ const orionApi: OrionBridgeApi = {
   saveThreads: (value) => ipcRenderer.invoke(IPC_CHANNELS.storage.saveThreads, value),
   // Synchronous on purpose: the quit-time flush must block unload until the
   // write is on disk (an async invoke would race app teardown).
+  saveThreadRecoverySync: (patch) => ipcRenderer.sendSync(IPC_CHANNELS.storage.saveThreadRecoverySync, patch),
   saveThreadsSync: (value) => ipcRenderer.sendSync(IPC_CHANNELS.storage.saveThreadsSync, value),
   clearStore: () => ipcRenderer.invoke(IPC_CHANNELS.storage.clear),
 
@@ -98,7 +99,10 @@ const orionApi: OrionBridgeApi = {
   readFileResult: (filePath) => ipcRenderer.invoke(IPC_CHANNELS.fs.readFileResult, filePath),
   setWatchedFiles: (filePaths) => ipcRenderer.invoke(IPC_CHANNELS.fs.setWatchedFiles, filePaths),
   openLinkedFile: (input) => ipcRenderer.invoke(IPC_CHANNELS.fs.openLinkedFile, input),
-  writeFile: (filePath, content) => ipcRenderer.invoke(IPC_CHANNELS.fs.writeFile, filePath, content),
+  writeFile: (filePath, content, expected) => ipcRenderer.invoke(IPC_CHANNELS.fs.writeFile, filePath, content, expected),
+  loadEditorDrafts: () => ipcRenderer.invoke(IPC_CHANNELS.fs.loadEditorDrafts),
+  saveEditorDrafts: (drafts) => ipcRenderer.invoke(IPC_CHANNELS.fs.saveEditorDrafts, drafts),
+  confirmEditorClose: (drafts) => ipcRenderer.sendSync(IPC_CHANNELS.fs.confirmEditorClose, drafts),
   createFile: (filePath, content = '') => ipcRenderer.invoke(IPC_CHANNELS.fs.createFile, filePath, content),
   createDirectory: (dirPath) => ipcRenderer.invoke(IPC_CHANNELS.fs.createDirectory, dirPath),
   deletePath: (targetPath) => ipcRenderer.invoke(IPC_CHANNELS.fs.deletePath, targetPath),

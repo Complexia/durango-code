@@ -434,6 +434,18 @@ assert.equal(
   assert.equal(store().selectedThreadId, splitB);
 }
 
+{
+  const ids = Array.from({ length: 9 }, (_, i) => store().createThread(projectId, 'Grid ' + i, { select: false }));
+  for (const id of ids) store().openThreadInSplit(id);
+  assert.equal(store().paneThreadIds.length, 6);
+  store().setSplitViewSettings({ largeGrid: true });
+  for (const id of ids) store().openThreadInSplit(id);
+  assert.equal(store().paneThreadIds.length, 9);
+  store().setSplitViewSettings({ largeGrid: false });
+  assert.equal(store().paneThreadIds.length, 9);
+  store().maximizeThreadPane(ids[0]);
+}
+
 // Split pane drag-resize ratio clamping preserves pair sum and respects minRatio.
 {
   const moved = adjustSplitRatios([0.5, 0.5], 0, 0.15);

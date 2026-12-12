@@ -196,6 +196,7 @@ assert.deepEqual(codexTurnStart?.params, {
   input: [{ type: 'text', text: 'initial direction' }],
   effort: 'medium',
   serviceTier: 'default',
+  model: 'gpt-test',
 });
 
 codexSteerableRunDrivers.set('codex-run', codexDriver);

@@ -1345,7 +1345,7 @@ await server.connect(new StdioServerTransport());
     'model', 'input', 'orionMcps', 'accountMcps', 'codexMcpServers', 'isMcpBridgeProvider', 'providerSupportsRunPlugin',
     'registerMcpBridgeForRun', 'openCodeMcpConfigContent', 'writeMuseMcpConfigRoot',
     'isEffectiveThreadReaderBridgeReady', 'isRequiredThreadReaderBridgeMissing', 'browserModeFor', 'runId',
-    'antigravitySkillsGeneration', 'antigravityEnvForOptions', 'runtimeInput',
+    'antigravitySkillsGeneration', 'antigravityEnvForOptions', 'runtimeInput', 'isChromeBridgeConnected',
     runTurnSource.slice(bridgeStart, bridgeEnd) + '\nreturn { proceeded: true };',
   );
   for (const providerId of ['cursor', 'grok', 'kimi', 'opencode', 'muse', 'codex']) {
@@ -1366,7 +1366,7 @@ await server.connect(new StdioServerTransport());
           () => failure === 'config' ? null : '{}', async () => failure === 'config' ? null : '/fixture/config',
           routing.isEffectiveThreadReaderBridgeReady, routing.isRequiredThreadReaderBridgeMissing,
           () => 'builtin', 'bridge-run',
-          0, () => ({}), {},
+          0, () => ({}), {}, () => false,
         );
         const mustFail = hasServers &&
           (failure === 'unsupported' || failure === 'registration' ||

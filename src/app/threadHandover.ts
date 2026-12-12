@@ -51,6 +51,7 @@ export type HandoverExtraWorkspaceSummary = {
   sourcePath?: string | null;
   dirty?: boolean;
   changedFileCount?: number;
+  unpushedCount?: number;
 };
 
 export type HandoverGitSummary = {
@@ -325,6 +326,24 @@ export const buildHandoverSystemNote = ({
         : 'uncommitted changes'
     );
   }
+  if (gitSummary?.unpushedCount) parts.push(`${gitSummary.unpushedCount} unpushed commit${gitSummary.unpushedCount === 1 ? '' : 's'}`);
+  if (gitSummary?.extraWorkspaces?.length) {
+    parts.push(`also transferred ${gitSummary.extraWorkspaces.map((ws) => ws.name).join(', ')}`);
+  }
   const base = `${parts.join(' · ')}.`;
-  return warnings.length > 0 ? `${base} (${warnings[0]})` : base;
+  return warnings.length > 0 ? `${base} (${warnings.join(' ')})` : base;
+};
+
+export const handoverSummary = (git?: HandoverGitSummary | null, warnings?: string[]) => {
+  const extras = git?.extraWorkspaces ?? [];
+  const parts: string[] = [];
+  if (git?.workspaceName) {
+    const names = [git.workspaceName, ...extras.map((ws) => ws.name)];
+    parts.push(`${names.length} workspace${extras.length ? 's' : ''} (${names.join(', ')})`);
+  } else if (git?.branch) parts.push(git.branch);
+  const changes = (git?.changedFileCount ?? 0) + extras.reduce((sum, ws) => sum + (ws.changedFileCount ?? 0), 0);
+  if (changes) parts.push(`${changes} changed file${changes === 1 ? '' : 's'}`);
+  const commits = (git?.unpushedCount ?? 0) + extras.reduce((sum, ws) => sum + (ws.unpushedCount ?? 0), 0);
+  if (commits) parts.push(`${commits} unpushed commit${commits === 1 ? '' : 's'}`);
+  return [...parts, ...(warnings ?? [])].join(' · ') || undefined;
 };

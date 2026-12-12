@@ -241,7 +241,7 @@ export const handleUploadOpen = async (session, message) => {
   }
   const uploads = resumableUploadsOf(session.deviceId);
   const waiting = [...uploads.values()].filter((upload) => !upload.claimed).length;
-  if (waiting >= MAX_OPEN_UPLOADS) return { ok: false, error: 'Too many attachments at once.' };
+  if (waiting >= MAX_OPEN_UPLOADS) return { ok: false, error: `All ${MAX_OPEN_UPLOADS} attachment slots are in use. Send or remove files from other drafts and retry.` };
   const id = crypto.randomUUID();
   const directory = remoteState.deps.getAttachmentDirectoryPath();
   const name = sanitizeAttachmentName(message?.name);
@@ -421,7 +421,7 @@ export const handleAttachmentUpload = async (session, message, runtimeDeps = rem
     // Counted (and the slot taken) before any await, so concurrent first
     // chunks cannot get past the cap together.
     const unused = [...session.uploads.values()].filter((candidate) => !candidate.used).length;
-    if (unused >= MAX_OPEN_UPLOADS) return { ok: false, error: 'Too many attachments at once.' };
+    if (unused >= MAX_OPEN_UPLOADS) return { ok: false, error: `All ${MAX_OPEN_UPLOADS} attachment slots are in use. Send or remove files from other drafts and retry.` };
     const id = crypto.randomUUID();
     const directory = runtimeDeps.getAttachmentDirectoryPath();
     upload = {
@@ -487,7 +487,8 @@ export const handleAttachmentUpload = async (session, message, runtimeDeps = rem
  */
 export const resolveUploadedAttachments = (session, list) => {
   if (!Array.isArray(list) || list.length === 0) return [];
-  const uploads = list.slice(0, 32).map((item) => {
+  if (list.length > MAX_OPEN_UPLOADS) throw new Error(`Send at most ${MAX_OPEN_UPLOADS} attachments per turn.`);
+  const uploads = list.map((item) => {
     const uploadId = String(item?.uploadId ?? '');
     const upload = session.uploads.get(uploadId) ?? findResumableUpload(session, uploadId);
     if (!upload?.done || upload.claimed) throw new Error('An attachment did not finish uploading.');
@@ -546,7 +547,10 @@ export const handleAttachmentRead = async (message) => {
       return { ok: false, error: 'Not an attachment.' };
     }
     const { size } = stats;
-    if (size > MAX_MIRRORED_ATTACHMENT_BYTES) return { ok: false, error: 'This attachment is too large to fetch.' };
+    if (size > MAX_MIRRORED_ATTACHMENT_BYTES) return {
+      ok: false, tooLarge: true,
+      error: `This attachment exceeds the ${MAX_MIRRORED_ATTACHMENT_BYTES / 1024 ** 2} MiB copy limit. Open it on the host.`,
+    };
     if (offset > size) return { ok: false, error: 'Invalid offset.' };
     const length = Math.min(ATTACHMENT_CHUNK_BYTES, size - offset);
     const buffer = Buffer.alloc(length);

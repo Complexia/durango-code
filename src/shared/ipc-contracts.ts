@@ -52,6 +52,7 @@ export const IPC_CHANNELS = {
     loadThreadsBatch: 'storage:loadThreadsBatch',
     saveThreads: 'storage:saveThreads',
     saveThreadsSync: 'storage:saveThreadsSync',
+    saveThreadRecoverySync: 'storage:saveThreadRecoverySync',
     clear: 'storage:clear',
   },
   sessionImport: {
@@ -72,6 +73,9 @@ export const IPC_CHANNELS = {
     fileChanged: 'fs:fileChanged',
     openLinkedFile: 'fs:openLinkedFile',
     writeFile: 'fs:writeFile',
+    loadEditorDrafts: 'fs:loadEditorDrafts',
+    saveEditorDrafts: 'fs:saveEditorDrafts',
+    confirmEditorClose: 'fs:confirmEditorClose',
     createFile: 'fs:createFile',
     createDirectory: 'fs:createDirectory',
     deletePath: 'fs:deletePath',

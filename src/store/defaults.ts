@@ -347,8 +347,10 @@ export const defaultNotificationSettings: NotificationSettings = {
   sound: true,
 };
 
-/** Hard ceiling on the split view: past six the panes are too small to read. */
-export const MAX_THREAD_PANES = 6;
+// Apply the preference only to additions. Existing or saved views must
+// survive turning the larger layout off.
+export const MAX_THREAD_PANES = 9;
+export const paneLimit = (settings?: SplitViewSettings) => settings?.largeGrid === true ? MAX_THREAD_PANES : 6;
 
 export const defaultSplitViewSettings: SplitViewSettings = {
   autoSave: true,

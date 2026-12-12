@@ -73,6 +73,9 @@ const saves: Patch[] = [];
 const syncSaves: Patch[] = [];
 const batchRequests: string[][] = [];
 let failSaves = false;
+let recovery: Pick<Patch, 'upserts' | 'deletes'> | null = null;
+const getRecovery = () => recovery;
+const { getStorageHealth, threadLoadFailed } = await import('../src/store/storageHealth');
 const unreadableIds = new Set<string>();
 // Per-thread load gates: a gated thread's load waits until it is opened.
 const gates = new Map<string, { promise: Promise<void>; open: () => void }>();
@@ -139,6 +142,10 @@ const bridge = {
         threads: input.ids.flatMap((id) => (disk.has(id) ? [disk.get(id)] : [])),
       }),
     };
+  },
+  saveThreadRecoverySync: (patch: typeof recovery) => {
+    recovery = structuredClone(patch);
+    return true;
   },
   saveThreads: async (patch: Patch) => {
     if (failSaves) return false;
@@ -295,6 +302,8 @@ store().selectThread('open');
 failSaves = true;
 store().appendToThreadMessage('subagent', 'subagent-m1', ' more');
 assert.equal(await flushOrionThreadsSave(), false);
+assert.ok(getStorageHealth().threadSaveFailed);
+assert.ok(getRecovery()?.upserts.some((entry) => entry.id === 'subagent'));
 evictTranscripts();
 assert.ok(isThreadTranscriptLoaded('subagent'), 'a transcript whose save failed is never evicted');
 assert.equal(isThreadTranscriptLoaded('interrupted'), false, 'a saved transcript nothing needs is evicted');
@@ -302,8 +311,13 @@ assert.ok(isThreadTranscriptLoaded('open'), 'the open pane stays');
 assert.ok(isThreadTranscriptLoaded('cold-2'), 'a recently opened thread stays');
 failSaves = false;
 assert.ok(await flushOrionThreadsSave());
-assert.match(String(disk.get('subagent')!.messages[0].content), / more$/, 'the retried save has the change');
+assert.equal(getStorageHealth().threadSaveFailed, false);
+assert.equal(getRecovery(), null, 'recovery is cleared after a successful commit');
 const hold = holdThreadTranscript('subagent');
+evictTranscripts(1);
+assert.ok(isThreadTranscriptLoaded('open'), 'active panes are exempt from the memory budget');
+assert.equal(isThreadTranscriptLoaded('cold-2'), false, 'the memory cap overrides recency');
+assert.match(String(disk.get('subagent')!.messages[0].content), / more$/, 'the retried save has the change');
 evictTranscripts();
 assert.ok(isThreadTranscriptLoaded('subagent'), 'a held transcript stays');
 hold();
@@ -358,7 +372,10 @@ unreadableIds.add('broken-child');
 const threadCount = store().threads.length;
 await assert.rejects(store().branchThread('broken-family'), /could not be read/);
 assert.equal(store().threads.length, threadCount, 'no partial branch is made');
+assert.ok(threadLoadFailed('broken-child'));
 unreadableIds.delete('broken-child');
+await ensureThreadTranscript('broken-child');
+assert.equal(threadLoadFailed('broken-child'), false, 'a successful retry clears the transcript error');
 
 // --- Quitting while a transcript loads keeps the changes waiting for it.
 const openQuit = gate('quit-mid-load');

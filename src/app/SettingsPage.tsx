@@ -1992,10 +1992,28 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   <div className="settings-panel-title">Split view</div>
                   <div className="settings-muted">
                     Drag a thread from the sidebar into the main view to open it beside the one already
-                    there — up to {MAX_THREAD_PANES} at once. Panes are windows onto the threads
-                    themselves; nothing is ever copied.
+                    there. Drag the dividers to resize panes.
                   </div>
                 </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-label">
+                  <div className="setting-label-title">Large split views</div>
+                  <div className="setting-label-desc">
+                    Allow up to {MAX_THREAD_PANES} panes instead of six. Each extra pane uses more memory.
+                    Turning this off keeps existing and saved views intact.
+                  </div>
+                </div>
+                <label className="provider-toggle">
+                  <input
+                    type="checkbox"
+                    aria-label="Large split views"
+                    checked={splitViewSettings?.largeGrid === true}
+                    onChange={(e) => setSplitViewSettings({ largeGrid: e.target.checked })}
+                  />
+                  <span />
+                </label>
               </div>
 
               <div className="setting-row">

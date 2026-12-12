@@ -1,3 +1,4 @@
+import { matchingThreadOffset } from './thread-transfer.js';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import {
@@ -35,6 +36,7 @@ import {
   MAX_INBOUND_PER_IP,
   MAX_SESSIONS_PER_DEVICE,
   MAX_THREAD_TRANSFER_BYTES,
+  MAX_THREAD_TRANSFERS,
   MAX_TURN_CONTEXT_CHARS,
   PAIRING_MAX_ATTEMPTS,
   PAIRING_TTL_MS,
@@ -79,6 +81,7 @@ import { handleLinkedFileRead } from './host-linked-files.js';
 import {
   MAX_HANDOVER_ARCHIVE_BYTES,
   applyHandoverGitBundle,
+  handoverCaptureIssue,
   captureHandoverGitBundle,
   checkGitHandoverTarget,
   decodeHandoverBundle,
@@ -1451,7 +1454,6 @@ const fitSkillsListPayload = (reqId, result) => {
 
 // A controller may pull a few large threads at once (one per open pane), so
 // transfers are kept per thread, a few at most: the oldest goes first.
-const MAX_THREAD_TRANSFERS = 2;
 
 const dropThreadTransfer = (session, threadId) => {
   const transfer = session.threadTransfers?.get(threadId);
@@ -1661,6 +1663,8 @@ const executeHandoverImport = async (session, { projectId, compressed, autoConti
     return { ok: false, error: 'Target project was not found on this machine.' };
   }
 
+  const issue = handoverCaptureIssue(bundle, Boolean(project?.path) && targetProjectId !== 'orion:no-project');
+  if (issue) return { ok: false, error: issue };
   let appliedGit = {
     ok: true,
     workingDir: project?.path ?? null,
@@ -1717,6 +1721,7 @@ const executeHandoverImport = async (session, { projectId, compressed, autoConti
   }
   return {
     ...result,
+    gitSummary: appliedGit.gitSummary,
     ...(appliedGit.durangoWorkspace ? { durangoWorkspace: appliedGit.durangoWorkspace } : {}),
     ...(appliedGit.branch ? { branch: appliedGit.branch } : {}),
     warnings: appliedGit.warnings ?? [],
@@ -2127,6 +2132,7 @@ const handleHostRequest = async (session, message) => {
             return;
           }
           const end = Math.min(transfer.serialized.length, offset + THREAD_CHUNK_BYTES);
+          if (end === transfer.serialized.length) dropThreadTransfer(session, threadId);
           respond({
             ok: true,
             threadChunk: transfer.serialized.subarray(offset, end).toString('base64'),
@@ -2156,9 +2162,13 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: 'Thread not found on the host (it may not be saved yet).' });
           return;
         }
-        const serialized = Buffer.from(JSON.stringify(thread), 'utf8');
+        // Keep volatile shell fields after the stable messages so that appends
+        // and status changes reuse the same prefix on updated controllers.
+        const incremental = Array.isArray(message?.threadChunkHashes);
+        const wireThread = incremental && Array.isArray(thread.messages) ? { messages: thread.messages, ...thread } : thread;
+        const serialized = Buffer.from(JSON.stringify(wireThread), 'utf8');
         if (serialized.length > MAX_THREAD_TRANSFER_BYTES) {
-          respond({ ok: false, error: 'This thread is too large to transfer safely.' });
+          respond({ ok: false, error: `This thread exceeds the ${MAX_THREAD_TRANSFER_BYTES / 1024 ** 2} MiB remote limit. Open it on the host or start a shorter thread there.` });
           return;
         }
         const pendingUserActions = await pendingUserActionsOf(threadId);
@@ -2179,7 +2189,7 @@ const handleHostRequest = async (session, message) => {
         // controllers. Oversized transcripts use a pull-based byte transfer:
         // the controller requests the next chunk only after receiving this
         // one, so the host never queues the entire transcript to a slow peer.
-        if (message?.threadOffset === undefined && threadResponseFitsFrame(reqId, directPayload)) {
+        if (serialized.length < MAX_FRAME_BYTES && threadResponseFitsFrame(reqId, directPayload)) {
           respond(directPayload);
           return;
         }
@@ -2191,11 +2201,13 @@ const handleHostRequest = async (session, message) => {
           return;
         }
         const transfer = retainThreadTransfer(session, threadId, serialized);
-        const end = Math.min(serialized.length, THREAD_CHUNK_BYTES);
+        const offset = matchingThreadOffset(serialized, message.threadChunkHashes);
+        const end = Math.min(serialized.length, offset + THREAD_CHUNK_BYTES);
+        if (end === serialized.length) dropThreadTransfer(session, threadId);
         respond({
           ok: true,
-          threadChunk: serialized.subarray(0, end).toString('base64'),
-          threadOffset: 0,
+          threadChunk: serialized.subarray(offset, end).toString('base64'),
+          threadOffset: offset,
           nextThreadOffset: end < serialized.length ? end : null,
           threadVersion: transfer.version,
           threadBytes: serialized.length,
@@ -2527,6 +2539,9 @@ const handleHostRequest = async (session, message) => {
           if (stopRes?.ok === true) {
             stoppedRunning = true;
             untrackActiveThread(threadId);
+          } else if (stopRes?.error !== 'No running turn on that thread.') {
+            respond({ ok: false, error: stopRes?.error ?? 'Could not pause the thread for handover.' });
+            return;
           }
         }
         // Read latest persisted copy of the thread.
@@ -2541,6 +2556,10 @@ const handleHostRequest = async (session, message) => {
         } catch {}
         if (!thread) {
           respond({ ok: false, error: 'Thread not found on this machine.' });
+          return;
+        }
+        if (thread.status === 'running' && !stoppedRunning) {
+          respond({ ok: false, error: 'This thread is still running on the source. Stop it there and retry.' });
           return;
         }
         const project = await resolveHostProjectById(thread.projectId);

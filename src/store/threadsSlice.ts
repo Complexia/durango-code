@@ -7,6 +7,7 @@ import type { OrionSliceCreator, OrionState, Thread } from './types';
 import {
   findThread,
   MAX_THREAD_PANES,
+  paneLimit,
   panesAfterRemoval,
   panesForSelection,
   pruneSavedViews,
@@ -372,7 +373,7 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
       // two panes on one thread would fight over the same transcript.
       const paneThreadIds = state.paneThreadIds.includes(id)
         ? state.paneThreadIds
-        : state.paneThreadIds.length >= MAX_THREAD_PANES
+        : state.paneThreadIds.length >= paneLimit(state.splitViewSettings)
           ? null
           : [...state.paneThreadIds, id];
       if (!paneThreadIds) return {};

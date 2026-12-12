@@ -7,6 +7,7 @@ import {
   ATTACHMENT_CHUNK_BYTES,
   LEGACY_MAX_REMOTE_ATTACHMENT_BYTES,
   MAX_MIRRORED_ATTACHMENT_BYTES,
+  MAX_OPEN_UPLOADS,
   MAX_REMOTE_LINKED_TEXT_BYTES,
   REQUEST_TIMEOUT_MS,
   TRANSFER_SESSION_IDLE_MS,
@@ -543,7 +544,11 @@ const uploadAttachmentToHost = async (machineId, attachment) => {
 
 /** Every file of a command, at once (they share the machine's chunk slots). */
 export const uploadAttachmentsToHost = async (machineId, attachments) => {
-  const list = Array.isArray(attachments) ? attachments.slice(0, 32) : [];
+  const list = Array.isArray(attachments) ? attachments : [];
+  if (list.length > MAX_OPEN_UPLOADS) throw new Error(`Send at most ${MAX_OPEN_UPLOADS} attachments per turn. Split these files into batches.`);
+  if (list.length > 16 && !(await ensureClientSessionRef(machineId)).hostFeatures.has('uploads32')) {
+    throw new Error('Send at most 16 attachments per turn or update Durango Code on the destination.');
+  }
   const settled = await Promise.allSettled(list.map((attachment) => uploadAttachmentToHost(machineId, attachment)));
   const failed = settled.find((result) => result.status === 'rejected');
   if (failed) {
@@ -676,7 +681,10 @@ export const fetchRemoteAttachment = async ({ machineId, path: hostPath } = {}) 
       let size = null;
       for (;;) {
         const response = await clientRequestRef(targetMachineId, { t: 'attachmentRead', path: requestedPath, offset });
-        if (!response.ok) return { ok: false, error: response.error ?? 'Could not fetch the attachment.' };
+        if (!response.ok) return {
+          ok: false, tooLarge: response.tooLarge === true || /too large/i.test(response.error ?? ''),
+          error: response.error ?? 'Could not fetch the attachment.',
+        };
         if (!Number.isSafeInteger(response.size) || response.size < 0) {
           throw new Error('The host sent an invalid attachment.');
         }
@@ -783,8 +791,8 @@ export const fetchRemoteLinkedFile = async ({
         ok: false,
         tooLarge: true,
         error: preview
-          ? 'The linked file is too large to preview remotely.'
-          : 'The linked file is too large to open remotely.',
+          ? `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB preview limit. Open it on the host.`
+          : `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB text limit. Open it on the host.`,
       };
     }
 

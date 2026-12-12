@@ -1,6 +1,7 @@
 // Must stay the first import: pins the internal app name and legacy userData
 // path before any other module evaluates (see docs/durango-rebrand.md).
 import './main/pin-app-identity.js';
+import { monitorDesktop } from './main/desktop-performance.js';
 // Then: a launch that is really a `durango-code` CLI call (/usr/bin/durango-code
 // on Linux is this app) runs the bundled CLI and exits.
 import './main/run-cli-from-argv.js';
@@ -67,7 +68,7 @@ import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBr
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
-import { clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
+import { readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
@@ -885,7 +886,7 @@ const accountConnectors = createAccountConnectors({
 // the critical path; tools mint on demand anyway if this fails.
 const warmDurangoKey = () => {
   if (durangoMock) return;
-  void durangoCredentials.get().catch(() => {});
+  void durangoCredentials.get().then(() => accountConnectors.list({ fresh: false })).catch(() => {});
 };
 const durangoIpcError = (error) => ({
   ok: false,
@@ -1235,10 +1236,13 @@ if (!gotSingleInstanceLock) {
   app.quit();
 }
 
-if (process.defaultApp && process.argv.length >= 2) {
-  app.setAsDefaultProtocolClient(appProtocol, process.execPath, [path.resolve(process.argv[1])]);
-} else {
-  app.setAsDefaultProtocolClient(appProtocol);
+// An isolated verification profile must leave the installed app's URL handler alone.
+if (app.isPackaged || !process.env.ORION_DEV_USER_DATA) {
+  if (process.defaultApp && process.argv.length >= 2) {
+    app.setAsDefaultProtocolClient(appProtocol, process.execPath, [path.resolve(process.argv[1])]);
+  } else {
+    app.setAsDefaultProtocolClient(appProtocol);
+  }
 }
 
 // orion://theme/install?slug=<slug> (the Install button on a community theme
@@ -1777,6 +1781,7 @@ let unsubscribeAntigravityPlanTier = null;
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(async () => {
+  monitorDesktop();
   // Reinforce the internal app name (helps in some dev launch scenarios). It
   // must stay "Orion": see ./main/app-identity.js.
   app.setName(INTERNAL_APP_NAME);
@@ -2507,7 +2512,8 @@ const appShutdownError = () =>
 
 let stopSkillsWatcherRef = () => {};
 
-app.on('before-quit', () => {
+// Wait until editor beforeunload has accepted the quit before tearing down services.
+app.on('will-quit', () => {
   void botReplyWorker.notifyOffline('quit');
   getBrowserCopilotHub().cancelAllHandoffs();
   void disposeBrowserReplAll();
@@ -2734,10 +2740,11 @@ ipcMain.handle('storage:load', async () => {
     const storagePath = getStorageFilePath();
     const value = await fs.readFile(storagePath, 'utf-8');
     const result = sanitizeStoreValue(value);
-    const sanitized = result?.raw ?? null;
-    if (result) {
-      persistedStoreStateCache = { path: storagePath, state: result.parsed?.state ?? null };
+    if (!result?.parsed?.state || typeof result.parsed.state !== 'object' || Array.isArray(result.parsed.state)) {
+      throw new Error('Unreadable settings file.');
     }
+    const sanitized = result.raw;
+    persistedStoreStateCache = { path: storagePath, state: result.parsed.state };
     if (
       sanitized &&
       sanitized !== value &&
@@ -2761,6 +2768,7 @@ ipcMain.handle('storage:load', async () => {
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       console.error('storage:load error', error);
+      throw new Error('Could not read settings.');
     }
     return null;
   }
@@ -2807,10 +2815,27 @@ ipcMain.handle('storage:save', async (_event, value) => {
 // renderer needs them (loadThreadsBatch). Both arrive as JSON text.
 ipcMain.handle('storage:loadThreadShells', async (_event, input) => {
   try {
-    return { ok: true, value: await readThreadShells(input) };
+    const [value, recovery] = await Promise.all([
+      readThreadShells(input),
+      readThreadRecovery().catch((error) => {
+        console.error('Could not read the thread recovery journal', error);
+        return false;
+      }),
+    ]);
+    return { ok: true, value, recovery };
   } catch (error) {
     console.error('storage:loadThreadShells error', error);
     return { ok: false };
+  }
+});
+
+ipcMain.on('storage:saveThreadRecoverySync', (event, patch) => {
+  try {
+    saveThreadRecoverySync(patch);
+    event.returnValue = true;
+  } catch (error) {
+    console.error('Could not update the thread recovery journal', error);
+    event.returnValue = false;
   }
 });
 

@@ -36,7 +36,7 @@ import { RemoteUploadStatus, cancelRemoteUpload, prepareRemoteUpload } from './r
 import { SnapShotAttachmentBadge, openSnapShotOutline } from './SnapShotSettings';
 import { ComposerPopover } from './ComposerPopover';
 import { modelMentionToken, threadMentionToken } from './promptContext';
-import { getThreadSearchEntry, parseSearchQuery, scoreThreadSearchEntry } from './threadSearch';
+import { getThreadSearchEntry, parseSearchQuery, scoreThreadSearchEntry, useRemoteThreadSearch } from './threadSearch';
 import {
   allowsThreadMentionsInComposer,
   getChatMentionReplaceEnd,
@@ -58,6 +58,7 @@ import {
   formatFileMentionToken,
   rankWorkspaceFiles,
   type WorkspaceFileEntry,
+  type WorkspaceFileIndex,
 } from './workspaceFiles';
 import ThemeSlot from './themes/ThemeSlot';
 
@@ -295,7 +296,8 @@ export const Composer = React.memo(function Composer({
   const [reviewPopoverIndex, setReviewPopoverIndex] = useState(0);
   const [reviewDismissedDraft, setReviewDismissedDraft] = useState<string | null>(null);
   // Workspace file list for @file mention autocomplete (lazily fetched when @ opens).
-  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [workspaceIndex, setWorkspaceIndex] = useState<WorkspaceFileIndex | null>(null);
+  const workspaceFiles = workspaceIndex && workspaceIndex.root === workspaceRoot ? workspaceIndex.files : null;
   // ArrowUp/ArrowDown prompt history browsing index (null = not browsing).
   const promptHistoryIndexRef = useRef<number | null>(null);
   const promptHistoryListRef = useRef<string[]>([]);
@@ -345,7 +347,7 @@ export const Composer = React.memo(function Composer({
     if (!chatMention || !canMentionFilesFromComposer || !workspaceRoot) return undefined;
     let active = true;
     void fetchWorkspaceFiles(workspaceRoot).then((files) => {
-      if (active) setWorkspaceFiles(files);
+      if (active) setWorkspaceIndex(files);
     });
     return () => {
       active = false;
@@ -427,6 +429,8 @@ export const Composer = React.memo(function Composer({
   // scoring as the sidebar's thread search, lazy-loaded a page at a time
   // (threadMatchTotal reports the full match count so scrolling knows when to
   // fetch more). Model lists cap at 8 rows.
+  const searchingThreads = canReferenceThreadsFromComposer && chatMention?.mode === 'thread' && !!chatMention.query.trim();
+  const mentionRevision = useRemoteThreadSearch(searchingThreads ? parseSearchQuery(chatMention.query).tokens : [], searchingThreads);
   const { candidates: chatMentionCandidates, threadMatchTotal: chatMentionThreadTotal } = useMemo<{
     candidates: ChatMentionCandidate[];
     threadMatchTotal: number;
@@ -446,7 +450,7 @@ export const Composer = React.memo(function Composer({
 
     if (chatMention.mode === 'file') {
       if (!canMentionFilesFromComposer) return { candidates: [], threadMatchTotal: 0 };
-      const ranked = rankWorkspaceFiles(workspaceFiles, chatMention.query, 24);
+      const ranked = rankWorkspaceFiles(workspaceFiles ?? [], chatMention.query, 24);
       return {
         candidates: ranked.map((file) => ({ kind: 'file' as const, file })),
         threadMatchTotal: 0,
@@ -591,13 +595,14 @@ export const Composer = React.memo(function Composer({
     const files =
       chatMention.mode || !canMentionFilesFromComposer
         ? []
-        : rankWorkspaceFiles(workspaceFiles, query, 5).map((file) => ({
+        : rankWorkspaceFiles(workspaceFiles ?? [], query, 5).map((file) => ({
             kind: 'file' as const,
             file,
           }));
     return { candidates: [...categories, ...mcps, ...models, ...files], threadMatchTotal: 0 };
   }, [
     agentModels,
+    mentionRevision,
     canMentionFilesFromComposer,
     canMentionMcpsFromComposer,
     canReferenceThreadsFromComposer,
@@ -1397,6 +1402,9 @@ export const Composer = React.memo(function Composer({
       )}
       {chatMentionOpen && (
         <ComposerPopover onScroll={handleChatMentionScroll}>
+          {chatMention?.mode === 'file' && workspaceFiles && workspaceIndex?.incomplete && (
+            <p role="status" className="px-3 py-1 text-xs text-[var(--text-muted)]">Partial results from {workspaceFiles.length.toLocaleString()} indexed files</p>
+          )}
           {chatMentionCandidates.map((candidate, index) => {
             const rowProps = {
               ref: index === chatMentionIndex ? chatMentionSelectedRef : null,

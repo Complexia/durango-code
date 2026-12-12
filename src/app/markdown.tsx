@@ -361,7 +361,7 @@ export const MarkdownLink: React.FC<React.ComponentPropsWithoutRef<'a'> & ExtraP
           return;
         }
         const store = useOrionStore.getState();
-        store.openFile(result.path, result.content);
+        store.openFile(result.path, result.content, { preview: result.preview });
         store.setSettingsOpen(false);
         store.setActiveTab('code');
       } catch {

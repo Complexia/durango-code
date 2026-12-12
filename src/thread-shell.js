@@ -55,8 +55,7 @@ export const isSteer = (messages, index) =>
  * starts well after one that finished outright (a scheduled wake-up) starts
  * its own stretch.
  */
-export const workStartedAt = (messages, message) => {
-  const index = messages.indexOf(message);
+export const workStartedAt = (messages, message, index = messages.indexOf(message)) => {
   let since = Date.parse(message.startedAt ?? message.ts);
   for (let i = index - 1; i >= 0; i -= 1) {
     const earlier = messages[i];
@@ -308,7 +307,7 @@ export const normalizeSearchText = (value) => {
   // NFKD is the slow step and only matters for accented input.
   if (NON_ASCII.test(text)) text = text.normalize('NFKD').replace(/[̀-ͯ]/g, '');
   return text
-    .replace(/[^a-z0-9/_ .:-]+/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}/_ .:-]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 };

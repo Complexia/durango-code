@@ -49,6 +49,9 @@ const serverHashes = new Map([...entries.values()].map((entry) => [entry.id, ent
 const synced = [];
 const uploaded = [];
 let readCalls = [];
+let brokenId;
+let active = 0;
+let peak = 0;
 let readNotUploaded = 0;
 let maxReadNotUploaded = 0;
 const json = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -75,9 +78,13 @@ globalThis.fetch = async (input, options = {}) => {
     return json({ ok: true });
   }
   if (url.startsWith('https://uploads.test/')) {
-    uploaded.push(JSON.parse(options.body).id);
+    const id = JSON.parse(options.body).id;
+    uploaded.push(id);
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    active--;
     readNotUploaded -= 1;
-    return new Response(null, { status: 200 });
+    return new Response(null, { status: id === brokenId ? 503 : 200 });
   }
   return new Response('{}', { status: 404 });
 };
@@ -135,6 +142,21 @@ assert.ok(readCalls.every((ids) => ids.length <= 50), 'no batch over 50 threads'
 assert.ok(maxReadNotUploaded <= 50, `at most one batch read and not yet uploaded (${maxReadNotUploaded})`);
 assert.equal(uploaded.length, 119, 'every readable thread is uploaded');
 assert.ok(!uploaded.includes('t3'), 'the unreadable one is skipped');
+
+// An unhealthy object must not block later batches or replay successes.
+unreadable.clear();
+brokenId = 't49';
+for (const id of entries.keys()) save(id, { status: 'done', title: 'new ' + id });
+uploaded.length = 0;
+const partial = await workspaceSyncNow();
+assert.match(partial.lastError, /1 transcript upload/);
+assert.ok(peak > 1 && peak <= 4);
+assert.equal(uploaded.length, 120);
+assert.equal(serverHashes.get('t119'), entries.get('t119').hash);
+brokenId = undefined;
+uploaded.length = 0;
+assert.equal((await workspaceSyncNow()).lastError, null);
+assert.deepEqual(uploaded, ['t49']);
 
 // The version actually read is the one synced: a save between the index and
 // the read is uploaded under its own hash.

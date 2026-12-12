@@ -15,7 +15,7 @@
     var(--bg-base);
 }
 
-/* Split view: up to six thread panes share the main view. One pane is the
+/* Split view: up to nine thread panes share the main view. One pane is the
    plain thread view of old — no chrome, no grid gutters — so the unsplit case
    looks untouched. */
 .thread-panes-wrap {
@@ -102,6 +102,12 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.thread-panes.count-8 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.thread-panes.count-7,
+.thread-panes.count-9,
 .thread-panes.count-6 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
@@ -1653,6 +1659,43 @@
   background: color-mix(in srgb, var(--bg-elevated) 95%, var(--bg-base));
   box-shadow: var(--shadow-md);
   backdrop-filter: blur(12px);
+}
+
+.transcript-find-bar ~ .chat-scroll {
+  margin-top: 50px;
+}
+
+.transcript-find-bar:has(.transcript-find-snippet) ~ .chat-scroll {
+  margin-top: 78px;
+}
+
+.transcript-find-snippet .search-hit {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 46%, transparent);
+  border-radius: 2px;
+}
+
+.transcript-find-snippet {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  right: 0;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.work-row[data-found-activity] {
+  outline: 1px solid var(--accent);
+}
+
+.transcript-find-bar:has(.transcript-find-snippet) ~ .transcript-outline-anchor.below-find {
+  top: 82px;
 }
 
 .transcript-find-btn {
