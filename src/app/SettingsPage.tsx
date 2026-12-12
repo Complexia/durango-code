@@ -2307,9 +2307,11 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         >
                           {codexBrowserIntegration?.ready
                             ? 'Setup detected'
-                            : codexBrowserIntegration
-                              ? 'Setup needed'
-                              : 'Checking…'}
+                            : codexBrowserIntegration?.desktopHostMissing
+                              ? 'Desktop host unavailable'
+                              : codexBrowserIntegration
+                                ? 'Setup needed'
+                                : 'Checking…'}
                         </span>
                         <button
                           type="button"
@@ -2319,7 +2321,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                           }}
                         >
                           <SquareArrowOutUpRight size={13} />
-                          {codexBrowserIntegration?.ready ? 'View ChatGPT extension' : 'Install ChatGPT extension'}
+                          {codexBrowserIntegration?.extensionInstalled ? 'View ChatGPT extension' : 'Install ChatGPT extension'}
                         </button>
                       </div>
                     </div>

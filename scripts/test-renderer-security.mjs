@@ -179,7 +179,7 @@ assert.equal(
 
 // Exhaustive audit: every shell.openExternal( call across code/src/ must be
 // guarded by externalWebUrl, openExternalWebUrl, or the explicit macOS
-// x-apple.systempreferences: allowlist.
+// x-apple.systempreferences: allowlist or a UUID-only local Codex thread.
 const walkFiles = async (dir) => {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   const files = [];
@@ -201,7 +201,11 @@ for (const file of srcFiles) {
     if (!lines[i].includes('shell.openExternal(')) continue;
     totalOpenExternalCalls += 1;
     const context = lines.slice(Math.max(0, i - 6), i + 1).join('\n');
+    const localCodexThread = rel === 'src/main.js' &&
+      context.includes("ipcMain.handle('app:openCodexThread', async (_event, id) => {") &&
+      /const url = codexThreadUrl\(id\);\s+if \(!url\) return [^;]+;\s+try \{\s+await shell\.openExternal\(url\);$/.test(context);
     const isGuarded =
+      localCodexThread ||
       /openExternalWebUrl\(/.test(context) ||
       /externalWebUrl\(/.test(context) ||
       /externalUrl\(/.test(context) ||

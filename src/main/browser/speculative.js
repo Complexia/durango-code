@@ -1,16 +1,18 @@
 // Speculative multi-step browser pipeline engine:
 // - Pre-step conditional branch guards (if_text, if_not_text, if_url_includes, if_present)
-// - Post-step inline expect assertions (text, text_gone, url_includes, present, absent, timeout_ms)
+// - Post-step inline expect assertions on text, URL, presence and control state
 // - Optional soft-skip steps (optional: true)
 // - Local execution at Shadow Engine speed, halting immediately on expect mismatch
 //   with structured mismatch details + fresh compact recovery snapshot.
 //
 // Pure Node ESM with zero Electron dependency so unit tests run offline.
 import { parseQueryClauses, matchesQueryClauses } from './snapshot.js';
+import { matchesWithin, normalizeWithin } from './semantic-scope.js';
 
 export const SPECULATIVE_MAX_ACTIONS = 25;
 export const SPECULATIVE_MAX_SLEEP_MS = 10_000;
 export const SPECULATIVE_MAX_EXPECT_TIMEOUT_MS = 10_000;
+export const DEFAULT_EXPECT_TIMEOUT_MS = 500;
 export const SPECULATIVE_MAX_IMAGES = 4;
 
 export const SPECULATIVE_ALLOWED_ACTIONS = new Set([
@@ -188,10 +190,18 @@ const normalizePresenceTarget = (raw) => {
   if (typeof raw.role === 'string' && raw.role.trim()) out.role = raw.role.trim().toLowerCase();
   if (typeof raw.name === 'string' && raw.name.trim()) out.name = raw.name.trim();
   if (typeof raw.query === 'string' && raw.query.trim()) out.query = raw.query.trim();
-  return Object.keys(out).length > 0 ? out : null;
+  if (typeof raw.ref === 'string' && raw.ref.trim()) out.ref = raw.ref.trim();
+  if (!Object.keys(out).length) return null;
+  if (raw.within !== undefined) out.within = normalizeWithin(raw.within);
+  if (raw.nth !== undefined) {
+    if (!Number.isInteger(raw.nth) || raw.nth < 0) throw new Error('Expected a non-negative target nth.');
+    out.nth = raw.nth;
+  }
+  return out;
 };
 
-const normalizeExpectSpec = (raw) => {
+const STATE_CHECKS = ['enabled', 'checked', 'visible', 'value', 'count'];
+const normalizeExpectSpec = (raw, actionTarget) => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const spec = {};
   const text = raw.text;
@@ -206,13 +216,25 @@ const normalizeExpectSpec = (raw) => {
   if (typeof urlIncludes === 'string' && urlIncludes.trim()) spec.url_includes = urlIncludes.trim();
   if (present) spec.present = present;
   if (absent) spec.absent = absent;
+  for (const key of STATE_CHECKS) {
+    if (raw[key] === undefined) continue;
+    if (key === 'count') {
+      if (!Number.isInteger(raw[key]) || raw[key] < 0) throw new Error('expect.count needs a non-negative integer.');
+    } else {
+      const type = key === 'value' ? 'string' : 'boolean';
+      if (typeof raw[key] !== type) throw new Error(`expect.${key} needs a ${type}.`);
+    }
+    spec[key] = raw[key];
+    spec.target ??= normalizePresenceTarget(raw.target ?? present ?? actionTarget);
+    if (!spec.target) throw new Error(`expect.${key} requires a target. Set expect.target to a query or { role, name }.`);
+  }
   if (timeoutRaw !== undefined && timeoutRaw !== null) {
     const n = Math.round(Number(timeoutRaw));
-    if (Number.isFinite(n) && n > 0) {
+    if (Number.isFinite(n) && n >= 0) {
       spec.timeout_ms = Math.min(SPECULATIVE_MAX_EXPECT_TIMEOUT_MS, n);
     }
   }
-  const hasAssertion = Boolean(spec.text || spec.text_gone || spec.url_includes || spec.present || spec.absent);
+  const hasAssertion = Boolean(spec.text || spec.text_gone || spec.url_includes || spec.present || spec.absent || spec.target);
   return hasAssertion ? spec : null;
 };
 
@@ -288,6 +310,8 @@ export const normalizeBatchStepArgs = (actionName, stepArgs) => {
     applyAlias(stepArgs, 'from_role', ['fromRole']);
     applyAlias(stepArgs, 'from_name', ['fromName']);
     applyAlias(stepArgs, 'from_nth', ['fromNth']);
+    applyAlias(stepArgs, 'from_within', ['fromWithin']);
+    applyAlias(stepArgs, 'from_strict', ['fromStrict']);
     applyAlias(stepArgs, 'from_x', ['fromX']);
     applyAlias(stepArgs, 'from_y', ['fromY']);
     applyAlias(stepArgs, 'to_ref', ['toRef']);
@@ -295,6 +319,8 @@ export const normalizeBatchStepArgs = (actionName, stepArgs) => {
     applyAlias(stepArgs, 'to_role', ['toRole']);
     applyAlias(stepArgs, 'to_name', ['toName']);
     applyAlias(stepArgs, 'to_nth', ['toNth']);
+    applyAlias(stepArgs, 'to_within', ['toWithin']);
+    applyAlias(stepArgs, 'to_strict', ['toStrict']);
     applyAlias(stepArgs, 'to_x', ['toX']);
     applyAlias(stepArgs, 'to_y', ['toY']);
   } else if (actionName === 'api') {
@@ -344,7 +370,6 @@ export const normalizeSpeculativeStep = (rawStep, index = 0) => {
 
   const mergedControl = { ...nested, ...rawStep };
   const guards = normalizeGuards(mergedControl);
-  const expect = normalizeExpectSpec(mergedControl.expect);
   const optional = mergedControl.optional === true;
 
   const stepArgs = {};
@@ -357,6 +382,7 @@ export const normalizeSpeculativeStep = (rawStep, index = 0) => {
     stepArgs[key] = value;
   }
   normalizeBatchStepArgs(actionName, stepArgs);
+  const expect = normalizeExpectSpec(mergedControl.expect, stepArgs);
   return { actionName, stepArgs, guards, expect, optional };
 };
 
@@ -423,6 +449,9 @@ export const parseOutlineRefs = (outlineText) => {
       name,
       ...(placeholderMatch ? { placeholder: placeholderMatch[1] } : {}),
       ...(valueMatch ? { value: valueMatch[1] } : {}),
+      ...(trimmed.includes('[disabled]') ? { disabled: true } : {}),
+      ...(trimmed.includes('[checked]') ? { checked: true } : {}),
+      ...(trimmed.includes('[checked=mixed]') ? { checked: 'mixed' } : {}),
       line: trimmed,
     });
   }
@@ -439,6 +468,7 @@ const describePresenceTarget = (spec) => {
   const normalized = normalizePresenceTarget(spec);
   if (!normalized) return 'element';
   const parts = [];
+  if (normalized.ref) parts.push(`ref=${normalized.ref}`);
   if (normalized.role) parts.push(`role=${JSON.stringify(normalized.role)}`);
   if (normalized.name) parts.push(`name=${JSON.stringify(normalized.name)}`);
   if (normalized.query) parts.push(`query=${JSON.stringify(normalized.query)}`);
@@ -449,25 +479,25 @@ const describePresenceTarget = (spec) => {
  * Checks whether an element matching `spec` (`{ role?, name?, query? }` or string query)
  * is present in the inspected page state (`state.refs` or fallback parsed `state.outline`).
  */
-export const matchesPresenceSpec = (state, spec) => {
+function* matchingRefs(state, spec, strictRole = false) {
   const target = normalizePresenceTarget(spec);
-  if (!target) return true;
+  if (!target) return;
   const refs =
     Array.isArray(state?.refs) && state.refs.length > 0
       ? state.refs
       : parseOutlineRefs(state?.outline ?? state?.text ?? '');
-  if (refs.length === 0) return false;
-
   const wantRole = target.role || '';
   const wantName = target.name ? normalizeMatchText(target.name) : '';
   const clauses = target.query ? parseQueryClauses(target.query) : [];
 
+  let index = 0;
   for (const entry of refs) {
     if (!entry || typeof entry !== 'object') continue;
+    if (target.ref && target.ref !== entry.ref) continue;
     const candRole = String(entry.role || '').trim().toLowerCase();
     if (wantRole) {
       const compat = ROLE_COMPAT[wantRole];
-      if (candRole !== wantRole && !(compat && compat.has(candRole))) continue;
+      if (candRole !== wantRole && (strictRole || !compat?.has?.(candRole))) continue;
     }
     const candName = normalizeMatchText(entry.name);
     const candPh = normalizeMatchText(entry.placeholder);
@@ -491,10 +521,14 @@ export const matchesPresenceSpec = (state, spec) => {
       if (!matchesQueryClauses(fullHaystack, clauses)) continue;
     }
 
-    return true;
+    if (target.within && !matchesWithin(state.semanticContext, entry.ref, target.within)) continue;
+    if (target.nth !== undefined && index++ !== target.nth) continue;
+    yield entry;
+    if (target.nth !== undefined) return;
   }
-  return false;
-};
+}
+
+export const matchesPresenceSpec = (state, spec) => !matchingRefs(state, spec).next().done;
 
 const combinedStateText = (state) => {
   const parts = [];
@@ -517,7 +551,7 @@ export const evaluateGuards = async (guards, inspectState, { tabId = null, signa
   }
   const needText = Boolean(guards.if_text || guards.if_not_text);
   const needPresence = Boolean(guards.if_present);
-  const state = await inspectState({ tabId, needText, needPresence, signal });
+  const state = await inspectState({ tabId, needText, needPresence, needScope: Boolean(guards.if_present?.within), signal });
   if (!state) {
     return { shouldRun: false, reason: 'no active tab available for guard evaluation' };
   }
@@ -557,6 +591,36 @@ export const evaluateGuards = async (guards, inspectState, { tabId = null, signa
     };
   }
   return { shouldRun: true, state };
+};
+
+const CHECKABLE_ROLES = new Set(['checkbox', 'switch', 'radio', 'menuitemcheckbox', 'menuitemradio']);
+const VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider']);
+
+const checkTarget = (spec, state) => {
+  const matches = [...matchingRefs(state, spec.target, true)];
+  const mismatch = (reason) => ({ ok: false, reason: `expected ${describePresenceTarget(spec.target)} ${reason}` });
+  if (spec.count !== undefined && matches.length !== spec.count) {
+    return mismatch(`count=${spec.count}, found ${matches.length}`);
+  }
+  if (spec.visible !== undefined && matches.some((entry) => entry.visibleBox !== false) !== spec.visible) {
+    return mismatch(`visible=${spec.visible}`);
+  }
+  if (spec.enabled === undefined && spec.checked === undefined && spec.value === undefined) return { ok: true };
+  if (matches.length !== 1) return mismatch(`to identify one element, found ${matches.length}. Use within or nth.`);
+  const [entry] = matches;
+  const enabled = entry.disabled !== true;
+  if (spec.enabled !== undefined && enabled !== spec.enabled) return mismatch(`enabled=${spec.enabled}`);
+  if (spec.checked !== undefined) {
+    const checked = entry.checked === true || entry.checked === 'true';
+    if (!CHECKABLE_ROLES.has(entry.role) || entry.checked === 'mixed' || checked !== spec.checked) {
+      return mismatch(`checked=${spec.checked}`);
+    }
+  }
+  // Only compare the already-sanitized snapshot value. Never echo field values in errors.
+  if (spec.value !== undefined && (entry.masked || !VALUE_ROLES.has(entry.role) || (entry.value ?? '') !== spec.value)) {
+    return mismatch('to have the requested value');
+  }
+  return { ok: true };
 };
 
 const checkExpectOnce = (expectSpec, state) => {
@@ -599,11 +663,12 @@ const checkExpectOnce = (expectSpec, state) => {
       reason: `expected element (${describePresenceTarget(expectSpec.absent)}) to be absent`,
     };
   }
+  if (expectSpec.target) return checkTarget(expectSpec, state);
   return { ok: true };
 };
 
 /**
- * Evaluates post-step `expect` assertions with optional bounded local polling (`timeout_ms`).
+ * Check immediately, then on shadow notifications with a bounded poll fallback.
  */
 export const evaluateExpect = async (
   expectSpec,
@@ -620,10 +685,11 @@ export const evaluateExpect = async (
     };
   }
   const needText = Boolean(expectSpec.text || expectSpec.text_gone);
-  const needPresence = Boolean(expectSpec.present || expectSpec.absent);
+  const needPresence = Boolean(expectSpec.present || expectSpec.absent || expectSpec.target);
+  const needScope = Boolean(expectSpec.present?.within || expectSpec.absent?.within || expectSpec.target?.within);
   const timeoutMs = Math.max(
     0,
-    Math.min(SPECULATIVE_MAX_EXPECT_TIMEOUT_MS, Math.round(Number(expectSpec.timeout_ms ?? 0) || 0))
+    Math.min(SPECULATIVE_MAX_EXPECT_TIMEOUT_MS, Math.round(Number(expectSpec.timeout_ms ?? DEFAULT_EXPECT_TIMEOUT_MS) || 0))
   );
   const deadline = Date.now() + timeoutMs;
   let lastState = null;
@@ -639,14 +705,17 @@ export const evaluateExpect = async (
         state: lastState,
       };
     }
-    lastState = await inspectState({ tabId, needText, needPresence, signal });
+    lastState = await inspectState({ tabId, needText, needPresence, needScope, watchChanges: timeoutMs > 0, signal });
+    tabId ??= lastState?.tabId;
     lastCheck = checkExpectOnce(expectSpec, lastState);
     if (lastCheck.ok) {
       return { ok: true, expected: expectSpec, actualUrl: lastState?.url || '', state: lastState };
     }
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    await sleepWithSignal(Math.min(pollIntervalMs, remaining), signal);
+    const waitMs = Math.min(pollIntervalMs, remaining);
+    if (lastState?.waitForChange) await lastState.waitForChange(waitMs, signal);
+    else await sleepWithSignal(waitMs, signal);
   }
 
   return {
@@ -705,11 +774,13 @@ export const runSpeculativeBatch = async ({
   let lastInspectOutline = null;
 
   for (let i = 0; i < normalizedSteps.length; i += 1) {
+    const startedAt = Date.now();
+    const recordStep = (result) => stepResults.push({ ...result, durationMs: Date.now() - startedAt });
     if (signal?.aborted) {
       failedAny = true;
       failure = { stepIndex: i, action: normalizedSteps[i].actionName, reason: 'cancelled' };
       stepLines.push(`${i + 1}. cancelled (aborted after ${completed}/${normalizedSteps.length} steps)`);
-      stepResults.push({ index: i, action: normalizedSteps[i].actionName, status: 'cancelled' });
+      recordStep({ index: i, action: normalizedSteps[i].actionName, status: 'cancelled' });
       break;
     }
 
@@ -731,7 +802,7 @@ export const runSpeculativeBatch = async ({
       }
       if (!guardRes.shouldRun) {
         skipped += 1;
-        stepResults.push({
+        recordStep({
           index: i,
           action: actionName,
           status: 'skipped',
@@ -748,7 +819,7 @@ export const runSpeculativeBatch = async ({
       failedAny = true;
       failedAction = actionName;
       failure = { stepIndex: i, action: actionName, reason };
-      stepResults.push({ index: i, action: actionName, status: 'failed', reason });
+      recordStep({ index: i, action: actionName, status: 'failed', reason });
       stepLines.push(`${i + 1}. ${actionName} FAILED: ${reason}`);
       if (stopOnError) break;
       continue;
@@ -766,19 +837,19 @@ export const runSpeculativeBatch = async ({
       try {
         await sleepWithSignal(ms, signal);
         completed += 1;
-        stepResults.push({ index: i, action: 'sleep', status: 'ok', text: `waited ${ms}ms` });
+        recordStep({ index: i, action: 'sleep', status: 'ok', text: `waited ${ms}ms` });
         stepLines.push(`${i + 1}. sleep: waited ${ms}ms`);
       } catch (error) {
         const reason = error?.message ?? String(error);
         if (optional) {
           skipped += 1;
-          stepResults.push({ index: i, action: 'sleep', status: 'skipped', optional: true, reason });
+          recordStep({ index: i, action: 'sleep', status: 'skipped', optional: true, reason });
           stepLines.push(`${i + 1}. sleep SKIPPED (optional): ${reason}`);
         } else {
           failedAny = true;
           failedAction = actionName;
           failure = { stepIndex: i, action: actionName, reason };
-          stepResults.push({ index: i, action: 'sleep', status: 'failed', reason });
+          recordStep({ index: i, action: 'sleep', status: 'failed', reason });
           stepLines.push(`${i + 1}. sleep FAILED: ${reason}`);
           if (stopOnError) break;
         }
@@ -839,14 +910,14 @@ export const runSpeculativeBatch = async ({
       const reason = res.text ?? 'Unknown error';
       if (optional) {
         skipped += 1;
-        stepResults.push({ index: i, action: actionName, status: 'skipped', optional: true, reason });
+        recordStep({ index: i, action: actionName, status: 'skipped', optional: true, reason });
         stepLines.push(`${i + 1}. ${actionName} SKIPPED (optional): ${reason}`);
         continue;
       }
       failedAny = true;
       failedAction = actionName;
       failure = { stepIndex: i, action: actionName, reason };
-      stepResults.push({ index: i, action: actionName, status: 'failed', reason });
+      recordStep({ index: i, action: actionName, status: 'failed', reason });
       stepLines.push(`${i + 1}. ${actionName} FAILED: ${reason}`);
       if (stopOnError) break;
       continue;
@@ -877,7 +948,7 @@ export const runSpeculativeBatch = async ({
         if (expectRes.state?.outline) lastInspectOutline = expectRes.state.outline;
         if (optional) {
           skipped += 1;
-          stepResults.push({
+          recordStep({
             index: i,
             action: actionName,
             status: 'skipped',
@@ -897,7 +968,7 @@ export const runSpeculativeBatch = async ({
           reason: expectRes.reason,
         };
         failure = { stepIndex: i, action: actionName, reason: expectRes.reason, expectMismatch };
-        stepResults.push({
+        recordStep({
           index: i,
           action: actionName,
           status: 'expect_failed',
@@ -916,6 +987,7 @@ export const runSpeculativeBatch = async ({
       if (expect.url_includes) checkedParts.push(`url_includes=${JSON.stringify(expect.url_includes)}`);
       if (expect.present) checkedParts.push('present');
       if (expect.absent) checkedParts.push('absent');
+      for (const key of STATE_CHECKS) if (expect[key] !== undefined) checkedParts.push(key);
       expectNote = checkedParts.length > 0 ? ` [expect ok: ${checkedParts.join(', ')}]` : ' [expect ok]';
       if (wantsPostExpectSnapshot) {
         if (typeof captureRecoverySnapshot === 'function') {
@@ -933,7 +1005,7 @@ export const runSpeculativeBatch = async ({
     completed += 1;
     const baseText = `${res?.text ?? 'ok'}${expectNote}`;
     const finalStepText = postExpectSnapshot ? `${baseText}\n\n${postExpectSnapshot}` : baseText;
-    stepResults.push({
+    recordStep({
       index: i,
       action: actionName,
       status: 'ok',

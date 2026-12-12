@@ -277,6 +277,7 @@ const orionApi: OrionBridgeApi = {
   openCloudAppInBrowser: (projectPath) =>
     ipcRenderer.invoke(IPC_CHANNELS.accountAndCloud.openCloudAppInBrowser, projectPath),
   precheckCloudDeploy: (projectPath) => ipcRenderer.invoke(IPC_CHANNELS.accountAndCloud.precheckCloudDeploy, projectPath),
+  openCodexThread: (id) => ipcRenderer.invoke(IPC_CHANNELS.accountAndCloud.openCodexThread, id),
   openExternalUrl: (url) => ipcRenderer.invoke(IPC_CHANNELS.accountAndCloud.openExternalUrl, url),
 
   // Orchestration (Orion pseudo-model subagent spawns)

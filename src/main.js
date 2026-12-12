@@ -115,6 +115,7 @@ import {
 } from './main/browser-tools.js';
 import browserReplWorkerSource from './main/browser/repl-worker.cjs?raw';
 import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-api.js';
+import { codexThreadUrl } from './shared/codex-thread.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
 import { configureRemoteControl, fetchRemoteLinkedMedia, fetchRemoteThread, forwardAgentEventToRemote, handleRemoteControlSystemResume, handleRemoteControlSystemSuspend, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
@@ -3220,6 +3221,19 @@ ipcMain.handle('storage:clear', async () => {
   } catch (error) {
     console.error('storage:clear error', error);
     return false;
+  }
+});
+
+// Fixed local thread route only. The normal web URL handler must never
+// accept arbitrary app protocols, new-chat prompts, or plugin installers.
+ipcMain.handle('app:openCodexThread', async (_event, id) => {
+  const url = codexThreadUrl(id);
+  if (!url) return { ok: false, error: 'Invalid Codex session ID.' };
+  try {
+    await shell.openExternal(url);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Could not open this thread. Check that the ChatGPT desktop app is installed.' };
   }
 });
 

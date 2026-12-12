@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { describeAncestor, matchesWithin, normalizeWithin } from './semantic-scope.js';
 import { beginRefGeneration, formatLastKnownRefHint, getLastKnownRefMeta, getRefMeta, resolveRef } from './policy.js';
 import {
   buildReadableTextFromAXTree,
@@ -464,9 +465,16 @@ const collectShadowSecretTaintedSids = (tab) => {
   return sids;
 };
 
+// Semantic resolution and guards refresh refs privately. Only delivered outlines
+// can advance the baseline used by the model's next inline diff.
+const recordOutline = (tab, snapshot, internal) => {
+  tab.lastOutlineText = snapshot.text;
+  if (!internal) tab.lastSnapshot = snapshot.baselineSnapshot ?? snapshot;
+};
+
 export const snapshotTab = async (
   tab,
-  { maxChars, maxLines, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline' } = {}
+  { maxChars, maxLines, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline', internal = false, semanticContext } = {}
 ) => {
   const { cdp } = tab;
   if (!tab.enabledOopifSessions) tab.enabledOopifSessions = new Set();
@@ -574,16 +582,13 @@ export const snapshotTab = async (
           title: shadowSnap.title ?? getTabTitle(tab),
           tree,
           allocateRef,
+          semanticContext,
           maxChars,
           notes,
           interactiveOnly: Boolean(interactiveOnly),
           query: normalizedQuery,
         });
-        if (isUnfiltered) {
-          tab.lastSnapshot = snapshot;
-        } else if (snapshot.baselineSnapshot) {
-          tab.lastSnapshot = snapshot.baselineSnapshot;
-        }
+        recordOutline(tab, snapshot, internal);
         if (prevSnapshot) {
           const diffed = diffSnapshot(prevSnapshot, snapshot, { maxChars });
           if (diffed) {
@@ -841,16 +846,13 @@ export const snapshotTab = async (
     extraFrames,
     maskedNodeIds: masked,
     allocateRef,
+    semanticContext,
     maxChars,
     notes,
     interactiveOnly: Boolean(interactiveOnly),
     query: normalizedQuery,
   });
-  if (isUnfiltered) {
-    tab.lastSnapshot = snapshot;
-  } else if (snapshot.baselineSnapshot) {
-    tab.lastSnapshot = snapshot.baselineSnapshot;
-  }
+  recordOutline(tab, snapshot, internal);
   if (prevSnapshot) {
     const diffed = diffSnapshot(prevSnapshot, snapshot, { maxChars });
     if (diffed) {
@@ -1026,6 +1028,7 @@ const describeSemanticTarget = (spec) => {
   if (typeof spec?.role === 'string' && spec.role.trim()) parts.push(`role ${JSON.stringify(spec.role.trim())}`);
   if (typeof spec?.name === 'string' && spec.name.trim()) parts.push(`name ${JSON.stringify(spec.name.trim())}`);
   if (typeof spec?.query === 'string' && spec.query.trim()) parts.push(`query ${JSON.stringify(spec.query.trim())}`);
+  if (spec?.within) parts.push(`within ${JSON.stringify(spec.within)}`);
   return parts.join(' ') || 'target';
 };
 
@@ -1176,7 +1179,9 @@ const resolveExplicitRefWithRecovery = async (tab, rawRef) => {
   throw new Error(initial.reason);
 };
 
-const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto', preferValues = [] } = {}) => {
+const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto', preferValues = [], semanticContext = {} } = {}) => {
+  const within = normalizeWithin(spec?.within);
+  if (within && (!hasSemanticTarget(spec) || spec.ref)) throw new Error('Use within with query, role or name, without ref.');
   if (typeof spec?.ref === 'string' && spec.ref.trim()) {
     return resolveExplicitRefWithRecovery(tab, spec.ref);
   }
@@ -1185,8 +1190,10 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
   const clauses = parseQueryClauses(typeof spec.query === 'string' ? spec.query : '');
   const wantName = typeof spec.name === 'string' ? normalizeMatchName(spec.name) : '';
   const wantRole = typeof spec.role === 'string' ? spec.role.trim().toLowerCase() : '';
-  const rawNth = spec.nth !== undefined ? Number(spec.nth) : 0;
-  const nth = Number.isInteger(rawNth) && rawNth >= 0 ? rawNth : 0;
+  const nth = spec.nth === undefined ? 0
+    : typeof spec.nth === 'string' && /^\d+$/.test(spec.nth) ? Number(spec.nth) : spec.nth;
+  if (!Number.isInteger(nth) || nth < 0) throw new Error('nth must be a zero-based integer.');
+  if (spec.strict !== undefined && typeof spec.strict !== 'boolean') throw new Error('strict must be a boolean.');
 
   const collectMatches = () => {
     const visible = [];
@@ -1197,7 +1204,7 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
       const active = tab.refs.map.has(ref) || Boolean(tab.refs.shadowIds?.has(ref));
       if (!active) continue;
       const score = scoreSemanticCandidate(meta, { clauses, wantName, wantRole, kind, preferValues });
-      if (score !== null) {
+      if (score !== null && matchesWithin(semanticContext, ref, within)) {
         const entry = { ref, meta, score, docOrder };
         if (VISUAL_INTERACTIVE_KINDS.has(kind) && meta?.visibleBox === false) {
           invisible.push(entry);
@@ -1221,6 +1228,7 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
 
   const needsInitialRefresh =
     refresh === 'always' ||
+    (refresh === 'auto' && (within || spec.strict === true)) ||
     !tab?.refs ||
     tab.refs.generation === 0 ||
     Boolean(tab.refs.invalidated) ||
@@ -1231,13 +1239,15 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
 
   let didRefresh = false;
   if (needsInitialRefresh) {
-    await snapshotTab(tab, { preserveRefs: true });
+    await snapshotTab(tab, { preserveRefs: true, internal: true, semanticContext });
     didRefresh = true;
   }
 
+  const isAmbiguous = (matches) => spec.nth === undefined && matches.length > 1 &&
+    (spec.strict === true || (spec.strict !== false && matches[0].score === matches[1].score));
   let matches = collectMatches();
-  if (matches.length <= nth && !didRefresh) {
-    await snapshotTab(tab, { preserveRefs: true });
+  if (!didRefresh && (matches.length <= nth || (!semanticContext.items && isAmbiguous(matches)))) {
+    await snapshotTab(tab, { preserveRefs: true, internal: true, semanticContext });
     matches = collectMatches();
   }
 
@@ -1253,14 +1263,24 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
       }
     }
     const hintSuffix = hints.length > 0 ? ` Visible controls: ${hints.join(', ')}.` : ' Take a browser_snapshot to inspect available refs.';
-    throw new Error(`No element matched ${describeSemanticTarget(spec)} in tab ${tab.id}.${hintSuffix}`);
+    const error = new Error(`No element matched ${describeSemanticTarget(spec)} in tab ${tab.id}.${hintSuffix}`);
+    error.code = 'NO_SEMANTIC_MATCH';
+    throw error;
   }
 
-  if (nth >= matches.length) {
+  // Preserve ranked lookup when one candidate wins. Never guess between
+  // tied controls. Explicit nth and strict:false retain positional selection.
+  const ambiguous = isAmbiguous(matches);
+  if (ambiguous || nth >= matches.length) {
     const preview = matches
       .slice(0, 5)
-      .map((m, idx) => `${idx}: ${formatSemanticMatchSummary(m.ref, m.meta)}`)
+      .map((m, idx) => `${idx}: ${formatSemanticMatchSummary(m.ref, m.meta)}${describeAncestor(semanticContext, m.ref, within)}`)
       .join(', ');
+    if (ambiguous) {
+      throw new Error(
+        `Ambiguous target: ${matches.length} elements matched ${describeSemanticTarget(spec)} in tab ${tab.id}. Use within, ref or nth. Matches: ${preview}.`
+      );
+    }
     throw new Error(
       `Only ${matches.length} element${matches.length === 1 ? '' : 's'} matched ${describeSemanticTarget(spec)} in tab ${tab.id} (requested nth=${nth}). Matches: ${preview}.`
     );
@@ -1268,6 +1288,8 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
 
   const chosen = matches[nth];
   return {
+    // Rebinding a detached control by name alone could target a different row.
+    allowRecovery: !within && spec.nth === undefined && spec.strict !== true,
     ref: chosen.ref,
     matchedLabel: formatSemanticMatchSummary(chosen.ref, chosen.meta),
     semantic: true,
@@ -1292,7 +1314,7 @@ const recoverDetachedRef = async (tab, ref, target) => {
 
   try {
     markShadowEngineDirty(tab);
-    await snapshotTab(tab, { preserveRefs: true });
+    await snapshotTab(tab, { preserveRefs: true, internal: true });
   } catch {
     return null;
   }
@@ -1976,17 +1998,22 @@ const NAV_INTERRUPTED_RE =
 
 const captureNavState = (tab, { beforeMutationSeq = null } = {}) => ({
   beforeUrl: getTabUrl(tab),
+  beforeRoute: tab.sameDocumentNav,
   beforeGen: tab?.refs?.generation ?? 0,
   beforeNavEpoch: tab?.navEpoch ?? 0,
   beforeNet: typeof tab?.getInFlightNetworkState === 'function' ? tab.getInFlightNetworkState() : null,
   beforeMutationSeq,
 });
 
+const changedRoute = (tab, before) =>
+  tab.sameDocumentNav && tab.sameDocumentNav !== before.beforeRoute && tab.sameDocumentNav.navEpoch === (tab.navEpoch ?? 0);
+
 const didNavigationStart = (tab, before) =>
   isTabLoading(tab) ||
   (before.beforeGen !== null && (tab?.refs?.generation ?? 0) !== before.beforeGen) ||
-  (before.beforeNavEpoch !== null && (tab?.navEpoch ?? 0) !== before.beforeNavEpoch) ||
-  (before.beforeUrl !== null && getTabUrl(tab) !== before.beforeUrl);
+  (!changedRoute(tab, before) &&
+    ((before.beforeNavEpoch !== null && (tab?.navEpoch ?? 0) !== before.beforeNavEpoch) ||
+      (before.beforeUrl !== null && getTabUrl(tab) !== before.beforeUrl)));
 
 const applyPageMetadata = (tab, meta) => {
   if (tab.backend !== 'chrome' || !meta || typeof meta !== 'object') return;
@@ -2111,6 +2138,7 @@ const settleAfterAction = async (
     waitForSpa = true,
     expectNavigation = false,
     beforeUrl = null,
+    beforeRoute = null,
     beforeGen = null,
     beforeNavEpoch = null,
     beforeNet = null,
@@ -2118,11 +2146,13 @@ const settleAfterAction = async (
   } = {}
 ) => {
   const deadline = Date.now() + maxMs;
-  const before = { beforeUrl, beforeGen, beforeNavEpoch };
+  const before = { beforeUrl, beforeGen, beforeNavEpoch, beforeRoute };
   if (tab.dialog) return;
   if (didNavigationStart(tab, before)) {
     await waitForNavComplete(tab, before, deadline);
-    return;
+    // A same-document commit can arrive while waiting for loading to stop.
+    // readyState is already complete, but the router can still be rendering.
+    if (!changedRoute(tab, before) || Date.now() >= deadline) return;
   }
   if (waitForSpa && !tab.dialog && tab.cdp?.send) {
     const initialWaitMs = expectNavigation ? 120 : 20;
@@ -2274,6 +2304,7 @@ export const clickAction = async (tab, args, { signal } = {}) => {
     Number.isFinite(Number(args.x)) &&
     Number.isFinite(Number(args.y)) &&
     args.ref === undefined &&
+    args.within === undefined &&
     !hasSemanticTarget(args);
   await tab.ensureAwake?.();
   let resolved = null;
@@ -2284,12 +2315,14 @@ export const clickAction = async (tab, args, { signal } = {}) => {
     } catch (semanticErr) {
       const targetQuery = String(args.query || args.name || '').trim();
       const canSpatial =
+        semanticErr.code === 'NO_SEMANTIC_MATCH' &&
+        args.within === undefined && args.nth === undefined && args.strict !== true &&
         Boolean(targetQuery) &&
         args.ref === undefined &&
         args.spatial_fallback !== false &&
         (args.spatial_fallback === true ||
           isVisualOrCanvasPage({
-            outlineText: tab.lastSnapshot?.text || '',
+            outlineText: tab.lastOutlineText || '',
             hasCanvas: Boolean(tab.hasCanvas),
             interactiveCount: (tab.refs?.map?.size ?? 0) + (tab.refs?.shadowIds?.size ?? 0),
           }));
@@ -2329,7 +2362,7 @@ export const clickAction = async (tab, args, { signal } = {}) => {
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
     : spatialMatch
       ? { x: spatialMatch.x, y: spatialMatch.y }
-      : await elementPointForRef(tab, resolved.ref, { checkOcclusion: true });
+      : await elementPointForRef(tab, resolved.ref, { checkOcclusion: true, allowRecovery: resolved.allowRecovery });
   const before = captureNavState(tab, {
     beforeMutationSeq: typeof target.mutationSeq === 'number' ? target.mutationSeq : null,
   });
@@ -2352,6 +2385,7 @@ export const hoverAction = async (tab, args) => {
     Number.isFinite(Number(args.x)) &&
     Number.isFinite(Number(args.y)) &&
     args.ref === undefined &&
+    args.within === undefined &&
     !hasSemanticTarget(args);
   await tab.ensureAwake?.();
   const resolved = hasPoint ? null : await resolveRefOrSemantic(tab, args, { kind: 'hover' });
@@ -2360,7 +2394,7 @@ export const hoverAction = async (tab, args) => {
   }
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
-    : await elementPointForRef(tab, resolved.ref, { checkOcclusion: false });
+    : await elementPointForRef(tab, resolved.ref, { checkOcclusion: false, allowRecovery: resolved.allowRecovery });
   // Re-ensure tab focus right before dispatching mouse events in case a concurrent
   // agent tab activated in the shared Chrome window while locating the target.
   await tab.ensureAwake?.();
@@ -2415,6 +2449,8 @@ const resolveDragEndpoint = async (tab, args, prefix) => {
     role: args?.[`${prefix}_role`] ?? nested.role,
     name: args?.[`${prefix}_name`] ?? nested.name,
     nth: args?.[`${prefix}_nth`] ?? nested.nth,
+    within: args?.[`${prefix}_within`] ?? nested.within,
+    strict: args?.[`${prefix}_strict`] ?? nested.strict,
     x: args?.[`${prefix}_x`] ?? nested.x,
     y: args?.[`${prefix}_y`] ?? nested.y,
   };
@@ -2423,6 +2459,7 @@ const resolveDragEndpoint = async (tab, args, prefix) => {
   const hasPoint =
     !hasRef &&
     !hasSemantic &&
+    spec.within === undefined &&
     spec.x !== undefined &&
     spec.x !== null &&
     spec.y !== undefined &&
@@ -2440,7 +2477,7 @@ const resolveDragEndpoint = async (tab, args, prefix) => {
       `browser_drag needs a \`${prefix}\` target (\`${prefix}_ref\`, \`${prefix}_query\`/\`${prefix}_role\`/\`${prefix}_name\`, \`${prefix}_x\`/\`${prefix}_y\`, or \`${prefix}: { ... }\`).`
     );
   }
-  const pt = await elementPointForRef(tab, resolved.ref, { checkOcclusion: false });
+  const pt = await elementPointForRef(tab, resolved.ref, { checkOcclusion: false, allowRecovery: resolved.allowRecovery });
   return {
     x: pt.x,
     y: pt.y,
@@ -2578,7 +2615,7 @@ export const scrollAction = async (tab, args) => {
     tab.markAgentInput?.();
     if (typeof target.shadowId === 'number' && !target.sessionId && isShadowEngineAttached(tab)) {
       let res = await shadowScrollIntoView(tab, target.shadowId);
-      if (res?.detached) {
+      if (res?.detached && resolved.allowRecovery !== false) {
         const recovered = await recoverDetachedRef(tab, activeRef, target);
         if (recovered && typeof recovered.target.shadowId === 'number') {
           activeRef = recovered.ref;
@@ -2603,7 +2640,7 @@ export const scrollAction = async (tab, args) => {
   let x = Number.isFinite(Number(args.x)) ? Math.round(Number(args.x)) : null;
   let y = Number.isFinite(Number(args.y)) ? Math.round(Number(args.y)) : null;
   if (resolved) {
-    const point = await elementPointForRef(tab, resolved.ref, { checkOcclusion: false });
+    const point = await elementPointForRef(tab, resolved.ref, { checkOcclusion: false, allowRecovery: resolved.allowRecovery });
     x = point.x;
     y = point.y;
   }
@@ -3163,6 +3200,7 @@ export const typeAction = async (tab, args) => {
   const secretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
   await fillTextField(tab, {
     ref: resolved.ref,
+    allowRecovery: resolved.allowRecovery,
     text: args.text,
     clear: args.clear === true,
     secretTyped,
@@ -3804,7 +3842,7 @@ const describeObservedDropdownValue = (state) => {
   return shown ? ` (still ${JSON.stringify(shown)})` : '';
 };
 
-const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized, result }) => {
+const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized, result, allowRecovery }) => {
   await tab.ensureAwake?.();
   let controlIds = Array.isArray(result.controlIds) ? [...result.controlIds] : [];
   const preferOptionsOnly = result.role === 'combobox' || result.role === 'listbox';
@@ -3841,7 +3879,7 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
   const beforeState = await readControlState();
 
   const openTrigger = async () => {
-    const point = await elementPointForRef(tab, ref, { checkOcclusion: true });
+    const point = await elementPointForRef(tab, ref, { checkOcclusion: true, allowRecovery });
     await dispatchClick(tab, point);
     await sleep(40);
     await refreshControlIds();
@@ -4127,7 +4165,7 @@ const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) =>
         if (shadowRes.isCustomDropdown) {
           const { objectId, release } = await resolveObjectForTarget(tab, target, ref);
           try {
-            const labels = await selectCustomDropdown(tab, { ref, objectId, sessionId: null, normalized, result: shadowRes });
+            const labels = await selectCustomDropdown(tab, { ref, allowRecovery, objectId, sessionId: null, normalized, result: shadowRes });
             return { labels, values: [] };
           } finally {
             releaseRemoteObject(tab, objectId, release);
@@ -4170,7 +4208,7 @@ const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) =>
         );
       }
       if (result?.isCustomDropdown) {
-        const labels = await selectCustomDropdown(tab, { ref, objectId, sessionId, normalized, result });
+        const labels = await selectCustomDropdown(tab, { ref, allowRecovery, objectId, sessionId, normalized, result });
         return { labels, values: [] };
       }
       throw new Error(
@@ -4203,7 +4241,7 @@ export const selectAction = async (tab, args) => {
   if (values.length === 0) throw new Error('browser_select needs `values` (option values or labels).');
   const resolved = await resolveRefOrSemantic(tab, args, { kind: 'select', preferValues: values });
   if (!resolved) throw new Error('browser_select needs a `ref` or semantic target (`query`/`role`/`name`) of a <select> or dropdown.');
-  const selected = await selectFieldOptions(tab, { ref: resolved.ref, values });
+  const selected = await selectFieldOptions(tab, { ref: resolved.ref, values, allowRecovery: resolved.allowRecovery });
   markShadowEngineDirty(tab);
   invalidateCompositorFrames(tab);
   const labels = Array.isArray(selected) ? selected : selected.labels;
@@ -4244,13 +4282,14 @@ const runSingleFillField = async (tab, field, argsSecretTyped) => {
     await fillTextField(tab, {
       ref,
       text: field.value,
+      allowRecovery: field.allowRecovery,
       clear: field.clear !== false,
       secretTyped,
     });
     return secretTyped ? `${ref}=the secret` : ref;
   }
   if (field.values !== undefined) {
-    await selectFieldOptions(tab, { ref, values: field.values });
+    await selectFieldOptions(tab, { ref, values: field.values, allowRecovery: field.allowRecovery });
     return ref;
   }
   if (typeof field.checked === 'boolean') {
@@ -4260,7 +4299,7 @@ const runSingleFillField = async (tab, field, argsSecretTyped) => {
     try {
       resolvedObj = await resolveObjectForTarget(tab, target, activeRef);
     } catch (error) {
-      if (/is no longer on the page/.test(error?.message)) {
+      if (field.allowRecovery !== false && /is no longer on the page/.test(error?.message)) {
         const recovered = await recoverDetachedRef(tab, activeRef, target);
         if (recovered) {
           activeRef = recovered.ref;
@@ -4288,7 +4327,7 @@ const runSingleFillField = async (tab, field, argsSecretTyped) => {
       );
     }
     if (state.checked !== field.checked) {
-      const point = await elementPointForRef(tab, activeRef, { checkOcclusion: true });
+      const point = await elementPointForRef(tab, activeRef, { checkOcclusion: true, allowRecovery: field.allowRecovery });
       await dispatchClick(tab, point);
     }
     return ref;
@@ -4314,8 +4353,9 @@ export const fillAction = async (tab, args) => {
   const anySemantic =
     hasSubmitQuery ||
     args.fields.some((f) => f && typeof f === 'object' && !(typeof f.ref === 'string' && f.ref.trim()) && hasSemanticTarget(f));
+  const semanticContext = {};
   if (anySemantic) {
-    await snapshotTab(tab, { preserveRefs: true });
+    await snapshotTab(tab, { preserveRefs: true, internal: true, semanticContext });
   }
   const resolvedFields = [];
   for (const field of args.fields) {
@@ -4323,6 +4363,7 @@ export const fillAction = async (tab, args) => {
       throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
     }
     if (typeof field.ref === 'string' && field.ref.trim()) {
+      if (field.within !== undefined) throw new Error('Use within with query, role or name, without ref.');
       const recovered = await resolveExplicitRefWithRecovery(tab, field.ref);
       resolvedFields.push(recovered.ref !== field.ref.trim() ? { ...field, ref: recovered.ref } : field);
       continue;
@@ -4339,11 +4380,11 @@ export const fillAction = async (tab, args) => {
       field.values !== undefined
         ? (Array.isArray(field.values) ? field.values : [field.values])
         : [];
-    const resolved = await resolveRefOrSemantic(tab, field, { kind, refresh: 'if-missing', preferValues });
+    const resolved = await resolveRefOrSemantic(tab, field, { kind, refresh: 'if-missing', preferValues, semanticContext });
     if (!resolved) {
       throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
     }
-    resolvedFields.push({ ...field, ref: resolved.ref });
+    resolvedFields.push({ ...field, ref: resolved.ref, allowRecovery: resolved.allowRecovery });
   }
   const filledLabels = [];
 

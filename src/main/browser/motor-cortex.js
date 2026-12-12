@@ -464,8 +464,8 @@ Respond with ONLY a single valid JSON object (no markdown prose) matching one of
 1) {"status":"steps","thought":"brief note","steps":[...]}
    Emit 2-6 speculative steps per turn to minimize round-trips.
    Allowed actions: open, navigate, snapshot, click, scroll, hover, drag, fill, type, press, select, wait_for, dialog, network, console, resize, sleep.
-   Prefer durable semantic targets ({ "role", "name", "query" }) over ephemeral refs when clear.
-   Use pre-step guards ("if_present", "if_text", "if_not_text", "if_url_includes"), "optional": true (for cookie banners/popups), and post-step "expect": { "text"?, "text_gone"?, "url_includes"?, "present"?, "absent"?, "timeout_ms"? } assertions so speculative pipelines halt immediately if state diverges.
+   Prefer durable semantic targets ({ "role", "name", "query" }) over ephemeral refs when clear. Disambiguate repeated controls with "within":{"role":"row","text":"Beta"} and "strict":true. Escalate if the intended control remains unclear.
+   Use guards ("if_present", "if_text", "if_not_text", "if_url_includes"), "optional": true for popups and post-step "expect" assertions (text, text_gone, url_includes, present, absent or target with enabled, visible, checked, value or count). Set timeout_ms for delayed updates, e.g. "expect":{"target":{"role":"textbox"},"enabled":true,"timeout_ms":5000}.
    Prefer curated deep-link URLs and {"action":"network","json_only":true,"include_body":true} over scraping large DOM tables.
 2) {"status":"done","result":"concise answer/summary","data":...optional structured JSON...,"extract":{"query"?:string,"max_lines"?:number,"max_chars"?:number}}
    When finishing a read/extraction goal, optionally include "extract" (a compact query/max_lines/max_chars filter) so 0-LLM playbook replays return only the focused excerpt instead of the full page.
@@ -479,7 +479,7 @@ SECURITY RULES (MANDATORY):
 
 const HEAL_SYSTEM_PROMPT = `You are repairing ONE broken step in a saved browser playbook.
 Respond with ONLY a valid JSON object:
-- {"steps":[...1 or 2 replacement steps using durable semantic targets {role, name, query} or URLs — NEVER ephemeral eN refs...]}
+- {"steps":[...1 or 2 replacement steps using durable semantic targets {role, name, query, within?, strict?} or URLs — NEVER ephemeral eN refs...]}
 - OR {"unhealable":true,"reason":"why it cannot be repaired"}
 
 SECURITY RULES:

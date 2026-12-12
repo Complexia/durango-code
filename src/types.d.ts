@@ -1733,6 +1733,7 @@ type OrionCodexBrowserIntegrationStatus = {
   pluginEnabled: boolean;
   nodeReplEnabled: boolean;
   browserWorkflowAvailable: boolean;
+  desktopHostMissing?: boolean;
   extensionInstalled: boolean | null;
   extensionEnabled: boolean | null;
   nativeHostReady: boolean | null;
@@ -2947,6 +2948,7 @@ type OrionCodexBrowserIntegrationStatus = {
         state?: OrionComputerUsePermissions;
       }>;
       openChromeDebugSetup: () => Promise<{ ok: boolean; error?: string }>;
+      openCodexThread: (id: string) => Promise<{ ok: boolean; error?: string }>;
       openExternalUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
       relaunchApp: () => Promise<boolean>;
       focusWindow: () => Promise<boolean>;

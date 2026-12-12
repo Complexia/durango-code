@@ -11,6 +11,7 @@ import React, {
 import { createPortal } from 'react-dom';
 import { CodexQuestions, asyncAnswerText, type CodexQuestionRequest } from './app/CodexQuestions';
 import type { ExplainApproval } from './app/ApprovalCard';
+import { localCodexSessionId } from './shared/codex-thread.js';
 import { openRemoteLinkedFileInCode } from './app/remoteLinkedFiles';
 import {
   Plus,
@@ -13080,6 +13081,24 @@ const App: React.FC = () => {
                     >
                       <SquarePen size={13} /> Rename
                     </button>
+                    {localCodexSessionId(selectedThread) && (
+                      <button
+                        type="button"
+                        className="project-menu-item"
+                        role="menuitem"
+                        title="Open the local Codex session in the ChatGPT desktop app to use its browser"
+                        onClick={() => {
+                          setThreadMenuOpen(false);
+                          const id = localCodexSessionId(selectedThread);
+                          if (!id) return;
+                          void window.orion.openCodexThread(id).then((result) => {
+                            if (!result.ok) toast.error(result.error || 'Could not open this Codex thread.');
+                          }).catch(() => toast.error('Could not open this Codex thread.'));
+                        }}
+                      >
+                        <SquareArrowOutUpRight size={13} /> Open in ChatGPT Desktop
+                      </button>
+                    )}
                     {getLocalAntigravitySessionId(selectedThread) && selectedThread.status !== 'running' && (
                       <button
                         type="button"

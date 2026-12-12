@@ -545,6 +545,10 @@ function runBrowserReplWorker(req) {
               obj.fromRef !== undefined ||
               obj.from_query !== undefined ||
               obj.fromQuery !== undefined ||
+              obj.from_role !== undefined ||
+              obj.fromRole !== undefined ||
+              obj.from_name !== undefined ||
+              obj.fromName !== undefined ||
               obj.from_x !== undefined ||
               obj.fromX !== undefined ||
               obj.to !== undefined ||
@@ -552,6 +556,10 @@ function runBrowserReplWorker(req) {
               obj.toRef !== undefined ||
               obj.to_query !== undefined ||
               obj.toQuery !== undefined ||
+              obj.to_role !== undefined ||
+              obj.toRole !== undefined ||
+              obj.to_name !== undefined ||
+              obj.toName !== undefined ||
               obj.to_x !== undefined ||
               obj.toX !== undefined);
           if (looksLikeCombinedDragArgs(fromOrArgs) && maybeOpts === undefined) {

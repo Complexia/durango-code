@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { codexBrowserUseMode } from './codex-config.js';
+import { codexBrowserUseMode, hasCodexBrowserHost } from './codex-config.js';
 
 export const codexBrowserExtensionStoreUrl =
   'https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg';
@@ -70,13 +70,21 @@ const runDiagnostic = async (runCommand, command) => {
   }
 };
 
-export const probeCodexBrowserIntegration = async (runCommand, readSkill = readFile) => {
+// Public plugin metadata declares which launches require Desktop's browser
+// host. Never copy connection parameters from another process or send them
+// to the renderer. A configured transport still needs a live browser handshake.
+export const codexBrowserHostMissing = (server, env = process.env) =>
+  server?.enabled !== false &&
+  Array.isArray(server?.args) && server.args.includes('--require-browser-access') &&
+  !hasCodexBrowserHost(env, server.env);
+
+export const probeCodexBrowserIntegration = async (runCommand, readSkill = readFile, env = process.env) => {
   let pluginOutput = '';
   let mcpOutput = '';
   try {
     [{ stdout: pluginOutput = '' }, { stdout: mcpOutput = '' }] = await Promise.all([
-      runCommand('codex plugin list', 15000),
-      runCommand('codex mcp list', 10000),
+      runCommand('codex plugin list --marketplace openai-bundled', 15000),
+      runCommand('codex mcp list --json', 10000),
     ]);
   } catch {
     return {
@@ -94,8 +102,12 @@ export const probeCodexBrowserIntegration = async (runCommand, readSkill = readF
   }
 
   const plugin = parseCodexChromePlugin(pluginOutput);
-  const nodeReplEnabled = parseCodexNodeReplEnabled(mcpOutput);
-  const cuaReplEnabled = parseMcpEnabled(mcpOutput, 'cua_repl');
+  const servers = parseJsonOutput(mcpOutput);
+  const enabledServer = (name) => servers.find((entry) => entry?.name === name && entry.enabled !== false);
+  const nodeReplEnabled = Array.isArray(servers) ? Boolean(enabledServer('node_repl')) : parseCodexNodeReplEnabled(mcpOutput);
+  const cua = Array.isArray(servers) ? enabledServer('cua_repl') : null;
+  const cuaReplEnabled = Array.isArray(servers) ? Boolean(cua) : parseMcpEnabled(mcpOutput, 'cua_repl');
+  const desktopHostMissing = codexBrowserHostMissing(cua?.transport, env);
   let legacySkillAvailable = false;
   if (plugin.enabled && plugin.path && nodeReplEnabled && !cuaReplEnabled) {
     try {
@@ -134,6 +146,7 @@ export const probeCodexBrowserIntegration = async (runCommand, readSkill = readF
 
   const ready =
     plugin.enabled &&
+    !desktopHostMissing &&
     browserWorkflowAvailable &&
     extensionInstalled === true &&
     extensionEnabled === true &&
@@ -147,12 +160,15 @@ export const probeCodexBrowserIntegration = async (runCommand, readSkill = readF
     detail = 'Install and enable the ChatGPT Chrome extension to let Codex use your signed-in Chrome.';
   } else if (nativeHostReady === false) {
     detail = 'The Codex browser native host needs repair. Reinstall Codex browser support; until then Codex uses the built-in browser.';
+  } else if (desktopHostMissing) {
+    detail = 'This Codex plugin needs the browser connection supplied by the ChatGPT desktop app. Choose the Durango Extension above to use signed-in Chrome here. For the desktop app’s own browser, open a finished Codex thread from its menu.';
   } else if (!ready) {
     detail = 'Codex could not verify the Chrome extension connection. Codex uses the built-in browser until setup is complete.';
   }
 
   return {
     status: ready ? 'ready' : 'setup-required',
+    desktopHostMissing,
     ready,
     pluginInstalled: plugin.installed,
     pluginEnabled: plugin.enabled,

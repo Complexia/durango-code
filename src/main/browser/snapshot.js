@@ -336,6 +336,7 @@ export const buildSnapshot = ({
   extraFrames = [],
   maskedNodeIds = new Set(),
   allocateRef,
+  semanticContext,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   maxLines = null,
   notes = [],
@@ -439,6 +440,9 @@ export const buildSnapshot = ({
               ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
               ...(refValue ? { value: refValue } : {}),
               ...(axOptions.length > 0 ? { options: axOptions } : {}),
+              disabled: props.get('disabled') === true || props.get('disabled') === 'true',
+              checked: props.get('checked'),
+              masked,
               ...(axHidden ? { visibleBox: false } : {}),
             })
           : null;
@@ -507,6 +511,7 @@ export const buildSnapshot = ({
     });
   }
 
+  if (semanticContext) semanticContext.items = allItems;
   return formatSnapshotItems({
     tabId,
     url,
@@ -531,6 +536,7 @@ export const buildSnapshotFromShadowTree = ({
   title,
   tree = [],
   allocateRef,
+  semanticContext,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   maxLines = null,
   notes = [],
@@ -593,6 +599,9 @@ export const buildSnapshotFromShadowTree = ({
               ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
               ...(refValue ? { value: refValue } : {}),
               ...(refOptions.length > 0 ? { options: refOptions } : {}),
+              disabled: nodeProps?.disabled === true,
+              checked: nodeProps?.checked,
+              masked,
               visibleBox,
             })
           : null;
@@ -637,6 +646,7 @@ export const buildSnapshotFromShadowTree = ({
       query,
     });
   }
+  if (semanticContext) semanticContext.items = allItems;
   return formatSnapshotItems({
     tabId,
     url,

@@ -389,6 +389,7 @@ export const commandForModel = (model, input) => {
     const browserNote = codexBrowserEnvironmentNote(options, accessMode, {
       builtinAvailable: Boolean(input.orionMcp),
       durangoChrome: isChromeBridgeConnected(),
+      desktopHostMissing: input.codexDesktopHostMissing,
     });
     const codexPrompt = `${browserNote}${prompt}`;
 

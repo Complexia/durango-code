@@ -658,7 +658,7 @@ export const createCodexAppServerDriver = ({
     // mid-thread model switch) never keeps firing the previous model slug.
     ...(model?.slug ? { model: model.slug } : {}),
     input: codexUserInput(
-      `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp), durangoChrome: isChromeBridgeConnected() })}${input.orionMcp && computerSettingsForRuntime().enabled ? `${computerToolTips(computerSettingsForRuntime())}\n\n` : ''}${input.prompt}`,
+      `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp), durangoChrome: isChromeBridgeConnected(), desktopHostMissing: input.codexDesktopHostMissing })}${input.orionMcp && computerSettingsForRuntime().enabled ? `${computerToolTips(computerSettingsForRuntime())}\n\n` : ''}${input.prompt}`,
       input.attachments,
       model,
       options

@@ -1552,8 +1552,9 @@ try {
               } else {
                 reply({
                   nodes: [
-                    { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2', '3', '4', '5'], backendDOMNodeId: 1 },
-                    { nodeId: '2', parentId: '1', role: { value: 'button' }, name: { value: 'Save' }, backendDOMNodeId: 10 },
+                    { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['form', '3', '4', '5'], backendDOMNodeId: 1 },
+                    { nodeId: 'form', parentId: '1', role: { value: 'form' }, name: { value: 'Profile' }, childIds: ['2'] },
+                    { nodeId: '2', parentId: 'form', role: { value: 'button' }, name: { value: 'Save' }, backendDOMNodeId: 10 },
                     { nodeId: '3', parentId: '1', role: { value: 'textbox' }, name: { value: 'Search' }, backendDOMNodeId: 11 },
                     { nodeId: '4', parentId: '1', role: { value: 'button' }, name: { value: 'Upload avatar' }, backendDOMNodeId: 12 },
                     { nodeId: '5', parentId: '1', role: { value: 'Iframe' }, name: { value: 'Stripe' }, backendDOMNodeId: 50 },
@@ -2791,14 +2792,28 @@ try {
       });
       await sleep(30);
       assert.equal(tabC2.url, 'https://mail.google.com/mail/u/0/#inbox/abc', 'same-origin subframe nav must not overwrite tab.url');
+      assert.equal(tabC2.sameDocumentNav, null, 'subframe hash changes must not start a main-document settle');
+      connA.sendToBridge({
+        event: 'cdp_event',
+        tabId: tabC2.chromeTabId,
+        method: 'Page.frameStartedLoading',
+        params: { frameId: 'main-frame-gmail' },
+      });
       connA.sendToBridge({
         event: 'cdp_event',
         tabId: tabC2.chromeTabId,
         method: 'Page.navigatedWithinDocument',
         params: { frameId: 'main-frame-gmail', url: 'https://mail.google.com/mail/u/0/#inbox/xyz' },
       });
+      connA.sendToBridge({
+        event: 'cdp_event',
+        tabId: tabC2.chromeTabId,
+        method: 'Page.frameStoppedLoading',
+        params: { frameId: 'main-frame-gmail' },
+      });
       await sleep(30);
       assert.equal(tabC2.url, 'https://mail.google.com/mail/u/0/#inbox/xyz', 'main-frame same-document nav should update tab.url');
+      assert.equal(tabC2.sameDocumentNav?.navEpoch, tabC2.navEpoch, 'hash changes must use the SPA settle path');
 
       await disposeBrowserReplAll();
     }
@@ -2912,7 +2927,7 @@ try {
           tab: 'c2',
           actions: [
             { action: 'navigate', url: 'https://dash.example.com/batch-sem', mode: 'text', query: 'Save' },
-            { action: 'click', role: 'button', name: 'Save' },
+            { action: 'click', role: 'button', name: 'Save', within: { role: 'form', name: 'Profile' }, strict: true },
           ],
         },
         CHROME_CTX
@@ -2936,7 +2951,14 @@ try {
           tab: 'c2',
           code: `
             const found = await page.find('Save|Upload');
-            const clicked = await page.click({ role: 'button', name: 'Save' });
+            const target = { role: 'button', name: 'Save', strict: true };
+            try {
+              await page.click({ ...target, within: { role: 'form', name: 'Other' } });
+              throw new Error('Wrong form was clicked');
+            } catch (err) {
+              if (!/No element matched.*within/.test(err.message)) throw err;
+            }
+            const clicked = await page.click({ ...target, within: { role: 'form', name: 'Profile' } });
             return { refs: found.refs.map((r) => r.name), clickedText: clicked.text };
           `,
         },

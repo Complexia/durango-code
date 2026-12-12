@@ -106,6 +106,8 @@ const CAMEL_TO_SNAKE = Object.freeze({
   fromRole: 'from_role',
   fromName: 'from_name',
   fromNth: 'from_nth',
+  fromWithin: 'from_within',
+  fromStrict: 'from_strict',
   fromX: 'from_x',
   fromY: 'from_y',
   toRef: 'to_ref',
@@ -113,6 +115,8 @@ const CAMEL_TO_SNAKE = Object.freeze({
   toRole: 'to_role',
   toName: 'to_name',
   toNth: 'to_nth',
+  toWithin: 'to_within',
+  toStrict: 'to_strict',
   toX: 'to_x',
   toY: 'to_y',
 });

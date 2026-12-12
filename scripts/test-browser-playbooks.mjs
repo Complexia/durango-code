@@ -76,6 +76,14 @@ try {
   assert.equal(upgradedClick.step.role, 'button');
   assert.equal(upgradedClick.step.name, 'Deploy now');
 
+  const checkedClick = sanitizeStepForPlaybook(
+    { action: 'click', ref: 'e4', expect: { enabled: false }, if_present: { ref: 'e7' } },
+    { refMetaMap }
+  );
+  assert.deepEqual(checkedClick.step.expect.target, { role: 'button', name: 'Deploy now' });
+  assert.deepEqual(checkedClick.step.if_present, { role: 'textbox', name: 'Branch name' });
+  assert.equal(sanitizeStepForPlaybook({ action: 'snapshot', expect: { target: { ref: 'e99' }, count: 1 } }).ok, false);
+
   const refOnlyNoMeta = sanitizeStepForPlaybook({ action: 'click', ref: 'e99' });
   assert.equal(refOnlyNoMeta.ok, false);
   assert.equal(refOnlyNoMeta.reason, 'ephemeral_ref_only');

@@ -1,3 +1,4 @@
+import { codexThreadUrl, localCodexSessionId } from '../src/shared/codex-thread.js';
 import assert from 'node:assert/strict';
 import {
   codexBrowserEnvironmentNote,
@@ -110,7 +111,7 @@ assert.match(extensionNote, /skill actually listed in this session/);
 // With the built-in browser: signed-in Chrome for logins, built-in for the rest.
 assert.match(extensionNote, /signed-in Chrome for anything that needs their accounts[\s\S]*Cloudflare/);
 assert.match(extensionNote, /browser_\* tools of the orion MCP server[\s\S]*never ask the user to sign in there/);
-assert.match(extensionNote, /request_user_action either to fix the ChatGPT Chrome extension or to sign in to that site in the built-in browser panel/);
+assert.match(extensionNote, /request_user_action to choose Your Chrome .*Durango Extension/);
 assert.match(codexBrowserEnvironmentNote({}, 'full-access'), /request_user_action to sign in to that site in the built-in browser panel/);
 assert.doesNotMatch(extensionNote, /chrome_devtools|dedicated browser profile/, 'no separate-profile fallback next to the built-in browser');
 assert.doesNotMatch(extensionNote, /control-chrome|verified Codex browser integration/);
@@ -201,8 +202,8 @@ assert.deepEqual(
 const probeCommands = [];
 const readyProbe = await probeCodexBrowserIntegration(async (command) => {
   probeCommands.push(command);
-  if (command === 'codex plugin list') return { stdout: pluginList };
-  if (command === 'codex mcp list') {
+  if (command === 'codex plugin list --marketplace openai-bundled') return { stdout: pluginList };
+  if (command === 'codex mcp list --json') {
     return { stdout: 'node_repl  /tmp/node_repl  -  -  -  enabled  Unsupported' };
   }
   if (command.includes('check-extension-installed.js')) {
@@ -220,8 +221,8 @@ assert.equal(readyProbe.ready, true);
 assert.equal(probeCommands.length, 4);
 
 const browserProbe = (mcpOutput, skillContents) => probeCodexBrowserIntegration(async (command) => {
-  if (command === 'codex plugin list') return { stdout: pluginList };
-  if (command === 'codex mcp list') return { stdout: mcpOutput };
+  if (command === 'codex plugin list --marketplace openai-bundled') return { stdout: pluginList };
+  if (command === 'codex mcp list --json') return { stdout: mcpOutput };
   return { stdout: JSON.stringify(command.includes('check-extension-installed.js')
     ? { installed: true, enabled: true } : { correct: true }) };
 }, async () => {
@@ -243,8 +244,8 @@ const unavailableProbe = await probeCodexBrowserIntegration(async () => { throw 
 assert.equal(unavailableProbe.ready, false);
 assert.equal(unavailableProbe.browserWorkflowAvailable, false);
 const missingExtensionProbe = await probeCodexBrowserIntegration(async (command) => {
-  if (command === 'codex plugin list') return { stdout: pluginList };
-  if (command === 'codex mcp list') {
+  if (command === 'codex plugin list --marketplace openai-bundled') return { stdout: pluginList };
+  if (command === 'codex mcp list --json') {
     return { stdout: 'node_repl  /tmp/node_repl  -  -  -  enabled  Unsupported' };
   }
   const error = new Error('diagnostic reported missing setup');
@@ -256,5 +257,40 @@ const missingExtensionProbe = await probeCodexBrowserIntegration(async (command)
 assert.equal(missingExtensionProbe.ready, false);
 assert.equal(missingExtensionProbe.extensionInstalled, false);
 assert.match(missingExtensionProbe.detail, /Install and enable/);
+
+const hostKeys = ['BROWSER_USE_ACCESS_EXECUTOR_ID', 'BROWSER_USE_ACCESS_PIPE_PATH', 'BROWSER_USE_ACCESS_VERIFYING_IDENTITY'];
+const desktopEnv = Object.fromEntries(hostKeys.map((key) => [key, 'private-value']));
+const desktopProbe = (env, overrides = {}) => probeCodexBrowserIntegration(async (command) => {
+  if (command.startsWith('codex plugin list')) return { stdout: pluginList };
+  if (command === 'codex mcp list --json') return { stdout: JSON.stringify([
+    { name: 'cua_repl', enabled: true, transport: { args: ['--require-browser-access'], env_vars: hostKeys, env: overrides } },
+  ]) };
+  return { stdout: JSON.stringify(command.includes('check-extension') ? { installed: true, enabled: true } : { correct: true }) };
+}, undefined, env);
+for (const missing of hostKeys) {
+  const probe = await desktopProbe({ ...desktopEnv, [missing]: '' });
+  assert.equal(probe.desktopHostMissing, true);
+  assert.equal(probe.ready, false);
+  assert.equal(probe.extensionEnabled, true);
+  assert.equal(probe.nativeHostReady, true);
+  assert.doesNotMatch(JSON.stringify(probe), /private-value/);
+}
+assert.equal((await desktopProbe(desktopEnv)).ready, true);
+assert.equal((await desktopProbe({}, desktopEnv)).ready, true);
+const disconnectedNote = codexBrowserEnvironmentNote({ browserUseMode: 'extension' }, 'full-access', {
+  desktopHostMissing: true, durangoChrome: true,
+});
+assert.match(disconnectedNote, /Desktop browser host/);
+assert.doesNotMatch(disconnectedNote, /target: "chrome"|discover the browser tools/i);
+assert.equal(codexBrowserEnvironmentNote({ browserUseMode: 'disabled' }, 'full-access', { desktopHostMissing: true }), '');
+const id = '019f0000-0000-7000-8000-000000000001';
+assert.equal(codexThreadUrl(id), 'codex://threads/' + id);
+for (const invalid of ['new', id + '?prompt=x', id + '/foo', id + '\n', 'codex://threads/' + id, null, {}]) {
+  assert.equal(codexThreadUrl(invalid), null);
+}
+const finished = { agentSessionIds: { codex: id }, status: 'done' };
+assert.equal(localCodexSessionId(finished), id);
+assert.equal(localCodexSessionId({ ...finished, remote: {} }), null);
+assert.equal(localCodexSessionId({ ...finished, status: 'running' }), null);
 
 console.log('Codex personalization config tests passed.');

@@ -2291,6 +2291,8 @@ try {
         NodeFilter: { SHOW_ELEMENT: 1 },
         setTimeout,
         clearTimeout,
+        setInterval,
+        clearInterval,
       });
       const tableTab = {
         id: 't100',
@@ -2329,6 +2331,17 @@ try {
         /- cell "12ms"/,
         'rich cell containing a link does not duplicate link text as cell name'
       );
+
+      // A row may have no own accessible name. Scope against sibling cell text
+      // even when the previously requested outline omitted the metric column.
+      await snapshotTab(tableTab, { query: '12ms', preserveRefs: true });
+      const metricLink = { role: 'link', name: '12ms', strict: true };
+      await assert.rejects(
+        () => clickAction(tableTab, { ...metricLink, within: { role: 'row', text: 'Metric' } }),
+        /No element matched/
+      );
+      const metricClick = await clickAction(tableTab, { ...metricLink, within: { role: 'row', text: 'Latency' } });
+      assert.match(metricClick, /Clicked e\d+ \(link "12ms"\)/);
 
       // Plain-text mode via Shadow Engine
       const textSnap = await snapshotTab(tableTab, { mode: 'text' });
@@ -2426,8 +2439,12 @@ try {
       wikiMain.appendChild(nameInput);
       wikiMain.appendChild(dropdown);
       wikiMain.appendChild(submitBtn);
-      wikiMain.appendChild(dupBtn1);
-      wikiMain.appendChild(dupBtn2);
+      for (const [label, button] of [['Alpha task', dupBtn1], ['Beta task', dupBtn2]]) {
+        const row = wikiDom.makeNode('li');
+        row.appendChild(button);
+        row.appendChild(wikiDom.makeText(label));
+        wikiMain.appendChild(row);
+      }
       wikiDom.body.appendChild(wikiMain);
 
       const wikiWin = wikiDom.makeWindow();
@@ -2580,6 +2597,26 @@ try {
       assert.equal(opt2.selected, true);
       assert.equal(wikiClicks.length, 1);
       assert.equal(wikiClicks[0].x, 80, 'clicked Submit order button');
+
+      // A failed semantic lookup must never be retried as a spatial guess.
+      wikiClicks.length = 0;
+      const remove = { role: 'button', name: 'Remove', spatial_fallback: true };
+      await assert.rejects(
+        () => clickAction(wikiTab, remove),
+        /Ambiguous target: 2 elements.*e\d+.*Alpha task.*e\d+.*Beta task/
+      );
+      await assert.rejects(
+        () => clickAction(wikiTab, { ...remove, within: { role: 'listitem', text: 'Unknown' } }),
+        /No element matched.*within/
+      );
+      await assert.rejects(() => clickAction(wikiTab, { ...remove, within: { text: 'Beta' } }), /within needs/);
+      await assert.rejects(() => clickAction(wikiTab, { ...remove, nth: -1 }), /zero-based/);
+      await assert.rejects(() => clickAction(wikiTab, { query: 'Start', strict: true }), /Ambiguous target/);
+      assert.equal(wikiClicks.length, 0);
+      await clickAction(wikiTab, { ...remove, within: { role: 'listitem', text: 'BETA  task' } });
+      await clickAction(wikiTab, { ...remove, strict: false });
+      await clickAction(wikiTab, { ...remove, nth: 0, strict: true });
+      assert.deepEqual(wikiClicks.map((pt) => pt.x), [160, 60, 60]);
 
       // Semantic nth disambiguation & helpful error messages
       wikiClicks.length = 0;

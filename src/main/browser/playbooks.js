@@ -328,6 +328,12 @@ export const sanitizeStepForPlaybook = (rawStep, { refMetaMap = null } = {}) => 
   delete cleanArgs.tab;
   delete cleanArgs.snapshot;
 
+  for (const target of [guards?.if_present, expect?.present, expect?.absent, expect?.target]) {
+    if (target?.ref && !upgradeRefFromMeta(target, refMetaMap)) {
+      return { ok: false, reason: 'ephemeral_ref_only', detail: 'guard or assertion needs a durable target' };
+    }
+  }
+
   if (actionName === 'fill') {
     if (!Array.isArray(cleanArgs.fields) || cleanArgs.fields.length === 0) {
       return { ok: false, reason: 'invalid_step', detail: 'fill step has no fields' };

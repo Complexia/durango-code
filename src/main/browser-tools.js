@@ -19,6 +19,7 @@ import {
   dragAction,
   evaluateAction,
   fillAction,
+  getTabTitle,
   getTabUrl,
   hasWebContents,
   hoverAction,
@@ -50,6 +51,7 @@ import {
   createBrowserReplManager,
 } from './browser/repl.js';
 import {
+  DEFAULT_EXPECT_TIMEOUT_MS,
   SPECULATIVE_MAX_ACTIONS,
   isSpeculativeStepReadOnly,
   parseOutlineRefs,
@@ -89,6 +91,7 @@ import {
   formatClipboardResult,
   readTabClipboardCapture,
 } from './browser/clipboard-capture.js';
+import { waitForShadowChange } from './browser/shadow-engine.js';
 import { startCompositorStream, stopCompositorStream } from './browser/compositor-stream.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
@@ -162,10 +165,25 @@ const semanticTargetProperties = {
     type: 'string',
     description: 'Optional accessible name or label for semantic lookup instead of `ref`.',
   },
+  within: {
+    type: 'object',
+    description: 'Limit to the nearest ancestor of this role, e.g. { role: "row", text: "Beta" }. Use with query, role or name.',
+    properties: {
+      role: { type: 'string', description: 'Container role, e.g. listitem, row, dialog or form.' },
+      text: { type: 'string', description: 'Case-insensitive substring of container and descendant text.' },
+      name: { type: 'string', description: 'Exact case-insensitive accessible name of the container.' },
+    },
+    required: ['role'],
+    additionalProperties: false,
+  },
+  strict: {
+    type: 'boolean',
+    description: 'By default, tied best matches fail. true requires a unique match, false chooses the first. Explicit nth takes precedence.',
+  },
   nth: {
     type: 'integer',
     minimum: 0,
-    description: 'Zero-based match index when multiple elements match a semantic `query`/`role`/`name` (default 0).',
+    description: 'Zero-based match index after filtering and ranking.',
   },
 };
 
@@ -176,7 +194,9 @@ const dragEndpointSchema = {
     query: { type: 'string', description: 'Semantic query matching accessible name, placeholder, or role.' },
     role: { type: 'string', description: 'Optional ARIA role filter for semantic lookup.' },
     name: { type: 'string', description: 'Optional accessible name or label for semantic lookup.' },
-    nth: { type: 'integer', minimum: 0, description: 'Zero-based match index when multiple elements match (default 0).' },
+    nth: semanticTargetProperties.nth,
+    within: semanticTargetProperties.within,
+    strict: semanticTargetProperties.strict,
     x: { type: 'number', description: 'Viewport x coordinate in CSS pixels.' },
     y: { type: 'number', description: 'Viewport y coordinate in CSS pixels.' },
   },
@@ -398,18 +418,22 @@ export const BROWSER_TOOLS = [
         from_query: { type: 'string', description: 'Semantic query for the start element.' },
         from_role: { type: 'string', description: 'Optional ARIA role filter for the start element.' },
         from_name: { type: 'string', description: 'Optional accessible name for the start element.' },
-        from_nth: { type: 'integer', minimum: 0, description: 'Zero-based match index for the start element (default 0).' },
+        from_nth: semanticTargetProperties.nth,
+        from_within: semanticTargetProperties.within,
+        from_strict: semanticTargetProperties.strict,
         from_x: { type: 'number', description: 'Start viewport x coordinate in CSS pixels.' },
         from_y: { type: 'number', description: 'Start viewport y coordinate in CSS pixels.' },
         to_ref: { type: 'string', description: 'Destination element ref from the latest snapshot, e.g. "e18".' },
         to_query: { type: 'string', description: 'Semantic query for the destination element.' },
         to_role: { type: 'string', description: 'Optional ARIA role filter for the destination element.' },
         to_name: { type: 'string', description: 'Optional accessible name for the destination element.' },
-        to_nth: { type: 'integer', minimum: 0, description: 'Zero-based match index for the destination element (default 0).' },
+        to_nth: semanticTargetProperties.nth,
+        to_within: semanticTargetProperties.within,
+        to_strict: semanticTargetProperties.strict,
         to_x: { type: 'number', description: 'Destination viewport x coordinate in CSS pixels.' },
         to_y: { type: 'number', description: 'Destination viewport y coordinate in CSS pixels.' },
-        from: { ...dragEndpointSchema, description: 'Shorthand start target ({ ref?, query?, role?, name?, nth?, x?, y? }).' },
-        to: { ...dragEndpointSchema, description: 'Shorthand destination target ({ ref?, query?, role?, name?, nth?, x?, y? }).' },
+        from: { ...dragEndpointSchema, description: 'Shorthand start target ({ ref?, query?, role?, name?, within?, strict?, nth?, x?, y? }).' },
+        to: { ...dragEndpointSchema, description: 'Shorthand destination target ({ ref?, query?, role?, name?, within?, strict?, nth?, x?, y? }).' },
         steps: {
           type: 'integer',
           minimum: 2,
@@ -539,7 +563,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_batch',
-    description: `Run a speculative sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, drag, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + click/type/select using semantic \`query\`/\`role\`/\`name\` + wait_for + text snapshot) instead of making separate tool calls. Any step supports pre-step conditional guards (\`if_text\`, \`if_not_text\`, \`if_url_includes\`, \`if_present\`), \`optional: true\` (soft-skip on error, e.g. cookie banners), and post-step \`expect: { text?, text_gone?, url_includes?, present?, absent?, timeout_ms? }\` assertions (halts immediately on mismatch with a fresh recovery snapshot). Intermediate steps skip inline snapshots by default (unless you explicitly pass \`snapshot: true\` or a \`mode: "text"\`/\`query\`/\`interactive_only\` filter on \`open\`/\`navigate\`); the final step uses its normal snapshot default (except \`drag\`, which defaults to \`snapshot: false\` in batches unless requested) unless overridden by \`snapshot\` on the batch or step. Action params (pass as sibling keys or under \`args\`): open { url, target?: "builtin"|"chrome", new_tab?, mode?, query?, interactive_only?, max_chars? }; navigate { url | action: "back"|"forward"|"reload", mode?, query?, interactive_only?, max_chars? }; snapshot { mode?: "outline"|"text", query?, interactive_only?, max_chars?, screenshot?, annotate?, region?: { x, y, width, height } }; click/hover { ref | query | role/name, nth?, double?, x?, y? }; drag { from_ref | from_query | from_x/from_y | from, to_ref | to_query | to_x/to_y | to, steps? }; type { ref | query | role/name, text, clear?, submit? }; select { ref | query | role/name, values: string[] }; fill { fields: [{ ref | query | role/name, value | values | checked }], submit?, submit_ref?, submit_query? }; press { key }; scroll { direction?, amount?, dx?, dy?, ref | query | role/name, into_view? }; wait_for { text?, text_gone?, url_includes? (alias: url), timeout_ms? }; dialog { accept, prompt_text? }; network { json_only?, url_includes?, request_id?, path?, include_body?, failed_only?, all_pages? }; evaluate { expression, timeout_ms? }; sleep { ms }. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
+    description: `Run a speculative sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, drag, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + click/type/select using semantic \`query\`/\`role\`/\`name\` + wait_for + text snapshot) instead of making separate tool calls. Any step supports pre-step conditional guards (\`if_text\`, \`if_not_text\`, \`if_url_includes\`, \`if_present\`), \`optional: true\` (soft-skip on error, e.g. cookie banners), and post-step \`expect: { text?, text_gone?, url_includes?, present?, absent?, target?, visible?, enabled?, checked?, value?, count?, timeout_ms? }\` assertions (wait up to ${DEFAULT_EXPECT_TIMEOUT_MS}ms by default, 0 checks once; mismatch returns a recovery snapshot). Intermediate steps skip inline snapshots by default (unless you explicitly pass \`snapshot: true\` or a \`mode: "text"\`/\`query\`/\`interactive_only\` filter on \`open\`/\`navigate\`); the final step uses its normal snapshot default (except \`drag\`, which defaults to \`snapshot: false\` in batches unless requested) unless overridden by \`snapshot\` on the batch or step. Semantic targets accept within: { role, text?, name? }, strict and nth. Tied best matches need disambiguation. Action params (pass as sibling keys or under \`args\`): open { url, target?: "builtin"|"chrome", new_tab?, mode?, query?, interactive_only?, max_chars? }; navigate { url | action: "back"|"forward"|"reload", mode?, query?, interactive_only?, max_chars? }; snapshot { mode?: "outline"|"text", query?, interactive_only?, max_chars?, screenshot?, annotate?, region?: { x, y, width, height } }; click/hover { ref | query | role/name, nth?, double?, x?, y? }; drag { from_ref | from_query | from_x/from_y | from, to_ref | to_query | to_x/to_y | to, steps? }; type { ref | query | role/name, text, clear?, submit? }; select { ref | query | role/name, values: string[] }; fill { fields: [{ ref | query | role/name, value | values | checked }], submit?, submit_ref?, submit_query? }; press { key }; scroll { direction?, amount?, dx?, dy?, ref | query | role/name, into_view? }; wait_for { text?, text_gone?, url_includes? (alias: url), timeout_ms? }; dialog { accept, prompt_text? }; network { json_only?, url_includes?, request_id?, path?, include_body?, failed_only?, all_pages? }; evaluate { expression, timeout_ms? }; sleep { ms }. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -573,11 +597,11 @@ export const BROWSER_TOOLS = [
               },
               if_present: {
                 type: ['string', 'object'],
-                description: 'Run step only if a matching element (query string or `{ role?, name?, query? }`) is present.',
+                description: 'Run step only if a matching element (query string or `{ role?, name?, query?, within?, nth? }`) is present.',
               },
               expect: {
                 type: 'object',
-                description: 'Post-step assertion `{ text?, text_gone?, url_includes?, present?, absent?, timeout_ms? }`; halts with recovery snapshot on mismatch.',
+                description: 'Check text, text_gone, url_includes, present, absent or target state (visible, enabled, checked, value, count). Example: { target: { role: "checkbox", within: { role: "row", text: "Beta" } }, checked: true }. Defaults to action target. timeout_ms: 0 checks once.',
               },
               optional: {
                 type: 'boolean',
@@ -698,7 +722,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_repl',
-    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. Note: \`browser_repl\` runs outside the page DOM—wrap any \`document\`/\`window\` access in \`await page.evaluate(() => ...)\`. Prefer semantic targets (\`{ role, name }\` / \`{ query }\`) and \`await page.waitFor({ textGone: ... })\` after async SPA updates so re-renders never break on stale refs. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab?, mode?, query?, interactiveOnly?, maxChars? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts, opts?), page.snapshot({ mode?, interactiveOnly?, query?, maxChars?, screenshot?, annotate?, region? }) -> { text, refs, image? } (\`query\` supports \`|\` OR clauses; screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.screenshot({ region?, annotate?, mode?, query? }?) -> { text, refs, image? }, page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrTargetOrPt, { captureClipboard?, ... }?), page.clipboard({ action?: "read"|"arm"|"clear", clear?, path?, offset?, limit? }?) -> { text, captured, json?, source, ... }, page.drag(from, to, { steps?, snapshot? }?), page.fill(fields, { submitRef?, submitQuery?, submit? }?), page.type(refOrTarget, text, opts?), page.select(refOrTarget, values), page.press(key), page.hover(refOrTargetOrPt), page.scroll(opts?), page.upload(refOrTarget, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, textBody?, body?, bodyUnavailableReason? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. Note: \`browser_repl\` runs outside the page DOM—wrap any \`document\`/\`window\` access in \`await page.evaluate(() => ...)\`. Scope repeated controls with { role: "button", name: "Edit", within: { role: "row", text: "Beta" } }. Prefer semantic targets (\`{ role, name }\` / \`{ query }\`) and \`await page.waitFor({ textGone: ... })\` after async SPA updates so re-renders never break on stale refs. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab?, mode?, query?, interactiveOnly?, maxChars? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts, opts?), page.snapshot({ mode?, interactiveOnly?, query?, maxChars?, screenshot?, annotate?, region? }) -> { text, refs, image? } (\`query\` supports \`|\` OR clauses; screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.screenshot({ region?, annotate?, mode?, query? }?) -> { text, refs, image? }, page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrTargetOrPt, { captureClipboard?, ... }?), page.clipboard({ action?: "read"|"arm"|"clear", clear?, path?, offset?, limit? }?) -> { text, captured, json?, source, ... }, page.drag(from, to, { steps?, snapshot? }?), page.fill(fields, { submitRef?, submitQuery?, submit? }?), page.type(refOrTarget, text, opts?), page.select(refOrTarget, values), page.press(key), page.hover(refOrTargetOrPt), page.scroll(opts?), page.upload(refOrTarget, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, textBody?, body?, bodyUnavailableReason? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -983,7 +1007,7 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref (prefer semantic targets + `waitFor({ textGone: ... })` across async React re-renders). Pass `capture_clipboard: true` to `browser_click` (or use `browser_clipboard` / `page.clipboard()`) for SPA "Copy JSON"/"Copy CSV" buttons. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps, pack them into a speculative `browser_batch` (with `if_present`/`if_text`/`if_url_includes` guards, `optional: true`, and `expect` assertions); use `browser_run` for fast goal-level execution (0-LLM saved playbook replay + Motor Cortex speculative loop), `browser_playbook` for curated developer dashboard route maps and saved playbooks, `browser_fill` for multi-field forms, and `browser_repl` for JS loops or complex branching.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref (prefer semantic targets + `waitFor({ textGone: ... })` across async React re-renders). Scope repeated controls with `within: { role: "row", text: "Beta" }` or pass an explicit zero-based `nth`. Pass `capture_clipboard: true` to `browser_click` (or use `browser_clipboard` / `page.clipboard()`) for SPA "Copy JSON"/"Copy CSV" buttons. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps, pack them into a speculative `browser_batch` (with `if_present`/`if_text`/`if_url_includes` guards, `optional: true`, and `expect` assertions); use `browser_run` for fast goal-level execution (0-LLM saved playbook replay + Motor Cortex speculative loop), `browser_playbook` for curated developer dashboard route maps and saved playbooks, `browser_fill` for multi-field forms, and `browser_repl` for JS loops or complex branching.',
     '- Network-First Read for SPAs & dashboards: JSON/GraphQL responses (including direct JSON document navigations) are captured passively and scoped to the current page by default (`all_pages: true` for history)—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (built-in tabs also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use; Chrome tabs stay open across turns so the user can finish CAPTCHAs, logins, or forms).`,
@@ -1366,7 +1390,7 @@ const SECRET_REF_ENCODERS = {
   browser_evaluate: (value) => JSON.stringify(value),
 };
 
-const inspectTabState = async ({ tabId, caller, resolveOpts }) => {
+const inspectTabState = async ({ tabId, caller, resolveOpts, needScope, watchChanges }) => {
   let resolved;
   try {
     resolved = resolveBackendTab(tabId ?? undefined, caller, resolveOpts(false));
@@ -1379,14 +1403,12 @@ const inspectTabState = async ({ tabId, caller, resolveOpts }) => {
     tab,
     caller,
     async () => {
-      const url = getTabUrl(tab) || 'about:blank';
-      const title = tab?.getTitle?.() ?? tab?.view?.webContents?.getTitle?.() ?? '';
       if (tab.dialog) {
         const dialogText = `Tab ${tab.id} · ${pageLine(tab)}\nA ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`;
         return {
           tabId: tab.id,
-          url,
-          title,
+          url: getTabUrl(tab) || 'about:blank',
+          title: getTabTitle(tab),
           controller: tab.controller,
           dialog: tab.dialog,
           outline: dialogText,
@@ -1394,7 +1416,11 @@ const inspectTabState = async ({ tabId, caller, resolveOpts }) => {
           refs: [],
         };
       }
+      const observedSeq = tab.shadowDirtySeq || 0;
+      const semanticContext = needScope ? {} : undefined;
       const snap = await snapshotTab(tab, {
+        internal: true,
+        semanticContext,
         maxChars: 12_000,
         preserveRefs: true,
         diff: false,
@@ -1409,7 +1435,21 @@ const inspectTabState = async ({ tabId, caller, resolveOpts }) => {
       } else {
         refs.push(...parseOutlineRefs(outline));
       }
-      return { tabId: tab.id, url, title, controller: tab.controller, outline, text: outline, refs };
+      const state = {
+        tabId: tab.id,
+        url: getTabUrl(tab) || 'about:blank',
+        title: getTabTitle(tab),
+        controller: tab.controller,
+        outline,
+        text: outline,
+        refs,
+      };
+      // Keep private scope indexes and the tab binding out of serialized results.
+      if (semanticContext) Object.defineProperty(state, 'semanticContext', { value: semanticContext });
+      if (watchChanges) Object.defineProperty(state, 'waitForChange', {
+        value: (ms, signal) => waitForShadowChange(tab, observedSeq, ms, signal),
+      });
+      return state;
     },
     { mutating: false, allowDialog: true }
   );
@@ -2152,7 +2192,7 @@ const runBrowserToolUnscrubbed = async (
           finalSnapshot: args.snapshot,
           signal,
           runStep: (toolName, stepArgs) => runBrowserTool(toolName, stepArgs, stepContext),
-          inspectState: ({ tabId }) => inspectTabState({ tabId, caller, resolveOpts }),
+          inspectState: (request) => inspectTabState({ ...request, caller, resolveOpts }),
           captureRecoverySnapshot: (tabId) => captureRecoverySnapshotForTab(tabId, caller, resolveOpts),
           resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
         });
@@ -2179,17 +2219,14 @@ const runBrowserToolUnscrubbed = async (
                   resolvedFinal.tab.secretTaintedByEval ||
                     (resolvedFinal.tab.secretTaintedNodes?.size ?? 0) > 0
                 );
+                if (!origin) startUrl = getTabUrl(resolvedFinal.tab);
               }
             } catch {}
           }
-          if (!origin && finalTabId) {
-            const tabState = await inspectTabState({ tabId: finalTabId, caller, resolveOpts }).catch(() => null);
-            if (tabState?.url) {
-              startUrl = tabState.url;
-              try {
-                origin = new URL(tabState.url).origin;
-              } catch {}
-            }
+          if (!origin && startUrl) {
+            try {
+              origin = new URL(startUrl).origin;
+            } catch {}
           }
           getBrowserCopilotHub().recordRun({
             threadId,
@@ -2314,7 +2351,7 @@ const runBrowserToolUnscrubbed = async (
           waitForHumanHandoff: (handoffOpts) => copilotHub.watchForBarrierClearance(handoffOpts),
           requestApproval: (approvalOpts) => copilotHub.requestMutationApproval(approvalOpts),
           recordTimeline: (entry) => copilotHub.recordRun(entry),
-          inspectState: ({ tabId }) => inspectTabState({ tabId, caller, resolveOpts }),
+          inspectState: (request) => inspectTabState({ ...request, caller, resolveOpts }),
           captureRecoverySnapshot: (tabId) => captureRecoverySnapshotForTab(tabId, caller, resolveOpts),
           resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
           getNetworkSummary: (tabId) => getCompactNetworkSummaryForTab(tabId, caller, resolveOpts),
@@ -2437,7 +2474,7 @@ const runBrowserToolUnscrubbed = async (
             readOnly: effectiveReadOnly,
             signal,
             runStep,
-            inspectState: ({ tabId }) => inspectTabState({ tabId, caller, resolveOpts }),
+            inspectState: (request) => inspectTabState({ ...request, caller, resolveOpts }),
             persistPlaybook: (updated) => store.save(updated),
             healStep:
               args.heal !== false && !effectiveReadOnly

@@ -241,6 +241,31 @@ const main = async () => {
         response.end(spaHtml);
         return;
       }
+      if (pathname === '/filters') {
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end(`<!doctype html><title>Task filters</title>
+          <a href="#all">All</a><a href="#completed">Completed</a>
+          <button onclick="history.pushState({}, '', '?active'); render('Alpha')">Active</button>
+          <main>Beta</main>
+          <script>
+            function render(text) {
+              setTimeout(() => { document.querySelector('main').textContent = text; }, 5);
+            }
+            addEventListener('hashchange', () => render(location.hash === '#all' ? 'Alpha Beta' : 'Beta'));
+          </script>`);
+        return;
+      }
+      if (pathname.startsWith('/frames/')) {
+        const frame = pathname.slice('/frames/'.length);
+        const pages = {
+          root: '<frameset rows="50%,50%"><frame src="/frames/top"><frame src="/frames/bottom"></frameset>',
+          top: '<frameset cols="50%,50%"><frame src="/frames/left"><frame src="/frames/right"></frameset>',
+          left: 'Left pane', right: 'Right pane', bottom: 'Bottom pane',
+        };
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end(pages[frame]);
+        return;
+      }
       if (pathname === '/turbo-heavy') {
         const n = parsed.searchParams.get('n') || '0';
         response.writeHead(200, { 'content-type': 'text/html' });
@@ -406,6 +431,39 @@ const main = async () => {
         const shotP50 = percentile(shotSamples, 0.5);
         results.annotatedCaptureP50 = shotP50;
         assert.ok(shotP50 < 120, `annotated capture p50 ${fmtMs(shotP50)} exceeded 120ms target`);
+      }
+
+      // Hash clicks report a complete document before the router updates the list.
+      // Read immediately, without a sleep or expect that might hide stale results.
+      {
+        const opened = await run('browser_open', { url: `${origin}/filters` });
+        assert.equal(opened.ok, true, opened.text);
+        const tab = extractTabId(opened.text);
+        const samples = [];
+        for (let i = 0; i < 5; i++) {
+          const t0 = performance.now();
+          const res = await run('browser_batch', {
+            tab,
+            actions: ['All', 'Completed'].flatMap((name) => [
+              { action: 'click', role: 'link', name },
+              { action: 'snapshot', query: 'Beta' },
+            ]),
+          });
+          samples.push(performance.now() - t0);
+          assert.equal(res.ok, true, res.text);
+          assert.deepEqual([...res.text.matchAll(/text "([^"]*Beta)"/g)].map((m) => m[1]), ['Alpha Beta', 'Beta'], res.text);
+        }
+        results.filterPairP50 = percentile(samples, 0.5);
+        const active = await run('browser_click', { tab, role: 'button', name: 'Active' });
+        assert.equal(active.ok, true, active.text);
+        assert.match(active.text, /text "Alpha"/);
+
+        const frames = await run('browser_navigate', { tab, url: `${origin}/frames/root` });
+        const prose = await run('browser_snapshot', { tab, mode: 'text' });
+        for (const res of [frames, prose]) {
+          assert.equal(res.ok, true, res.text);
+          assert.match(res.text, /Left pane[\s\S]*Right pane[\s\S]*Bottom pane/);
+        }
       }
 
       // ---- 3. Turbo Mode navigation p50 (< 400ms despite 800ms stalled assets) ----
@@ -668,6 +726,7 @@ const main = async () => {
       console.log('Browser Use 1000x Exit Benchmarks:');
       console.log(`  1. Same-page click + diff p50 (10 iters):   ${fmtMs(results.clickDiffP50)} (p95: ${fmtMs(results.clickDiffP95)})`);
       console.log(`  2. Annotated capture p50 (5 iters):         ${fmtMs(results.annotatedCaptureP50)} [target < 120ms]`);
+      console.log(`     Hash filter pair p50 (10/10 correct):    ${fmtMs(results.filterPairP50)}`);
       console.log(`  3. Turbo Mode navigation p50 (800ms stall): ${fmtMs(results.turboNavP50)} [target < 400ms]`);
       console.log(`  4. 10-page parallel Ghost Tab read:         ${fmtMs(results.parallelGhost10Ms)} [target < 1500ms]`);
       console.log(`  5. 10-step compiled playbook replay (0 LLM):${fmtMs(results.playbook10StepMs)} [target < 1000ms]`);

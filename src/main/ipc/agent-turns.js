@@ -12,7 +12,7 @@ import { unwatchUserActions, watchUserAction } from '../user-actions.js';
 import { computerSettingsForRuntime, computerToolTips, getComputerManager } from '../computer-tools.js';
 import { answerSecretRequest, listPendingSecretRequests, redactSecrets } from '../secret-requests.js';
 import { codexBrowserUseMode, codexUtilityPrivacyOptions, splitCodexConfigContextArgs } from '../codex-config.js';
-import { codexBrowserOptionsForIntegration } from '../codex-browser-integration.js';
+import { codexBrowserHostMissing, codexBrowserOptionsForIntegration } from '../codex-browser-integration.js';
 import { codexAppServerManager } from '../codex-app-server-manager.js';
 import { spawnCodexServerProcess } from '../codex-server-process.js';
 import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, isCodexModelCatalogError, runCodexGoalOp, steerCodexAppServerRun, CODEX_IMAGE_MIME_TYPES } from '../codex-driver.js';
@@ -772,6 +772,15 @@ export function registerAgentTurnIpc({
         codexBrowserUseMode(input.providerOptions) === 'extension'
       ) {
         const browserIntegration = await getCodexBrowserIntegrationStatus();
+        // An MCP override can supply a different transport than the default
+        // installation. Don't infer its capabilities from the global probe.
+        const cuaOverride = runtimeInput.mcpRuntimeConfig?.mcp_servers?.cua_repl;
+        runtimeInput = {
+          ...runtimeInput,
+          codexDesktopHostMissing: cuaOverride
+            ? codexBrowserHostMissing(cuaOverride)
+            : !codexHasProcessArgs && browserIntegration.desktopHostMissing === true,
+        };
         if (!browserIntegration.ready) {
           // An unverified extension stays the user's choice when this run has
           // the built-in browser for pages without a login; without the bridge

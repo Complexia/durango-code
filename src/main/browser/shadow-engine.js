@@ -776,7 +776,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       if (safeHasAttr(el, 'hidden') || el.inert === true || safeHasAttr(el, 'inert')) return;
       if (safeGetAttr(el, 'aria-hidden') === 'true') return;
 
-      if (tag === 'IFRAME') {
+      if (tag === 'IFRAME' || tag === 'FRAME') {
         if (isVisibleIframe(el)) iframeCount += 1;
         return;
       }
@@ -1103,10 +1103,9 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     const maxWaitMs = Math.max(20, Number.isFinite(opts.maxWaitMs) ? opts.maxWaitMs : 500);
 
     let settled = false;
-    let mutated =
-      (beforeSeq !== null && mutationSeq > beforeSeq) ||
-      (Boolean(beforeHref) && location.href !== beforeHref) ||
-      isBusy();
+    const routeChanged = Boolean(beforeHref) && location.href !== beforeHref;
+    const alreadyMutated = beforeSeq !== null && mutationSeq > beforeSeq;
+    let mutated = alreadyMutated || routeChanged || isBusy();
     let initialTimer = null;
     let quietTimer = null;
     let busyPoll = null;
@@ -1167,7 +1166,12 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
 
     maxTimer = setTimeout(() => done(mutated ? 'mutated' : 'none'), maxWaitMs);
 
-    if (mutated) {
+    if (routeChanged && !alreadyMutated) {
+      // Chromium can deliver the first animation frame before hashchange.
+      // Wait for an actual render, bounded for anchor-only URL changes.
+      // onEvent cancels this timer as soon as the DOM changes.
+      initialTimer = setTimeout(scheduleQuiet, Math.min(75, maxWaitMs));
+    } else if (mutated) {
       scheduleQuiet();
     } else {
       initialTimer = setTimeout(() => {
@@ -2131,7 +2135,11 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       return { el: body, source: 'body', text: fullBody };
     };
 
+    // Frameset documents have no readable body of their own. Use the frame-aware
+    // accessibility path, also for an otherwise empty page embedding an iframe.
+    if (safeTagName(document.body) === 'FRAMESET') return null;
     const picked = pickPrimaryRoot();
+    if (!picked.text && window.frames?.length) return null;
     return {
       url: location.href || 'about:blank',
       title: document.title || '',
@@ -2218,14 +2226,43 @@ export const markShadowEngineDirty = (tab) => {
   if (!tab) return;
   tab.shadowDirty = true;
   tab.shadowDirtySeq = (tab.shadowDirtySeq || 0) + 1;
+  if (tab.shadowWaiters) for (const wake of tab.shadowWaiters) wake();
+};
+
+// Share the existing isolated-world push binding. Capture the sequence before
+// inspection, so even changes between the snapshot and subscription wake us.
+// The timer also covers non-DOM property updates and tabs without push support.
+export const waitForShadowChange = (tab, observedSeq, maxMs, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted || (tab.shadowDirtySeq || 0) !== observedSeq) return resolve();
+    const waiters = (tab.shadowWaiters ??= new Set());
+    const wake = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', wake);
+      waiters.delete(wake);
+      if (!waiters.size) delete tab.shadowWaiters;
+      resolve();
+    };
+    const timer = setTimeout(wake, maxMs);
+    waiters.add(wake);
+    signal?.addEventListener('abort', wake, { once: true });
+  });
+
+// Chromium emits frameStartedLoading even for hash changes. We bump navEpoch
+// there to catch late document loads, but a confirmed in-page commit retains
+// the isolated world, its mutation observer, and the existing reference ids.
+export const noteSameDocumentNavigation = (tab) => {
+  tab.sameDocumentNav = { navEpoch: tab.navEpoch ?? 0 };
+  if (tab.shadowWorld) tab.shadowWorld.navEpoch = tab.sameDocumentNav.navEpoch;
+  markShadowEngineDirty(tab);
 };
 
 export const invalidateShadowEngine = (tab) => {
   if (!tab) return;
+  tab.sameDocumentNav = null;
   tab.shadowWorld = null;
   tab.shadowLastTree = null;
-  tab.shadowDirty = true;
-  tab.shadowDirtySeq = (tab.shadowDirtySeq || 0) + 1;
+  markShadowEngineDirty(tab);
   tab.shadowPushEnabled = false;
   tab.shadowHasFormControls = false;
   tab.hasCanvas = false;
@@ -2313,8 +2350,7 @@ export const ensureShadowEngine = async (tab, { timeoutMs = 2_000 } = {}) => {
       tab.shadowLastTreeAt = 0;
       tab.shadowLastTreeUrl = '';
       tab.shadowLastTaintedKey = '';
-      tab.shadowDirty = true;
-      tab.shadowDirtySeq = (tab.shadowDirtySeq || 0) + 1;
+      markShadowEngineDirty(tab);
       tab.shadowPushEnabled = Boolean(
         addBindingOk &&
           install.result.value.pushSupported === true &&

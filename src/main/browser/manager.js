@@ -47,7 +47,7 @@ import {
   setBrowserDownloadHandlers,
 } from './security.js';
 import { answerTabDialog, computeCdpScreenshotClip, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, snapshotTab, waitForNavigation } from './actions.js';
-import { invalidateShadowEngine, markShadowEngineDirty, matchesShadowContext } from './shadow-engine.js';
+import { invalidateShadowEngine, markShadowEngineDirty, matchesShadowContext, noteSameDocumentNavigation } from './shadow-engine.js';
 import { handleScreencastFrame, invalidateCompositorFrames, stopCompositorStream } from './compositor-stream.js';
 import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
 
@@ -381,6 +381,7 @@ export const createBrowserManager = ({
       onDetach: (reason) => hooks.current?.onDetach?.(reason),
       onDialog: (dialog) => hooks.current?.onDialog?.(dialog),
       onNavigationStarted: (url) => hooks.current?.onNavigationStarted?.(url),
+      onSameDocumentNavigation: () => hooks.current?.onSameDocumentNavigation?.(),
       onMainFrameNavigated: (url, frame) => hooks.current?.onMainFrameNavigated?.(url, frame),
       onConsole: (params) => hooks.current?.onConsole?.(params),
       onNetworkRequest: (params) => hooks.current?.onNetworkRequest?.(params),
@@ -838,6 +839,10 @@ export const createBrowserManager = ({
       },
       onNavigationStarted: () => {
         tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+      },
+      onSameDocumentNavigation: () => {
+        noteSameDocumentNavigation(tab);
+        invalidateCompositorFrames(tab);
       },
       onMainFrameNavigated: (_url, frame) => {
         tab.navEpoch = (tab.navEpoch ?? 0) + 1;

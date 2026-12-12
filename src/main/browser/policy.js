@@ -277,6 +277,9 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
           name: String(sessionIdOrOpts.name ?? '').trim(),
           ...(sessionIdOrOpts.placeholder ? { placeholder: String(sessionIdOrOpts.placeholder).trim() } : {}),
           ...(sessionIdOrOpts.value ? { value: String(sessionIdOrOpts.value).trim() } : {}),
+          ...(sessionIdOrOpts.disabled ? { disabled: true } : {}),
+          ...(sessionIdOrOpts.checked ? { checked: sessionIdOrOpts.checked } : {}),
+          ...(sessionIdOrOpts.masked ? { masked: true } : {}),
           ...(cleanedOptions.length > 0 ? { options: cleanedOptions } : {}),
           ...(typeof sessionIdOrOpts.visibleBox === 'boolean' ? { visibleBox: sessionIdOrOpts.visibleBox } : {}),
         };

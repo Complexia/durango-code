@@ -245,6 +245,7 @@ export const IPC_CHANNELS = {
     openCloudAppInBrowser: 'cloud:openAppInBrowser',
     precheckCloudDeploy: 'cloud:deployPrecheck',
     openExternalUrl: 'app:openExternalUrl',
+    openCodexThread: 'app:openCodexThread',
   },
   orchestration: {
     subagentResult: 'orchestration:subagentResult',

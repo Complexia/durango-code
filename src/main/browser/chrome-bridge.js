@@ -46,7 +46,7 @@ import {
   redactJsonSecrets,
   sanitizeCapturedUrl,
 } from './network-capture.js';
-import { SHADOW_NOTIFY_BINDING, invalidateShadowEngine, markShadowEngineDirty } from './shadow-engine.js';
+import { SHADOW_NOTIFY_BINDING, invalidateShadowEngine, markShadowEngineDirty, noteSameDocumentNavigation } from './shadow-engine.js';
 import { handleScreencastFrame, stopCompositorStream } from './compositor-stream.js';
 import { compileTrajectoryToPlaybook, savePlaybook } from './playbooks.js';
 import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
@@ -2324,7 +2324,7 @@ export const createChromeBridge = ({
           }
           if (isMainFrameNav) {
             tab.url = params.url;
-            markShadowEngineDirty(tab);
+            noteSameDocumentNavigation(tab);
             clearCompositorFrames(tab);
             scheduleState();
           }

@@ -39,6 +39,7 @@ import {
   setBrowserManager,
 } from '../src/main/browser-tools.js';
 import { createRefState } from '../src/main/browser/policy.js';
+import { invalidateShadowEngine, markShadowEngineDirty, waitForShadowChange } from '../src/main/browser/shadow-engine.js';
 
 const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-browser-cortex-'));
 const store = createPlaybookStore({ filePath: path.join(testRoot, 'playbooks.json') });
@@ -134,6 +135,7 @@ try {
     assert.equal(specBatch.steps[2].status, 'ok');
     assert.equal(specBatch.skipped, 2);
     assert.equal(specBatch.completed, 1);
+    assert.ok(specBatch.steps.every((s) => Number.isFinite(s.durationMs) && s.durationMs >= 0));
 
     // Bounded expect polling succeeds when async state settles within timeout_ms
     let polls = 0;
@@ -152,6 +154,53 @@ try {
     );
     assert.equal(pollRes.ok, true);
     assert.ok(polls >= 3, 'polled until expect matched');
+
+    // A change racing the snapshot must not wait for the fallback timer.
+    const tab = {};
+    markShadowEngineDirty(tab);
+    await waitForShadowChange(tab, 0, 100);
+    assert.equal(tab.shadowWaiters, undefined);
+    const controller = new AbortController();
+    const cancelled = waitForShadowChange(tab, tab.shadowDirtySeq, 1000, controller.signal);
+    const navigation = waitForShadowChange(tab, tab.shadowDirtySeq, 1000);
+    assert.equal(tab.shadowWaiters.size, 2);
+    controller.abort();
+    await cancelled;
+    assert.equal(tab.shadowWaiters.size, 1);
+    invalidateShadowEngine(tab);
+    await navigation;
+    assert.equal(tab.shadowWaiters, undefined);
+    await waitForShadowChange(tab, tab.shadowDirtySeq, 1);
+    assert.equal(tab.shadowWaiters, undefined);
+
+    const check = async (target, expect) => {
+      const step = normalizeSpeculativeStep({ action: 'click', ...target, expect: { ...expect, timeout_ms: 0 } });
+      assert.equal(step.expect.timeout_ms, 0);
+      let reads = 0;
+      const result = await evaluateExpect(step.expect, async () => {
+        reads++;
+        return { refs: [
+          { role: 'checkbox', checked: 'mixed', name: 'Accept' },
+          { role: 'checkbox', checked: true, name: 'Accept' },
+          { role: 'button', name: 'Save', disabled: true },
+          { role: 'link', name: 'Save', visibleBox: false },
+          { role: 'textbox', name: 'City', value: 'London' },
+          { role: 'textbox', name: 'Password', masked: true },
+        ] };
+      });
+      assert.equal(reads, 1);
+      return result.ok;
+    };
+    assert.equal(await check({ role: 'checkbox' }, { checked: true }), false, 'ambiguous');
+    assert.equal(await check({ role: 'checkbox', nth: 0 }, { checked: false }), false, 'mixed is not unchecked');
+    assert.equal(await check({ role: 'checkbox', nth: 1 }, { checked: true }), true);
+    assert.equal(await check({ role: 'button' }, { enabled: false, visible: true, count: 1 }), true);
+    assert.equal(await check({ role: 'link' }, { visible: false }), true);
+    assert.equal(await check({}, { target: { role: 'dialog' }, count: 0 }), true);
+    assert.equal(await check({}, { target: { role: 'textbox', name: 'City' }, value: 'London' }), true);
+    assert.equal(await check({}, { target: { role: 'textbox', name: 'Password' }, value: '' }), false);
+    assert.throws(() => normalizeSpeculativeStep({ action: 'press', expect: { enabled: false } }), /requires a target/);
+    assert.throws(() => normalizeSpeculativeStep({ action: 'click', role: 'button', expect: { count: -1 } }), /non-negative/);
 
     // Post-step expect mismatch halts immediately at exact step with structured mismatch + recovery snapshot
     const afterStep2Ran = [];
@@ -638,6 +687,72 @@ try {
       browserMode: 'builtin',
       playbookStore: store,
     };
+
+    // Three semantic actions with intermediate guards & assertions. Private
+    // snapshots must not hide earlier mutations from the final returned diff.
+    {
+      const send = mockTab.cdp.send;
+      const labels = ['Alpha', 'Beta', 'Gamma'];
+      let clicks = 0;
+      let firstReady = false;
+      let snapshots = 0;
+      mockTab.cdp.send = async (method, params) => {
+        if (method === 'Accessibility.getFullAXTree') {
+          snapshots++;
+          const nodes = buildNodes();
+          const add = (role, name, id, parent = nodes[0]) => {
+            const node = { role: { value: role }, name: { value: name }, nodeId: String(id), backendDOMNodeId: id, childIds: [] };
+            nodes.push(node);
+            parent.childIds.push(node.nodeId);
+            return node;
+          };
+          for (let i = 0; i < 20; i++) add('heading', 'Stable line ' + i, 10 + i);
+          labels.slice(0, clicks).forEach((label, i) => {
+            const row = add('listitem', label, 50 + i);
+            const checkbox = add('checkbox', 'Toggle', 60 + i, row);
+            checkbox.properties = [{ name: 'checked', value: { value: firstReady ? 'true' : 'false' } }];
+          });
+          return { nodes };
+        }
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+          clicks++;
+          return {};
+        }
+        return send(method, params);
+      };
+      await runBrowserTool('browser_snapshot', { tab: 't1' }, ctx);
+      const initial = mockTab.lastSnapshot;
+      const addItem = { action: 'click', role: 'button', name: 'Continue' };
+      const first = runBrowserTool('browser_batch', {
+        tab: 't1',
+        snapshot: false,
+        actions: [{ ...addItem, expect: { target: { role: 'checkbox' }, checked: true } }],
+      }, ctx);
+      // A deterministic event-driven wake. No elapsed-time assertion.
+      const waitUntil = Date.now() + 1000;
+      while (!mockTab.shadowWaiters?.size && Date.now() < waitUntil) await new Promise((resolve) => setTimeout(resolve, 1));
+      assert.equal(mockTab.shadowWaiters?.size, 1);
+      firstReady = true;
+      markShadowEngineDirty(mockTab);
+      assert.equal((await first).ok, true);
+      assert.equal(mockTab.lastSnapshot, initial);
+      assert.equal(mockTab.shadowWaiters, undefined);
+      const multiple = await runBrowserTool('browser_batch', {
+        tab: 't1',
+        actions: [
+          { ...addItem, if_present: { role: 'checkbox', within: { role: 'listitem', text: 'Alpha' } },
+            expect: { target: { role: 'checkbox', within: { role: 'listitem', text: 'Beta' } }, checked: true } },
+          addItem,
+        ],
+      }, ctx);
+      assert.equal(multiple.ok, true, multiple.text);
+      assert.equal(clicks, 3);
+      assert.match(multiple.text, /diff: .*\n[^]*Alpha[^]*Beta[^]*Gamma/);
+      const before = snapshots;
+      await runBrowserTool('browser_batch', { tab: 't1', actions: [{ action: 'snapshot' }] }, ctx);
+      assert.equal(snapshots, before + 1, 'no redundant telemetry crawl');
+      mockTab.cdp.send = send;
+    }
 
     // E2E browser_batch with speculative if_text + optional + expect
     const e2eBatch = await runBrowserTool(

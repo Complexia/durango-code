@@ -23,6 +23,7 @@ export const createCdp = (
   {
     onDialog,
     onNavigationStarted,
+    onSameDocumentNavigation,
     onFrameStoppedLoading,
     onMainFrameNavigated,
     onConsole,
@@ -76,7 +77,7 @@ export const createCdp = (
         onMainFrameNavigated?.(params.frame?.url ?? '', params.frame ?? null);
       }
     } else if (method === 'Page.navigatedWithinDocument') {
-      // Same-document navigations (pushState) keep the DOM, so refs survive.
+      if (!sessionId && isMainFrameId(params?.frameId)) onSameDocumentNavigation?.();
     } else if (method === 'Runtime.consoleAPICalled') {
       onConsole?.(params);
     } else if (method === 'Network.requestWillBeSent') {
