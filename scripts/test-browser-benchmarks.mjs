@@ -246,10 +246,12 @@ const main = async () => {
         response.end(`<!doctype html><title>Task filters</title>
           <a href="#all">All</a><a href="#completed">Completed</a>
           <button onclick="history.pushState({}, '', '?active'); render('Alpha')">Active</button>
+          <button onclick="document.getElementById('status').textContent = 'Filtering'; render('Gamma')">Delayed</button>
+          <span id="status"></span>
           <main>Beta</main>
           <script>
             function render(text) {
-              setTimeout(() => { document.querySelector('main').textContent = text; }, 5);
+              setTimeout(() => { document.querySelector('main').textContent = text; }, text === 'Gamma' ? 60 : 5);
             }
             addEventListener('hashchange', () => render(location.hash === '#all' ? 'Alpha Beta' : 'Beta'));
           </script>`);
@@ -434,26 +436,42 @@ const main = async () => {
       }
 
       // Hash clicks report a complete document before the router updates the list.
-      // Read immediately, without a sleep or expect that might hide stale results.
+      // Read immediately, first unguarded and then with a DOM postcondition.
       {
         const opened = await run('browser_open', { url: `${origin}/filters` });
         assert.equal(opened.ok, true, opened.text);
         const tab = extractTabId(opened.text);
-        const samples = [];
-        for (let i = 0; i < 5; i++) {
-          const t0 = performance.now();
-          const res = await run('browser_batch', {
-            tab,
-            actions: ['All', 'Completed'].flatMap((name) => [
-              { action: 'click', role: 'link', name },
-              { action: 'snapshot', query: 'Beta' },
-            ]),
-          });
-          samples.push(performance.now() - t0);
-          assert.equal(res.ok, true, res.text);
-          assert.deepEqual([...res.text.matchAll(/text "([^"]*Beta)"/g)].map((m) => m[1]), ['Alpha Beta', 'Beta'], res.text);
+        for (const guarded of [false, true]) {
+          const samples = [];
+          for (let i = 0; i < 5; i++) {
+            const t0 = performance.now();
+            const res = await run('browser_batch', {
+              tab,
+              actions: ['All', 'Completed'].flatMap((name) => [
+                {
+                  action: 'click', role: 'link', name,
+                  ...(guarded ? { expect: name === 'All' ? { text: 'Alpha' } : { text_gone: 'Alpha' } } : {}),
+                },
+                { action: 'snapshot', query: 'Beta' },
+              ]),
+            });
+            samples.push(performance.now() - t0);
+            assert.equal(res.ok, true, res.text);
+            assert.deepEqual([...res.text.matchAll(/text "([^"]*Beta)"/g)].map((m) => m[1]), ['Alpha Beta', 'Beta'], res.text);
+          }
+          results[guarded ? 'guardedFilterPairP50' : 'filterPairP50'] = percentile(samples, 0.5);
         }
-        results.filterPairP50 = percentile(samples, 0.5);
+        // The first mutation changes only a status label. The following
+        // snapshot must wait for the delayed change to the actual list.
+        const delayed = await run('browser_batch', {
+          tab,
+          actions: [
+            { action: 'click', role: 'button', name: 'Delayed', expect: { text: 'Gamma' } },
+            { action: 'snapshot', query: 'Gamma' },
+          ],
+        });
+        assert.equal(delayed.ok, true, delayed.text);
+        assert.match(delayed.text, /text "Gamma"/);
         const active = await run('browser_click', { tab, role: 'button', name: 'Active' });
         assert.equal(active.ok, true, active.text);
         assert.match(active.text, /text "Alpha"/);
@@ -727,6 +745,7 @@ const main = async () => {
       console.log(`  1. Same-page click + diff p50 (10 iters):   ${fmtMs(results.clickDiffP50)} (p95: ${fmtMs(results.clickDiffP95)})`);
       console.log(`  2. Annotated capture p50 (5 iters):         ${fmtMs(results.annotatedCaptureP50)} [target < 120ms]`);
       console.log(`     Hash filter pair p50 (10/10 correct):    ${fmtMs(results.filterPairP50)}`);
+      console.log(`     With DOM expect p50 (10/10 correct):     ${fmtMs(results.guardedFilterPairP50)}`);
       console.log(`  3. Turbo Mode navigation p50 (800ms stall): ${fmtMs(results.turboNavP50)} [target < 400ms]`);
       console.log(`  4. 10-page parallel Ghost Tab read:         ${fmtMs(results.parallelGhost10Ms)} [target < 1500ms]`);
       console.log(`  5. 10-step compiled playbook replay (0 LLM):${fmtMs(results.playbook10StepMs)} [target < 1000ms]`);

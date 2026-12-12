@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import './test-codex-browser-host.mjs';
 import { spawnCodexServerProcess } from '../src/main/codex-server-process.js';
 import { killAgentChild } from '../src/main/run-registry.js';
 

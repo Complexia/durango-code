@@ -13,6 +13,7 @@ export const SPECULATIVE_MAX_ACTIONS = 25;
 export const SPECULATIVE_MAX_SLEEP_MS = 10_000;
 export const SPECULATIVE_MAX_EXPECT_TIMEOUT_MS = 10_000;
 export const DEFAULT_EXPECT_TIMEOUT_MS = 500;
+export const EXPECT_OUTLINE_MAX_CHARS = 12_000;
 export const SPECULATIVE_MAX_IMAGES = 4;
 
 export const SPECULATIVE_ALLOWED_ACTIONS = new Set([
@@ -727,6 +728,24 @@ export const evaluateExpect = async (
   };
 };
 
+// Only overlap independent, unconditional reads when the caller explicitly
+// allows later steps to run on failure. Chrome snapshots may restore hover by
+// moving the pointer in a shared window, so keep those serial as well.
+const independentReads = (steps, start) => {
+  const tabs = new Set();
+  for (let i = start; i < steps.length && tabs.size < 4; i++) {
+    const { actionName, stepArgs, guards, expect } = steps[i];
+    const tab = typeof stepArgs.tab === 'string' ? stepArgs.tab.trim() : '';
+    if (!/^[ct]\d+$/.test(tab) || tabs.has(tab) || hasGuards(guards) || hasExpect(expect)) break;
+    if (actionName === 'snapshot') {
+      if (!tab.startsWith('t') || stepArgs.live_stream !== undefined ||
+          stepArgs.screenshot || stepArgs.mode === 'screenshot' || stepArgs.region) break;
+    } else if (!['console', 'network'].includes(actionName) || stepArgs.clear) break;
+    tabs.add(tab);
+  }
+  return tabs.size;
+};
+
 /**
  * Executes a speculative batch of 1–25 steps with conditional guards, optional
  * soft-skips, and post-step inline `expect` assertions.
@@ -759,6 +778,10 @@ export const runSpeculativeBatch = async ({
   }
 
   const normalizedSteps = actions.map((step, index) => normalizeSpeculativeStep(step, index));
+  // Visual captures need a committed frame even when the DOM already matches.
+  const needsPaint = normalizedSteps.some(({ actionName, stepArgs }) =>
+    actionName === 'snapshot' && (stepArgs.screenshot || stepArgs.mode === 'screenshot' || stepArgs.region || stepArgs.live_stream)
+  );
   let activeTab = typeof initialTab === 'string' && initialTab.trim() ? initialTab.trim() : null;
   const stepLines = [];
   const stepResults = [];
@@ -772,10 +795,13 @@ export const runSpeculativeBatch = async ({
   let hadStateChange = false;
   let lastStepIncludedSnapshot = false;
   let lastInspectOutline = null;
+  const completedReads = new Map();
 
   for (let i = 0; i < normalizedSteps.length; i += 1) {
     const startedAt = Date.now();
-    const recordStep = (result) => stepResults.push({ ...result, durationMs: Date.now() - startedAt });
+    const recordStep = (result) => stepResults.push({
+      ...result, durationMs: completedReads.get(i)?.durationMs ?? Date.now() - startedAt,
+    });
     if (signal?.aborted) {
       failedAny = true;
       failure = { stepIndex: i, action: normalizedSteps[i].actionName, reason: 'cancelled' };
@@ -829,6 +855,26 @@ export const runSpeculativeBatch = async ({
     }
 
     // 2. Execute the step
+    if (!stopOnError && !completedReads.has(i)) {
+      const count = independentReads(normalizedSteps, i);
+      if (count > 1) {
+        // Join the whole group before any dependent step, then process its
+        // results in input order using the normal error and active-tab logic.
+        await Promise.all(normalizedSteps.slice(i, i + count).map(async (step, offset) => {
+          const index = i + offset;
+          const { actionName, stepArgs } = step;
+          let result;
+          try {
+            result = await runStep(`browser_${actionName}`, { ...stepArgs }, {
+              stepIndex: index, actionName, activeTab: stepArgs.tab.trim(),
+            });
+          } catch (error) {
+            result = { ok: false, text: error?.message ?? String(error) };
+          }
+          completedReads.set(index, { result, durationMs: Date.now() - startedAt });
+        }));
+      }
+    }
     if (actionName === 'sleep') {
       const ms = Math.max(
         0,
@@ -892,9 +938,26 @@ export const runSpeculativeBatch = async ({
       }
     }
 
+    // If the action has to change the DOM, its mandatory postcondition can
+    // take over from the generic frame/quiet wait on the first mutation.
+    // A URL change alone (including hash navigation) never qualifies. Keep
+    // this callback out of tool arguments and evaluate it on the fresh state
+    // used for semantic targeting, without a second pre-action snapshot.
+    const meta = { stepIndex: i, actionName, activeTab };
+    if (actionName === 'click' && stepHasExpect && stepArgs.snapshot === false &&
+        !needsPaint && !stepArgs.capture_clipboard && !optional && stopOnError &&
+        typeof inspectState === 'function' && (expect.timeout_ms ?? DEFAULT_EXPECT_TIMEOUT_MS) >= 100) {
+      const domChecks = { ...expect, url_includes: undefined };
+      meta.requiresDomChange = (state) => {
+        // A shorter assertion outline can omit text that was visible during
+        // targeting. Truncation alone must never qualify as a transition.
+        if ((expect.text || expect.text_gone) && state.outline?.length > EXPECT_OUTLINE_MAX_CHARS) return false;
+        return !checkExpectOnce(domChecks, state).ok;
+      };
+    }
     let res;
     try {
-      res = await runStep(toolName, stepArgs, { stepIndex: i, actionName, activeTab });
+      res = completedReads.has(i) ? completedReads.get(i).result : await runStep(toolName, stepArgs, meta);
     } catch (error) {
       res = { ok: false, text: error?.message ?? String(error) };
     }

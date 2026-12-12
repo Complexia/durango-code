@@ -1125,6 +1125,14 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     };
 
     const scheduleQuiet = () => {
+      // Only the batch executor can request this handoff. The first real
+      // mutation wakes its assertion loop, which still checks the complete
+      // expected state before the next step. Keep loading/busy safeguards.
+      if (opts.expectDomChange === true && beforeSeq !== null && mutationSeq > beforeSeq &&
+          !pageHidden && document.readyState === 'complete' && !isBusy()) {
+        done('mutated');
+        return;
+      }
       clearTimeout(quietTimer);
       if (cancelFrame) { cancelFrame(); cancelFrame = null; }
       if (busyPoll) { clearInterval(busyPoll); busyPoll = null; }
@@ -2578,11 +2586,12 @@ export const shadowExtractText = async (
 
 export const shadowSettle = async (
   tab,
-  { beforeMutationSeq = null, beforeHref = '', initialWaitMs = 20, quietMs = 15, maxWaitMs = 500 } = {}
+  { beforeMutationSeq = null, beforeHref = '', initialWaitMs = 20, quietMs = 15, maxWaitMs = 500, expectDomChange = false } = {}
 ) => {
   if (!isShadowEngineAttached(tab)) return null;
   const payload = JSON.stringify({
     beforeMutationSeq: typeof beforeMutationSeq === 'number' ? beforeMutationSeq : null,
+    expectDomChange,
     beforeHref: String(beforeHref || ''),
     initialWaitMs: Math.round(initialWaitMs),
     quietMs: Math.round(quietMs),

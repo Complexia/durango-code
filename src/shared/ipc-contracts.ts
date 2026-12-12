@@ -150,6 +150,7 @@ export const IPC_CHANNELS = {
     removeOrionMcp: 'orionMcps:remove',
     reconnectOrionMcp: 'orionMcps:reconnect',
     cancelOrionMcpSignIn: 'orionMcps:cancelSignIn',
+    codexMcpRuntime: 'codexMcp:runtime',
     listProviderMcps: 'providerMcps:list',
     shareProviderMcp: 'providerMcps:share',
     readMcpAppResource: 'mcpApps:readResource',

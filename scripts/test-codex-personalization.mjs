@@ -270,17 +270,19 @@ const desktopProbe = (env, overrides = {}) => probeCodexBrowserIntegration(async
 for (const missing of hostKeys) {
   const probe = await desktopProbe({ ...desktopEnv, [missing]: '' });
   assert.equal(probe.desktopHostMissing, true);
-  assert.equal(probe.ready, false);
+  assert.equal(probe.ready, true, 'Durango supplies a per-run host independently of Desktop');
   assert.equal(probe.extensionEnabled, true);
   assert.equal(probe.nativeHostReady, true);
   assert.doesNotMatch(JSON.stringify(probe), /private-value/);
 }
 assert.equal((await desktopProbe(desktopEnv)).ready, true);
 assert.equal((await desktopProbe({}, desktopEnv)).ready, true);
+const autoOffline = codexBrowserEnvironmentNote({ browserUseMode: 'builtin' }, 'full-access', { desktopHostMissing: true });
+assert.match(autoOffline, /Never ask the user to sign in to the preview/);
 const disconnectedNote = codexBrowserEnvironmentNote({ browserUseMode: 'extension' }, 'full-access', {
   desktopHostMissing: true, durangoChrome: true,
 });
-assert.match(disconnectedNote, /Desktop browser host/);
+assert.match(disconnectedNote, /connection that could not be started/);
 assert.doesNotMatch(disconnectedNote, /target: "chrome"|discover the browser tools/i);
 assert.equal(codexBrowserEnvironmentNote({ browserUseMode: 'disabled' }, 'full-access', { desktopHostMissing: true }), '');
 const id = '019f0000-0000-7000-8000-000000000001';

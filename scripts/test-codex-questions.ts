@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { asyncAnswerText, type CodexQuestionRequest } from '../src/app/CodexQuestions';
+import { asyncAnswerText, questionAnswersComplete, type CodexQuestionRequest } from '../src/app/CodexQuestions';
 import { createThreadSteeringCoordinator } from '../src/app/thread-steering.js';
 import {
   createAnswerAsyncQuestion,
@@ -12,6 +12,21 @@ const request = (question: string): CodexQuestionRequest => ({
   runId: 'run', requestId: question, threadId: 'thread', async: true,
   questions: [{ id: '0', header: 'Question', question }],
 });
+
+// Local and paired controllers can decline or cancel without filling out a
+// server's required fields. Approve still needs all required answers.
+const mcpRequest: CodexQuestionRequest = {
+  ...request('MCP'), async: false, elicitation: true, questions: [
+    { id: 'mcp_decision', header: 'MCP', question: 'Allow?' },
+    { id: 'field0', header: 'Scope', question: 'How long?', required: true },
+    { id: 'field1', header: 'Reason', question: 'Why?', required: false },
+  ],
+};
+for (const decision of ['Decline', 'Cancel', 'Approve']) {
+  assert.equal(questionAnswersComplete(mcpRequest, (id) => id === 'mcp_decision' ? [decision] : []), decision !== 'Approve');
+}
+assert.equal(questionAnswersComplete(mcpRequest, (id) => id === 'mcp_decision' ? ['Approve'] : id === 'field0' ? ['once'] : []), true);
+assert.equal(questionAnswersComplete({ ...mcpRequest, elicitation: false }, (id) => id === 'mcp_decision' ? ['Decline'] : []), false);
 
 // Identical answers to separate outstanding cards must stay distinguishable.
 assert.equal(asyncAnswerText(request('Update the dependency?'), { 0: ['Yes'] }), 'Update the dependency?\nYes');

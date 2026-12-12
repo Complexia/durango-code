@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createCodexMcpRuntime } from '../src/main/codex-mcp-runtime.js';
 
 import {
   CodexAppServerClient,
@@ -261,3 +262,112 @@ const createHarness = ({
 }
 
 console.log('Codex app-server manager tests passed.');
+
+// Settings borrow their own client, never another turn's request stream.
+const mcpHarness = ({ auth = 'notLoggedIn', url = 'https://login.example/auth?state=private', success = true, hang = false } = {}) => {
+  const calls = [];
+  const opened = [];
+  let released = 0;
+  const child = new FakeChild();
+  child.stdout = new EventEmitter();
+  const send = (message) => {
+    const line = JSON.stringify(message) + '\n';
+    child.stdout.emit('data', Buffer.from(line.slice(0, 8)));
+    child.stdout.emit('data', Buffer.from(line.slice(8)));
+  };
+  const completed = (params) => send({
+    method: 'mcpServer/oauthLogin/completed',
+    params: { name: 'sample', loginId: 'attempt', threadId: null, success, ...params },
+  });
+  const server = {
+    name: 'sample',
+    httpUrl: 'https://user:private@mcp.example/path?token=private',
+    authStatus: auth,
+    environmentId: 'local',
+    tools: { read: { description: 'private' } },
+    runtimeStatus: null,
+  };
+  child.stdin = { write(raw) {
+    const { id, method, params } = JSON.parse(raw);
+    calls.push(method);
+    if (id === undefined || hang) return;
+    if (method === 'mcpServerStatus/list') {
+      assert.equal(params.detail, 'toolsAndAuthOnly');
+      if (!params.cursor) send({ id, result: { nextCursor: 'next', data: [{ name: 'other', toolsError: 'private' }] } });
+      else send({ id, result: { data: [server], nextCursor: null } });
+    } else if (method === 'mcpServer/oauth/login') {
+      assert.deepEqual(params, { name: 'sample', environmentId: 'local', timeoutSecs: 1 });
+      completed({ loginId: 'other-attempt', success: !success });
+      send({ id, result: { authorizationUrl: url, loginId: 'attempt' } });
+    } else send({ id, result: {} });
+  } };
+  const runtime = createCodexMcpRuntime({
+    version: '1.0.0', requestMs: 30, loginMs: 100,
+    manager: { acquire: async () => ({ child, release: () => { released++; } }) },
+    openExternal: (link) => {
+      opened.push(link);
+      completed({ threadId: 'other-thread', success: !success });
+      completed({ name: 'other', success: !success });
+      completed({});
+    },
+  });
+  return { runtime, calls, opened, child, released: () => released };
+};
+
+const signIn = { action: 'login', name: 'sample', environmentId: 'local', origin: 'https://mcp.example' };
+{
+  const { runtime, calls, opened, child, released } = mcpHarness();
+  const listing = await runtime({ action: 'list' });
+  assert.equal(listing.ok, true);
+  assert.equal(listing.servers.length, 2);
+  assert.equal(listing.servers[0].toolCount, null);
+  assert.equal(listing.servers[1].status, null, 'a catalog is not a live connection');
+  assert.equal(listing.servers[1].toolCount, 1);
+  assert.equal(listing.servers[1].origin, signIn.origin);
+  assert.doesNotMatch(JSON.stringify(listing), /private/);
+  assert.equal(opened.length, 0);
+  assert.ok(!calls.includes('mcpServer/oauth/login'));
+  assert.equal((await runtime({ ...signIn, origin: 'https://another.example' })).ok, false);
+  assert.ok(!calls.includes('mcpServer/oauth/login'));
+  const inFlight = runtime(signIn);
+  assert.equal((await runtime(signIn)).ok, false);
+  const signedIn = await inFlight;
+  assert.equal(signedIn.ok, true);
+  assert.doesNotMatch(JSON.stringify(signedIn), /private/);
+  assert.equal(opened.length, 1);
+  assert.ok(calls.includes('config/mcpServer/reload'));
+  assert.equal(released(), 3);
+  assert.equal(child.stdout.listenerCount('data'), 0);
+  assert.equal(child.listenerCount('close'), 0);
+}
+{
+  const { runtime, calls, opened } = mcpHarness({ auth: 'unsupported' });
+  assert.match((await runtime(signIn)).error, /does not support OAuth/);
+  assert.equal((await runtime({ action: 'reload' })).ok, true);
+  assert.ok(calls.includes('config/mcpServer/reload'));
+  assert.ok(!calls.includes('mcpServer/oauth/login'));
+  assert.equal(opened.length, 0);
+}
+for (const url of ['file:///path', 'http://login.example/', 'https://user:private@login.example/']) {
+  const { runtime, calls, opened } = mcpHarness({ url });
+  assert.equal((await runtime(signIn)).ok, false);
+  assert.equal(opened.length, 0);
+  assert.ok(!calls.includes('config/mcpServer/reload'));
+}
+{
+  const { runtime, calls, released } = mcpHarness({ success: false });
+  assert.equal((await runtime(signIn)).ok, false);
+  assert.ok(!calls.includes('config/mcpServer/reload'));
+  assert.equal(released(), 1);
+}
+{
+  const { runtime, released } = mcpHarness({ hang: true });
+  const controller = new AbortController();
+  const running = runtime(signIn, controller.signal);
+  await delay();
+  controller.abort();
+  assert.equal((await running).ok, false);
+  assert.equal((await runtime({ action: 'list' })).ok, false);
+  assert.equal(released(), 2);
+}
+console.log('Codex MCP runtime tests passed.');

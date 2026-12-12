@@ -3,6 +3,7 @@ import { ExternalLink, Globe, LogIn, Plus, RefreshCw, Share2, TerminalSquare, Tr
 import { useOrionStore } from '../store';
 import type { AccountConnectorsListResult, OrionMcpEntry, ProviderMcpEntry, ProviderMcpSource, ProviderMcpsListResult } from '../types';
 import { ORION_MCPS_CHANGED_EVENT, parseKeyValueLines, splitCommandLine, suggestMcpNickname } from './orionMcps';
+import { CodexMcpSettings } from './CodexMcpSettings';
 import { confirmDialog } from './ConfirmDialog';
 
 const notifyOrionMcpsChanged = () => window.dispatchEvent(new Event(ORION_MCPS_CHANGED_EVENT));
@@ -944,6 +945,7 @@ const McpsSettings = React.memo(function McpsSettings() {
     <>
       <OrionMcpsSection />
       <AccountConnectorsSection />
+      <CodexMcpSettings />
       <ProviderMcpsSection />
     </>
   );

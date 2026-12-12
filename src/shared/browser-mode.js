@@ -3,7 +3,7 @@
 // SettingsPage.tsx) so displayed selections always match runtime behavior.
 
 export const CLAUDE_BROWSER_MODES = ['builtin', 'chrome', 'durango-chrome', 'off'];
-export const CODEX_BROWSER_USE_MODES = ['disabled', 'builtin', 'durango-chrome', 'extension', 'mcp'];
+export const CODEX_BROWSER_USE_MODES = ['disabled', 'builtin', 'durango-chrome', 'extension', 'auto', 'mcp'];
 
 /**
  * Effective Claude browser setting (migrating the old `chrome: true` toggle).
@@ -64,6 +64,9 @@ export const browserModeFor = (providerId, providerOptions, accessMode, { chrome
   if (providerId === 'codex') {
     const mode = codexBrowserUseMode(options, { chromeConnected });
     if (mode === 'disabled') return 'off';
+    // Only the explicit Auto choice opts in to both extensions. Start
+    // conservatively until the launcher has resolved the installed tools.
+    if (mode === 'auto') return accessMode !== 'read-only' && chromeConnected ? 'durango-chrome' : 'builtin';
     if (mode === 'durango-chrome') return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
     if (mode === 'builtin') return 'builtin';
     return accessMode === 'read-only' ? 'builtin' : 'external';

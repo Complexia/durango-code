@@ -11,8 +11,9 @@ import { claudeSdkSessions, discardClaudeBackgroundShellTasks, disposeClaudeSdkS
 import { unwatchUserActions, watchUserAction } from '../user-actions.js';
 import { computerSettingsForRuntime, computerToolTips, getComputerManager } from '../computer-tools.js';
 import { answerSecretRequest, listPendingSecretRequests, redactSecrets } from '../secret-requests.js';
-import { codexBrowserUseMode, codexUtilityPrivacyOptions, splitCodexConfigContextArgs } from '../codex-config.js';
-import { codexBrowserHostMissing, codexBrowserOptionsForIntegration } from '../codex-browser-integration.js';
+import { codexUtilityPrivacyOptions, splitCodexConfigContextArgs } from '../codex-config.js';
+import { resolveCodexBrowserRun } from '../codex-browser-integration.js';
+import { startCodexBrowserHost } from '../codex-browser-host.js';
 import { codexAppServerManager } from '../codex-app-server-manager.js';
 import { spawnCodexServerProcess } from '../codex-server-process.js';
 import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, isCodexModelCatalogError, runCodexGoalOp, steerCodexAppServerRun, CODEX_IMAGE_MIME_TYPES } from '../codex-driver.js';
@@ -766,44 +767,40 @@ export function registerAgentTurnIpc({
             : 'Durango Code could not make read_chat available for this run. Try the Durango chat mention again.',
         };
       }
-      if (
-        model.providerId === 'codex' &&
-        (input.accessMode || 'full-access') !== 'read-only' &&
-        codexBrowserUseMode(input.providerOptions) === 'extension'
-      ) {
-        const browserIntegration = await getCodexBrowserIntegrationStatus();
-        // An MCP override can supply a different transport than the default
-        // installation. Don't infer its capabilities from the global probe.
-        const cuaOverride = runtimeInput.mcpRuntimeConfig?.mcp_servers?.cua_repl;
-        runtimeInput = {
-          ...runtimeInput,
-          codexDesktopHostMissing: cuaOverride
-            ? codexBrowserHostMissing(cuaOverride)
-            : !codexHasProcessArgs && browserIntegration.desktopHostMissing === true,
-        };
-        if (!browserIntegration.ready) {
-          // An unverified extension stays the user's choice when this run has
-          // the built-in browser for pages without a login; without the bridge
-          // it falls back to the separate-profile chrome-devtools browser.
-          runtimeInput = {
-            ...runtimeInput,
-            providerOptions: codexBrowserOptionsForIntegration(
-              input.providerOptions,
-              { ...browserIntegration, builtinAvailable: Boolean(orionMcp) }
-            ),
-          };
-          orionMcp?.setBrowserMode?.(
-            browserModeFor(model.providerId, runtimeInput.providerOptions, input.accessMode || 'full-access', {
-              chromeConnected: isChromeBridgeConnected(),
-            })
-          );
+      let browserHost;
+      let ownsBrowserTurn;
+      if (model.providerId === 'codex') {
+        const accessMode = input.accessMode || 'full-access';
+        const chromeConnected = isChromeBridgeConnected();
+        const route = await resolveCodexBrowserRun({
+          options: input.providerOptions,
+          accessMode,
+          appServer: useCodexAppServer,
+          review: useCodexReview,
+          builtin: Boolean(orionMcp),
+          chromeConnected,
+          cuaOverride: runtimeInput.mcpRuntimeConfig?.mcp_servers?.cua_repl,
+          probe: getCodexBrowserIntegrationStatus,
+        });
+        runtimeInput = { ...runtimeInput, providerOptions: route.options, codexDesktopHostMissing: route.unavailable === true };
+        orionMcp?.setBrowserMode?.(browserModeFor('codex', route.options, accessMode, { chromeConnected }));
+        if (route.host) {
+          // Keep extension sessions off the shared server. The signing key
+          // lives in the main process and each endpoint belongs to one run.
+          try {
+            browserHost = await startCodexBrowserHost((session, turn) =>
+              !stoppedAgentRuns.has(runId) && ownsBrowserTurn?.(session, turn) === true
+            );
+          } catch {
+            runtimeInput.codexDesktopHostMissing = true;
+          }
         }
       }
       // Per-process Codex flags cannot be isolated on a shared server. Keep
       // those uncommon customized runs on the direct path; ordinary turns use
       // one Orion-owned server and an isolated WebSocket per active run.
       let codexAppServerLease =
-        useCodexAppServer && !codexHasProcessArgs
+        useCodexAppServer && !codexHasProcessArgs && !browserHost
           ? await codexAppServerManager.acquire()
           : null;
 
@@ -839,6 +836,7 @@ export function registerAgentTurnIpc({
             // the shell context used by MCP discovery on every attempt; the
             // driver's thread/start or thread/resume supplies the project cwd.
             cwd: useCodexAppServer ? codexShellCwd : input.projectPath,
+            ...(browserHost ? { browserHost } : {}),
             env: withClaudeEnv({
               ...process.env,
               FORCE_COLOR: '0',
@@ -857,6 +855,11 @@ export function registerAgentTurnIpc({
             // take no input.
             stdio: [useAcp || useCodexAppServer ? 'pipe' : 'ignore', 'pipe', 'pipe'],
           });
+
+      if (browserHost) {
+        child.once('exit', browserHost.close);
+        child.once('error', browserHost.close);
+      }
 
       const MAX_AGENT_STDERR_CHARS = 64 * 1024;
       let stderr = '';
@@ -1102,6 +1105,7 @@ export function registerAgentTurnIpc({
       const finalizeRun = async (exitCode, options = {}) => {
         if (finalized) return;
         finalized = true;
+        void browserHost?.close();
         // The run is about to be forgotten while its terminal event still
         // awaits git summarization — advertise the gap so a racing steer can
         // wait for the real outcome (agent:isRunFinalizing).
@@ -1905,6 +1909,10 @@ export function registerAgentTurnIpc({
               },
             })
           : null;
+      if (browserHost) {
+        ownsBrowserTurn = (session, turn) => !finalized &&
+          activeAgentRuns.get(runId)?.child === child && acpDriver?.ownsBrowserTurn(session, turn);
+      }
       if (useCodexGoal && acpDriver) codexGoalRunDrivers.set(runId, acpDriver);
       if (model.providerId === 'fx' && acpDriver) fxSteerableRunDrivers.set(runId, acpDriver);
       if (model.providerId === 'antigravity' && acpDriver) {
@@ -2114,6 +2122,7 @@ export function registerAgentTurnIpc({
       // already settled and untracked.
       const abortedStartup = startingAgentRuns.get(runId);
       if (abortedStartup?.aborted) {
+        await browserHost?.close();
         codexAppServerLease?.release();
         codexAppServerLease = null;
         if (antigravityLease) {
@@ -2136,6 +2145,7 @@ export function registerAgentTurnIpc({
       try {
         startAttempt(initialResumeId);
       } catch (error) {
+        await browserHost?.close();
         codexAppServerLease?.release();
         codexAppServerLease = null;
         await releaseRunStartupResources();

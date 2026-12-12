@@ -137,6 +137,73 @@ try {
     assert.equal(specBatch.completed, 1);
     assert.ok(specBatch.steps.every((s) => Number.isFinite(s.durationMs) && s.durationMs >= 0));
 
+    // Only the executor can hand off settling to a mandatory DOM assertion.
+    const canHandoff = async (expect, { optional = false, capture = false, stopOnError = true } = {}) => {
+      const state = { url: '/after', text: 'Ready', refs: [{ role: 'checkbox', checked: true }] };
+      let canSkip = false;
+      const res = await runSpeculativeBatch({
+        stopOnError,
+        actions: [
+          { action: 'click', role: 'checkbox', optional, expect },
+          ...(capture ? [{ action: 'snapshot', mode: 'screenshot' }] : []),
+        ],
+        inspectState: async () => state,
+        runStep: async (tool, args, meta) => {
+          assert.equal(args.requiresDomChange, undefined);
+          if (tool === 'browser_click') {
+            canSkip = meta.requiresDomChange?.({ text: 'Waiting', refs: [{ role: 'checkbox', checked: false }] }) ?? false;
+          }
+          return { ok: true };
+        },
+      });
+      assert.ok(res.ok, res.text);
+      return canSkip;
+    };
+    assert.equal(await canHandoff({ checked: true }), true);
+    assert.equal(await canHandoff({ text: 'Ready' }), true);
+    assert.equal(await canHandoff({ text_gone: 'Waiting' }), true);
+    assert.equal(await canHandoff({ url_includes: '/after' }), false);
+    assert.equal(await canHandoff({ url_includes: '/after', text_gone: 'Missing' }), false);
+    assert.equal(await canHandoff({ text: 'Ready', timeout_ms: 0 }), false);
+    assert.equal(await canHandoff({ text: 'Ready' }, { capture: true }), false);
+    assert.equal(await canHandoff({ text: 'Ready' }, { optional: true }), false);
+    assert.equal(await canHandoff({ text: 'Ready' }, { stopOnError: false }), false);
+
+    // Parallel reads preserve input order, failure handling, and the active
+    // tab. Focus-sensitive, guarded, same-tab and mutating steps are barriers.
+    const readOrder = [];
+    const reads = await runSpeculativeBatch({
+      stopOnError: false,
+      actions: [
+        { action: 'snapshot', tab: 't1' },
+        { action: 'network', tab: 'c2' },
+        { action: 'console', tab: 'c2' },
+        { action: 'snapshot', tab: 'c3' },
+        { action: 'network', tab: 't4', clear: true },
+        { action: 'snapshot', tab: 't1', if_text: 'Missing' },
+        { action: 'snapshot' },
+      ],
+      inspectState: async () => ({ text: 'Ready' }),
+      runStep: async (tool, args, { stepIndex }) => {
+        readOrder.push(`start ${stepIndex}`);
+        await Promise.resolve();
+        readOrder.push(`end ${stepIndex}`);
+        if (stepIndex === 1) throw new Error('network unavailable');
+        return { ok: true, text: args.tab };
+      },
+    });
+    assert.deepEqual(readOrder, ['start 0', 'start 1', 'end 0', 'end 1', 'start 2', 'end 2',
+      'start 3', 'end 3', 'start 4', 'end 4', 'start 6', 'end 6']);
+    assert.equal(reads.steps[1].reason, 'network unavailable');
+    assert.equal(reads.steps[5].status, 'skipped');
+    assert.equal(reads.steps[6].text, 't4');
+    const halted = await runSpeculativeBatch({
+      actions: [{ action: 'snapshot', tab: 't1' }, { action: 'snapshot', tab: 't2' }],
+      runStep: async (_, args) => { readOrder.push(args.tab); return { ok: false }; },
+    });
+    assert.equal(halted.completed, 0);
+    assert.equal(readOrder.at(-1), 't1');
+
     // Bounded expect polling succeeds when async state settles within timeout_ms
     let polls = 0;
     const pollRes = await evaluateExpect(

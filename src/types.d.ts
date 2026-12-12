@@ -741,6 +741,20 @@ export type ProviderMcpEntry = {
   envNames: string[];
 };
 
+export type CodexMcpRuntimeServer = {
+  name: string;
+  environmentId: string | null;
+  origin: string | null;
+  status: 'notStarted' | 'starting' | 'connected' | 'authenticationRequired' | 'failed' | 'cancelled' | 'disabled' | null;
+  auth: 'unsupported' | 'notLoggedIn' | 'bearerToken' | 'oAuth' | 'unknown';
+  toolCount: number | null;
+  canSignIn: boolean;
+};
+
+export type CodexMcpRuntimeAction =
+  | { action: 'list' | 'reload' }
+  | ({ action: 'login' } & Pick<CodexMcpRuntimeServer, 'name' | 'environmentId' | 'origin'>);
+
 export type ProviderMcpsListResult = {
   ok: boolean;
   servers: ProviderMcpEntry[];
@@ -2587,6 +2601,9 @@ type OrionCodexBrowserIntegrationStatus = {
       removeOrionMcp: (input: { id: string }) => Promise<{ ok: boolean; error?: string }>;
       reconnectOrionMcp: (input: { id: string }) => Promise<{ ok: boolean; tools?: string[]; error?: string }>;
       cancelOrionMcpSignIn: (input: { id?: string; operationId?: string }) => Promise<{ ok: boolean }>;
+      codexMcpRuntime: (input: CodexMcpRuntimeAction) => Promise<
+        { ok: true; servers: CodexMcpRuntimeServer[] } | { ok: false; error: string }
+      >;
       /** `projectPaths` add each project's Claude Code `.mcp.json` servers. */
       /** `fresh: false` may reuse Codex's list from the last minute. */
       listProviderMcps: (input?: { projectPaths?: string[]; fresh?: boolean }) => Promise<ProviderMcpsListResult>;
@@ -3034,7 +3051,7 @@ type OrionCodexBrowserIntegrationStatus = {
           chrome?: boolean;
           browserControl?: boolean;
           browserAutoConnect?: boolean;
-          browserUseMode?: 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'mcp';
+          browserUseMode?: 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'auto' | 'mcp';
           browser?: 'builtin' | 'durango-chrome' | 'chrome' | 'off';
           antigravitySandbox?: boolean;
           antigravityAgent?: string;

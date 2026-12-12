@@ -2143,6 +2143,7 @@ const settleAfterAction = async (
     beforeNavEpoch = null,
     beforeNet = null,
     beforeMutationSeq = null,
+    expectDomChange = false,
   } = {}
 ) => {
   const deadline = Date.now() + maxMs;
@@ -2164,6 +2165,7 @@ const settleAfterAction = async (
     if (isShadowEngineAttached(tab)) {
       const shadowRes = await shadowSettle(tab, {
         beforeMutationSeq,
+        expectDomChange,
         beforeHref: beforeUrl || '',
         initialWaitMs,
         quietMs: 15,
@@ -2299,7 +2301,7 @@ const checkPointIsCrossOriginIframe = async (tab, x, y) => {
   }
 };
 
-export const clickAction = async (tab, args, { signal } = {}) => {
+export const clickAction = async (tab, args, { signal, requiresDomChange } = {}) => {
   const hasPoint =
     Number.isFinite(Number(args.x)) &&
     Number.isFinite(Number(args.y)) &&
@@ -2309,9 +2311,10 @@ export const clickAction = async (tab, args, { signal } = {}) => {
   await tab.ensureAwake?.();
   let resolved = null;
   let spatialMatch = null;
+  const semanticContext = {};
   if (!hasPoint) {
     try {
-      resolved = await resolveRefOrSemantic(tab, args, { kind: 'click' });
+      resolved = await resolveRefOrSemantic(tab, args, { kind: 'click', semanticContext });
     } catch (semanticErr) {
       const targetQuery = String(args.query || args.name || '').trim();
       const canSpatial =
@@ -2366,6 +2369,15 @@ export const clickAction = async (tab, args, { signal } = {}) => {
   const before = captureNavState(tab, {
     beforeMutationSeq: typeof target.mutationSeq === 'number' ? target.mutationSeq : null,
   });
+  if (requiresDomChange && semanticContext.items && before.beforeMutationSeq !== null) {
+    let refs;
+    before.expectDomChange = requiresDomChange({
+      title: getTabTitle(tab),
+      outline: tab.lastOutlineText,
+      get refs() { return refs ??= Array.from(tab.refs.meta, ([ref, meta]) => ({ ref, ...meta })); },
+      semanticContext,
+    });
+  }
   await dispatchClick(tab, { ...target, button: args.button, double: args.double === true, modifiers: args.modifiers });
   markShadowEngineDirty(tab);
   invalidateCompositorFrames(tab);

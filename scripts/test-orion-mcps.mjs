@@ -1262,7 +1262,7 @@ await server.connect(new StdioServerTransport());
   const launchEnd = runTurnSource.indexOf("    let stderr = '';", launchStart);
   assert.ok(shellContextStart >= 0 && shellContextEnd > shellContextStart);
   assert.ok(launchStart >= 0 && launchEnd > launchStart);
-  const captureLaunch = new Function('input', 'useCodexAppServer', 'forceDirectCodexAppServer', 'codexAppServerLease', 'os', `
+  const captureLaunch = new Function('input', 'useCodexAppServer', 'forceDirectCodexAppServer', 'codexAppServerLease', 'os', 'browserHost', `
     const model = { providerId: 'codex' };
     const runtimeInput = input;
     const useAcp = false;
@@ -1282,7 +1282,7 @@ await server.connect(new StdioServerTransport());
     const shellQuote = (value) => value;
     const spawnSpecForArgv = (argv) => ({ command: argv[0], args: argv.slice(1), options: {} });
     const withClaudeEnv = (value) => value;
-    const spawnCodexServerProcess = (_command, _args, options) => ({ kind: 'codex', options });
+    const spawnCodexServerProcess = (_command, _args, options) => ({ kind: 'codex', options, once() {} });
     const spawn = (_command, _args, options) => ({ kind: 'exec', options });
     ${runTurnSource.slice(shellContextStart, shellContextEnd)}
     ${runTurnSource.slice(launchStart, launchEnd)}
@@ -1301,6 +1301,10 @@ await server.connect(new StdioServerTransport());
     assert.equal(launched.options.cwd, testRoot, 'fallback must preserve the checked home-shell environment');
   }
   assert.equal(captureLaunch(launchInput, true, false, sharedLease, launchOs), sharedChild);
+  const host = { close() {} };
+  const isolated = captureLaunch(launchInput, true, false, null, launchOs, host);
+  assert.equal(isolated.options.browserHost, host);
+  assert.equal(isolated.options.cwd, testRoot);
   const customizedLaunch = captureLaunch({ ...launchInput, providerOptions: { extraArgs: '--profile work' } }, true, false, null, launchOs);
   assert.equal(customizedLaunch.options.cwd, launchInput.projectPath, 'customized runs retain their checked project-shell environment');
   assert.equal(captureLaunch(launchInput, false, false, null, launchOs).options.cwd, launchInput.projectPath, 'other launches still start in the project');
@@ -1338,8 +1342,7 @@ await server.connect(new StdioServerTransport());
   // support and failed registration/configuration, before any prompt is sent.
   const routing = await import('../src/main/thread-reader-routing.js');
   const bridgeStart = runTurnSource.indexOf('    const bridgeProvider = isMcpBridgeProvider(model.providerId);');
-  const bridgeEndMatch = runTurnSource.slice(bridgeStart).match(/\n\s+if \(\n\s+model\.providerId === 'codex'/);
-  const bridgeEnd = bridgeEndMatch ? bridgeStart + bridgeEndMatch.index : -1;
+  const bridgeEnd = runTurnSource.indexOf('    let browserHost;', bridgeStart);
   assert.ok(bridgeStart >= 0 && bridgeEnd > bridgeStart);
   const prepareBridge = new (Object.getPrototypeOf(async function () {}).constructor)(
     'model', 'input', 'orionMcps', 'accountMcps', 'codexMcpServers', 'isMcpBridgeProvider', 'providerSupportsRunPlugin',

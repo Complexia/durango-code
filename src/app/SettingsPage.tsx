@@ -2249,10 +2249,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     <div className="setting-label">
                       <div className="setting-label-title">Codex</div>
                       <div className="setting-label-desc">
-                        Built-in only, or your signed-in Chrome through the Durango Chrome Extension (recommended, works
-                        with all models), OpenAI’s separate ChatGPT extension (Codex only), or Chrome’s debugging server
-                        (chrome-devtools-mcp) plus the built-in browser. With your Chrome, Codex uses it for anything
-                        that needs your logins and the built-in browser for everything else.
+                        Auto uses the Durango extension when connected, then the ChatGPT extension if set up.
+                        Codex checks at the start of each run and uses the built-in browser for public pages and previews.
                       </div>
                     </div>
                     <div className="browser-use-mode-options" role="group" aria-label="Codex browser use mode">
@@ -2260,6 +2258,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         [
                           { value: 'disabled', label: 'Off' },
                           { value: 'builtin', label: 'Built-in only' },
+                          { value: 'auto', label: 'Auto (both Chrome extensions)' },
                           { value: 'durango-chrome', label: 'Your Chrome (Durango Extension) + Built-in' },
                           { value: 'extension', label: 'Your Chrome (ChatGPT ext) + built-in' },
                           { value: 'mcp', label: 'Your Chrome (MCP) + built-in' },
@@ -2284,14 +2283,16 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     </div>
                   </div>
 
-                  {codexBrowserMode === 'extension' && (
+                  {(codexBrowserMode === 'extension' || codexBrowserMode === 'auto') && (
                     <div className="setting-row">
                       <div className="setting-label">
                         <div className="setting-label-title">OpenAI ChatGPT extension setup (Codex only)</div>
                         <div className="setting-label-desc">
-                          Separate from the Durango Chrome Extension below — only used when Codex is set to{' '}
-                          <strong>Your Chrome (ChatGPT ext)</strong>.
-                          <br />
+                          {codexBrowserMode === 'auto' && (
+                            <>{chromeExtensionConnected ? 'Durango Chrome is connected.' : codexBrowserIntegration?.ready
+                              ? 'Auto will use ChatGPT for signed-in Chrome.'
+                              : 'No connected Durango Chrome extension detected.'} <br /></>
+                          )}
                           {codexBrowserIntegration?.detail ?? 'Checking OpenAI’s Codex browser plugin and ChatGPT Chrome extension setup…'}
                         </div>
                       </div>
@@ -2307,11 +2308,9 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         >
                           {codexBrowserIntegration?.ready
                             ? 'Setup detected'
-                            : codexBrowserIntegration?.desktopHostMissing
-                              ? 'Desktop host unavailable'
-                              : codexBrowserIntegration
-                                ? 'Setup needed'
-                                : 'Checking…'}
+                            : codexBrowserIntegration
+                              ? 'Setup needed'
+                              : 'Checking…'}
                         </span>
                         <button
                           type="button"

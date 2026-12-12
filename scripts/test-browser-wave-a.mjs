@@ -1618,6 +1618,20 @@ try {
     assert.equal(shadowClickPt.x, 360);
     assert.equal(shadowClickPt.y, 115);
 
+    // Mandatory assertions can start checking on a real mutation without
+    // waiting a frame. No elapsed-time thresholds, including on slow CI.
+    let scheduledFrames = 0;
+    const originalRaf = isolatedCtx.requestAnimationFrame;
+    isolatedCtx.requestAnimationFrame = (cb) => { scheduledFrames++; return originalRaf(cb); };
+    const mutationOpts = { beforeMutationSeq: shadowClickPt.mutationSeq, maxWaitMs: 200 };
+    dom.triggerMutation();
+    const guardedSettle = await shadowSettle(shadowTab, { ...mutationOpts, expectDomChange: true });
+    assert.equal(guardedSettle.status, 'mutated');
+    assert.equal(scheduledFrames, 0);
+    await shadowSettle(shadowTab, mutationOpts);
+    assert.ok(scheduledFrames > 0, 'unguarded actions still wait for a rendered frame');
+    isolatedCtx.requestAnimationFrame = originalRaf;
+
     // 3d. 1-shot fillBatch (text + select + checkbox + ARIA switch + secret taint + contentEditable fallback)
     const emailSid = resolveRef(shadowTab.refs, snap2.text.match(/textbox "Email" \[ref=(e\d+)\]/)?.[1]).shadowId;
     const planSid = resolveRef(shadowTab.refs, snap2.text.match(/combobox "Plan" \[ref=(e\d+)\]/)?.[1]).shadowId;

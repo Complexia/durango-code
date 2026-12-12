@@ -144,9 +144,10 @@ export const probeCodexBrowserIntegration = async (runCommand, readSkill = readF
     } catch {}
   }
 
+  // Installation readiness and a successful per-turn connection are distinct.
+  // The launcher supplies its own host for the current CUA protocol.
   const ready =
     plugin.enabled &&
-    !desktopHostMissing &&
     browserWorkflowAvailable &&
     extensionInstalled === true &&
     extensionEnabled === true &&
@@ -160,8 +161,8 @@ export const probeCodexBrowserIntegration = async (runCommand, readSkill = readF
     detail = 'Install and enable the ChatGPT Chrome extension to let Codex use your signed-in Chrome.';
   } else if (nativeHostReady === false) {
     detail = 'The Codex browser native host needs repair. Reinstall Codex browser support; until then Codex uses the built-in browser.';
-  } else if (desktopHostMissing) {
-    detail = 'This Codex plugin needs the browser connection supplied by the ChatGPT desktop app. Choose the Durango Extension above to use signed-in Chrome here. For the desktop app’s own browser, open a finished Codex thread from its menu.';
+  } else if (ready && desktopHostMissing) {
+    detail = 'Durango starts a private connection for each Codex run using this extension. Chrome may ask for approval when you visit a site.';
   } else if (!ready) {
     detail = 'Codex could not verify the Chrome extension connection. Codex uses the built-in browser until setup is complete.';
   }
@@ -179,4 +180,32 @@ export const probeCodexBrowserIntegration = async (runCommand, readSkill = readF
     nativeHostReady,
     detail,
   };
+};
+
+// Choose once at run start. Auto is the only setting that opts into both
+// signed-in extensions. Do not move an in-flight task to a different profile.
+export const resolveCodexBrowserRun = async ({
+  options, accessMode, appServer, review, builtin, chromeConnected, cuaOverride, probe,
+}) => {
+  const mode = codexBrowserUseMode(options, { chromeConnected });
+  const eligible = appServer && !review && accessMode !== 'read-only';
+  if (mode !== 'extension' && mode !== 'auto') return { options, host: false };
+  const choose = (browserUseMode) => ({ options: { ...options, browserUseMode }, host: false });
+  if (!eligible) return choose('builtin');
+  if (mode === 'auto' && chromeConnected && builtin) return choose('durango-chrome');
+  const unavailable = () => ({ ...choose('builtin'), unavailable: true });
+  if (cuaOverride?.enabled === false) return unavailable();
+  // Manual extension selection is allowed to try the actual workflow even
+  // when the CLI inventory is stale. Avoid shell probes on that hot path.
+  if (mode === 'auto' || !builtin) {
+    const integration = await probe();
+    if (!integration.ready) {
+      if (mode === 'auto') return unavailable();
+      return {
+        options: codexBrowserOptionsForIntegration(options, { ...integration, builtinAvailable: builtin }),
+        host: false,
+      };
+    }
+  }
+  return { options: { ...options, browserUseMode: 'extension' }, host: true };
 };

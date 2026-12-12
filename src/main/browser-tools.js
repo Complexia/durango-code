@@ -52,6 +52,7 @@ import {
 } from './browser/repl.js';
 import {
   DEFAULT_EXPECT_TIMEOUT_MS,
+  EXPECT_OUTLINE_MAX_CHARS,
   SPECULATIVE_MAX_ACTIONS,
   isSpeculativeStepReadOnly,
   parseOutlineRefs,
@@ -601,7 +602,7 @@ export const BROWSER_TOOLS = [
               },
               expect: {
                 type: 'object',
-                description: 'Check text, text_gone, url_includes, present, absent or target state (visible, enabled, checked, value, count). Example: { target: { role: "checkbox", within: { role: "row", text: "Beta" } }, checked: true }. Defaults to action target. timeout_ms: 0 checks once.',
+                description: 'Check text, text_gone, url_includes, present, absent or target state (visible, enabled, checked, value, count). For faster SPA clicks, assert the resulting DOM change. Example: { target: { role: "checkbox", within: { role: "row", text: "Beta" } }, checked: true }. Defaults to action target. timeout_ms: 0 checks once.',
               },
               optional: {
                 type: 'boolean',
@@ -611,7 +612,7 @@ export const BROWSER_TOOLS = [
             required: ['action'],
             additionalProperties: true,
           },
-          description: 'Ordered browser actions to run sequentially (1–25).',
+          description: 'Ordered browser actions (1–25). Results follow input order.',
         },
         snapshot: {
           type: 'boolean',
@@ -620,7 +621,7 @@ export const BROWSER_TOOLS = [
         },
         stop_on_error: {
           type: 'boolean',
-          description: 'Stop immediately when a step fails (default true).',
+          description: 'Stop immediately when a step fails (default true). When false, independent console/network reads and plain built-in snapshots on distinct explicit tabs may run concurrently.',
         },
       },
       required: ['actions'],
@@ -1421,7 +1422,7 @@ const inspectTabState = async ({ tabId, caller, resolveOpts, needScope, watchCha
       const snap = await snapshotTab(tab, {
         internal: true,
         semanticContext,
-        maxChars: 12_000,
+        maxChars: EXPECT_OUTLINE_MAX_CHARS,
         preserveRefs: true,
         diff: false,
         mode: 'outline',
@@ -1619,6 +1620,7 @@ const runBrowserToolUnscrubbed = async (
     signal = undefined,
     cortexComplete = null,
     playbookStore = null,
+    requiresDomChange = null,
   } = {}
 ) => {
   if (!BROWSER_TOOL_NAMES.includes(name)) return fail(`Unknown browser tool: ${name}`);
@@ -1980,7 +1982,7 @@ const runBrowserToolUnscrubbed = async (
         const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
         rememberLastTab(caller, tab);
         const action = {
-          browser_click: (targetTab, targetArgs) => clickAction(targetTab, targetArgs, { signal }),
+          browser_click: (targetTab, targetArgs) => clickAction(targetTab, targetArgs, { signal, requiresDomChange }),
           browser_scroll: scrollAction,
           browser_hover: hoverAction,
           browser_drag: dragAction,
@@ -2191,7 +2193,8 @@ const runBrowserToolUnscrubbed = async (
           stopOnError: args.stop_on_error !== false,
           finalSnapshot: args.snapshot,
           signal,
-          runStep: (toolName, stepArgs) => runBrowserTool(toolName, stepArgs, stepContext),
+          runStep: (toolName, stepArgs, meta) =>
+            runBrowserTool(toolName, stepArgs, { ...stepContext, requiresDomChange: meta?.requiresDomChange }),
           inspectState: (request) => inspectTabState({ ...request, caller, resolveOpts }),
           captureRecoverySnapshot: (tabId) => captureRecoverySnapshotForTab(tabId, caller, resolveOpts),
           resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
@@ -2277,7 +2280,7 @@ const runBrowserToolUnscrubbed = async (
           signedInBrowser,
           signal,
         };
-        const runStep = async (toolName, stepArgs) => {
+        const runStep = async (toolName, stepArgs, meta) => {
           const actionShort = String(toolName || '').replace(/^browser_/, '');
           if (effectiveReadOnly && !isSpeculativeStepReadOnly(actionShort, stepArgs)) {
             return fail(`${toolName} is not allowed in read-only mode.`);
@@ -2296,7 +2299,7 @@ const runBrowserToolUnscrubbed = async (
           if (effectiveReadOnly && toolName === 'browser_api') {
             nextArgs = { ...nextArgs, read_only: true };
           }
-          const res = await runBrowserTool(toolName, nextArgs, stepContext);
+          const res = await runBrowserTool(toolName, nextArgs, { ...stepContext, requiresDomChange: meta?.requiresDomChange });
           if (toolName === 'browser_open' && res?.ok !== false) {
             const remembered = lastTabByCaller.get(ownerKeyFor(caller));
             if (remembered?.tabId) return { ...res, tabId: remembered.tabId };

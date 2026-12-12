@@ -38,6 +38,7 @@ import { loadUsagePrices, refreshUsagePrices, usagePricesInfo } from './main/usa
 import { claudeRateLimits, configureUsageLimits } from './main/usage-limits.js';
 import { clearProviderUsageLimitsCache, configureCodexLiveLimits, readProviderUsageLimits } from './main/provider-usage-limits.js';
 import { probeCodexBrowserIntegration } from './main/codex-browser-integration.js';
+import { createCodexMcpRuntime } from './main/codex-mcp-runtime.js';
 import { codexAppServerManager } from './main/codex-app-server-manager.js';
 import { codexGoalRunDrivers, codexSteerableRunDrivers } from './main/codex-driver.js';
 import { createCompletedCodexQuestions } from './main/codex-questions.js';
@@ -4180,6 +4181,24 @@ ipcMain.handle('orionMcps:reconnect', async (_event, input) => reconnectOrionMcp
 ipcMain.handle('orionMcps:cancelSignIn', async (_event, input) => cancelOrionMcpSignIn(input?.id, input?.operationId));
 // MCP servers connected to Claude Code or Codex directly, and sharing one
 // into Orion so every provider loads it.
+const codexMcpRuntime = createCodexMcpRuntime({
+  manager: codexAppServerManager,
+  openExternal: (url) => openExternalWebUrl(url, (target) => shell.openExternal(target)),
+  version: app.getVersion(),
+});
+ipcMain.handle('codexMcp:runtime', async (event, input) => {
+  if (!mainWindowWebContentsIds.has(event.sender.id) || event.senderFrame !== event.sender.mainFrame) {
+    return { ok: false, error: 'Open MCP settings in the main window.' };
+  }
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  event.sender.once('destroyed', stop);
+  try {
+    return await codexMcpRuntime(input, controller.signal);
+  } finally {
+    event.sender.off('destroyed', stop);
+  }
+});
 ipcMain.handle('providerMcps:list', async (_event, input) => listProviderMcps(input));
 ipcMain.handle('providerMcps:share', async (_event, input) => shareProviderMcp(input));
 

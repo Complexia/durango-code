@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { codexServerEnvironment } from './codex-browser-host.js';
 
 // Run in Orion's Node-capable Electron binary, outside the app's lifetime.
 // The IPC channel is an ownership lease: even SIGKILL/app-update exit closes
@@ -70,10 +71,10 @@ child.on('exit', (code, signal) => {
 if (!process.connected) stop();
 `;
 
-export const spawnCodexServerProcess = (command, args, { cwd, env = process.env, forceKillDelayMs = 1500 } = {}) =>
+export const spawnCodexServerProcess = (command, args, { cwd, env = process.env, browserHost, forceKillDelayMs = 1500 } = {}) =>
   spawn(process.execPath, ['-e', supervisorSource, JSON.stringify([command, args, forceKillDelayMs])], {
     cwd,
-    env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+    env: { ...codexServerEnvironment(env, browserHost), ELECTRON_RUN_AS_NODE: '1' },
     // An owner process-group kill must leave the supervisor alive long
     // enough to observe IPC EOF and reap the separate Codex process group.
     detached: process.platform !== 'win32',

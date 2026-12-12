@@ -18,6 +18,7 @@ import {
   summarizePlanProgress,
 } from './stream-adapters.js';
 import { validQuestionAnswers } from './codex-questions.js';
+import { cancelElicitation, codexMcpApprovalPolicy, createCodexElicitation } from './codex-elicitation.js';
 import { formatAnsweredQuestions } from './question-format.js';
 import { resolveAttachmentMimeType } from './acp-prompt-blocks.js';
 import {
@@ -427,6 +428,7 @@ export const createCodexAppServerDriver = ({
   let nextRequestId = 1;
   const pendingRequests = new Map();
   const pendingUserInputs = new Map();
+  const canElicit = Boolean(callbacks.onUserInput && !review && !input.aside);
   let threadId = null;
   let textSeen = false;
   let pendingTextBreak = false;
@@ -462,6 +464,10 @@ export const createCodexAppServerDriver = ({
   // callers always receive both pieces when the protocol splits them.
   const collabAgentItems = new Map();
   const collabThreadIds = new Set();
+  const childBrowserTurns = new Map();
+  const ownsBrowserTurn = (sessionId, turnId) =>
+    !ended && !contextRecoveryActive && turnActive && Boolean(threadId && activeTurnId && turnId) &&
+    (sessionId === threadId ? activeTurnId === turnId : childBrowserTurns.get(sessionId) === turnId);
 
   // The goal runtime decides whether to continue after each turn; give it
   // this long to start the next turn (or flip the goal status) before Orion
@@ -525,24 +531,37 @@ export const createCodexAppServerDriver = ({
     }
   };
 
-  const clearUserInputs = () => {
+  const clearUserInputs = ({ elicitationsOnly = false, childThreadId } = {}) => {
+    let changed = false;
     for (const [id, pending] of pendingUserInputs) {
-      if (!pending.async) write({ jsonrpc: '2.0', id, result: { answers: {} } });
+      if (elicitationsOnly && !pending.elicitation) continue;
+      if (childThreadId && pending.params.threadId !== childThreadId) continue;
+      pendingUserInputs.delete(id);
+      changed = true;
+      if (!pending.async) write({ jsonrpc: '2.0', id, result: pending.elicitation ? cancelElicitation : { answers: {} } });
     }
-    pendingUserInputs.clear();
-    callbacks.onUserInput?.();
+    if (changed || !elicitationsOnly) callbacks.onUserInput?.();
   };
 
-  const getUserInputs = () => [...pendingUserInputs.values()].map(({ id, params, async }) => ({
+  const getUserInputs = () => [...pendingUserInputs.values()].map(({ id, params, async, elicitation }) => ({
     requestId: id,
     threadId: input.threadId,
-    questions: params.questions,
+    questions: elicitation?.questions ?? params.questions,
+    ...(elicitation ? { elicitation: true, detail: elicitation.detail } : {}),
     ...(async ? { async: true } : {}),
   }));
 
   const answerUserInput = (id, answers) => {
     const pending = pendingUserInputs.get(id);
-    if (ended || !pending || pending.sending || !validQuestionAnswers(pending.params.questions, answers)) return false;
+    if (ended || !pending || pending.sending) return false;
+    if (pending.elicitation) {
+      const result = pending.elicitation.answer(answers);
+      if (!result || !write({ jsonrpc: '2.0', id, result })) return false;
+      pendingUserInputs.delete(id);
+      callbacks.onUserInput?.();
+      return true;
+    }
+    if (!validQuestionAnswers(pending.params.questions, answers)) return false;
     // Async questions have no protocol request to answer: the reply is an
     // ordinary user message the renderer steers into the turn. Claiming the
     // request here only guarantees the answer is sent once.
@@ -883,6 +902,9 @@ export const createCodexAppServerDriver = ({
   };
 
   const handleTurnCompleted = (params) => {
+    childBrowserTurns.clear();
+    // A goal can continue on the same connection with a different turn.
+    clearUserInputs({ elicitationsOnly: true });
     turnActive = false;
     activeTurnId = null;
     const turn = params.turn ?? {};
@@ -1052,12 +1074,28 @@ export const createCodexAppServerDriver = ({
     });
   };
 
-  // approvalPolicy 'never' means these should not fire; answer defensively by
-  // access-mode policy so a stray request can never deadlock the run.
+  // Only MCP prompts are interactive. Handle any unexpected command and file
+  // approvals defensively according to the run's access mode.
   const answerServerRequest = (message) => {
     const method = message.method;
     const respond = (result) => write({ jsonrpc: '2.0', id: message.id, result });
     if (method === 'currentTime/read') return respond({ currentTimeAt: Math.floor(Date.now() / 1000) });
+    if (method === 'mcpServer/elicitation/request') {
+      const params = message.params ?? {};
+      if (params.threadId !== threadId && !collabThreadIds.has(params.threadId)) return;
+      const ownerTurnId = params.threadId === threadId ? activeTurnId : childBrowserTurns.get(params.threadId);
+      if (!canElicit || ended || contextRecoveryActive || !threadId || !turnActive ||
+          (params.turnId && ownerTurnId && params.turnId !== ownerTurnId)) {
+        return respond(cancelElicitation);
+      }
+      if (pendingUserInputs.has(message.id)) return;
+      const elicitation = createCodexElicitation(params);
+      if (!elicitation) return respond(cancelElicitation);
+      userTurnHadSubstantiveActivity = true;
+      pendingUserInputs.set(message.id, { id: message.id, params, elicitation });
+      callbacks.onUserInput();
+      return;
+    }
     if (method === 'item/tool/requestUserInput') {
       const params = message.params ?? {};
       if (params.threadId !== threadId && !collabThreadIds.has(params.threadId)) return;
@@ -1077,7 +1115,7 @@ export const createCodexAppServerDriver = ({
       return respond({ decision: accessMode === 'read-only' ? 'decline' : 'accept' });
     }
     if (method === 'item/permissions/requestApproval') {
-      return respond({ decision: accessMode === 'full-access' ? 'accept' : 'decline' });
+      return respond({ permissions: {}, scope: 'turn' });
     }
     write({
       jsonrpc: '2.0',
@@ -1104,16 +1142,25 @@ export const createCodexAppServerDriver = ({
       cwd,
       model: model.slug,
       sandbox,
-      approvalPolicy: 'never',
+      approvalPolicy: canElicit ? codexMcpApprovalPolicy : 'never',
       config: codexAppServerConfig(model, input),
       ...(typeof input.codexInitialContext === 'string' && input.codexInitialContext.trim()
         ? { developerInstructions: input.codexInitialContext }
         : {}),
     };
 
+    // Older app-servers may reject granular policies at JSON-RPC decoding.
+    // Retry only that invalid-params error, before submitting any user turn.
+    const openThread = async (method, params) => {
+      const response = await request(method, params);
+      if (!ended && canElicit && response.error?.code === -32602 && /granular|mcp_elicitations/.test(response.error.message)) {
+        return request(method, { ...params, approvalPolicy: 'never' });
+      }
+      return response;
+    };
     let resolvedThreadId = null;
     if (resumeSessionId) {
-      const resumed = await request('thread/resume', { threadId: resumeSessionId, ...threadParams });
+      const resumed = await openThread('thread/resume', { threadId: resumeSessionId, ...threadParams });
       if (ended) return;
       if (resumed.error) {
         // A busy writer, transport failure, or missing rollout does not grant
@@ -1125,7 +1172,7 @@ export const createCodexAppServerDriver = ({
       resumedExistingThread = true;
     }
     if (!resolvedThreadId) {
-      const started = await request('thread/start', threadParams);
+      const started = await openThread('thread/start', threadParams);
       resolvedThreadId = started.result?.thread?.id;
       if (started.error || typeof resolvedThreadId !== 'string') {
         return fail(started.error ?? 'Codex app-server did not return a thread id.');
@@ -1176,6 +1223,7 @@ export const createCodexAppServerDriver = ({
   // matches the fact that nothing is running anymore.
   const stopGoalRun = async () => {
     ended = true;
+    clearUserInputs();
     clearContinuationTimer();
     if (!threadId) return;
     const withTimeout = (promise, ms) =>
@@ -1347,6 +1395,14 @@ export const createCodexAppServerDriver = ({
     // this run's protocol connection. Admit only a known descendant chain so
     // nested spawn prompts survive without accepting another Orion run's
     // notifications from the persistent server.
+    if (turnActive && params.threadId !== threadId && collabThreadIds.has(params.threadId)) {
+      if (message.method === 'turn/started' && typeof params.turn?.id === 'string') {
+        childBrowserTurns.set(params.threadId, params.turn.id);
+      } else if (message.method === 'turn/completed' || message.method === 'thread/closed') {
+        childBrowserTurns.delete(params.threadId);
+        clearUserInputs({ elicitationsOnly: true, childThreadId: params.threadId });
+      }
+    }
     const collabItem = ['collabAgentToolCall', 'subAgentActivity'].includes(params.item?.type) ? params.item : null;
     const collabSenderId = collabItem?.senderThreadId ?? params.threadId;
     const belongsToCollabFamily =
@@ -1524,7 +1580,7 @@ export const createCodexAppServerDriver = ({
     }
   };
 
-  return { start, handleMessage, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
+  return { start, handleMessage, ownsBrowserTurn, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
 };
 
 // Ordinary Codex app-server turns addressable by Orion's renderer run id.

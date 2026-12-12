@@ -48,6 +48,8 @@ export type CodexQuestionRequest = {
   providerId?: 'codex' | 'claude' | 'antigravity';
   /** Astra's request_user_input_async: answered with an ordinary steered user message. */
   async?: boolean;
+  /** MCP requests can be declined or cancelled without submitting form data. */
+  elicitation?: boolean;
   detail?: string;
   /** Set on tool approvals (one Allow once / Deny question): rendered as the approval card. */
   approval?: ToolApproval;
@@ -67,6 +69,10 @@ export type CodexQuestionRequest = {
 };
 
 type AsyncAnswerHandler = (request: CodexQuestionRequest, answers: Record<string, string[]>) => Promise<boolean>;
+
+export const questionAnswersComplete = (request: CodexQuestionRequest, answerFor: (id: string) => string[]) =>
+  (request.elicitation && ['Decline', 'Cancel'].includes(answerFor('mcp_decision')[0])) ||
+  request.questions.every((question) => question.required === false || answerFor(question.id).some((value) => value.trim()));
 
 /**
  * A thread that runs on another machine (remote control): its questions are
@@ -166,9 +172,7 @@ const QuestionCard = ({
   const firstQuestion = request.questions[0];
   const singleQuestion = questionCount === 1 ? firstQuestion : null;
   const answeredCount = request.questions.filter((question) => answerFor(question.id).length > 0).length;
-  const complete = request.questions.every(
-    (question) => question.required === false || answerFor(question.id).length > 0
-  );
+  const complete = questionAnswersComplete(request, answerFor);
 
   const [approvalAnswer, setApprovalAnswer] = useState<ApprovalAnswer | null>(null);
   const submit = async (override?: Record<string, string[]>) => {
@@ -195,7 +199,8 @@ const QuestionCard = ({
       const accepted = request.async
         ? await onAsyncAnswer?.(request, answers)
         : await send?.(request.runId, request.requestId, answers);
-      if (!accepted) setError(request.async ? 'Could not send your answers. Try again.' : 'This question is no longer waiting for an answer.');
+      if (!accepted) setError(request.elicitation ? 'Check the required fields and limits, then try again.' :
+        request.async ? 'Could not send your answers. Try again.' : 'This question is no longer waiting for an answer.');
       else if (!request.async) {
         const recorded = recordBotThreadRequestResolution(useOrionStore.getState().threads, {
           threadId: request.threadId,

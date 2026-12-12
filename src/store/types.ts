@@ -1062,7 +1062,7 @@ export type ProviderId =
   | 'opencode';
 
 export type CodexSettingMode = 'inherit' | 'enabled' | 'disabled';
-export type BrowserUseMode = 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'mcp';
+export type BrowserUseMode = 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'auto' | 'mcp';
 /** Built-in browser panel, Durango Chrome Extension + built-in, Claude in Chrome (--chrome), or off. */
 export type ProviderBrowserMode = 'builtin' | 'durango-chrome' | 'chrome' | 'off';
 

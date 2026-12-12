@@ -9,7 +9,7 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { CodexQuestions, asyncAnswerText, type CodexQuestionRequest } from './app/CodexQuestions';
+import { CodexQuestions, asyncAnswerText, questionAnswersComplete, type CodexQuestionRequest } from './app/CodexQuestions';
 import type { ExplainApproval } from './app/ApprovalCard';
 import { localCodexSessionId } from './shared/codex-thread.js';
 import { openRemoteLinkedFileInCode } from './app/remoteLinkedFiles';
@@ -10118,8 +10118,8 @@ const App: React.FC = () => {
         ) as CodexQuestionRequest | undefined;
         if (!request) return { ok: false, error: 'This question is no longer waiting for an answer.' };
         const answers = command.answers ?? {};
-        if (!request.questions.every((question) => (answers[question.id] ?? []).some((value) => value.trim()))) {
-          return { ok: false, error: 'Every question needs an answer.' };
+        if (!questionAnswersComplete(request, (id) => answers[id] ?? [])) {
+          return { ok: false, error: 'Complete all required fields.' };
         }
         if (!(await claimRemoteSideEffect(canPrepare, claimStart))) {
           return { ok: false, error: 'The answer expired or was cancelled.' };

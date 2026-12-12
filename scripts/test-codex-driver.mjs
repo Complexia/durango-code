@@ -124,7 +124,11 @@ driver = createCodexAppServerDriver({
   },
 });
 
+assert.equal(driver.ownsBrowserTurn('native-thread', 'user-turn'), false);
 await driver.start();
+assert.equal(driver.ownsBrowserTurn('native-thread', 'user-turn'), true);
+assert.equal(driver.ownsBrowserTurn('native-thread', 'another-turn'), false);
+assert.equal(driver.ownsBrowserTurn('other-thread', 'user-turn'), false);
 assert.deepEqual(
   requests.map((request) => request.method),
   ['initialize', 'thread/resume', 'turn/start'],
@@ -180,6 +184,12 @@ driver.handleMessage({
     },
   },
 });
+const childEvent = { threadId: 'child-thread', turn: { id: 'child-turn' } };
+driver.handleMessage({ method: 'turn/started', params: childEvent });
+assert.equal(driver.ownsBrowserTurn('child-thread', 'child-turn'), true);
+assert.equal(driver.ownsBrowserTurn('child-thread', 'user-turn'), false);
+driver.handleMessage({ method: 'turn/completed', params: childEvent });
+assert.equal(driver.ownsBrowserTurn('child-thread', 'child-turn'), false);
 assert.deepEqual(subagentEvents, [
   {
     id: 'child-thread',
@@ -312,6 +322,7 @@ driver.handleMessage({
   params: { threadId: 'native-thread', turn: { id: 'user-turn', status: 'completed' } },
 });
 assert.equal(runEnded, 1);
+assert.equal(driver.ownsBrowserTurn('native-thread', 'user-turn'), false);
 
 const recoveryRequests = [];
 const recoveryActivities = [];
@@ -797,12 +808,17 @@ let inputChanges = 0;
 let astraRunEnded = 0;
 let astraDriver;
 let handleAstraSteer = null;
+let legacyGranularError = false;
 const astraChild = { stdin: { write: (line) => {
   const message = JSON.parse(line);
   astraWire.push(message);
   if (!message.method || message.id === undefined) return;
   if (message.method === 'turn/steer' && handleAstraSteer) {
     handleAstraSteer(message);
+    return;
+  }
+  if (legacyGranularError && message.method === 'thread/resume' && message.params.approvalPolicy?.granular) {
+    queueMicrotask(() => astraDriver.handleMessage({ id: message.id, error: { code: -32602, message: 'unknown variant granular' } }));
     return;
   }
   const result = message.method === 'thread/resume'
@@ -888,6 +904,86 @@ astraDriver.handleMessage({ method: 'serverRequest/resolved', params: { threadId
 assert.equal(astraDriver.getUserInputs().length, 1);
 astraDriver.handleMessage({ method: 'serverRequest/resolved', params: { threadId: 'astra-native', requestId: 'question-2' } });
 assert.equal(astraDriver.getUserInputs().length, 0, 'server-resolved questions disappear');
+// MCP elicitations need a real decision even when the run has full access.
+assert.deepEqual(astraWire.find((message) => message.method === 'thread/resume').params.approvalPolicy, {
+  granular: { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true },
+});
+const elicit = (id, overrides = {}) => astraDriver.handleMessage({
+  id, method: 'mcpServer/elicitation/request', params: {
+    threadId: 'astra-native', turnId: 'astra-turn', mode: 'form', serverName: 'chrome',
+    message: 'Allow access to example.org?', requestedSchema: { type: 'object', properties: {} }, ...overrides,
+  },
+});
+const elicitationResult = (id) => astraWire.find((m) => m.id === id)?.result;
+const cancelledPrompt = { action: 'cancel', content: null, _meta: null };
+const approvePrompt = { mcp_decision: ['Approve'] };
+elicit('foreign-mcp', { threadId: 'someone-else' });
+assert.equal(elicitationResult('foreign-mcp'), undefined);
+elicit('stale-mcp', { turnId: 'previous' });
+assert.deepEqual(elicitationResult('stale-mcp'), cancelledPrompt);
+elicit('unsupported-mcp', { mode: 'openai/userVerification' });
+assert.deepEqual(elicitationResult('unsupported-mcp'), cancelledPrompt);
+assert.equal(astraDriver.getUserInputs().length, 0);
+elicit('site-consent', { _meta: { persist: 'always', private: 'not-for-renderer' } });
+const [sitePrompt] = astraDriver.getUserInputs();
+assert.equal(sitePrompt.elicitation, true);
+assert.match(sitePrompt.detail, /example.org/);
+assert.match(sitePrompt.questions[0].question, /chrome/);
+assert.doesNotMatch(JSON.stringify(sitePrompt), /not-for-renderer/);
+assert.equal(elicitationResult('site-consent'), undefined);
+assert.equal(astraDriver.answerUserInput('site-consent', {}), false);
+assert.equal(astraDriver.answerUserInput('site-consent', approvePrompt), true);
+assert.deepEqual(elicitationResult('site-consent'), { action: 'accept', content: {}, _meta: null });
+assert.equal(astraDriver.answerUserInput('site-consent', approvePrompt), false);
+const approvalSchema = {
+  type: 'object', required: ['approval'], properties: {
+    approval: { type: 'string', default: 'always', oneOf: [{ const: 'once', title: 'Once' }, { const: 'session', title: 'This session' }] },
+  },
+};
+elicit('app-consent', { mode: 'openai/form', requestedSchema: approvalSchema, _meta: { persist: ['session', 'always'] } });
+assert.equal(astraDriver.answerUserInput('app-consent', approvePrompt), false, 'never submit a server default');
+assert.equal(astraDriver.answerUserInput('app-consent', { ...approvePrompt, field0: ['always'] }), false);
+assert.equal(astraDriver.answerUserInput('app-consent', { ...approvePrompt, field0: ['session'] }), true);
+assert.deepEqual(elicitationResult('app-consent'), { action: 'accept', content: { approval: 'session' }, _meta: { persist: 'session' } });
+elicit('typed', { requestedSchema: {
+  type: 'object', required: ['remember', 'limit', 'sites'], properties: {
+    remember: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 3 },
+    sites: { type: 'array', minItems: 1, items: { type: 'string', enum: ['a', 'b'] } }, reason: { type: 'string' },
+  },
+} });
+const typedAnswers = { ...approvePrompt, field0: ['No'], field1: ['2'], field2: ['a', 'b'] };
+assert.equal(astraDriver.answerUserInput('typed', { ...typedAnswers, field1: ['4'] }), false);
+assert.equal(astraDriver.answerUserInput('typed', { ...typedAnswers, field2: [] }), false);
+assert.equal(astraDriver.answerUserInput('typed', typedAnswers), true);
+assert.deepEqual(elicitationResult('typed').content, { remember: false, limit: 2, sites: ['a', 'b'] });
+elicit('decline-mcp', { requestedSchema: approvalSchema });
+assert.equal(astraDriver.answerUserInput('decline-mcp', { mcp_decision: ['Decline'] }), true);
+assert.deepEqual(elicitationResult('decline-mcp'), { ...cancelledPrompt, action: 'decline' });
+elicit('unsafe-url', { mode: 'url', url: 'javascript:alert(1)' });
+assert.deepEqual(elicitationResult('unsafe-url'), cancelledPrompt);
+elicit('safe-url', { mode: 'url', url: 'https://example.org/auth' });
+assert.match(astraDriver.getUserInputs()[0].detail, /https:\/\/example.org\/auth/);
+assert.equal(elicitationResult('safe-url'), undefined);
+assert.equal(astraDriver.answerUserInput('safe-url', approvePrompt), false);
+assert.equal(astraDriver.answerUserInput('safe-url', { mcp_decision: ['Completed'] }), true);
+assert.deepEqual(elicitationResult('safe-url'), { action: 'accept', content: null, _meta: null });
+elicit('child-mcp', { threadId: 'astra-child', turnId: 'child-turn' });
+assert.equal(astraDriver.getUserInputs().length, 1);
+astraDriver.handleMessage({ method: 'serverRequest/resolved', params: { threadId: 'astra-child', requestId: 'child-mcp' } });
+assert.equal(astraDriver.answerUserInput('child-mcp', approvePrompt), false);
+assert.equal(elicitationResult('child-mcp'), undefined);
+astraDriver.handleMessage({ method: 'turn/started', params: { threadId: 'astra-child', turn: { id: 'child-turn' } } });
+elicit('child-stale', { threadId: 'astra-child', turnId: 'old-turn' });
+assert.deepEqual(elicitationResult('child-stale'), cancelledPrompt);
+elicit('child-pending', { threadId: 'astra-child', turnId: 'child-turn' });
+elicit('parent-pending');
+astraDriver.handleMessage({ method: 'turn/completed', params: { threadId: 'astra-child', turn: { id: 'child-turn' } } });
+assert.deepEqual(elicitationResult('child-pending'), cancelledPrompt);
+assert.equal(astraDriver.answerUserInput('parent-pending', { mcp_decision: ['Cancel'] }), true);
+assert.deepEqual(elicitationResult('parent-pending'), cancelledPrompt);
+astraDriver.handleMessage({ id: 'permissions', method: 'item/permissions/requestApproval', params: { threadId: 'astra-native' } });
+assert.deepEqual(elicitationResult('permissions'), { permissions: {}, scope: 'turn' });
+elicit('stopped-mcp');
 ask('question-3');
 astraDriver.handleMessage({ method: 'item/completed', params: { threadId: 'astra-native', item: { ...asyncItem, id: 'stopped-question' } } });
 await astraDriver.dispose();
@@ -895,7 +991,35 @@ assert.equal(astraDriver.getUserInputs().length, 0);
 assert.equal(completedQuestions.list('orion-astra').length, 0, 'Stop must not retain unanswered questions');
 assert.deepEqual(astraWire.find((message) => message.id === 'question-3' && message.result)?.result, { answers: {} }, 'Stop settles unanswered requests without choosing for the user');
 assert.equal(astraDriver.answerUserInput('question-3', { choice: ['A'] }), false);
+assert.deepEqual(elicitationResult('stopped-mcp'), cancelledPrompt);
+assert.equal(astraDriver.answerUserInput('stopped-mcp', approvePrompt), false);
 assert.ok(inputChanges >= 6);
+
+astraDriver = makeAstraDriver({ action: 'resume' });
+await astraDriver.start();
+astraDriver.handleMessage({ method: 'turn/started', params: { threadId: 'astra-native', turn: { id: 'goal-mcp' } } });
+elicit('stopped-goal', { turnId: 'goal-mcp' });
+await astraDriver.stopGoalRun();
+assert.deepEqual(elicitationResult('stopped-goal'), cancelledPrompt);
+assert.equal(astraDriver.getUserInputs().length, 0);
+await astraDriver.dispose();
+
+astraDriver = makeAstraDriver(undefined, { onUserInput: undefined });
+await astraDriver.start();
+assert.equal(astraWire.findLast((m) => m.method === 'thread/resume').params.approvalPolicy, 'never');
+elicit('unattended');
+assert.deepEqual(elicitationResult('unattended'), cancelledPrompt);
+await astraDriver.dispose();
+
+const beforeLegacy = astraWire.length;
+legacyGranularError = true;
+astraDriver = makeAstraDriver();
+await astraDriver.start();
+legacyGranularError = false;
+assert.deepEqual(astraWire.slice(beforeLegacy).filter((m) => m.method === 'thread/resume').map((m) => m.params.approvalPolicy),
+  [astraWire.find((m) => m.method === 'thread/resume').params.approvalPolicy, 'never']);
+assert.equal(astraWire.slice(beforeLegacy).filter((m) => m.method === 'turn/start').length, 1, 'a fallback cannot replay the user turn');
+await astraDriver.dispose();
 
 // Completion transfers question data before notifying the renderer. It stays
 // answerable after disposal and removal of the run's live driver.
@@ -903,7 +1027,9 @@ astraDriver = makeAstraDriver();
 await astraDriver.start();
 astraDriver.handleMessage({ method: 'item/completed', params: { threadId: 'astra-native', item: { ...asyncItem, id: 'late-question' } } });
 ask('blocking-at-finish');
+elicit('completed-mcp');
 astraDriver.handleMessage({ method: 'turn/completed', params: { threadId: 'astra-native', turn: { id: 'astra-turn', status: 'completed' } } });
+assert.deepEqual(elicitationResult('completed-mcp'), cancelledPrompt);
 await astraDriver.dispose();
 astraDriver = null;
 const retained = completedQuestions.list('orion-astra');
@@ -1572,6 +1698,7 @@ await astraDriver.dispose();
         let acpDriver = null;
         let orionMcp = null;
         let codexAppServerLease = null;
+        let browserHost = null;
         let codexSpawnWatcher = null;
         let kimiSpawnWatcher = null;
         const clearFinalizeTimers = () => {};

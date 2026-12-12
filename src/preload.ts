@@ -180,6 +180,7 @@ const orionApi: OrionBridgeApi = {
   removeOrionMcp: (input) => ipcRenderer.invoke(IPC_CHANNELS.skillsAndMcps.removeOrionMcp, input),
   reconnectOrionMcp: (input) => ipcRenderer.invoke(IPC_CHANNELS.skillsAndMcps.reconnectOrionMcp, input),
   cancelOrionMcpSignIn: (input) => ipcRenderer.invoke(IPC_CHANNELS.skillsAndMcps.cancelOrionMcpSignIn, input),
+  codexMcpRuntime: (input) => ipcRenderer.invoke(IPC_CHANNELS.skillsAndMcps.codexMcpRuntime, input),
   listProviderMcps: (input) => ipcRenderer.invoke(IPC_CHANNELS.skillsAndMcps.listProviderMcps, input),
   shareProviderMcp: (input) => ipcRenderer.invoke(IPC_CHANNELS.skillsAndMcps.shareProviderMcp, input),
   // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui)
