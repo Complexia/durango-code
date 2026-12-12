@@ -403,6 +403,20 @@ try {
     await assert.rejects(providerMcps.withoutCodexNativeMcps(requested, { fresh: false }), /@new-server/);
     await fs.writeFile(fakeCodex, '#!/bin/sh\nexit 1\n');
     await assert.rejects(providerMcps.withoutCodexNativeMcps(requested), /Could not check Durango Code MCP nicknames/);
+    await fs.writeFile(
+      fakeCodex,
+      '#!/bin/sh\necho "Bearer secret-token-must-not-leak" >&2\necho "Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex: npm install -g @openai/codex@latest" >&2\nexit 1\n'
+    );
+    await assert.rejects(
+      providerMcps.withoutCodexNativeMcps(requested),
+      (error) =>
+        /Codex CLI is broken \(missing optional dependency @openai\/codex-darwin-arm64\)/.test(error.message) &&
+        !error.message.includes('secret-token-must-not-leak')
+    );
+    await assert.rejects(
+      providerMcps.withoutCodexNativeMcps(requested, { codexPath: '/nonexistent-codex-binary-for-test' }),
+      /Codex CLI could not be found on PATH/
+    );
     assert.deepEqual(await providerMcps.withoutCodexNativeMcps([]), [], 'no Orion servers requires no discovery');
   } finally {
     await fs.writeFile(fakeCodex, originalCodexScript);

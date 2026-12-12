@@ -53,7 +53,7 @@ const createHarness = ({
       return child;
     },
     connectClient: async (...args) => {
-      const shouldConnect = typeof connect === 'function' ? connect(...args) : connect;
+      const shouldConnect = typeof connect === 'function' ? await connect(...args) : connect;
       if (!shouldConnect) throw new Error('connection failed');
       const child = new FakeChild();
       clients.push(child);
@@ -240,6 +240,64 @@ const createHarness = ({
   assert.equal(replacement.persistent, true);
   assert.equal(servers.length, 2);
   replacement.release();
+  await manager.shutdown();
+}
+
+{
+  const { manager, servers } = createHarness({ idleTimeoutMs: 60_000 });
+  const active = await manager.acquire();
+  assert.equal(active.persistent, true);
+  assert.equal(servers.length, 1);
+
+  // Recycling while a turn is running must drain instead of killing the active turn.
+  await manager.recycle();
+  assert.equal(servers[0].signalCode, null, 'recycle must not kill a server with active clients');
+  assert.equal(manager.snapshot().running, true);
+  assert.equal(manager.snapshot().activeClients, 1);
+
+  // New turns while draining must avoid the retiring server.
+  const duringDrain = await manager.acquire();
+  assert.equal(duringDrain.persistent, false, 'new clients must not reuse a retiring server');
+  assert.equal(servers.length, 1);
+
+  // Once active clients finish, the retiring server shuts down and the next turn gets a fresh one.
+  active.release();
+  await delay(10);
+  assert.equal(servers[0].signalCode, 'SIGTERM', 'retiring server must shut down once idle');
+  assert.equal(manager.snapshot().running, false);
+
+  const fresh = await manager.acquire();
+  assert.equal(fresh.persistent, true);
+  assert.equal(servers.length, 2);
+  fresh.release();
+  await manager.shutdown();
+}
+
+{
+  let releaseConnect;
+  const connectGate = new Promise((resolve) => {
+    releaseConnect = resolve;
+  });
+  let connectCount = 0;
+  const { manager, servers } = createHarness({
+    idleTimeoutMs: 60_000,
+    connect: async () => {
+      connectCount += 1;
+      if (connectCount === 2) await connectGate;
+      return true;
+    },
+  });
+  const active = await manager.acquire();
+  const inFlight = manager.acquire();
+  await delay();
+  await manager.recycle();
+  releaseConnect();
+  const late = await inFlight;
+  assert.equal(late.persistent, false, 'a connection completing after recycle must not attach to a retiring server');
+  assert.equal(servers[0].signalCode, null, 'the existing active client must remain connected');
+  active.release();
+  await delay(10);
+  assert.equal(servers[0].signalCode, 'SIGTERM');
   await manager.shutdown();
 }
 

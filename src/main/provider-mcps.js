@@ -736,6 +736,20 @@ export const withoutClaudeNativeMcps = async (servers, projectPath) => {
   }
 };
 
+// Classify known Codex CLI install failures using strict allowlisted patterns
+// so raw stderr/stdout (which could include credentials) never reaches IPC.
+const codexDiscoveryErrorMessage = (error) => {
+  const text = `${error?.stderr || ''}\n${error?.stdout || ''}\n${error?.message || ''}`;
+  const missingDep = text.match(/Missing optional dependency (@openai\/codex-[a-z0-9-]+)\b/i);
+  if (missingDep) {
+    return `Codex CLI is broken (missing optional dependency ${missingDep[1]}). Reinstall Codex with \`npm install -g @openai/codex@latest\` and try again.`;
+  }
+  if (error?.code === 'ENOENT' || error?.code === 127 || /\bcodex:\s*(?:command )?not found\b/i.test(text)) {
+    return 'Codex CLI could not be found on PATH. Install or reinstall Codex before starting this turn.';
+  }
+  return 'Could not check Durango Code MCP nicknames against the current Codex configuration. Try again before starting this turn.';
+};
+
 export const withoutCodexNativeMcps = async (servers, options = {}) => {
   if (!servers?.length) return servers ?? [];
   let sources;
@@ -743,7 +757,7 @@ export const withoutCodexNativeMcps = async (servers, options = {}) => {
     // A cached list or failed discovery cannot establish that names are safe.
     sources = await resolveProviderConnections(await readCodexMcpSources({ ...options, fresh: true }), options);
   } catch (error) {
-    throw new Error('Could not check Durango Code MCP nicknames against the current Codex configuration. Try again before starting this turn.', { cause: error });
+    throw new Error(codexDiscoveryErrorMessage(error), { cause: error });
   }
   return withoutNativeMcps(servers, sources, 'codex', options.cwd);
 };

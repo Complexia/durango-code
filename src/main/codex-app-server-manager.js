@@ -319,8 +319,9 @@ export const createCodexAppServerManager = ({
       }
       return { persistent: false, child: null, release: () => {} };
     }
-    if (permanentlyStopped || server !== current) {
+    if (permanentlyStopped || server !== current || current.unusable) {
       child.kill?.('SIGTERM');
+      if (server === current && current.unusable) scheduleIdleRecycle();
       return { persistent: false, child: null, release: () => {} };
     }
     current.connectFailures = 0;
@@ -352,9 +353,21 @@ export const createCodexAppServerManager = ({
     endpoint: server?.endpoint ?? null,
   });
 
+  const recycle = () => {
+    // Active turns share this app-server; killing it mid-turn aborts every
+    // running thread. Drain it instead so in-flight turns finish, new turns
+    // avoid it, and it shuts down as soon as activeClients reaches zero.
+    if (activeClients > 0) {
+      clearIdleTimer();
+      if (server) server.unusable = true;
+      return Promise.resolve();
+    }
+    return stop();
+  };
+
   return {
     acquire,
-    recycle: () => stop(),
+    recycle,
     shutdown: () => stop({ permanent: true }),
     snapshot,
   };

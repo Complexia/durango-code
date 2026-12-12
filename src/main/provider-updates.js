@@ -32,7 +32,11 @@ export const providerUpdaterConfigs = [
     label: 'Codex',
     command: 'codex',
     packageName: '@openai/codex',
+    // OpenAI publishes the meta-package before all platform optional
+    // dependencies finish uploading; wait until this platform's binary exists.
+    readLatestVersion: () => readCodexLatestVersion(),
     updateCommands: [['update']],
+    verifyAfterUpdate: true,
     authCommands: [['login']],
     statusCommand: ['login', 'status'],
   },
@@ -328,8 +332,56 @@ export const readCliVersion = async (command, versionPattern, env) => {
       env
     );
     return extractVersion(`${stdout}\n${stderr}`, versionPattern);
-  } catch (error) {
-    return extractVersion(getProcessErrorMessage(error), versionPattern);
+  } catch {
+    // A crashed CLI often prints a runtime version in its stack trace
+    // (e.g. `Node.js v22.23.2` when an optional platform binary is missing);
+    // never mistake a non-zero exit for an installed CLI version.
+    return null;
+  }
+};
+
+export const codexPlatformOptionalDep = (platform = process.platform, arch = process.arch) => {
+  if (!['darwin', 'linux', 'win32'].includes(platform) || !['x64', 'arm64'].includes(arch)) {
+    return null;
+  }
+  return `@openai/codex-${platform}-${arch}`;
+};
+
+export const codexPlatformPackageSpec = (
+  optionalDependencies,
+  platform = process.platform,
+  arch = process.arch
+) => {
+  const depName = codexPlatformOptionalDep(platform, arch);
+  if (!depName || !optionalDependencies || typeof optionalDependencies !== 'object') return null;
+  const spec = optionalDependencies[depName];
+  if (typeof spec !== 'string' || !spec.trim()) return null;
+  const trimmed = spec.trim();
+  return trimmed.startsWith('npm:') ? trimmed.slice('npm:'.length) : `${depName}@${trimmed}`;
+};
+
+export const readCodexLatestVersion = async ({
+  run = runShellCommand,
+  platform = process.platform,
+  arch = process.arch,
+} = {}) => {
+  try {
+    const { stdout } = await run(
+      `npm view ${shellQuote('@openai/codex@latest')} version optionalDependencies --json`,
+      20000
+    );
+    const parsed = parseJsonFromOutput(stdout);
+    const version = parseVersion(parsed?.version);
+    if (!version) return null;
+    const platformSpec = codexPlatformPackageSpec(parsed?.optionalDependencies, platform, arch);
+    if (!platformSpec) return version;
+    const { stdout: platformStdout } = await run(
+      `npm view ${shellQuote(platformSpec)} version`,
+      20000
+    );
+    return parseVersion(platformStdout) ? version : null;
+  } catch {
+    return null;
   }
 };
 

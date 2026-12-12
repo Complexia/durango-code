@@ -42,6 +42,7 @@ import {
   providerUpdaterConfigs,
   readClaudeUpdateChannel,
   readCliVersion,
+  readCodexLatestVersion,
   resolveAntigravityTerminalAuthArgs,
   resolveMiseTool,
   startAntigravityLogin,
@@ -69,6 +70,60 @@ assert.equal(
   false,
   'the managed Muse update should not invoke the launcher once before progress tracking starts'
 );
+
+const codexConfig = providerUpdaterConfigs.find((config) => config.id === 'codex');
+assert.ok(codexConfig?.readLatestVersion, 'Codex should verify platform package availability before advertising updates');
+assert.equal(
+  codexConfig.verifyAfterUpdate,
+  true,
+  'a Codex update that installs a broken or stale binary should not report success'
+);
+
+{
+  const incompleteMeta = JSON.stringify({
+    version: '0.177.4',
+    optionalDependencies: {
+      '@openai/codex-darwin-arm64': 'npm:@openai/codex@0.177.4-darwin-arm64',
+    },
+  });
+  assert.equal(
+    await readCodexLatestVersion({
+      platform: 'darwin',
+      arch: 'arm64',
+      run: async (command) => {
+        if (command.includes('optionalDependencies')) return { stdout: incompleteMeta };
+        throw new Error('404 Not Found - @openai/codex@0.177.4-darwin-arm64');
+      },
+    }),
+    null,
+    'Codex update check must wait until the platform optional dependency is published'
+  );
+  assert.equal(
+    await readCodexLatestVersion({
+      platform: 'darwin',
+      arch: 'arm64',
+      run: async (command) => {
+        if (command.includes('optionalDependencies')) return { stdout: incompleteMeta };
+        return { stdout: '' };
+      },
+    }),
+    null,
+    'Codex update check must treat an empty npm view version response as unpublished'
+  );
+  assert.equal(
+    await readCodexLatestVersion({
+      platform: 'darwin',
+      arch: 'arm64',
+      run: async (command) => {
+        if (command.includes('optionalDependencies')) return { stdout: incompleteMeta };
+        assert.match(command, /@openai\/codex@0\.177\.4-darwin-arm64/);
+        return { stdout: '0.177.4-darwin-arm64\n' };
+      },
+    }),
+    '0.177.4',
+    'Codex update check should report the latest version once the platform binary is published'
+  );
+}
 
 const claudeConfig = providerUpdaterConfigs.find((config) => config.id === 'claude');
 assert.ok(claudeConfig?.readLatestVersion, 'Claude Code should resolve its latest version from its install source');
@@ -222,6 +277,22 @@ sleep 2
     await readCliVersion(fixtureCommand),
     null,
     'the fixture should reject an unguarded version read'
+  );
+
+  const crashingCommand = path.join(fixtureDir, 'crashing-codex');
+  await writeFile(
+    crashingCommand,
+    `#!/bin/sh
+printf 'Error: Missing optional dependency @openai/codex-darwin-arm64\\nNode.js v22.23.2\\n' >&2
+exit 1
+`,
+    'utf8'
+  );
+  await chmod(crashingCommand, 0o755);
+  assert.equal(
+    await readCliVersion(crashingCommand),
+    null,
+    'a crashing CLI must never be mistaken for an installed version via its Node.js stack trace'
   );
 
   const disabledLog = path.join(fixtureDir, 'disabled-invoked.log');
