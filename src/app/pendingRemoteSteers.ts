@@ -1,5 +1,25 @@
 import { useSyncExternalStore } from 'react';
-import type { FileAttachment, Message } from '../store';
+import type { FileAttachment, Message, QueuedMessage, Thread } from '../store';
+
+type FollowUpQueue = Pick<Thread, 'queuedMessages' | 'queuePaused'>;
+
+// Steer now takes a message out of the queue during submission. Restore it
+// before surviving followers without undoing other edits during the request.
+export const queueAfterSteer = (
+  current: FollowUpQueue,
+  message: QueuedMessage,
+  original?: FollowUpQueue
+): FollowUpQueue => {
+  const next = [...(current.queuedMessages ?? [])];
+  if (next.some((queued) => queued.id === message.id)) return {};
+  const previous = original?.queuedMessages ?? [];
+  const at = previous.findIndex((queued) => queued.id === message.id);
+  const followers = new Set(at < 0 ? [] : previous.slice(at + 1).map((queued) => queued.id));
+  const before = next.findIndex((queued) => followers.has(queued.id));
+  const restorePause = at >= 0 && original?.queuePaused && !next.length;
+  next.splice(before === -1 ? next.length : before, 0, message);
+  return { queuedMessages: next, ...(restorePause ? { queuePaused: true } : {}) };
+};
 
 // A "Steer now" (⌘↩, or a queued bubble's Steer now) on a thread that runs on
 // another machine. The message goes into that machine's turn over the relay,
@@ -48,9 +68,13 @@ export const reconcileRemoteSteers = (
   const taken = new Set<string>();
   for (const steer of pending) {
     const earlier = new Set(steer.earlierIds);
-    const echo = messages.find(
-      (message) =>
-        isSteered(message) && message.content === steer.content && !earlier.has(message.id) && !taken.has(message.id)
+    // Prefer a stable receipt even if the mirror also contains a message
+    // from an older client with identical text.
+    const echo = messages.find((message) =>
+      isSteered(message) && message.steerClientId === steer.id && !taken.has(message.id)
+    ) ?? messages.find((message) =>
+      isSteered(message) && !message.steerClientId && !taken.has(message.id) &&
+      message.content === steer.content && !earlier.has(message.id)
     );
     if (echo) {
       taken.add(echo.id);

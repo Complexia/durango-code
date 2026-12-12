@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain, nativeImage } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeImage } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -33,6 +33,9 @@ import { getProtectedAntigravitySessionIds } from '../../antigravity-storage-hel
 import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations, removeAntigravitySessionFiles } from '../antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from '../antigravity-skills.js';
 import { listSkills } from '../skills.js';
+import { withCodexClient } from '../codex-mcp-runtime.js';
+import { codexSkillCommands } from '../codex-inputs.js';
+import { createCodexSuggestions } from '../codex-suggestions.js';
 import { extractSkillNameFromActivity, normalizeSkillUsageKey, recordSkillUsage } from '../skills-usage.js';
 import { createReasoningStream } from '../reasoning-stream.js';
 import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiStatsFromSessionDisk, watchKimiSubagentSpawns } from '../kimi-driver.js';
@@ -47,6 +50,7 @@ import { getNoProjectDirectoryPath } from '../paths.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns } from '../run-registry.js';
 import { checkCommandAvailable, spawnInShell, spawnSpecForArgv } from '../shell-env.js';
 import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvider, sendsJsonEvents, stringifySummary } from '../stream-adapters.js';
+import { recordCodexLimitUpdate } from '../provider-usage-limits.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
 import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js';
 import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
@@ -72,7 +76,20 @@ const BUILTIN_SLASH_COMMAND_NAMES = new Set([
   'logout',
 ]);
 
-const discoverCodexSlashCommands = async (projectPath) => {
+const discoverCodexSlashCommands = async (projectPath, forceReload = false) => {
+  let lease;
+  try {
+    lease = await codexAppServerManager.acquire();
+    const commands = await withCodexClient(lease, { version: app.getVersion(), requestMs: 2500 },
+      async ({ request }) => codexSkillCommands(await request('skills/list', {
+        cwds: projectPath ? [projectPath] : [], forceReload,
+      })));
+    if (commands) return commands;
+  } catch {
+    // Legacy app-servers can still discover local .agents/skills.
+  } finally {
+    lease?.release();
+  }
   try {
     const trimmedProject =
       typeof projectPath === 'string' && projectPath.trim() ? projectPath.trim() : undefined;
@@ -150,6 +167,7 @@ export function registerAgentTurnIpc({
   // turns or overlapping discovery promises cannot overwrite newer slash commands.
   let antigravitySkillsGeneration = 0;
   let codexSkillsGeneration = 0;
+  const codexSuggestions = createCodexSuggestions({ manager: codexAppServerManager, version: app.getVersion() });
   const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
     { name: 'compact', description: 'Compact conversation history to free context window', argumentHint: '' },
     { name: 'goal', description: 'Run a long-horizon goal autonomously', argumentHint: '<objective>' },
@@ -207,7 +225,7 @@ export function registerAgentTurnIpc({
 
     await Promise.all(
       [...projectPaths].map(async (projectPath) => {
-        const commands = await discoverCodexSlashCommands(projectPath || null);
+        const commands = await discoverCodexSlashCommands(projectPath || null, true);
         if (generation !== codexSkillsGeneration) return;
         for (const win of windows) {
           if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
@@ -333,6 +351,7 @@ export function registerAgentTurnIpc({
       return { ok: false, error: appShutdownError() };
     }
     const runId = input?.runId || crypto.randomUUID();
+    codexSuggestions.cancel(input?.threadId);
     // Synchronous, before the first await: IPC handlers start in arrival
     // order, so a stop/steer sent after this runTurn is guaranteed to see the
     // entry (or the fully registered run).
@@ -503,7 +522,7 @@ export function registerAgentTurnIpc({
 
       // A branched thread's first turn must not resume the parent's session in
       // place. claude/opencode fork natively via CLI flags and antigravity forks
-      // natively over ACP `session/fork`; codex/cursor/grok sessions are copied
+      // natively over ACP `session/fork`. Codex uses thread/fork. Other sessions are copied
       // on disk here and the copy is resumed instead. If the copy fails, start
       // fresh — never touch the parent's session.
       let initialResumeId =
@@ -514,6 +533,7 @@ export function registerAgentTurnIpc({
       const forkWithNativeFlag =
         forkRequested &&
         (model.providerId === 'claude' ||
+          model.providerId === 'codex' ||
           model.providerId === 'opencode' ||
           model.providerId === 'antigravity');
       if (forkRequested && !forkWithNativeFlag) {
@@ -543,7 +563,7 @@ export function registerAgentTurnIpc({
         model.providerId === 'codex' &&
         Boolean(input.codexReview) &&
         typeof input.codexReview === 'object';
-      const useCodexAppServer = model.providerId === 'codex' && !input.aside;
+      const useCodexAppServer = model.providerId === 'codex';
       // Thread + model for `durango-code change create|amend` (durango-agent-env.js).
       const runAgentEnv = input.aside ? {} : durangoAgentEnv({ threadId: input.threadId, model });
       // Resolve user/plugin MCP definitions before allocating the per-run
@@ -1002,7 +1022,7 @@ export function registerAgentTurnIpc({
       };
       // Resumed codex runs emit no thread.started — the resumed session id IS
       // the parent thread id.
-      if (model.providerId === 'codex' && resumeSessionId) ensureCodexSpawnWatcher(resumeSessionId);
+      if (model.providerId === 'codex' && resumeSessionId && !forkRequested && !input.aside) ensureCodexSpawnWatcher(resumeSessionId);
 
       const inspectForSubagents = (parsed) => {
         if (model.providerId === 'codex') {
@@ -1058,18 +1078,15 @@ export function registerAgentTurnIpc({
       const activitySkillsThisTurn = new Set();
       const promptSkillRecorded = new Set();
 
-      // Detect explicit `/<skill>` prompts for Antigravity/Codex without slowing
+      // Detect explicit `/<skill>` prompts for Antigravity without slowing
       // turn startup (Claude records skill invocations via its `Skill` tool call).
-      if (model.providerId === 'antigravity' || model.providerId === 'codex') {
+      if (model.providerId === 'antigravity') {
         const slashPromptMatch =
           typeof input.prompt === 'string' ? input.prompt.trim().match(/^\/([a-zA-Z0-9_-]+)(?:\s|$)/) : null;
         const candidateSlashName = slashPromptMatch ? normalizeSkillUsageKey(slashPromptMatch[1]) : '';
         if (candidateSlashName && !BUILTIN_SLASH_COMMAND_NAMES.has(candidateSlashName)) {
           void (async () => {
-            const discovered =
-              model.providerId === 'codex'
-                ? await discoverCodexSlashCommands(input.projectPath)
-                : await discoverAntigravitySkills({ cwd: input.projectPath }).catch(() => []);
+            const discovered = await discoverAntigravitySkills({ cwd: input.projectPath }).catch(() => []);
             const matched = discovered.find(
               (entry) => normalizeSkillUsageKey(entry?.name) === candidateSlashName
             );
@@ -1086,6 +1103,7 @@ export function registerAgentTurnIpc({
       let exitFallbackTimer = null;
       let terminalEventTimer = null;
       let runStats = null;
+      let codexCheckpoint;
       let antigravitySessionBroken = false;
       // Set once the stream signals a completed turn — a nonzero exit after
       // that (e.g. from the SIGTERM that reaps a lingering agent process) must
@@ -1198,6 +1216,7 @@ export function registerAgentTurnIpc({
             exitCode: finalExitCode,
             changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
             ...(runStats ? { stats: runStats } : {}),
+            ...(codexCheckpoint && !wasStopped && finalExitCode === 0 ? { codexCheckpoint } : {}),
             ...(finalExitCode === 0
               ? {}
               : {
@@ -1884,9 +1903,10 @@ export function registerAgentTurnIpc({
         : useCodexAppServer
           ? createCodexAppServerDriver({
               child,
+              queueContexts: persistentCodexAppServer ? codexAppServerLease?.codexQueueContexts : undefined,
               cwd: input.projectPath,
               model,
-              input: { ...runtimeInput, orionMcp },
+              input: { ...runtimeInput, orionMcp, forkSession: forkRequested && resumeSessionId === initialResumeId },
               goal: input.codexGoal,
               review: input.codexReview,
               resumeSessionId,
@@ -1895,7 +1915,16 @@ export function registerAgentTurnIpc({
                 ...sharedDriverCallbacks,
                 onStats: (stats) => {
                   runStats = stats;
+                  if (!input.aside && !finalized) emitAgentEvent(event.sender, {
+                    runId, threadId: input.threadId, type: 'codexStats', stats,
+                  });
                 },
+                onCheckpoint: checkpoint => { codexCheckpoint = checkpoint; },
+                onRateLimits: recordCodexLimitUpdate,
+                onPlan: (text, streamed) => emitAgentEvent(event.sender, {
+                  runId, threadId: input.threadId, type: 'codexPlan',
+                  ...(streamed && text ? { planRevision: { streamed, text } } : {}),
+                }),
                 onSubagent: receiveCodexSubagentMetadata,
                 onGoal: (goal) => {
                   emitAgentEvent(event.sender, {
@@ -1906,6 +1935,31 @@ export function registerAgentTurnIpc({
                   });
                 },
                 onRunEnd: finishDriverRun,
+                // Use the actual resolved inputs so /skill doesn't require a
+                // second discovery RPC or record an unrelated fallback path.
+                onPromptSkills: (inputs) => {
+                  for (const item of inputs) {
+                    if (item.type !== 'skill') continue;
+                    const key = normalizeSkillUsageKey(item.name);
+                    if (!key || activitySkillsThisTurn.has(key) || promptSkillRecorded.has(key)) continue;
+                    promptSkillRecorded.add(key);
+                    recordSkillUsage(item.name, 'codex');
+                  }
+                },
+                onSuggestionSource: (sessionId, turnId) => {
+                  if (!persistentCodexAppServer || input.providerOptions?.codexPromptSuggestions !== true ||
+                      input.spawnedSubagent || input.aside || input.codexPlan || input.codexGoal ||
+                      input.codexReview || input.codexCompact || stoppedAgentRuns.has(runId) || isAppShutdownRequested()) return;
+                  void codexSuggestions.start({
+                    threadId: input.threadId, runId, sessionId, turnId, endpoint: codexAppServerLease?.endpoint,
+                    publish: (text) => {
+                      if (event.sender.isDestroyed() || isAppShutdownRequested()) return;
+                      emitAgentEvent(event.sender, {
+                        runId, threadId: input.threadId, type: 'prompt-suggestion', suggestion: redactSecrets(text),
+                      });
+                    },
+                  });
+                },
                 onRetainUserInputs: (requests) => completedCodexQuestions.retain(runId, requests),
                 onUserInput: useCodexReview ? undefined : emitDriverUserInput,
               },
@@ -1921,7 +1975,10 @@ export function registerAgentTurnIpc({
         acpDriver.aside = Boolean(input.aside);
         antigravityRunDrivers.set(runId, acpDriver);
       }
-      if (useCodexAppServer && !useCodexGoal && !useCodexReview && acpDriver) {
+      // Stop needs the live driver even for review and compaction. Closing
+      // a shared socket alone leaves those turns running. The driver rejects
+      // steering and settings changes for both kinds of turn.
+      if (useCodexAppServer && !useCodexGoal && acpDriver) {
         codexSteerableRunDrivers.set(runId, acpDriver);
       }
 
@@ -2206,7 +2263,7 @@ export function registerAgentTurnIpc({
   };
 
   const steerImageValidationOptionsForRun = (runId) => {
-    if (codexSteerableRunDrivers.has(runId)) return imageValidationOptionsForProvider('codex');
+    if (codexSteerableRunDrivers.has(runId) || codexGoalRunDrivers.has(runId)) return imageValidationOptionsForProvider('codex');
     if (fxSteerableRunDrivers.has(runId)) return imageValidationOptionsForProvider('fx');
     if (antigravityRunDrivers.has(runId)) return imageValidationOptionsForProvider('antigravity');
     return imageValidationOptionsForProvider('claude');
@@ -2215,7 +2272,7 @@ export function registerAgentTurnIpc({
   // Deliver a message into the provider's active turn. Codex has a native
   // turn/steer RPC, fx a steering session/prompt; Claude interrupts its
   // blocking SDK loop and immediately continues it. False preserves the message as an ordinary queued follow-up.
-  ipcMain.handle('agent:steerTurn', async (_event, runId, text, attachments) => {
+  ipcMain.handle('agent:steerTurn', async (_event, runId, text, attachments, options) => {
     if (typeof runId !== 'string' || typeof text !== 'string' || !text) return false;
     const validationOptions = steerImageValidationOptionsForRun(runId);
     try {
@@ -2227,7 +2284,12 @@ export function registerAgentTurnIpc({
       }
       // A steered turn may continue in a new transcript message.
       forgetAgentRunOutputMessage(runId);
-      if (await steerCodexAppServerRun(runId, text, attachments)) return true;
+      const codexResult = await steerCodexAppServerRun(runId, text, attachments, {
+        ...(typeof options?.clientUserMessageId === 'string' && options.clientUserMessageId.length <= 128
+          ? { clientUserMessageId: options.clientUserMessageId } : {}),
+        ...(typeof options?.rawText === 'string' ? { rawText: options.rawText } : {}),
+      });
+      if (codexResult) return codexResult;
       if (await steerFxRun(runId, text, attachments)) return true;
       if (await steerAntigravityRun(runId, text, attachments)) return true;
       return await steerClaudeSdkRun(runId, text, attachments);
@@ -2256,8 +2318,16 @@ export function registerAgentTurnIpc({
       status: 'done',
     };
     if (typeof runId === 'string' && runId) {
+      const codexResult = await steerCodexAppServerRun(runId, text, []);
+      if (codexResult?.deliveryUnconfirmed) {
+        // Do not resend an answer that may already have reached Codex.
+        emitAgentEvent(event.sender, { runId, threadId, type: 'activity', activity: {
+          ...activity, title: 'Codex could not confirm delivery of your answer.',
+        } });
+        return true;
+      }
       if (
-        (await steerCodexAppServerRun(runId, text, [])) ||
+        codexResult ||
         (await steerFxRun(runId, text, [])) ||
         (await steerAntigravityRun(runId, text, []))
       ) {
@@ -2336,6 +2406,7 @@ export function registerAgentTurnIpc({
   });
 
   ipcMain.handle('agent:stopTurn', async (_event, runId, options) => {
+    codexSuggestions.cancel(activeAgentRuns.get(runId)?.threadId, runId);
     if (await interruptClaudeSdkRun(runId, options)) return true;
     const run = activeAgentRuns.get(runId);
     if (!run) {
@@ -2380,17 +2451,35 @@ export function registerAgentTurnIpc({
     return true;
   });
 
-  ipcMain.handle('agent:codexGoal', async (_event, input) => {
+  ipcMain.handle('agent:codexStepSettings', async (_event, input) => {
+    const driver = codexSteerableRunDrivers.get(input?.runId);
+    if (!driver) return { ok: false, error: 'That Codex turn is no longer running.' };
+    const model = (await getAgentModels()).find(m => m.id === input.modelId && m.providerId === 'codex');
+    if (!model || codexSteerableRunDrivers.get(input.runId) !== driver) {
+      return { ok: false, error: 'No running Codex turn for these settings.' };
+    }
+    return driver.changeStepSettings({ ...input, model });
+  });
+
+  const runThreadOperation = async (input, allowed) => {
     const threadId = typeof input?.threadId === 'string' ? input.threadId : '';
     try {
       if (isAppShutdownRequested()) {
         return { ok: false, error: appShutdownError() };
       }
-      if (!input?.sessionId || !threadId || !input?.projectPath || !input?.action) {
+      if ((!input?.sessionId && !['search', 'limits'].includes(input?.action)) || !threadId || !input?.projectPath || !input?.action) {
         return { ok: false, error: 'Missing sessionId, threadId, projectPath, or action.' };
       }
-      if (!['pause', 'clear', 'get'].includes(input.action)) {
-        return { ok: false, error: `Unsupported goal action: ${input.action}` };
+      if (!allowed.includes(input.action)) {
+        return { ok: false, error: `Unsupported Codex action: ${input.action}` };
+      }
+      if (['terminals', 'terminate', 'clean', 'memories', 'enableMemory', 'disableMemory'].includes(input.action)) {
+        for (const drivers of [codexSteerableRunDrivers, codexGoalRunDrivers]) {
+          for (const driver of drivers.values()) {
+            const live = driver.threadCommand(input);
+            if (live) return await live;
+          }
+        }
       }
       const controller = new AbortController();
       const operationEntry = { controller, promise: null };
@@ -2413,6 +2502,8 @@ export function registerAgentTurnIpc({
             threadId,
             cwd: input.projectPath,
             action: input.action,
+            processId: input.processId,
+            query: input.query,
             signal: controller.signal,
             ...(appServerLease.persistent
               ? { appServerChild: appServerLease.child }
@@ -2433,10 +2524,15 @@ export function registerAgentTurnIpc({
       console.error('agent:codexGoal error', error);
       return { ok: false, error: error?.message ?? String(error) };
     }
-  });
+  };
+  ipcMain.handle('agent:codexGoal', (_event, input) => runThreadOperation(input, ['pause', 'clear', 'get']));
+  ipcMain.handle('agent:codexThreadCommand', (_event, input) => runThreadOperation(input, [
+    'terminals', 'terminate', 'clean', 'memories', 'enableMemory', 'disableMemory', 'limits', 'search', 'voice',
+  ]));
 
   async function disposeAgentThreadRuntime(threadId) {
     if (typeof threadId !== 'string' || !threadId) return false;
+    codexSuggestions.cancel(threadId);
     // Cancel and drain startup work too. It may not own a child process yet,
     // but it can still be resolving sessions, and must not spawn after its
     // workspace is removed.

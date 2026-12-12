@@ -35,6 +35,7 @@ export const createThreadSteeringCoordinator = () => {
 
 export const classifySteerTurnResult = (result) => {
   if (result === true) return { status: 'steered' };
+  if (result?.deliveryUnconfirmed === true) return { status: 'unconfirmed' };
   if (
     result &&
     typeof result === 'object' &&

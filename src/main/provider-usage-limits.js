@@ -920,6 +920,18 @@ export const configureCodexLiveLimits = (manager, clientVersion) => {
   codexReader = () => readCodexLiveLimits(manager, clientVersion);
 };
 
+// Rolling notifications are sparse. Keep existing quota metadata, ignore
+// other products' windows and let the normal refresh fill missing fields.
+export const recordCodexLimitUpdate = snapshot => {
+  if (!snapshot || (snapshot.limitId && snapshot.limitId !== 'codex')) return;
+  const update = codexLimitsFromRateLimitsRead({ rateLimits: snapshot });
+  if (!update?.value || (!update.value.primary && !update.value.secondary)) return;
+  const previous = cache.get('codex')?.value;
+  if (!previous && (!update.value.primary || !update.value.secondary)) return;
+  const available = Object.fromEntries(Object.entries(update.value).filter(([, value]) => value != null));
+  cache.set('codex', { ...update, value: { ...previous, ...available } });
+};
+
 const readOnce = (providerId) => {
   if (!inFlight.has(providerId)) {
     const pending = readers[providerId]()

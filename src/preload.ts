@@ -215,7 +215,7 @@ const orionApi: OrionBridgeApi = {
   listSlashCommands: (input) => ipcRenderer.invoke(IPC_CHANNELS.agent.listSlashCommands, input),
   clearClaudeSession: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.agent.clearClaudeSession, threadId),
   onSlashCommands: (callback) => subscribe(IPC_CHANNELS.agent.slashCommands, callback),
-  steerAgentTurn: (runId, text, attachments) => ipcRenderer.invoke(IPC_CHANNELS.agent.steerTurn, runId, text, attachments),
+  steerAgentTurn: (runId, text, attachments, options) => ipcRenderer.invoke(IPC_CHANNELS.agent.steerTurn, runId, text, attachments, options),
   getClaudeQuestions: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.agent.getClaudeQuestions, threadId),
   answerClaudeQuestions: (runId, requestId, answers) =>
     ipcRenderer.invoke(IPC_CHANNELS.agent.answerClaudeQuestions, runId, requestId, answers),
@@ -226,6 +226,8 @@ const orionApi: OrionBridgeApi = {
     ipcRenderer.invoke(IPC_CHANNELS.agent.discardClaudeBackgroundShellTasks, runId),
   stopAgentTurn: (runId, options) => ipcRenderer.invoke(IPC_CHANNELS.agent.stopTurn, runId, options),
   // Codex goal ops (pause/clear/status) for threads with no live goal run.
+  codexStepSettings: (input) => ipcRenderer.invoke(IPC_CHANNELS.agent.codexStepSettings, input),
+  codexThreadCommand: (input) => ipcRenderer.invoke(IPC_CHANNELS.agent.codexThreadCommand, input),
   codexGoalCommand: (input) => ipcRenderer.invoke(IPC_CHANNELS.agent.codexGoal, input),
   disposeAgentThread: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.agent.disposeThread, threadId),
   generateThreadTitle: (input) => ipcRenderer.invoke(IPC_CHANNELS.agent.generateTitle, input),

@@ -189,6 +189,8 @@ export const IPC_CHANNELS = {
     discardClaudeBackgroundShellTasks: 'agent:discardClaudeBackgroundShellTasks',
     stopTurn: 'agent:stopTurn',
     codexGoal: 'agent:codexGoal',
+    codexStepSettings: 'agent:codexStepSettings',
+    codexThreadCommand: 'agent:codexThreadCommand',
     disposeThread: 'agent:disposeThread',
     generateTitle: 'agent:generateTitle',
     explainApproval: 'agent:explainApproval',

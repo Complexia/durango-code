@@ -81,14 +81,14 @@ export const resolveActiveRunSteerSupport = (options: {
  * left over before another provider's turn.
  */
 export const validateBtwSessionContext = (options: {
-  providerId?: 'claude' | 'antigravity';
+  providerId?: 'claude' | 'antigravity' | 'codex';
   activeRunModelId?: string | null;
   hasActiveRun: boolean;
   latestRunModelId?: string | null;
   findModel: (modelId: string) => Pick<AgentModel, 'providerId'> | undefined;
 }): { ok: true } | { ok: false; error: string } => {
   const providerId = options.providerId ?? 'claude';
-  const providerLabel = providerId === 'antigravity' ? 'Antigravity' : 'Claude';
+  const providerLabel = providerId === 'antigravity' ? 'Antigravity' : providerId === 'codex' ? 'Codex' : 'Claude';
   const article = providerId === 'antigravity' ? 'an' : 'a';
   if (options.hasActiveRun && options.activeRunModelId) {
     const activeModel = options.findModel(options.activeRunModelId);

@@ -22,6 +22,9 @@ export type SlashCommandContext = {
   claudeBacked: boolean;
   /** Embedded Claude Code CLI (PTY) thread — text is delivered verbatim to the TUI. */
   isTerminal: boolean;
+  remote?: boolean;
+  persistentAvailable?: boolean;
+  fastAvailable?: boolean;
 };
 
 export type CodexReviewRequest = {
@@ -81,7 +84,66 @@ export const addPromptContext = (
   return `${context}\n\n${prompt}`;
 };
 
+// These names are reserved by the local Codex composer. Parse exactly one
+// command token, so pasted paths and skill names such as /plan-release still
+// reach Codex. The argument is plain text, never a second slash command.
+const codexCommands = [
+  // Enter on a bare slash should land on a read-only action.
+  ['status', 'Show context, session and usage limits', ''],
+  ['compact', 'Summarize this conversation to free context', ''],
+  ['plan', 'Toggle planning or plan a task before implementing', '[task]'],
+  ['side', 'Open an independent branch beside this thread', '[question]'],
+  ['btw', 'Ask a quick question on a read-only fork', '<question>'],
+  ['fork', 'Branch this conversation into a new thread', ''],
+  ['fast', 'Toggle the Fast service tier', ''],
+  ['reasoning', 'Choose reasoning effort for the next turn', ''],
+  ['persistent', 'Toggle Persistent mode or begin a long-running task', '[task]'],
+  ['search', 'Search local Codex history', '<text>'],
+  ['usage', 'Open usage and billing estimates', ''],
+  ['mcp', 'Manage MCP connections', ''],
+  ['memories', 'View memory or change its use in this thread', '[on | off]'],
+  ['voice', 'Check realtime voices and optionally open this thread in ChatGPT Desktop', ''],
+  ['terminals', 'List or stop Codex background terminals', '[stop <id> | clean]'],
+  ['init', 'Ask Codex to create project instructions in AGENTS.md', ''],
+  ['new', 'Start a blank thread in this workspace', ''],
+  ['rename', 'Rename this thread', '[title]'],
+  ['pin', 'Pin or unpin this thread', ''],
+  ['archive', 'Move this thread to Settled', ''],
+  ['worktree', 'Start a thread in a new Durango workspace', '[name]'],
+] as const;
+
+const codexCommandNames = new Map(codexCommands.map(([name]) => [String(name), name]));
+export const parseCodexCommand = (value: string) => {
+  const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(value.trim());
+  const name = match && codexCommandNames.get(match[1].toLowerCase());
+  return name ? { name, argument: match?.[2]?.trim() ?? '' } : null;
+};
+
+export const parseCodexThreadAction = (name: 'memories' | 'terminals' | 'search' | 'voice', argument: string) => {
+  if (name === 'voice') return argument ? null : { action: 'voice' as const };
+  if (name === 'search') return argument ? { action: 'search' as const, query: argument } : null;
+  if (!argument) return { action: name };
+  if (name === 'memories') {
+    if (/^on$/i.test(argument)) return { action: 'enableMemory' as const };
+    if (/^off$/i.test(argument)) return { action: 'disableMemory' as const };
+    return null;
+  }
+  if (/^clean$/i.test(argument)) return { action: 'clean' as const };
+  const stop = /^stop\s+(\S+)$/i.exec(argument);
+  return stop ? { action: 'terminate' as const, processId: stop[1] } : null;
+};
+
 export const ORION_SLASH_COMMANDS: OrionSlashCommand[] = [
+  ...codexCommands.map(([name, description, argumentHint]): OrionSlashCommand => ({
+    name,
+    description,
+    argumentHint,
+    appliesTo: ({ providerId, isTerminal, remote, persistentAvailable, fastAvailable }) =>
+      providerId === 'codex' && !isTerminal &&
+      (!remote || ['reasoning', 'fast', 'pin', 'archive', 'usage'].includes(name)) &&
+      (name !== 'persistent' || persistentAvailable !== false) &&
+      (name !== 'fast' || fastAvailable !== false),
+  })),
   {
     name: 'goal',
     description: 'Set a persistent goal the agent pursues across turns',
@@ -291,7 +353,7 @@ export const buildSlashCommandCandidates = (
   }
   if (context.providerId === 'codex') {
     const codex = mergeCommandLists(liveCommands ?? [])
-      .filter((command) => !orionNames.has(command.name))
+      .filter((command) => !orionNames.has(command.name) && !codexCommandNames.has(command.name.toLowerCase()))
       .sort(byName)
       .map((command) => ({ command, source: 'codex' as const }));
     return [...orion, ...codex];

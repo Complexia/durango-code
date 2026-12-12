@@ -1,3 +1,4 @@
+import { useSteerByDefault } from './followUpBehavior';
 import React, {
   useCallback,
   useEffect,
@@ -167,6 +168,9 @@ export type ComposerProps = {
   modelAvailable: boolean;
   claudeBacked: boolean;
   btwAvailable: boolean;
+  codexRemote?: boolean;
+  persistentAvailable?: boolean;
+  fastAvailable?: boolean;
   isTerminalThread: boolean;
   isNativeSubagentThread: boolean;
   workspaceUnavailable: boolean;
@@ -211,6 +215,9 @@ export const Composer = React.memo(function Composer({
   modelAvailable,
   claudeBacked,
   btwAvailable,
+  codexRemote,
+  persistentAvailable,
+  fastAvailable,
   isTerminalThread,
   isNativeSubagentThread,
   workspaceUnavailable,
@@ -741,10 +748,13 @@ export const Composer = React.memo(function Composer({
         providerId,
         claudeBacked,
         isTerminal: isTerminalThread,
+        remote: codexRemote,
+        persistentAvailable,
+        fastAvailable,
       },
       liveSlashCommands
     );
-  }, [claudeBacked, draftStartsWithSlash, isNativeSubagentThread, isTerminalThread, liveSlashCommands, providerId]);
+  }, [claudeBacked, draftStartsWithSlash, isNativeSubagentThread, isTerminalThread, liveSlashCommands, providerId, codexRemote, persistentAvailable, fastAvailable]);
   const slashCommandCandidates = useMemo<SlashCommandCandidate[]>(
     () => (slashToken ? filterSlashCommands(slashCommandPool, slashToken.query) : []),
     [slashCommandPool, slashToken?.query]
@@ -904,7 +914,12 @@ export const Composer = React.memo(function Composer({
     options?: { submit?: boolean }
   ) => {
     if (!candidate) return;
-    const hasArguments = Boolean(candidate.command.argumentHint);
+    // Typing a complete Codex command with optional arguments, then
+    // pressing Enter, runs its no-argument form. Tab still prepares a task.
+    const exactOptional = providerId === 'codex' && candidate.source === 'orion' &&
+      candidate.command.argumentHint?.startsWith('[') &&
+      chatInput.trim().toLowerCase() === '/' + candidate.command.name;
+    const hasArguments = Boolean(candidate.command.argumentHint) && !(options?.submit && exactOptional);
     const nextValue = `/${candidate.command.name}${hasArguments ? ' ' : ''}`;
     setSlashDismissedDraft(null);
     setLocalText(nextValue);
@@ -915,7 +930,8 @@ export const Composer = React.memo(function Composer({
     focusAt(nextValue.length);
   };
 
-  // Handle chat submit: ⏎ sends (or queues mid-run), ⌘⏎ / Ctrl+⏎ steers mid-run.
+  // Explicit commands still go through the command router on plain Enter.
+  const steerByDefault = useSteerByDefault() && steerReady && !chatInput.trimStart().startsWith('/');
   const handleChatKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Guard against IME composition (CJK, dead-key accents, etc.) so Enter /
     // Arrow / Escape act on the IME candidate window instead of submitting.
@@ -1103,7 +1119,7 @@ export const Composer = React.memo(function Composer({
     if (e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
     promptHistoryIndexRef.current = null;
-    if ((e.metaKey || e.ctrlKey) && isSending && steerReady) {
+    if ((e.metaKey || e.ctrlKey) !== steerByDefault && isSending && steerReady) {
       onSteer();
       return;
     }
@@ -1178,7 +1194,9 @@ export const Composer = React.memo(function Composer({
     controller.setAttachments((current) => current.filter((attachment) => attachment.id !== id));
   };
 
-  const steerShortcutHint = formatShortcut('⏎');
+  const modifiedEnter = formatShortcut('⏎');
+  const steerShortcutHint = steerByDefault ? '⏎' : modifiedEnter;
+  const queueShortcutHint = steerByDefault ? modifiedEnter : '⏎';
 
   return (
     <div
@@ -1285,8 +1303,8 @@ export const Composer = React.memo(function Composer({
           <Sparkles size={12} />
           <span>
             {btwAvailable
-              ? `Aside question — answered by a read-only fork of this thread’s ${providerId === 'antigravity' ? 'Antigravity' : providerId === 'claude' ? 'Claude' : 'Claude or Antigravity'} session. It won’t interrupt the agent or join the thread.`
-              : '/btw is only available on Claude and Antigravity agents for now.'}
+              ? `Aside question — answered by a read-only fork of this thread’s ${providerId === 'antigravity' ? 'Antigravity' : providerId === 'codex' ? 'Codex' : 'Claude'} session. It won’t interrupt the agent or join the thread.`
+              : '/btw requires a local Codex, Claude or Antigravity thread.'}
           </span>
         </div>
       )}
@@ -1557,7 +1575,9 @@ export const Composer = React.memo(function Composer({
                 ? 'Type a prompt — ⏎ sends it to the Claude Code terminal…'
                 : isSending
                   ? steerSupported
-                    ? `Queue a follow-up (⏎) or steer the agent now (${steerShortcutHint})…`
+                    ? steerByDefault
+                      ? `Steer the agent (⏎) or queue a follow-up (${queueShortcutHint})…`
+                      : `Queue a follow-up (⏎) or steer the agent now (${steerShortcutHint})…`
                     : 'Queue a follow-up — sends when the agent finishes (⏎)…'
                   : starting
                     ? 'Starting the agent…'
@@ -1596,7 +1616,7 @@ export const Composer = React.memo(function Composer({
                   type="button"
                   className="send-button"
                   onClick={() => onSend()}
-                  title="Queue — sends when the current run finishes (⏎)"
+                  title={`Queue — sends when the current run finishes (${queueShortcutHint})`}
                   aria-label="Queue message"
                 >
                   <ListPlus size={15} />

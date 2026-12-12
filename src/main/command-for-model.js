@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { chromeDevtoolsMcpPackage, claudeEffortForCli, claudeModelArgForContextWindow, codexReasoningEffortForModel, defaultClaudeContextWindow, defaultClaudeReasoningEffort, defaultCodexServiceTier, defaultMuseReasoningEffort, parseExtraArgs } from './models.js';
+import { chromeDevtoolsMcpPackage, claudeEffortForCli, claudeModelArgForContextWindow, codexReasoningEffortForModel, defaultClaudeContextWindow, defaultClaudeReasoningEffort, codexServiceTierForModel, defaultMuseReasoningEffort, parseExtraArgs } from './models.js';
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexConfigArgs, codexModelConfig, codexPersonalizationConfig, splitCodexConfigContextArgs } from './codex-config.js';
 import { grokPermissionModeForAccessMode } from './grok-access-mode.js';
 import { CLAUDE_CHROME_BROWSER_TIPS } from './claude-chrome.js';
@@ -343,7 +343,7 @@ export const commandForModel = (model, input) => {
       return ['codex', ...configArgs, 'app-server', ...commandArgs];
     }
     const reasoningEffort = codexReasoningEffortForModel(model, input.codexReasoningEffort);
-    const serviceTier = input.codexServiceTier || defaultCodexServiceTier;
+    const serviceTier = codexServiceTierForModel(model, input.codexServiceTier);
     const configArgs = [
       '--config',
       `model_reasoning_effort="${reasoningEffort}"`,

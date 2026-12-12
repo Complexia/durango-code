@@ -7,6 +7,7 @@ export declare const createThreadSteeringCoordinator: () => ThreadSteeringCoordi
 
 export type SteerTurnClassification =
   | { status: 'steered' }
+  | { status: 'unconfirmed' }
   | { status: 'validation_error'; error: string }
   | { status: 'unsteered' };
 

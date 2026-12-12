@@ -64,6 +64,12 @@ export const codexDefaultReasoningEffortForModel = (model) =>
 export const codexReasoningEffortForModel = (model, effort) =>
   clampReasoningEffort(effort, codexReasoningEffortsForModel(model), codexDefaultReasoningEffortForModel(model));
 export const defaultCodexServiceTier = 'default';
+// Older catalogs omit this list. An explicit empty list means no Fast tier.
+export const codexServiceTierForModel = (model, tier) =>
+  tier === 'priority' && (!Array.isArray(model?.codexServiceTiers) ||
+    model.codexServiceTiers.some((option) => option?.id === 'priority'))
+    ? 'priority'
+    : defaultCodexServiceTier;
 export const defaultClaudeReasoningEffort = 'high';
 export const defaultAntigravityReasoningEffort = 'high';
 // Matches the muse CLI's own --reasoning-effort default.
@@ -1140,6 +1146,31 @@ export const codexModelsCachePath = () =>
 export const codexModelLabel = (displayName, slug) =>
   String(displayName || '').trim().replace(/-(?=[A-Za-z])/g, ' ') || humanizeModelSlug(slug);
 
+// The cache uses snake_case and has extra capabilities that model/list
+// doesn't return yet. Only expose typed model metadata to the renderer.
+const codexCapabilities = (row) => {
+  const result = {};
+  const modalities = row.inputModalities ?? row.input_modalities;
+  if (Array.isArray(modalities)) {
+    result.inputModalities = modalities.filter((type) => ['text', 'image', 'audio'].includes(type));
+  }
+  const tiers = row.serviceTiers ?? row.service_tiers ?? row.codexServiceTiers;
+  if (Array.isArray(tiers)) {
+    result.codexServiceTiers = tiers.filter((tier) => tier?.id === 'priority').map((tier) => ({
+      id: tier.id,
+      name: typeof tier.name === 'string' && tier.name.trim() ? tier.name.trim() : 'Fast',
+      description: typeof tier.description === 'string' ? tier.description.trim() : '',
+    }));
+  }
+  const original = row.supportsImageDetailOriginal ?? row.supports_image_detail_original;
+  const experimental = row.supportsExperimentalContext ?? row.supports_experimental_context;
+  if (typeof original === 'boolean') result.supportsImageDetailOriginal = original;
+  if (typeof experimental === 'boolean') result.supportsExperimentalContext = experimental;
+  const contextWindow = row.contextWindow ?? row.context_window;
+  if (Number.isSafeInteger(contextWindow) && contextWindow > 0) result.contextWindow = contextWindow;
+  return result;
+};
+
 export const codexModelsFromCache = (cache) => {
   const priority = (row) => (typeof row.priority === 'number' ? row.priority : Number.MAX_SAFE_INTEGER);
   const seen = new Set();
@@ -1159,6 +1190,7 @@ export const codexModelsFromCache = (cache) => {
         label: codexModelLabel(row.display_name, slug),
         slug,
         command: 'codex',
+        ...codexCapabilities(row),
         ...(description ? { description } : {}),
         ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
         ...(typeof row.default_reasoning_level === 'string' && row.default_reasoning_level
@@ -1188,6 +1220,7 @@ export const codexModelsFromAppServerList = (response) => {
         label: codexModelLabel(row.displayName, slug),
         slug,
         command: 'codex',
+        ...codexCapabilities(row),
         ...(description ? { description } : {}),
         ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
         ...(typeof row.defaultReasoningEffort === 'string' && row.defaultReasoningEffort
@@ -1312,8 +1345,17 @@ export const listCodexModels = async ({
   };
   if (fresh) {
     const live = await probeLive().catch(() => []);
-    if (live.length > 0) return live;
-    return readCached();
+    const cached = await readCached();
+    if (live.length === 0) return cached;
+    const bySlug = new Map(cached.map((model) => [model.slug, model]));
+    return live.map((model) => {
+      const prior = bySlug.get(model.slug);
+      if (!prior) return model;
+      return {
+        ...codexCapabilities(prior),
+        ...model,
+      };
+    });
   }
   const cached = await readCached();
   if (cached.length > 0) return cached;

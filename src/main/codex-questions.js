@@ -34,9 +34,10 @@ export const createCompletedCodexQuestions = () => {
         // true asks the renderer to send a follow-up; 'delivered' records an
         // accepted native reply without sending it a second time.
         if (this.answer(runId, requestId, answers)) return true;
-        if (await driver?.answerAsyncUserInput?.(requestId, answers, text)) {
+        const result = await driver?.answerAsyncUserInput?.(requestId, answers, text);
+        if (result) {
           this.answer(runId, requestId, answers);
-          return 'delivered';
+          return result === 'unconfirmed' ? result : 'delivered';
         }
         // Completion may have transferred the question during the RPC.
         return Boolean(this.answer(runId, requestId, answers));

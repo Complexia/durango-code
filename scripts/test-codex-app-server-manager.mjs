@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createCodexSuggestions } from '../src/main/codex-suggestions.js';
+import { codexSkillCommands, resolveCodexInputs } from '../src/main/codex-inputs.js';
 import { createCodexMcpRuntime } from '../src/main/codex-mcp-runtime.js';
 
 import {
@@ -371,3 +373,90 @@ for (const url of ['file:///path', 'http://login.example/', 'https://user:privat
   assert.equal(released(), 2);
 }
 console.log('Codex MCP runtime tests passed.');
+
+{
+  const skills = { data: [{ skills: [
+    { name: 'build', enabled: true, scope: 'user', path: '/user/build/SKILL.md' },
+    { name: 'build', enabled: true, scope: 'repo', path: '/repo/build/SKILL.md', description: 'Build project' },
+    { name: 'off', enabled: false, scope: 'repo', path: '/repo/off/SKILL.md' },
+  ] }] };
+  assert.deepEqual(codexSkillCommands(skills), [{ name: 'build', description: 'Build project', argumentHint: '' }]);
+  assert.equal(codexSkillCommands(undefined), null);
+  const calls = [];
+  const resolve = (text) => resolveCodexInputs(text, '/repo', 'session', async (method, params) => {
+    calls.push([method, params]);
+    if (method === 'skills/list') return { result: skills };
+    if (method === 'app/installed') return { result: { apps: [
+      { id: 'calendar', runtimeName: 'Calendar', enabled: true, callable: true },
+      { id: 'blocked', enabled: true, callable: false },
+    ] } };
+    if (method === 'plugin/installed') return { result: { marketplaces: [{ plugins: [
+      { id: 'docs@curated', name: 'Docs', installed: true, enabled: true },
+      { id: 'unknown', name: 'Ignored', installed: false, enabled: true },
+    ] }] } };
+    throw new Error('unsupported');
+  });
+  assert.deepEqual(await resolveCodexInputs('$build', '/repo', 'session', async () => { throw new Error('unsupported'); }), []);
+  assert.equal(resolve('ordinary prompt @thread /build $42'), null);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await resolve('/BUILD try $build $off $unlisted'), [
+    { type: 'skill', name: 'build', path: '/repo/build/SKILL.md' },
+  ]);
+  assert.deepEqual(calls[0], ['skills/list', { cwds: ['/repo'] }]);
+  assert.deepEqual(await resolve('[$x](app://calendar) [$x](app://blocked) [@x](plugin://unknown) [@Docs](plugin://docs@curated)'), [
+    { type: 'mention', name: 'Calendar', path: 'app://calendar' },
+    { type: 'mention', name: 'Docs', path: 'plugin://docs@curated' },
+  ]);
+}
+
+{
+  const messages = [];
+  const published = [];
+  let released = 0;
+  let reply = { sourceTurnId: 'turn', text: '  Keep going  ' };
+  const manager = {
+    async acquire() {
+      const child = new FakeChild();
+      child.stdout = new EventEmitter();
+      child.stdin = { write(line) {
+        const msg = JSON.parse(line);
+        messages.push(msg);
+        if (msg.method === 'initialize' || (msg.method === 'thread/sample' && reply)) {
+          const result = msg.method === 'initialize' ? {} : reply;
+          queueMicrotask(() => child.stdout.emit('data', JSON.stringify({ id: msg.id, result }) + '\n'));
+        }
+      } };
+      return { child, endpoint: 'warm', release: () => { released++; } };
+    },
+  };
+  const predictions = createCodexSuggestions({ manager, requestMs: 250, version: '1' });
+  const options = {
+    threadId: 'local', runId: 'run', sessionId: 'session', turnId: 'turn', endpoint: 'warm',
+    publish: (value) => published.push(value),
+  };
+  await predictions.start(options);
+  assert.deepEqual(published, ['Keep going']);
+  assert.deepEqual(messages.map((m) => m.method), ['initialize', 'initialized', 'thread/sample']);
+  const sample = messages.at(-1);
+  assert.equal(sample.params.expectedTurnId, 'turn');
+  assert.equal(sample.params.disableMcp, true);
+  reply = { sourceTurnId: 'old', text: 'stale' };
+  await predictions.start(options);
+  reply = { sourceTurnId: 'turn', text: '/goal proceed' };
+  await predictions.start(options);
+  reply = null;
+  const active = predictions.start(options);
+  await delay(0);
+  predictions.cancel('local', 'other');
+  assert.equal(messages.at(-1).method, 'thread/sample');
+  predictions.cancel('local');
+  await active;
+  assert.equal(messages.at(-1).method, 'thread/sample/cancel');
+  assert.equal(messages.at(-1).params.requestId, messages.at(-2).id);
+  assert.deepEqual(published, ['Keep going']);
+  assert.equal(released, 4);
+  const before = messages.length;
+  await predictions.start({ ...options, endpoint: 'different' });
+  assert.equal(messages.length, before);
+  assert.equal(released, 5);
+}

@@ -287,6 +287,7 @@ const REASONING_EFFORTS = new Set([
   'max',
   'ultracode',
   'ultrathink',
+  'persistent',
 ]);
 
 export const sanitizeReasoningEffort = (value) =>

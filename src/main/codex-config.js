@@ -65,6 +65,7 @@ export const codexUtilityPrivacyOptions = Object.freeze({
 export const codexModelConfig = (model, providerOptions) => {
   const mode = providerOptions?.codexContextManagementMode;
   if (mode === 'disabled') return { 'features.context_management.experimental_mode': false };
+  if (model?.supportsExperimentalContext === false) return {};
   if (mode === 'enabled' || (mode !== 'codex' && model?.slug === 'gpt-6-astra')) {
     return { 'features.context_management.experimental_mode': true };
   }

@@ -1034,6 +1034,7 @@ const requestRendererCommand = (command, timeoutMs, session, onClaim = null) => 
       resolve,
       timer,
       claimed: false,
+      steer: command.kind === 'steerTurn',
       onClaim,
       authorization: {
         session,
@@ -1079,7 +1080,10 @@ export const claimRemoteCommand = ({ commandId, threadId } = {}) => {
   pending.timer = setTimeout(() => {
     if (remoteState.pendingRendererCommands.get(commandId) !== pending) return;
     remoteState.pendingRendererCommands.delete(commandId);
-    pending.resolve({ ok: false, error: 'The host did not confirm the remote command in time.' });
+    pending.resolve({
+      ok: false, error: 'The host did not confirm the remote command in time.',
+      ...(pending.steer ? { deliveryUnconfirmed: true } : {}),
+    });
   }, completionTimeoutMs);
   pending.timer.unref?.();
   try {
@@ -1093,6 +1097,7 @@ export const resolveRemoteCommand = (payload) => {
   if (!pending) return { ok: false };
   settlePendingRendererCommand(payload.commandId, pending, {
     ok: payload?.ok === true,
+    ...(payload?.deliveryUnconfirmed === true ? { deliveryUnconfirmed: true } : {}),
     threadId: typeof payload?.threadId === 'string' ? payload.threadId : undefined,
     projectId: typeof payload?.projectId === 'string' ? payload.projectId : undefined,
     error: typeof payload?.error === 'string' ? payload.error : undefined,
@@ -2378,6 +2383,8 @@ const handleHostRequest = async (session, message) => {
           {
             kind: 'steerTurn',
             threadId: targetThreadId,
+            ...(typeof message.clientUserMessageId === 'string' && /^[0-9a-f-]{36}$/i.test(message.clientUserMessageId)
+              ? { clientUserMessageId: message.clientUserMessageId } : {}),
             prompt: prompt.slice(0, 200_000),
             ...(attachments.length > 0 ? { attachments } : {}),
             ...(callerAccessMode ? { callerAccessMode } : {}),
@@ -2398,7 +2405,9 @@ const handleHostRequest = async (session, message) => {
           if (effectiveThreadId) trackDeviceActiveTurn(session.deviceId, effectiveThreadId);
           applySteerHopRestriction(effectiveThreadId);
         }
-        settleUploadedAttachments(session, attachments, result?.ok === true);
+        // A lost acknowledgement after claim is different from a rejection:
+        // the agent may be reading those uploads already.
+        settleUploadedAttachments(session, attachments, result?.ok === true || result?.deliveryUnconfirmed === true);
         respond(result);
         return;
       }

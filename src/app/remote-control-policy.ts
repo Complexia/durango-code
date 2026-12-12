@@ -249,6 +249,7 @@ export const claimRemoteThreadStart = async (
 };
 
 export type RemoteCommandOutcome = {
+  deliveryUnconfirmed?: boolean;
   ok: boolean;
   threadId?: string;
   /** Durango Chat dispatch: the new thread's title, reported with `running`. */

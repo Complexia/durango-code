@@ -1,0 +1,183 @@
+import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, CircleDashed, ListChecks, X } from 'lucide-react';
+import { useOrionStore, type Thread } from '../store';
+import type { LiveUsageLimits } from '../types';
+import { formatTokenCount } from './activity';
+
+export type CodexContextHandle = { open: () => void };
+
+const CodexLimits = () => {
+  const [limits, setLimits] = useState<LiveUsageLimits['codex'] | null>();
+  useEffect(() => {
+    let cancelled = false;
+    if (!window.orion?.usageLiveLimits) {
+      setLimits(null);
+      return;
+    }
+    void window.orion.usageLiveLimits({ providers: ['codex'] }).then((result) => {
+      if (!cancelled) setLimits(result.ok ? result.limits.codex ?? null : null);
+    }).catch(() => { if (!cancelled) setLimits(null); });
+    return () => { cancelled = true; };
+  }, []);
+  if (limits === undefined) return <span>Checking limits…</span>;
+  if (!limits || !('value' in limits)) return <span>{limits?.detail ?? 'Limits unavailable'}</span>;
+  const windows = [limits.value.primary, limits.value.secondary].filter((entry) => typeof entry?.used_percent === 'number');
+  if (!windows.length) return <span>Limits unavailable</span>;
+  return windows.map((entry, index) => {
+    const minutes = entry?.window_minutes;
+    const label = minutes === 10080 ? 'Weekly' : minutes && minutes % 60 === 0 ? `${minutes / 60}h` : minutes ? `${minutes}m` : 'Plan';
+    return (
+      <div className="flex justify-between gap-3" key={index}>
+        <span>{label} limit</span><span>{Math.max(0, Math.round(100 - entry!.used_percent!))}% remaining</span>
+      </div>
+    );
+  });
+};
+
+// Subscribe here, separate from App, to the last reported snapshot. A new
+// step can start well before its own first token update.
+export const CodexContext = React.forwardRef<CodexContextHandle, {
+  thread: Thread;
+  model: string;
+  busy: boolean;
+  contextMode: string;
+  onCompact: () => void;
+  onUsage: () => void;
+}>(function CodexContext({ thread, model, busy, contextMode, onCompact, onUsage }, ref) {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const session = thread.pendingForkProviders?.includes('codex') ? undefined : thread.agentSessionIds?.codex;
+  const stats = useOrionStore((state) => {
+    if (!session) return;
+    const messages = state.transcripts[thread.id]?.messages ?? [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (!message.modelId?.startsWith('codex:')) continue;
+      if (message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
+      if (message.stats?.contextTokens !== undefined) return message.stats;
+      // A manual compaction can complete before Codex reports a fresh
+      // usage snapshot. Don't keep displaying the pre-compaction meter.
+      if (message.activities?.some((activity) => activity.kind === 'context' && activity.status === 'done')) return;
+    }
+  });
+  const compactedAt = useOrionStore((state) => {
+    if (!open || !session) return;
+    const messages = state.transcripts[thread.id]?.messages ?? [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (!message.modelId?.startsWith('codex:')) continue;
+      if (message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
+      const compact = message.activities?.findLast((a) => a.kind === 'context' && a.status === 'done');
+      if (compact) return compact.ts;
+    }
+  });
+  useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), []);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const anchor = button.current;
+    const card = panel.current;
+    if (!anchor || !card) return;
+    const position = () => {
+      const rect = anchor.getBoundingClientRect();
+      card.style.left = `${Math.max(12, Math.min(rect.left, window.innerWidth - card.offsetWidth - 12))}px`;
+      card.style.bottom = `${Math.max(12, window.innerHeight - rect.top + 8)}px`;
+      card.style.maxHeight = `${Math.max(80, rect.top - 20)}px`;
+    };
+    const close = (event: PointerEvent) => {
+      if (!card.contains(event.target as Node) && !anchor.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        anchor.focus();
+      }
+    };
+    position();
+    card.focus({ preventScroll: true });
+    window.addEventListener('resize', position);
+    document.addEventListener('pointerdown', close, true);
+    document.addEventListener('keydown', escape, true);
+    return () => {
+      window.removeEventListener('resize', position);
+      document.removeEventListener('pointerdown', close, true);
+      document.removeEventListener('keydown', escape, true);
+    };
+  }, [open]);
+  const percent = stats?.contextWindow && stats.contextTokens != null
+    ? Math.min(100, Math.round(100 * stats.contextTokens / stats.contextWindow)) : null;
+  const cache = stats?.inputTokens && stats.cachedReadTokens != null
+    ? Math.round(100 * stats.cachedReadTokens / stats.inputTokens) : null;
+  const label = percent === null ? 'Codex status' : `Codex status · ${percent}% context used`;
+  return (
+    <>
+      <button
+        type="button"
+        ref={button}
+        aria-label={label}
+        title={label}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        className="attachment-trigger"
+        onClick={() => setOpen((previous) => !previous)}
+      >
+        {percent === null ? <CircleDashed size={17} /> : (
+          <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden>
+            <circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" strokeOpacity=".24" strokeWidth="2.5" />
+            <circle cx="10" cy="10" r="8" fill="none" stroke={percent >= 90 ? 'var(--warning)' : 'currentColor'}
+              strokeWidth="2.5" strokeDasharray={`${percent} 100`} pathLength="100" transform="rotate(-90 10 10)" />
+          </svg>
+        )}
+      </button>
+      {open && createPortal(
+        <div ref={panel} tabIndex={-1} role="dialog" aria-label="Codex status"
+          className="fixed z-[150] grid w-80 max-w-[calc(100vw-24px)] gap-2 overflow-auto rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--bg-raised)] p-4 text-[12px] text-[var(--text-secondary)] shadow-[var(--shadow-lg)] outline-none">
+          <div className="flex items-center justify-between gap-4 text-[var(--text-primary)]">
+            <strong>{model}</strong>
+            <button type="button" aria-label="Close status" className="rounded p-1 hover:bg-[var(--bg-hover)]" onClick={() => { setOpen(false); button.current?.focus(); }}><X size={14} /></button>
+          </div>
+          <div className="flex justify-between gap-3">
+            <span>Context</span>
+            <span>{percent === null ? 'Awaiting token usage' : `${formatTokenCount(stats?.contextTokens)} of ${formatTokenCount(stats?.contextWindow)} · ${percent}%`}</span>
+          </div>
+          {cache !== null && <div className="flex justify-between"><span>Cached input</span><span>{cache}%</span></div>}
+          <div className="flex justify-between gap-3"><span>Long-session context</span><span>{contextMode}</span></div>
+          {compactedAt && <div className="flex justify-between gap-3"><span>Last compaction</span><span>{new Date(compactedAt).toLocaleString()}</span></div>}
+          {session && <code className="select-text break-all text-[11px]" title="Codex session ID">{session}</code>}
+          <div className="grid gap-1 border-t border-[var(--border-subtle)] pt-2"><CodexLimits /></div>
+          <div className="flex justify-between gap-2 pt-1">
+            <button type="button" className="rounded-md px-2 py-1.5 hover:bg-[var(--bg-hover)]" onClick={() => { setOpen(false); onUsage(); }}>View usage</button>
+            <button type="button" disabled={busy || !session} title={busy ? 'Wait for this turn to finish' : !session ? 'Start a conversation first' : undefined}
+              className="rounded-md bg-[var(--accent)] px-3 py-1.5 font-medium text-[var(--on-accent)] hover:brightness-110 disabled:opacity-50"
+              onClick={() => { setOpen(false); onCompact(); }}>Compact now</button>
+          </div>
+        </div>, document.body
+      )}
+    </>
+  );
+});
+
+export const CodexPlanBar = ({ threadId, busy, onExit, onImplement }: {
+  threadId: string;
+  busy: boolean;
+  onExit: () => void;
+  onImplement: () => void;
+}) => {
+  const ready = useOrionStore((state) => {
+    const last = state.transcripts[threadId]?.messages.findLast((message) => message.kind === 'agent-run');
+    return last?.status === 'done' && last.codexPlan;
+  });
+  return (
+    <div className="mx-auto mb-2 flex w-full max-w-[var(--chat-column-width,760px)] items-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
+      <ListChecks size={16} />
+      <span className="min-w-0 flex-1">{ready ? 'Refine the plan or start implementing' : 'Plan mode'}</span>
+      {ready && <button type="button" disabled={busy} className="flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2 py-1 text-[var(--on-accent)] disabled:opacity-50" onClick={onImplement}>
+        <Check size={13} /> Implement plan
+      </button>}
+      <button type="button" aria-label="Exit plan mode" title="Exit plan mode" className="rounded p-1 hover:bg-[var(--bg-hover)]" onClick={onExit}><X size={14} /></button>
+    </div>
+  );
+};

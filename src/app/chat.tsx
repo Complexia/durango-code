@@ -16,6 +16,7 @@ const LazySessionImportCard = React.lazy(() =>
 import { ThemeCard } from './themes/ThemeCard';
 import { ActivitySearchContext, AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker, type AgentRunSegment } from './activity';
 import { AttachmentThumb } from './attachments';
+import { FollowUpControls } from './FollowUpControls';
 import { REMOTE_ONLY_PATH_PREFIX, REMOTE_COPY_LIMIT_MIB, remoteAttachmentTooLarge } from './remoteThreads';
 import { useRemoteReadFailures } from './remoteThreadErrors';
 import { RemoteUploadStatus } from './remoteUploads';
@@ -707,7 +708,7 @@ const SteeredMessageReceipt: React.FC<{ state: 'sending' | 'pending' | 'seen' | 
     {state === 'sending' ? (
       <>
         <span className="steer-receipt-dot" aria-hidden="true" />
-        Sending to {machineName ?? 'the other machine'}…
+        Sending to {machineName ?? 'the agent'}…
       </>
     ) : state === 'seen' ? (
       <>
@@ -1337,6 +1338,15 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   useEffect(() => {
     pendingRemoteSteers.settle(threadId, remoteSteerView.echoes);
   }, [remoteSteerView, threadId]);
+  useEffect(() => {
+    // A controller may receive the mirror after the original request timed
+    // out. Only an exact receipt can retire a delivery-unconfirmed message.
+    for (const item of shell?.queuedMessages ?? []) {
+      if (item.deliveryUnconfirmed && storedMessages.some((message) => message.steerClientId === item.id)) {
+        removeQueuedThreadMessage(threadId, item.id);
+      }
+    }
+  }, [shell?.queuedMessages, storedMessages, threadId, removeQueuedThreadMessage]);
   // A thread on another machine whose copy hasn't been read here yet (a
   // subagent there opened for the first time, say): it fills in once that
   // machine answers (useRemoteThreadSync). Until then it shows a skeleton,
@@ -2366,7 +2376,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
               </React.Fragment>
             ))}
 
-            {(thread.queuedMessages ?? []).map((queued) => (
+            {(thread.queuedMessages ?? []).map((queued, index, queue) => (
               <div key={queued.id} className="message user queued">
                 {queued.text && (
                   <div className="whitespace-pre-wrap break-words">{queued.text}</div>
@@ -2386,8 +2396,9 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                   </div>
                 )}
                 <div className="queued-message-bar">
-                  <span className="queued-message-badge">Queued</span>
-                  {steerSupported && (
+                  <FollowUpControls threadId={threadId} queued={queued} index={index}
+                    queue={queue} paused={!!thread.queuePaused} />
+                  {steerSupported && !queued.deliveryUnconfirmed && (
                     <button
                       type="button"
                       className="queued-message-action steer"

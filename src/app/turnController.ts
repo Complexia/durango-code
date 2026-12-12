@@ -30,7 +30,7 @@ import {
   resolveActiveRunSteerSupport,
   type ActiveRunTracking,
 } from './modelPrefs';
-import { pendingRemoteSteers, remoteSteerContent, steeredMessageIds } from './pendingRemoteSteers';
+import { pendingRemoteSteers, queueAfterSteer, remoteSteerContent, steeredMessageIds } from './pendingRemoteSteers';
 import { loadedMessages, REMOTE_STEER_ECHO_TIMEOUT_MS } from './threadHelpers';
 export type ThreadSteeringCoordinator = {
   enqueue: <T>(threadId: string, run: (cancelled: () => boolean) => Promise<T>) => Promise<T>;
@@ -42,6 +42,7 @@ import type { RemoteThreadSync } from './useRemoteThreadSync';
 export type RunOutputMessageEntry = { threadId: string; messageId: string; modelId?: string };
 
 export type PreparedSteeredMessage = {
+  clientUserMessageId?: string;
   userContent: string;
   turnAttachments: FileAttachment[];
 };
@@ -125,6 +126,7 @@ export function createRecordSteeredMessage(deps: RecordSteeredMessageDeps) {
     deps.addMessageToThread(threadId, {
       role: 'user',
       content: prepared.userContent,
+      ...(prepared.clientUserMessageId ? { steerClientId: prepared.clientUserMessageId } : {}),
       attachments: prepared.turnAttachments,
       steer: true,
     });
@@ -170,7 +172,7 @@ export interface AnswerAsyncQuestionDeps {
     requestId: string | number,
     answers: Record<string, string[]>,
     text?: string
-  ) => Promise<boolean | 'delivered'>;
+  ) => Promise<boolean | 'delivered' | 'unconfirmed'>;
   recordSteeredMessage: (
     threadId: string,
     runId: string,
@@ -197,7 +199,9 @@ export function createAnswerAsyncQuestion(deps: AnswerAsyncQuestionDeps) {
       const sendAnswer = deps.answerCodexQuestions ?? window.orion?.answerCodexQuestions;
       const accepted = await sendAnswer?.(request.runId, request.requestId, answers, text);
       if (cancelled() || !accepted) return false;
-      if (accepted === 'delivered') {
+      if (accepted === 'unconfirmed') {
+        useOrionStore.getState().queueMessageToThread(request.threadId, { text, deliveryUnconfirmed: true });
+      } else if (accepted === 'delivered') {
         deps.recordSteeredMessage(request.threadId, request.runId, {
           userContent: text,
           turnAttachments: [],
@@ -240,13 +244,13 @@ export function createEnsureThreadDurangoWorkspace(deps: {
   markWorkspaceThreads: (kind: 'setup' | 'removal', threadIds: Iterable<string>, pending: boolean) => void;
   updateThread: (threadId: string, patch: Partial<Thread>) => void;
 }) {
-  return async (threadId: string, seed: string): Promise<{ ok: true } | { ok: false; error: string }> => {
+  return async (threadId: string, seed: string, explicit = false): Promise<{ ok: true } | { ok: false; error: string }> => {
     const state = useOrionStore.getState();
     const thread = state.threads.find((candidate) => candidate.id === threadId);
     if (!thread) return { ok: false, error: 'Thread no longer exists' };
     if (
       managedThreadDurangoWorkspace(thread) !== undefined ||
-      state.durangoWorkspaceSettings?.enabled === false ||
+      (!explicit && state.durangoWorkspaceSettings?.enabled === false) ||
       thread.parentThreadId ||
       thread.branchedFromThreadId ||
       Object.values(thread.agentSessionIds ?? {}).some(Boolean) ||
@@ -360,7 +364,7 @@ export function createSteerHelpers(deps: {
   >;
   runOutputMessages: MutableRefObject<Map<string, RunOutputMessageEntry>>;
   agentModels: AgentModel[];
-  runningAgentMessageModelId: (threadId: string) => string | undefined;
+  runningAgentMessage: (threadId: string) => Message | undefined;
   pendingRemoteSteersRef: MutableRefObject<Map<string, number>>;
   removeQueuedThreadMessage: (threadId: string, queuedId: string) => void;
   restoreComposerDraft: (threadId: string, text: string, attachments: FileAttachment[]) => void;
@@ -377,6 +381,7 @@ export function createSteerHelpers(deps: {
     const canSteer =
       Boolean(runId) &&
       Boolean(thread) &&
+      !deps.runningAgentMessage(threadId)?.steerDisabled &&
       resolveActiveRunSteerSupport({
         trackedRun: tracked,
         threadModelId: thread?.modelId ?? defaultAgentModelId,
@@ -401,9 +406,11 @@ export function createSteerHelpers(deps: {
     const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
     const remote = thread?.remote;
     if (!thread || !remote?.threadId || thread.status !== 'running' || !window.orion?.remoteSteerTurn) return null;
+    const message = deps.runningAgentMessage(threadId);
+    if (message?.steerDisabled) return null;
     const canSteer = resolveActiveRunSteerSupport({
       remoteActive: deps.remoteActiveRunsRef.current.get(threadId),
-      runningMessageModelId: deps.runningAgentMessageModelId(threadId),
+      runningMessageModelId: message?.modelId,
       remoteHostModelId: remote.hostSettings?.modelId,
       remoteRunning: true,
       threadModelId: thread.modelId ?? defaultAgentModelId,
@@ -427,11 +434,11 @@ export function createSteerHelpers(deps: {
     queuedId?: string
   ): Promise<void> => {
     const store = useOrionStore.getState();
-    const queue = store.threads.find((candidate) => candidate.id === threadId)?.queuedMessages ?? [];
+    const original = store.threads.find((candidate) => candidate.id === threadId);
+    const queue = original?.queuedMessages ?? [];
     const index = queuedId ? queue.findIndex((queued) => queued.id === queuedId) : queue.length;
     const message = queuedId ? queue[index] : { id: crypto.randomUUID(), text: promptText, attachments };
     if (!message) return Promise.resolve();
-    const followers = queue.slice(index + 1).map((queued) => queued.id);
     const steerContent = remoteSteerContent(message.text, message.attachments ?? []);
     pendingRemoteSteers.add(threadId, {
       id: message.id,
@@ -444,19 +451,17 @@ export function createSteerHelpers(deps: {
     if (queuedId) deps.removeQueuedThreadMessage(threadId, queuedId);
     const pending = deps.pendingRemoteSteersRef.current;
     pending.set(threadId, (pending.get(threadId) ?? 0) + 1);
-    const restore = (cancelled: boolean) => {
+    const restore = (cancelled: boolean, uncertain = false) => {
       pendingRemoteSteers.remove(threadId, message.id);
-      if (cancelled) {
+      if (cancelled && !uncertain) {
         deps.restoreComposerDraft(threadId, message.text, message.attachments ?? []);
         return;
       }
-      const current =
-        useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.queuedMessages ?? [];
-      if (current.some((queued) => queued.id === message.id)) return;
-      const before = current.findIndex((queued) => followers.includes(queued.id));
-      const next = [...current];
-      next.splice(before === -1 ? next.length : before, 0, message);
-      deps.updateThread(threadId, { queuedMessages: next });
+      const current = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+      if (current) {
+        deps.updateThread(threadId, queueAfterSteer(current,
+          uncertain ? { ...message, deliveryUnconfirmed: true } : message, original));
+      }
     };
     deps.pinThreadToBottom(threadId);
     return deps.steeringCoordinatorRef.current
@@ -468,14 +473,20 @@ export function createSteerHelpers(deps: {
           .remoteSteerTurn({
             machineId: target.machineId,
             threadId: target.threadId,
+            clientUserMessageId: message.id,
             prompt: message.text,
             attachments: message.attachments ?? [],
           })
-          .catch((error: unknown) => ({ ok: false, error: error instanceof Error ? error.message : undefined }));
+          .catch((error: unknown) => ({ ok: false, deliveryUnconfirmed: true, error: error instanceof Error ? error.message : undefined }));
         if (result?.ok) {
           pendingRemoteSteers.markSent(threadId, message.id);
           deps.remoteThreadSyncRef.current?.refreshSoon(threadId, { force: true });
           window.setTimeout(() => pendingRemoteSteers.remove(threadId, message.id), REMOTE_STEER_ECHO_TIMEOUT_MS);
+          return;
+        }
+        if (result.deliveryUnconfirmed) {
+          deps.remoteThreadSyncRef.current?.refreshSoon(threadId, { force: true });
+          restore(cancelled(), true);
           return;
         }
         restore(cancelled());

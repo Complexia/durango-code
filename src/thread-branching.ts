@@ -46,6 +46,8 @@ const branchCopy = (
 ): ThreadRecord => {
   const agentSessionIds = inheritedSessions(source);
   const pendingForkProviders = Object.keys(agentSessionIds) as ProviderId[];
+  const latest = messages.findLast(message => message.role === 'agent' && message.kind === 'agent-run');
+  const point = source.codexForkPoint ?? latest?.codexCheckpoint;
   return {
     id,
     projectId: source.projectId,
@@ -54,7 +56,8 @@ const branchCopy = (
     modelId: source.modelId,
     accessMode: source.accessMode,
     mcpServerIds: source.mcpServerIds ? [...source.mcpServerIds] : undefined,
-    codexReasoningEffort: source.codexReasoningEffort,
+    // Long-running mode is opt-in for each new thread, including side chats.
+    codexReasoningEffort: source.codexReasoningEffort === 'persistent' ? undefined : source.codexReasoningEffort,
     codexServiceTier: source.codexServiceTier,
     claudeReasoningEffort: source.claudeReasoningEffort,
     claudeContextWindow: source.claudeContextWindow,
@@ -71,6 +74,7 @@ const branchCopy = (
     // so both intentionally reset just as they did for a single-thread branch.
     agentSessionIds: pendingForkProviders.length ? agentSessionIds : undefined,
     pendingForkProviders: pendingForkProviders.length ? pendingForkProviders : undefined,
+    ...(point && point.sessionId === agentSessionIds.codex ? { codexForkPoint: point } : {}),
     branchedFromThreadId: source.id,
     parentThreadId,
     // A copied native transcript is no longer a live mirror. Keeping its

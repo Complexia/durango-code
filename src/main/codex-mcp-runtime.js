@@ -33,7 +33,7 @@ const authorizationUrl = (raw) => {
 
 // A dedicated lease isolates RPC IDs from active turns. Never recycle the
 // process to refresh MCPs, as other threads can be using it concurrently.
-const withClient = async (lease, { version, requestMs, signal }, run) => {
+export const withCodexClient = async (lease, { version, requestMs, signal }, run) => {
   const { child } = lease;
   let buffer = '';
   let nextId = 1;
@@ -93,6 +93,17 @@ const withClient = async (lease, { version, requestMs, signal }, run) => {
     send({ method: 'initialized', params: {} });
     return await run({
       request,
+      // A dropped transport is not proof that a sample stopped. Send its
+      // cancellation on this same connection before releasing the lease.
+      sample: async (params) => {
+        const id = nextId++;
+        try {
+          return await wait(id, requestMs, () => send({ id, method: 'thread/sample', params }));
+        } catch (error) {
+          try { send({ id: nextId++, method: 'thread/sample/cancel', params: { requestId: id } }); } catch {}
+          throw error;
+        }
+      },
       waitForLogin: (ms, start) => wait(loginWait, ms, start),
       listen: (listener) => { onLogin = listener; },
       complete: (ok) => { if (pending?.id === loginWait) pending.resolve(ok); },
@@ -158,7 +169,7 @@ export const createCodexMcpRuntime = ({ manager, openExternal, version = '0.0.0'
     let error = 'Could not reach the Codex app server. Check that the Codex CLI is installed and up to date.';
     try {
       lease = await manager.acquire();
-      return await withClient(lease, { version, requestMs, signal }, async (client) => {
+      return await withCodexClient(lease, { version, requestMs, signal }, async (client) => {
         if (action === 'login') {
           error = 'Could not verify the server. Check connections again.';
           const matches = (await list(client)).filter((s) =>

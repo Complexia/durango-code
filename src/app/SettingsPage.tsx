@@ -1,4 +1,5 @@
 import React from 'react';
+import { setSteerByDefault, useSteerByDefault } from './followUpBehavior';
 import {
   ChartColumn,
   Cast,
@@ -177,7 +178,7 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
         label: 'General',
         Icon: Settings,
         keywords: [
-          'notifications',
+          'notifications', 'queue', 'steer', 'follow-up',
           'sound',
           'text generation',
           'titles',
@@ -394,6 +395,7 @@ export type SettingsPageProps = {
   whatsNew: WhatsNewState | null;
   setSettingsOpen: (open: boolean) => void;
   settingsTab: SettingsTab;
+  initialSkillsSubtab?: 'skills' | 'mcps';
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTab>>;
   /** Opens a skill's folder in the Code tab with its SKILL.md active. */
   handleOpenSkillInEditor: (skill: {
@@ -463,6 +465,7 @@ export type SettingsPageProps = {
 const THEMES_SEEN_KEY = 'durango.settings.themesSeen';
 
 const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) {
+  const steerByDefault = useSteerByDefault();
   const {
     notificationSettings,
     setNotificationSettings,
@@ -583,7 +586,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
   >(
     'permissions'
   );
-  const [skillsAndMcpsSubtab, setSkillsAndMcpsSubtab] = React.useState<'skills' | 'mcps'>('skills');
+  const [skillsAndMcpsSubtab, setSkillsAndMcpsSubtab] = React.useState<'skills' | 'mcps'>(props.initialSkillsSubtab ?? 'skills');
   const [settingsSearch, setSettingsSearch] = React.useState('');
   const [copiedInstallProviderId, setCopiedInstallProviderId] = React.useState<string | null>(null);
   const copyInstallTimerRef = React.useRef<number | null>(null);
@@ -1227,6 +1230,23 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     <Palette size={13} />
                     Open Themes
                   </button>
+                </div>
+              </div>
+
+              <div className="settings-group-label">Follow-ups</div>
+              <div className="settings-group">
+                <div className="setting-row">
+                  <div className="setting-label">
+                    <div className="setting-label-title">Steer by default</div>
+                    <div className="setting-label-desc">
+                      Press Enter to steer a running agent when supported. Hold Command or Ctrl to queue instead.
+                    </div>
+                  </div>
+                  <label className="provider-toggle" title="Steer by default">
+                    <input type="checkbox" aria-label="Steer by default" checked={steerByDefault}
+                      onChange={(event) => setSteerByDefault(event.target.checked)} />
+                    <span />
+                  </label>
                 </div>
               </div>
 

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {
   pendingRemoteSteerMessage,
   pendingRemoteSteers,
+  queueAfterSteer,
   reconcileRemoteSteers,
   remoteSteerContent,
   steeredMessageIds,
@@ -26,6 +27,16 @@ const steer = (id: string, content: string, earlierIds: string[] = []): PendingR
   state: 'sending',
   earlierIds,
 });
+
+// A failed Steer now restores the original position and paused state.
+{
+  const [a, b, c] = ['a', 'b', 'c'].map((id) => ({ id, text: id }));
+  const original = { queuedMessages: [a, b], queuePaused: true };
+  const patch = queueAfterSteer({ queuedMessages: [b, c], queuePaused: true }, a, original);
+  assert.deepEqual(patch.queuedMessages, [a, b, c]);
+  assert.equal(queueAfterSteer({}, a, { queuedMessages: [a], queuePaused: true }).queuePaused, true);
+  assert.deepEqual(queueAfterSteer(original, a, original), {});
+}
 
 // What that machine records: the trimmed text, or "Attached file" alone.
 assert.equal(remoteSteerContent('  also check dark mode \n', []), 'also check dark mode');
@@ -78,6 +89,17 @@ assert.equal(
   assert.equal(one.echoes.get('s1'), 'h1');
   const both = reconcileRemoteSteers(pending, [prompt, run, echoOf('h1', 'go on'), echoOf('h2', 'go on')]);
   assert.equal(both.visible.length, 0);
+}
+
+// Newer hosts echo stable IDs, including when repeated prompts arrive out of order.
+{
+  const pending = [steer('s1', 'go on'), steer('s2', 'go on')];
+  const second = { ...echoOf('h2', 'go on'), steerClientId: 's2' };
+  const view = reconcileRemoteSteers(pending, [prompt, run, second]);
+  assert.deepEqual(view.visible.map((entry) => entry.id), ['s1']);
+  assert.equal(view.echoes.get('s2'), 'h2');
+  const mixed = reconcileRemoteSteers([pending[1]], [echoOf('legacy', 'go on'), second]);
+  assert.equal(mixed.echoes.get('s2'), 'h2');
 }
 
 // A plain (unsteered) user message with the same text is not an echo.

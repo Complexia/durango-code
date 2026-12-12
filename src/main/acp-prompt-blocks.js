@@ -22,7 +22,7 @@ export const NATIVE_IMAGE_MIME_TYPES = new Set([
   'image/gif',
 ]);
 
-const NATIVE_AUDIO_MIME_TYPES = new Set([
+export const NATIVE_AUDIO_MIME_TYPES = new Set([
   'audio/aac',
   'audio/flac',
   'audio/mp3',

@@ -239,6 +239,9 @@ export const createCodexAppServerManager = ({
         endpoint: null,
         stderr: '',
         connectFailures: 0,
+        // queue/add inherits additionalContext and cannot replace it. A new
+        // server starts with no proof of the previous server's sticky state.
+        codexQueueContexts: new Map(),
         unusable: false,
       };
       server = current;
@@ -329,6 +332,7 @@ export const createCodexAppServerManager = ({
       persistent: true,
       child,
       endpoint: current.endpoint,
+      codexQueueContexts: current.codexQueueContexts,
       release: () => {
         if (released) return;
         released = true;

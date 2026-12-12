@@ -3,30 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 
-// Branched threads inherit the parent's session id but must never resume it
-// in place — codex and cursor append resumed turns to the parent's own
-// on-disk record. claude exposes --fork-session for this; for codex, cursor,
-// and grok (whose ACP agent mode has no fork flag) the session is forked by
-// copying that record under a new uuid.
-export const forkCodexSessionFile = async (sessionId) => {
-  const sessionsRoot = path.join(app.getPath('home'), '.codex', 'sessions');
-  const suffix = `-${sessionId}.jsonl`;
-  const entries = await fs.readdir(sessionsRoot, { recursive: true });
-  const relativePath = entries.find((entry) => entry.endsWith(suffix));
-  if (!relativePath) return null;
-
-  const sourcePath = path.join(sessionsRoot, relativePath);
-  const newId = crypto.randomUUID();
-  const lines = (await fs.readFile(sourcePath, 'utf8')).split('\n');
-  // Line 1 is session_meta; codex matches resume ids against both the
-  // filename and this embedded id.
-  const meta = JSON.parse(lines[0]);
-  meta.payload.id = newId;
-  lines[0] = JSON.stringify(meta);
-  await fs.writeFile(sourcePath.replace(suffix, `-${newId}.jsonl`), lines.join('\n'));
-  return newId;
-};
-
+// Codex, Claude and ACP providers can branch natively. Only providers
+// without a native branch operation need to copy their on-disk records.
 export const forkCursorChatDir = async (sessionId) => {
   // Chats live at ~/.cursor/chats/<workspace-hash>/<chatId>/; resume resolves
   // the chat by directory name.
@@ -151,7 +129,6 @@ export const forkMuseSessionDir = async (sessionId) => {
 
 export const forkSessionOnDisk = async (providerId, sessionId) => {
   try {
-    if (providerId === 'codex') return await forkCodexSessionFile(sessionId);
     if (providerId === 'cursor') return await forkCursorChatDir(sessionId);
     if (providerId === 'grok') return await forkGrokSessionDir(sessionId);
     if (providerId === 'kimi') return await forkKimiSessionDir(sessionId);

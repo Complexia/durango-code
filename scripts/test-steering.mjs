@@ -33,11 +33,76 @@ import {
 } from '../src/main/claude-driver.js';
 import {
   codexSteerableRunDrivers,
+  codexGoalRunDrivers,
   createCodexAppServerDriver,
   steerCodexAppServerRun,
 } from '../src/main/codex-driver.js';
+import { codexQueueHandoff } from '../src/main/codex-queue.js';
 import { commandForModel } from '../src/main/command-for-model.js';
 import { classifySteerTurnResult, createThreadSteeringCoordinator } from '../src/app/thread-steering.js';
+
+// queue/add starts an idle thread on its own. Exactly one authority sends
+// the input, even when Stop or a lost response races the handoff.
+{
+  const params = {
+    threadId: 'thread', clientUserMessageId: 'client', model: 'model',
+    effort: 'high', serviceTier: 'fast', input: [{ type: 'text', text: 'follow up' }],
+  };
+  const handoff = async (scenario) => {
+    const calls = [];
+    let wake;
+    let stopped = false;
+    let started = false;
+    let accepted = false;
+    const result = await codexQueueHandoff({
+      params,
+      stopped: () => stopped,
+      accepted: () => { accepted = true; },
+      hasStarted: () => started,
+      onPending: (resolve) => { wake = resolve; },
+      onSettled: () => { wake = null; },
+      request: async (method, payload) => {
+        calls.push(method);
+        switch (method) {
+          case 'thread/queue/list':
+            if (scenario === 'unsupported') return { error: { code: -32601 } };
+            if (scenario === 'stop-before') stopped = true;
+            return { result: { data: accepted ? [
+              { id: 'external', clientUserMessageId: 'other' },
+              { id: 'own', clientUserMessageId: 'client' },
+            ] : [] } };
+          case 'thread/settings/update':
+            assert.deepEqual(payload, { threadId: 'thread', model: 'model', effort: 'high', serviceTier: 'fast' });
+            return { result: {} };
+          case 'thread/queue/add':
+            assert(accepted);
+            assert.deepEqual(payload, { threadId: 'thread', clientUserMessageId: 'client', input: params.input });
+            if (scenario === 'started') started = true;
+            if (scenario === 'stop-after') stopped = true;
+            if (scenario === 'missing-add') return { error: { code: -32601 } };
+            wake();
+            if (scenario === 'lost-add') return { uncertain: true, error: { message: 'timeout' } };
+            return { result: { queuedSubmission: { id: 'own' } } };
+          case 'thread/queue/delete':
+            assert.deepEqual(payload, { threadId: 'thread', queuedSubmissionId: 'own' });
+            return { result: { deleted: scenario !== 'uncertain' } };
+          default: assert.fail(method);
+        }
+      },
+    });
+    assert(!wake);
+    return { result, calls };
+  };
+  assert.deepEqual((await handoff('started')).calls, ['thread/queue/list', 'thread/settings/update', 'thread/queue/add']);
+  assert.deepEqual((await handoff('stop-before')).calls, ['thread/queue/list']);
+  const stopped = await handoff('stop-after');
+  assert.equal(stopped.calls.at(-1), 'thread/queue/delete');
+  assert.match(stopped.result.error.message, /cancelled/);
+  assert.match((await handoff('uncertain')).result.error.message, /could not confirm/);
+  for (const scenario of ['unsupported', 'missing-add', 'deleted', 'lost-add']) {
+    assert.equal((await handoff(scenario)).result, null, scenario);
+  }
+}
 
 const coordinator = createThreadSteeringCoordinator();
 const releaseFirst = {};
@@ -200,13 +265,14 @@ assert.deepEqual(codexTurnStart?.params, {
 });
 
 codexSteerableRunDrivers.set('codex-run', codexDriver);
-const codexSteer = steerCodexAppServerRun('codex-run', 'change direction');
+const codexSteer = steerCodexAppServerRun('codex-run', 'change direction', [], { clientUserMessageId: 'client-1' });
 await Promise.resolve();
 const codexSteerRequest = [...pendingCodexResponses.values()][0];
 assert.deepEqual(codexSteerRequest?.params, {
   threadId: 'codex-thread',
   expectedTurnId: 'codex-turn',
   input: [{ type: 'text', text: 'change direction' }],
+  clientUserMessageId: 'client-1',
 });
 codexDriver.handleMessage({
   jsonrpc: '2.0',
@@ -238,6 +304,30 @@ assert.equal(await codexSteer, true, 'Codex must acknowledge a steer accepted by
   }
 }
 
+// Goals use a separate stop map but the same native steer path.
+codexGoalRunDrivers.set('goal-run', codexDriver);
+const duringGoal = steerCodexAppServerRun('goal-run', 'prioritize the UI');
+await Promise.resolve();
+const goalRequest = [...pendingCodexResponses.values()].at(-1);
+assert.ok(goalRequest.params.clientUserMessageId);
+codexDriver.handleMessage({ id: goalRequest.id, result: { turnId: 'codex-turn' } });
+assert.equal(await duringGoal, true);
+codexGoalRunDrivers.clear();
+const uncertain = codexDriver.steer('lost ack');
+await Promise.resolve();
+const uncertainRequest = [...pendingCodexResponses.values()].at(-1);
+codexDriver.handleMessage({ id: uncertainRequest.id, result: { turnId: 'other-turn' } });
+await new Promise((resolve) => setImmediate(resolve));
+assert.deepEqual(classifySteerTurnResult(await uncertain), { status: 'unconfirmed' });
+const receipt = codexDriver.steer('received');
+await Promise.resolve();
+const receiptRequest = [...pendingCodexResponses.values()].at(-1);
+codexDriver.handleMessage({ method: 'item/completed', params: {
+  threadId: 'codex-thread', turnId: 'codex-turn',
+  item: { type: 'userMessage', clientId: receiptRequest.params.clientUserMessageId }
+}});
+codexDriver.handleMessage({ id: receiptRequest.id, result: {} });
+assert.equal(await receipt, true, 'a matching user item confirms delivery');
 const racingSteer = codexDriver.steer('too late');
 await Promise.resolve();
 const racingRequest = [...pendingCodexResponses.values()].at(-1);
@@ -251,7 +341,7 @@ codexDriver.handleMessage({
   id: racingRequest.id,
   result: { turnId: 'codex-turn' },
 });
-assert.equal(await racingSteer, false, 'A completed turn must reject a racing stale steer');
+assert.equal(await racingSteer, true, 'A confirmed steer must not be queued again when completion overtakes its ACK');
 assert.equal(codexRunEnded, 1, 'An ordinary Codex turn must end after turn/completed');
 await codexDriver.dispose();
 assert.equal(

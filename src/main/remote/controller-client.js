@@ -2092,6 +2092,7 @@ export const checkoutRemoteSource = async ({ machineId, repoId, name } = {}) => 
  */
 export const steerRemoteTurn = async ({
   machineId,
+  clientUserMessageId,
   threadId,
   prompt,
   attachments,
@@ -2114,11 +2115,13 @@ export const steerRemoteTurn = async ({
       })
     );
     let response;
+    let dispatched = false;
     try {
       response = await clientRequest(
         targetMachineId,
         {
           t: 'steerTurn',
+          ...(clientUserMessageId ? { clientUserMessageId } : {}),
           threadId: String(threadId ?? ''),
           prompt: String(prompt ?? ''),
           ...(requestedCallerAccessMode ? { callerAccessMode: requestedCallerAccessMode } : {}),
@@ -2135,16 +2138,19 @@ export const steerRemoteTurn = async ({
           (Number.isFinite(remoteState.deps?.clientResponseGraceMs)
             ? Math.max(0, remoteState.deps.clientResponseGraceMs)
             : CLIENT_RESPONSE_GRACE_MS),
-        { extendOnClaim: true }
+        { extendOnClaim: true, onDispatch: () => { dispatched = true; } }
       );
     } catch (error) {
       settleHostUploads(uploaded, { ok: false, error: error?.message });
+      if (dispatched) return { ...clientErrorResult(error), deliveryUnconfirmed: true };
       throw error;
     }
     settleHostUploads(uploaded, { ok: response.ok === true, error: response.error });
     if (!response.ok) {
       return {
         ok: false,
+        ...(response.deliveryUnconfirmed || /did not confirm the remote command|changed the host, but/i.test(response.error ?? '')
+          ? { deliveryUnconfirmed: true } : {}),
         error: unsupportedMessage(response, 'take steering messages') ?? response.error ?? 'Steer failed.',
       };
     }

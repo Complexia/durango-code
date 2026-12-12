@@ -36,6 +36,11 @@ export type AgentModel = {
   // absent on static fallback rows.
   reasoningEfforts?: string[];
   defaultReasoningEffort?: string;
+  inputModalities?: Array<'text' | 'image' | 'audio'>;
+  codexServiceTiers?: Array<{ id: string; name: string; description: string }>;
+  supportsImageDetailOriginal?: boolean;
+  supportsExperimentalContext?: boolean;
+  contextWindow?: number;
   available?: boolean;
   unavailableReason?: string;
   /** False for harnesses excluded from hidden utility one-shot completions (e.g. Antigravity, OpenCode). */
@@ -48,7 +53,7 @@ export type AgentProvider = {
   icon: ProviderIconComponent;
 };
 
-export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
 export type CodexServiceTier = 'default' | 'priority';
 export type ClaudeReasoningEffort =
   | 'low'
@@ -176,6 +181,7 @@ const gpt6CodexReasoningOptions: CodexReasoningOption[] = [
   ...codexReasoningOptions,
   { value: 'max', label: 'Max' },
   { value: 'ultra', label: 'Ultra', description: 'Maximum reasoning with automatic task delegation' },
+  { value: 'persistent', label: '∞ Persistent', description: 'Keeps working across follow-ups and may use substantially more tokens' },
 ];
 
 const gpt56CodexModelSlugs = new Set(['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']);
@@ -203,7 +209,7 @@ export const codexReasoningOptionsForModel = (
     isGpt56 || gpt6CodexModelSlugs.has(slug)
       ? table
           .map((option) => option.value)
-          .filter((value) => value !== 'ultra' || !codexNoUltraModelSlugs.has(slug))
+          .filter((value) => value !== 'persistent' && (value !== 'ultra' || !codexNoUltraModelSlugs.has(slug)))
       : codexReasoningOptions.map((option) => option.value);
   return effortMenu(
     table,
@@ -223,11 +229,20 @@ export const getEffectiveCodexReasoningEffort = (
 export const codexServiceTierOptions: Array<{
   value: CodexServiceTier;
   label: string;
+  description?: string;
   default?: boolean;
 }> = [
   { value: 'default', label: 'Standard', default: true },
   { value: 'priority', label: 'Fast' },
 ];
+
+export const codexServiceTiersForModel = (model?: AgentModel): typeof codexServiceTierOptions => {
+  if (!Array.isArray(model?.codexServiceTiers)) return codexServiceTierOptions;
+  const fast = model.codexServiceTiers.find((tier) => tier?.id === 'priority');
+  return fast
+    ? [codexServiceTierOptions[0], { value: 'priority', label: fast.name || 'Fast', description: fast.description }]
+    : [codexServiceTierOptions[0]];
+};
 
 export const defaultCodexReasoningEffort: CodexReasoningEffort = 'medium';
 export const defaultCodexServiceTier: CodexServiceTier = 'default';
@@ -439,6 +454,9 @@ export type ProviderOptionDef = {
     | 'codexMemoryExternalContextMode'
     | 'codexPersonality'
     | 'codexDeveloperInstructions'
+    | 'codexAskForApproval'
+    | 'codexStepSwitching'
+    | 'codexPromptSuggestions'
     | 'experimentalMemory'
     | 'chrome'
     | 'browserControl'
@@ -477,14 +495,32 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
       key: 'codexContextManagementMode',
       label: 'Long-session context',
       description:
-        'Keep notes and search earlier context windows within a chat. Experimental; requires a recent Codex CLI and eligible ChatGPT sign-in. Automatic enables it for Astra. This is separate from cross-chat memories.',
+        'Keep notes and search earlier context windows within a chat. Experimental; requires a recent Codex CLI and eligible ChatGPT sign-in. Automatic enables it for GPT-6 Astra when supported. This is separate from cross-chat memories.',
       type: 'select',
       options: [
-        { value: 'inherit', label: 'Automatic (on for Astra)' },
+        { value: 'inherit', label: 'Automatic (GPT-6 Astra)' },
         { value: 'enabled', label: 'Enabled in Durango Code' },
         { value: 'disabled', label: 'Disabled in Durango Code' },
         { value: 'codex', label: 'Use Codex configuration' },
       ],
+    },
+    {
+      key: 'codexAskForApproval',
+      label: 'Interactive approvals',
+      description: 'In workspace-write mode, let Codex request one-time approval for commands and edits outside its sandbox.',
+      type: 'boolean',
+    },
+    {
+      key: 'codexStepSwitching',
+      label: 'Change settings during a turn',
+      description: 'Experimental. Show an action to apply model, reasoning and speed changes to the next step of a running Codex turn. Requires a compatible model and CLI.',
+      type: 'boolean',
+    },
+    {
+      key: 'codexPromptSuggestions',
+      label: 'Suggest follow-ups',
+      description: 'Ask Codex for a suggested next prompt after a reply. Uses extra model tokens and requires a shared Codex app server.',
+      type: 'boolean',
     },
     {
       key: 'codexDeveloperInstructions',

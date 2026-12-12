@@ -525,6 +525,10 @@ export type Message = {
   changedFiles?: ChangedFileSummary[];
   /** Per-turn token usage, when the provider reports it (grok ACP). */
   stats?: TurnTokenStats;
+  /** Native boundary for forking this completed Codex turn. */
+  codexCheckpoint?: { sessionId: string; turnId: string };
+  /** Codex emitted a proposed plan in this message. */
+  codexPlan?: boolean;
   /**
    * Model the turn was dispatched with ("<providerId>:<slug>"), stamped when
    * the run starts. Thread.modelId is mutable, so per-message attribution
@@ -551,8 +555,12 @@ export type Message = {
     status: 'pending' | 'stopping' | 'stopped' | 'settled' | 'error';
     error?: string;
   };
+  /** Native review and compaction runs reject steering, including from another device. */
+  steerDisabled?: boolean;
   /** A user message steered into a running turn (⌘⏎): it doesn't start new work. */
   steer?: boolean;
+  /** Receipt shared with the sending controller and Codex. */
+  steerClientId?: string;
   /** Provider record identity preserved on imported messages for stable re-sync alignment. */
   externalId?: string;
   /** Zero-based position in the source provider transcript at import/sync time. */
@@ -561,6 +569,8 @@ export type Message = {
 
 export type QueuedMessage = {
   id: string;
+  /** Ambiguous delivery must never be automatically retried. */
+  deliveryUnconfirmed?: boolean;
   text: string;
   attachments?: FileAttachment[];
   /**
@@ -781,7 +791,9 @@ export type Thread = {
   status: 'idle' | 'running' | 'done' | 'error';
   modelId: string;
   accessMode: 'read-only' | 'workspace-write' | 'auto' | 'full-access';
-  codexReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  /** Plan mode applies to Codex turns until toggled off or implemented. */
+  codexPlanMode?: boolean;
+  codexReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
   codexServiceTier?: 'default' | 'priority';
   claudeReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultracode' | 'ultrathink';
   claudeContextWindow?: '200k' | '1m';
@@ -866,6 +878,8 @@ export type Thread = {
    * once the fork reports its own session id.
    */
   pendingForkProviders?: ProviderId[];
+  /** Pin a delayed native fork to the transcript visible when the branch was made. */
+  codexForkPoint?: { sessionId: string; turnId: string };
   /**
    * Set when the user edited an earlier message: the transcript was cut
    * before it and every provider session dropped (no CLI can rewind its own
@@ -903,6 +917,7 @@ export type Thread = {
   spawnId?: string;
   /** Follow-ups submitted while a run was in flight; dispatched in order when the run ends. */
   queuedMessages?: QueuedMessage[];
+  queuePaused?: boolean;
   /**
    * Things the agent asked the user to do outside the chat (request_user_action),
    * oldest first. While any is pending the thread reads as needing the user and
@@ -1093,6 +1108,9 @@ export type ProviderRuntimeOptions = {
   codexPersonality?: 'inherit' | 'none' | 'friendly' | 'pragmatic';
   /** codex: additional developer instructions for Orion-launched sessions */
   codexDeveloperInstructions?: string;
+  codexAskForApproval?: boolean;
+  codexStepSwitching?: boolean;
+  codexPromptSuggestions?: boolean;
   /** grok: enable cross-session memory (--experimental-memory) */
   experimentalMemory?: boolean;
   /** legacy claude toggle for Claude in Chrome; `browser: 'chrome'` replaces it */

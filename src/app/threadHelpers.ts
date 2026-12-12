@@ -391,7 +391,9 @@ export const threadShellSignature = (thread: Thread): string => {
   if (cached !== undefined) return cached;
 
   const lastMessage = thread.summary.lastMessage;
-  const queuedIds = thread.queuedMessages?.map((message) => message.id).join(',') ?? '';
+  const queuedIds = thread.queuedMessages?.map((message) =>
+    message.deliveryUnconfirmed ? `?${message.id}` : message.id
+  ).join(',') ?? '';
   const signature = [
     thread.id,
     thread.projectId,
@@ -399,6 +401,7 @@ export const threadShellSignature = (thread: Thread): string => {
     thread.status,
     thread.modelId,
     thread.accessMode,
+    thread.codexPlanMode,
     thread.codexReasoningEffort,
     thread.codexServiceTier,
     thread.claudeReasoningEffort,
@@ -433,6 +436,7 @@ export const threadShellSignature = (thread: Thread): string => {
     lastMessage?.status,
     lastMessage?.completedAt,
     queuedIds,
+    thread.queuePaused,
     JSON.stringify(thread.agentSessionIds ?? null),
     JSON.stringify(thread.pendingForkProviders ?? null),
     JSON.stringify(thread.subagent ?? null),
@@ -577,4 +581,4 @@ export const settleWaitingOnUserCaptions = (threadId: string) => {
 };
 
 /** How a steer ended: in the turn, queued for its end, handed back, or cancelled by Stop. */
-export type SteerOutcome = 'steered' | 'queued' | 'unsteered' | 'cancelled' | 'rejected';
+export type SteerOutcome = 'steered' | 'queued' | 'unsteered' | 'cancelled' | 'rejected' | 'unconfirmed';

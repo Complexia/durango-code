@@ -60,7 +60,7 @@ assert.equal(
   isRecoverableCodexContextError({
     codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 504 } },
   }),
-  true
+  false
 );
 assert.equal(
   isRecoverableCodexContextError({ codexErrorInfo: { unauthorized: null } }),
@@ -324,6 +324,8 @@ driver.handleMessage({
 assert.equal(runEnded, 1);
 assert.equal(driver.ownsBrowserTurn('native-thread', 'user-turn'), false);
 
+const failedHead = (id, text) => ({ data: [{ id, status: 'failed',
+  items: [{ type: 'userMessage', content: [{ type: 'text', text }] }] }] });
 const recoveryRequests = [];
 const recoveryActivities = [];
 let recoveryRunEnded = 0;
@@ -335,8 +337,8 @@ const recoveryChild = {
       const message = JSON.parse(line);
       if (message.id === undefined) return;
       recoveryRequests.push(message);
-      let result = {};
-      if (message.method === 'thread/resume') result = { thread: { id: 'recovery-thread' } };
+      let result = message.method === 'thread/turns/list' ? failedHead('user-turn-1', 'retry this exact request') : {};
+      if (message.method === 'thread/resume') result = { thread: { id: 'recovery-thread', historyMode: 'paginated' } };
       if (message.method === 'turn/start') {
         userTurnNumber += 1;
         result = { turn: { id: `user-turn-${userTurnNumber}` } };
@@ -355,8 +357,8 @@ const recoveryChild = {
             params: {
               threadId: 'recovery-thread',
               error: {
-                message: 'response retry limit reached',
-                codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 504 } },
+                message: 'Context full',
+                codexErrorInfo: 'contextWindowExceeded',
               },
               willRetry: false,
             },
@@ -452,12 +454,17 @@ assert.deepEqual(
     'initialize',
     'thread/resume',
     'turn/start',
-    'thread/rollback',
+    'thread/turns/list',
+    'thread/revert',
     'thread/compact/start',
     'turn/start',
   ],
   'A side-effect-free resumed turn failure must roll back, compact through app-server, and retry once'
 );
+assert.deepEqual(recoveryRequests.find(r => r.method === 'thread/revert').params, {
+  threadId: 'recovery-thread', beforeTurnId: 'user-turn-1',
+});
+assert.equal(requests[1].params.excludeTurns, true);
 const retriedPrompts = recoveryRequests
   .filter((request) => request.method === 'turn/start')
   .map((request) => request.params.input[0].text);
@@ -487,9 +494,9 @@ const failedRecoveryChild = {
       const message = JSON.parse(line);
       if (message.id === undefined) return;
       failedRecoveryRequests.push(message);
-      const response =
+      const response = message.method === 'thread/turns/list' ? { result: failedHead('failed-user-turn', 'preserve this failed prompt') } :
         message.method === 'thread/resume'
-          ? { result: { thread: { id: 'failed-recovery-thread' } } }
+          ? { result: { thread: { id: 'failed-recovery-thread', historyMode: 'paginated' } } }
           : message.method === 'thread/compact/start'
             ? { error: { message: 'compaction unavailable' } }
             : message.method === 'turn/start'
@@ -559,7 +566,8 @@ assert.deepEqual(
     'initialize',
     'thread/resume',
     'turn/start',
-    'thread/rollback',
+    'thread/turns/list',
+    'thread/revert',
     'thread/compact/start',
     'thread/inject_items',
   ],
@@ -582,9 +590,9 @@ const cancelledRecoveryChild = {
       const message = JSON.parse(line);
       if (message.id === undefined) return;
       cancelledRecoveryRequests.push(message);
-      let result = {};
+      let result = message.method === 'thread/turns/list' ? failedHead('cancelled-user-turn', 'restore this prompt when stopped') : {};
       if (message.method === 'thread/resume') {
-        result = { thread: { id: 'cancelled-recovery-thread' } };
+        result = { thread: { id: 'cancelled-recovery-thread', historyMode: 'paginated' } };
       } else if (message.method === 'turn/start') {
         result = { turn: { id: 'cancelled-user-turn' } };
       }
@@ -594,6 +602,10 @@ const cancelledRecoveryChild = {
         return;
       }
       if (message.method === 'thread/compact/start') {
+        cancelledRecoveryDriver.handleMessage({
+          method: 'turn/started',
+          params: { threadId: 'cancelled-recovery-thread', turn: { id: 'compact-running' } },
+        });
         // Simulate an app-server that stops responding while recovery is
         // awaiting its compaction RPC. Disposal must release this request
         // before it waits for the recovery task to finish.
@@ -698,13 +710,15 @@ assert.deepEqual(
     'initialize',
     'thread/resume',
     'turn/start',
-    'thread/rollback',
+    'thread/turns/list',
+    'thread/revert',
     'thread/compact/start',
     'turn/interrupt',
     'thread/inject_items',
   ],
   'Disposal during recovery compaction must restore the rolled-back prompt before disconnecting'
 );
+assert.equal(cancelledRecoveryRequests.find(r => r.method === 'turn/interrupt').params.turnId, 'compact-running');
 assert.equal(
   cancelledRecoveryRequests.at(-1)?.params.items[0].content[0].text,
   'restore this prompt when stopped'
@@ -774,6 +788,20 @@ assert.deepEqual(
     Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')
   );
   assert.equal(codexUserInput('valid', [{ path: validPngPath, mimeType: 'image/png' }], astra).length, 2);
+  const audio = { path: path.join(outlineDir, 'note.wav'), mimeType: 'audio/wav' };
+  fs.writeFileSync(audio.path, 'RIFF');
+  const skill = { type: 'skill', name: 'lint', path: '/tmp/lint/SKILL.md' };
+  const native = { slug: 'supported', inputModalities: ['audio', 'image'], supportsImageDetailOriginal: true };
+  assert.deepEqual(codexUserInput('native', [screenshot, audio, audio], native, { skills: [skill] }), [
+    { type: 'text', text: 'native' }, skill,
+    { type: 'localImage', path: screenshot.path, detail: 'original' },
+    { type: 'localAudio', path: audio.path },
+  ]);
+  assert.equal(codexUserInput('plain', [audio], astra).length, 1);
+  assert.equal(codexUserInput('plain', [screenshot], { ...astra, inputModalities: ['text'] }).length, 1);
+  assert.equal(codexUserInput('plain', [screenshot], { ...astra, supportsImageDetailOriginal: false })[1].detail, undefined);
+  fs.truncateSync(audio.path, 20 * 1024 * 1024 + 1);
+  assert.equal(codexUserInput('large', [audio], native).length, 1);
   const corruptPngPath = path.join(outlineDir, 'corrupt.png');
   fs.writeFileSync(corruptPngPath, Buffer.from('not a real png'));
   assert.throws(
@@ -1159,7 +1187,7 @@ assert.equal(astraActivities.length, activitiesAfterRealNotice, 'duplicate confi
 astraDriver.handleMessage({ id: 'time-read', method: 'currentTime/read', params: {} });
 assert.ok(Math.abs(astraWire.at(-1).result.currentTimeAt - Date.now() / 1000) < 2);
 astraDriver.handleMessage({ method: 'turn/completed', params: { threadId: 'astra-native', turn: { id: 'astra-turn', status: 'failed', error: { message: 'Context full', codexErrorInfo: 'contextWindowExceeded' } } } });
-assert.equal(astraWire.some((message) => message.method === 'thread/rollback'), false, 'notes/searchable history must not enter legacy rollback recovery');
+assert.equal(astraWire.some((message) => message.method === 'thread/revert'), false, 'notes/searchable history must not enter legacy rollback recovery');
 assert.equal(astraWire.some((message) => message.method === 'thread/compact/start'), false);
 assert.deepEqual(astraFailedErrors, ['Context full'], 'failed non-goal Astra turns must report via onFatal with the real error');
 assert.equal(astraRunEnded, astraRunEndBeforeFailure, 'failed non-goal Astra turns must not resolve cleanly via onRunEnd');
@@ -1446,7 +1474,7 @@ await astraDriver.dispose();
     });
     resolveInterrupt?.();
     await disposing;
-    assert.equal(lateWire.some((m) => m.method === 'thread/rollback'), false, 'late failure after dispose must not roll back history');
+    assert.equal(lateWire.some((m) => m.method === 'thread/revert'), false, 'late failure after dispose must not roll back history');
     assert.equal(lateWire.some((m) => m.method === 'thread/compact/start'), false);
     assert.deepEqual(lateActivities, []);
     assert.deepEqual(lateFatals, []);
@@ -1481,10 +1509,10 @@ await astraDriver.dispose();
             }
             const result =
               message.method === 'thread/resume'
-                ? { thread: { id: 'retry-fail-thread' } }
+                ? { thread: { id: 'retry-fail-thread', historyMode: 'paginated' } }
                 : message.method === 'turn/start'
                   ? { turn: { id: 'retry-turn-1' } }
-                  : {};
+                  : message.method === 'thread/turns/list' ? failedHead('retry-turn-1', 'retry after compact') : {};
             queueMicrotask(() => {
               retryFailDriver.handleMessage({ jsonrpc: '2.0', id: message.id, result });
               if (message.method === 'turn/start' && retryTurnStarts === 1) {
@@ -1689,6 +1717,7 @@ await astraDriver.dispose();
         let exitFallbackTimer = null;
         let terminalEventTimer = null;
         let runStats = null;
+        let codexCheckpoint;
         let antigravitySessionBroken = false;
         let jsonMode = false;
         let jsonBuffer = '';

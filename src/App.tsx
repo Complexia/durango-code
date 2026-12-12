@@ -127,7 +127,7 @@ import {
 } from './app/keyboardShortcuts';
 import { formatThreadAsMarkdown, sanitizeExportFilename } from './app/transcriptSearch';
 import { pendingTurns, type PendingTurn } from './app/pendingTurns';
-import { pendingRemoteSteers, remoteSteerContent, steeredMessageIds } from './app/pendingRemoteSteers';
+import { pendingRemoteSteers, queueAfterSteer, remoteSteerContent, steeredMessageIds } from './app/pendingRemoteSteers';
 import {
   agentProviders,
   antigravityReasoningOptionsForModel,
@@ -135,7 +135,7 @@ import {
   claudeContextWindowOptions,
   claudeReasoningOptionsForModel,
   codexReasoningOptionsForModel,
-  codexServiceTierOptions,
+  codexServiceTiersForModel,
   defaultAgentModelId,
   defaultClaudeContextWindow,
   defaultClaudeReasoningEffort,
@@ -333,7 +333,9 @@ import { TextGenerationModelPrompt } from './app/TextGenerationModelPrompt';
 import { ProviderAuthCodePrompt } from './app/ProviderAuthCodePrompt';
 import { AntigravityThreadOverrides } from './app/AntigravityThreadOverrides';
 import { hasAntigravityScopeOverrides } from './app/antigravityOverrides';
-import { addPromptContext, parseCodexReviewCommand } from './app/slashCommands';
+import { addPromptContext, parseCodexCommand, parseCodexReviewCommand } from './app/slashCommands';
+import { branchCodexThread, codexContextModeLabel, newCodexWorkspace, runCodexCommand } from './app/codexComposerActions';
+import { CodexContext, CodexPlanBar, type CodexContextHandle } from './app/CodexContext';
 import type { SlashCommandInfo } from './types';
 import { withThreadStartReservation } from './app/turnStart';
 import {
@@ -735,7 +737,7 @@ const App: React.FC = () => {
   // One agent run may be active per thread; runs in other threads are
   // independent, so starting/stopping one never blocks the rest.
   const [activeRunsByThread, setActiveRunsByThread] = useState<Record<string, string>>({});
-  // The agent's predicted next prompt per thread (Claude's promptSuggestions),
+  // The agent's predicted next prompt per thread (Claude or opted-in Codex),
   // offered in the empty composer until the thread's next turn starts or the
   // user dismisses it. Kept in memory only.
   const [promptSuggestions, setPromptSuggestions] = useState<Record<string, string>>({});
@@ -909,6 +911,9 @@ const App: React.FC = () => {
         fromAgent?: boolean,
         botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
         turnOptions?: {
+          codexCompact?: boolean;
+          codexPlan?: boolean;
+          queuedMessageId?: string;
           omitUserMessage?: boolean;
           continuation?: boolean;
           initialActivities?: InitialAgentActivity[];
@@ -1052,6 +1057,8 @@ const App: React.FC = () => {
   const composerSkillsSeqRef = useRef(0);
   const selectedThreadProjectPathRef = useRef<string | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const codexContextRef = useRef<CodexContextHandle>(null);
+  const [initialSkillsSubtab, setInitialSkillsSubtab] = useState<'skills' | 'mcps'>('skills');
   const codexSettingsRef = useRef<HTMLDivElement>(null);
   const accessModeRef = useRef<HTMLDivElement>(null);
   // Composer controls collapse into one overflow menu when the row runs out of
@@ -1420,7 +1427,10 @@ const App: React.FC = () => {
     selectedAgentModel,
     selectedThread?.codexReasoningEffort
   );
-  const selectedCodexServiceTier = selectedThread?.codexServiceTier ?? defaultCodexServiceTier;
+  const codexServiceTierOptions = codexServiceTiersForModel(selectedAgentModel);
+  const selectedCodexServiceTier = codexServiceTierOptions.find(
+    (option) => option.value === selectedThread?.codexServiceTier
+  )?.value ?? defaultCodexServiceTier;
   const selectedCodexReasoningLabel =
     selectedCodexReasoningOptions.find((option) => option.value === selectedCodexReasoning)?.label ?? 'Medium';
   const selectedCodexServiceTierLabel =
@@ -4154,7 +4164,7 @@ const App: React.FC = () => {
         return;
       }
       // Any new turn on the thread makes its suggestion stale.
-      if (event.type === 'started' && event.threadId) {
+      if (event.type === 'started' && event.threadId && !btwRuns.current.has(event.runId)) {
         latestStartedRunByThread.current.set(event.threadId, event.runId);
         setPromptSuggestions((current) => {
           if (!(event.threadId in current)) return current;
@@ -4510,6 +4520,22 @@ const App: React.FC = () => {
         return;
       }
 
+      if (event.type === 'codexStats' || event.type === 'codexPlan') {
+        if (tracked.threadId === event.threadId && tracked.modelId?.startsWith('codex:')) {
+          if (event.type === 'codexPlan') {
+            const revision = event.planRevision;
+            if (revision) flushChunkBuffers();
+            const content = revision && loadedMessages(tracked.threadId)?.find(m => m.id === tracked.messageId)?.content;
+            updateThreadMessage(tracked.threadId, tracked.messageId, {
+              codexPlan: true,
+              ...(revision && content?.endsWith(revision.streamed)
+                ? { content: content.slice(0, -revision.streamed.length) + revision.text } : {}),
+            });
+          } else if (event.stats) updateThreadMessage(tracked.threadId, tracked.messageId, { stats: event.stats });
+        }
+        return;
+      }
+
       if (event.type === 'started') {
         updateThreadMessage(tracked.threadId, tracked.messageId, {
           kind: 'agent-run',
@@ -4591,6 +4617,7 @@ const App: React.FC = () => {
             : (waitingOnUserStatusText(tracked.threadId) ?? 'Finished.'),
           changedFiles: event.changedFiles ?? [],
           ...(event.stats ? { stats: event.stats } : {}),
+          ...(event.codexCheckpoint ? { codexCheckpoint: event.codexCheckpoint } : {}),
         });
         void syncAgentWorkspace(tracked.threadId, tracked.messageId, true);
         if (discardableShellTasks.length > 0) {
@@ -5332,6 +5359,9 @@ const App: React.FC = () => {
       // reports delivered in the continuation run's work log without adding a
       // user message bubble to the main chat transcript).
       turnOptions?: {
+        codexCompact?: boolean;
+        codexPlan?: boolean;
+        queuedMessageId?: string;
         omitUserMessage?: boolean;
         continuation?: boolean;
         initialActivities?: InitialAgentActivity[];
@@ -5390,6 +5420,13 @@ const App: React.FC = () => {
       }
 
       const providerId: ProviderId = model.providerId;
+      const codexPlan = turnOptions?.codexPlan ?? thread.codexPlanMode;
+      if (turnOptions?.codexPlan && (providerId !== 'codex' || thread.remote)) {
+        return { ok: false, error: 'Select a local Codex model to start a plan.' };
+      }
+      if (turnOptions?.codexCompact && (providerId !== 'codex' || !thread.agentSessionIds?.codex || thread.remote || thread.pendingForkProviders?.includes('codex'))) {
+        return { ok: false, error: 'Start a local Codex session before compacting.' };
+      }
 
       if (normalizedProviderSettings[providerId]?.enabled === false) {
         return { ok: false, error: `${model.providerLabel} is disabled` };
@@ -5600,16 +5637,17 @@ const App: React.FC = () => {
       // reports) omit the user message bubble so the report lives in the
       // continuation run's work log instead of polluting the main chat area.
       const shownTurn = omitUserMessage ? undefined : pendingTurns.take(threadId);
+      const clientUserMessageId = turnOptions?.queuedMessageId ?? shownTurn?.userMessage.id ?? crypto.randomUUID();
       if (!omitUserMessage) {
         addMessageToThread(threadId, {
-          ...(shownTurn ? { id: shownTurn.userMessage.id } : {}),
+          id: clientUserMessageId,
           role: 'user',
           content: userContent,
           attachments: turnAttachments,
         });
       }
       updateThread(threadId, { status: 'running' });
-      stampBotThreadTurn(threadId, promptText, isContinuation ? null : botTurnTrigger);
+      stampBotThreadTurn(threadId, promptText, isContinuation || turnOptions?.codexCompact ? null : botTurnTrigger);
 
       const subagentReportRefs = turnOptions?.subagentReports?.length
         ? turnOptions.subagentReports.map(toSubagentReportRef)
@@ -5621,6 +5659,7 @@ const App: React.FC = () => {
         kind: 'agent-run',
         status: 'running',
         statusText: turnOptions?.initialStatusText ?? "I'm working on this now.",
+        ...(turnOptions?.codexCompact ? { steerDisabled: true } : {}),
         startedAt: shownTurn?.runMessage.startedAt ?? new Date().toISOString(),
         activities: [],
         modelId: model.id,
@@ -5642,7 +5681,7 @@ const App: React.FC = () => {
         threadId,
         modelId: model.id,
         dispatchModelId,
-        steerSupported: providerFollowUpSupport[model.providerId]?.steer === true,
+        steerSupported: !turnOptions?.codexCompact && providerFollowUpSupport[model.providerId]?.steer === true,
       };
       runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
       activeRunMetaRef.current.set(runId, runMeta);
@@ -5742,6 +5781,8 @@ const App: React.FC = () => {
               ? 'workspace-write'
               : (thread.accessMode ?? 'full-access'),
         resumeSessionId: thread.agentSessionIds?.[providerId],
+        ...(providerId === 'codex' && thread.codexForkPoint?.sessionId === thread.agentSessionIds?.codex
+          ? { codexLastTurnId: thread.codexForkPoint?.turnId } : {}),
         // Branched thread's first turn per provider: fork the inherited
         // session instead of resuming the parent's in place.
         forkSession: Boolean(
@@ -5760,6 +5801,11 @@ const App: React.FC = () => {
           ? { attachments: turnAttachments } : {}),
         ...(model.providerId === 'codex'
           ? {
+              ...(turnOptions?.codexCompact ? { codexCompact: true } : { codexPlan }),
+              // Never resolve a skill out of the surrounding instructions or a pasted attachment.
+              codexUserText: !omitUserMessage && /(^\s*\/|\$|\[@)/.test(promptText) ? promptText : '',
+              ...(!omitUserMessage ? { clientUserMessageId } : {}),
+              ...(turnOptions?.queuedMessageId ? { codexQueued: true } : {}),
               codexReasoningEffort: getEffectiveCodexReasoningEffort(model, thread.codexReasoningEffort),
               codexServiceTier: thread.codexServiceTier ?? defaultCodexServiceTier,
             }
@@ -5817,7 +5863,13 @@ const App: React.FC = () => {
         }));
       void startup.then((result) => {
         if (!runOutputMessages.current.has(runId)) return;
-        if (result.ok && resumeContext) {
+        if (result.ok && providerId === 'codex' && !turnOptions?.codexCompact && codexPlan === false) {
+          // Reset the collaboration mode explicitly once. Subsequent ordinary
+          // follow-ups can use the native queue, which inherits turn settings.
+          const current = findThread(useOrionStore.getState().threads, threadId);
+          if (current?.codexPlanMode === false) updateThread(threadId, { codexPlanMode: undefined });
+        }
+        if (result.ok && resumeContext && !turnOptions?.codexCompact) {
           const current = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
           if (current?.pendingResumeContext === resumeContext) updateThread(threadId, { pendingResumeContext: undefined });
         }
@@ -5885,6 +5937,9 @@ const App: React.FC = () => {
       fromAgent?: boolean,
       botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
       turnOptions?: {
+        codexCompact?: boolean;
+        codexPlan?: boolean;
+        queuedMessageId?: string;
         omitUserMessage?: boolean;
         continuation?: boolean;
         initialActivities?: InitialAgentActivity[];
@@ -5899,6 +5954,8 @@ const App: React.FC = () => {
       // A thread on another machine starts its turns there, whichever path
       // (retry, follow-up, composer) asked for one.
       if (findThread(useOrionStore.getState().threads, threadId)?.remote) {
+        if (turnOptions?.codexCompact) return { ok: false, error: 'Compact on the host machine.' };
+        if (turnOptions?.codexPlan) return { ok: false, error: 'Start a plan on the host machine.' };
         if (turnOptions?.omitUserMessage) {
           return { ok: false, error: 'Background subagent reports only run on the thread host.' };
         }
@@ -6407,7 +6464,7 @@ const App: React.FC = () => {
       // queued follow-ups go, or they'd start again once that machine is idle.
       for (const candidate of state.threads) {
         if (candidate.remote && threadIds.has(candidate.id) && (candidate.queuedMessages?.length ?? 0) > 0) {
-          updateThread(candidate.id, { queuedMessages: [] });
+          updateThread(candidate.id, { queuedMessages: [], queuePaused: undefined });
         }
       }
       const stoppedThreads = state.threads.filter((candidate) => threadIds.has(candidate.id) && !candidate.remote);
@@ -6443,7 +6500,7 @@ const App: React.FC = () => {
       for (const stoppedThread of stoppedThreads) {
         if (stoppedThread.status === 'running') updateThread(stoppedThread.id, { status: 'idle' });
         if ((stoppedThread.queuedMessages?.length ?? 0) > 0) {
-          updateThread(stoppedThread.id, { queuedMessages: [] });
+          updateThread(stoppedThread.id, { queuedMessages: [], queuePaused: undefined });
         }
         if (stoppedThread.spawnId) {
           updateThread(stoppedThread.id, { spawnId: undefined });
@@ -6563,7 +6620,7 @@ const App: React.FC = () => {
   );
 
   // `/btw` — ask the agent a side question without interrupting the thread
-  // (Claude Code and Antigravity). The question runs against a read-only FORK of
+  // (Claude Code, Codex and Antigravity). The question runs against a read-only FORK of
   // the thread's session, so it sees the full conversation context while leaving
   // the main session, transcript, thread status, and queued-message dispatch
   // untouched. Works mid-run: the fork reads whatever the session holds so far.
@@ -6580,10 +6637,10 @@ const App: React.FC = () => {
       const workingDir = threadWorkingDir(thread, project);
       const model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
       if (!model) return { ok: false, error: 'Select an agent model first' };
-      if (model.providerId !== 'claude' && model.providerId !== 'antigravity') {
+      if (model.providerId !== 'claude' && model.providerId !== 'antigravity' && model.providerId !== 'codex') {
         return {
           ok: false,
-          error: '/btw is only available on Claude and Antigravity agents for now',
+          error: '/btw requires a Codex, Claude or Antigravity thread.',
         };
       }
       const btwProviderId = model.providerId;
@@ -6601,7 +6658,7 @@ const App: React.FC = () => {
       }
 
       const sessionId = thread.agentSessionIds?.[btwProviderId];
-      if (!sessionId) {
+      if (!sessionId || (btwProviderId === 'codex' && thread.pendingForkProviders?.includes('codex'))) {
         return {
           ok: false,
           error: `Wait for ${model.providerLabel} to start this thread before using /btw.`,
@@ -6609,11 +6666,9 @@ const App: React.FC = () => {
       }
       const activeRunId = activeRunsByThreadRef.current[threadId];
       const activeTracked = activeRunId ? activeRunMetaRef.current.get(activeRunId) : undefined;
-      const latestRunMessage = loadedMessages(threadId)
-        ? [...(loadedMessages(threadId) ?? [])]
-            .reverse()
-            .find((message) => message.role === 'agent' && message.kind === 'agent-run')
-        : undefined;
+      const latestRunMessage = loadedMessages(threadId)?.findLast(
+        (message) => message.role === 'agent' && message.kind === 'agent-run'
+      );
       const sessionCheck = validateBtwSessionContext({
         providerId: btwProviderId,
         hasActiveRun: Boolean(activeRunId),
@@ -6667,6 +6722,14 @@ const App: React.FC = () => {
           // replace) the thread's persistent provider session.
           aside: true,
           providerOptions: normalizedProviderSettings[btwProviderId]?.options,
+          ...(btwProviderId === 'codex'
+            ? {
+                // A quick aside should not inherit opt-in long-running mode.
+                codexReasoningEffort: getEffectiveCodexReasoningEffort(model,
+                  thread.codexReasoningEffort === 'persistent' ? undefined : thread.codexReasoningEffort),
+                codexServiceTier: thread.codexServiceTier ?? defaultCodexServiceTier,
+              }
+            : {}),
           ...(btwProviderId === 'claude'
             ? {
                 claudeReasoningEffort: getEffectiveClaudeReasoningEffort(model, thread.claudeReasoningEffort),
@@ -6699,6 +6762,14 @@ const App: React.FC = () => {
               error: result.error ?? 'The agent failed to start.',
             });
           }
+        })
+        .catch((error) => {
+          if (!btwRuns.current.delete(runId)) return;
+          updateBtwExchange(threadId, exchangeId, {
+            status: 'error',
+            completedAt: new Date().toISOString(),
+            error: error instanceof Error ? error.message : 'The agent failed to start.',
+          });
         });
 
       return { ok: true };
@@ -6810,6 +6881,8 @@ const App: React.FC = () => {
               : (thread.accessMode ?? 'full-access'),
           ...(thread.mcpServerIds?.length ? { mcpServerIds: thread.mcpServerIds } : {}),
           resumeSessionId: thread.agentSessionIds?.codex,
+          codexLastTurnId: thread.codexForkPoint?.sessionId === thread.agentSessionIds?.codex
+            ? thread.codexForkPoint?.turnId : undefined,
           forkSession: Boolean(thread.agentSessionIds?.codex && thread.pendingForkProviders?.includes('codex')),
           providerOptions: normalizedProviderSettings.codex?.options,
           codexReasoningEffort: getEffectiveCodexReasoningEffort(model, thread.codexReasoningEffort),
@@ -6954,6 +7027,7 @@ const App: React.FC = () => {
         kind: 'agent-run',
         status: 'running',
         statusText: 'Reviewing changes.',
+        steerDisabled: true,
         startedAt: new Date().toISOString(),
         activities: [],
         modelId: model.id,
@@ -6963,7 +7037,7 @@ const App: React.FC = () => {
         threadId,
         modelId: model.id,
         dispatchModelId: model.id,
-        steerSupported: providerFollowUpSupport[model.providerId]?.steer === true,
+        steerSupported: false,
       };
       runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
       activeRunMetaRef.current.set(runId, reviewRunMeta);
@@ -6984,6 +7058,8 @@ const App: React.FC = () => {
               ? 'workspace-write'
               : (thread.accessMode ?? 'full-access'),
           resumeSessionId: thread.agentSessionIds?.codex,
+          codexLastTurnId: thread.codexForkPoint?.sessionId === thread.agentSessionIds?.codex
+            ? thread.codexForkPoint?.turnId : undefined,
           forkSession: Boolean(thread.agentSessionIds?.codex && thread.pendingForkProviders?.includes('codex')),
           providerOptions: normalizedProviderSettings.codex?.options,
           codexReasoningEffort: getEffectiveCodexReasoningEffort(model, thread.codexReasoningEffort),
@@ -7087,7 +7163,10 @@ const App: React.FC = () => {
   useEffect(() => {
     for (const thread of threads) {
       const next = thread.queuedMessages?.[0];
-      if (!next) continue;
+      if (!next || thread.queuePaused || next.deliveryUnconfirmed) continue;
+      // The queue may have been edited between rendering and this effect.
+      const live = findThread(useOrionStore.getState().threads, thread.id);
+      if (live?.queuedMessages?.[0] !== next || live.queuePaused) continue;
       if (
         thread.status === 'running' ||
         activeRunsByThread[thread.id] ||
@@ -7141,7 +7220,7 @@ const App: React.FC = () => {
             }
           : next.continuation
             ? { continuation: true, preserveRemoteHop: true }
-            : undefined
+            : { queuedMessageId: next.id }
       )
         .then(
           (result) => {
@@ -8207,6 +8286,24 @@ const App: React.FC = () => {
     }
   };
 
+  const compactCodexThread = async (thread: Thread) => {
+    const id = thread.id;
+    if (activeRunsByThreadRef.current[id] || pendingTurnStartsRef.current.has(id) || thread.status === 'running') {
+      toast.error('Wait for the current turn to finish before compacting.');
+      return;
+    }
+    try {
+      const result = await startTurnForThread(id, '/compact', [], undefined, undefined, undefined, false, undefined, {
+        codexCompact: true,
+        omitUserMessage: true,
+        initialStatusText: 'Compacting context…',
+      });
+      if (!result.ok) toast.error(result.error ?? 'Could not compact the thread.');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not compact the thread.');
+    }
+  };
+
   const sendMessage = async (overrideText?: string) => {
     if (!selectedThreadId || !selectedThread) return;
     // Native subagent transcripts are read-only mirrors — nothing to talk to.
@@ -8222,7 +8319,7 @@ const App: React.FC = () => {
     const draft = composerDraft.getDraft();
     const draftText = forcedText ?? draft.text;
     const draftAttachments = draft.attachments;
-    const promptText = draftText.trim();
+    let promptText = draftText.trim();
     if (!promptText && draftAttachments.length === 0) return;
 
     if (selectedThreadWorkspaceUnavailable) {
@@ -8249,12 +8346,53 @@ const App: React.FC = () => {
       return;
     }
 
+    const codexCommand = selectedThreadCodex && !isTerminalThread ? parseCodexCommand(promptText) : null;
+    if (codexCommand && codexCommand.name !== 'btw' && selectedAgentModel) {
+      if (pendingHandoverByThread[selectedThreadId]) {
+        toast.error('Finish switching machines before using a Codex command.');
+        return;
+      }
+      if (editingMessages[selectedThreadId] && ['plan', 'persistent', 'init'].includes(codexCommand.name)) {
+        toast.error('Finish editing the previous message before starting this task.');
+        return;
+      }
+      const task = runCodexCommand({
+        command: codexCommand, thread: selectedThread, model: selectedAgentModel,
+        busy: isSending || selectedThread.status === 'running' || pendingTurnStartsRef.current.has(selectedThreadId),
+        hasAttachments: draftAttachments.length > 0,
+        clear: () => composerDraft.updateThreadDraft(selectedThreadId, (now) =>
+          now.text === draft.text ? { ...now, text: '' } : now),
+        openStatus: () => codexContextRef.current?.open(),
+        openReasoning: () => {
+          if (composerControlsCompact) {
+            setComposerMenuSection('agent');
+            setComposerMenuOpen(true);
+          } else setCodexSettingsOpen(true);
+        },
+        openSettings: (tab) => {
+          if (tab === 'skills') setInitialSkillsSubtab('mcps');
+          setSettingsTab(tab);
+          setSettingsOpen(true);
+        },
+        setReasoning: (codexReasoningEffort) => updateSelectedThreadAgentSetting({ codexReasoningEffort }),
+        setTier: (codexServiceTier) => updateSelectedThreadAgentSetting({ codexServiceTier }),
+        compact: () => void compactCodexThread(selectedThread),
+        togglePin: selectedThread.pinnedAt ? unpinThread : pinThread,
+        archive: settleThreadFromSidebar,
+        rename: () => setThreadRenameKey('shell:' + selectedThreadId),
+        branch: (side, question) => branchCodexThread(selectedThread, side, question, startTurnForThread, restoreComposerDraft),
+        worktree: (name) => newCodexWorkspace(selectedThread, name, pendingTurnStartsRef.current, ensureThreadDurangoWorkspace),
+      });
+      if (!task) return;
+      promptText = task;
+    }
+
     // `/btw <question>` — side question, handled before the remote-thread and
     // mid-run queue branches so it is never queued as an ordinary prompt.
-    const btwMatch = !isTerminalThread ? promptText.match(/^\/btw(?:\s+([\s\S]+))?$/i) : null;
+    const btwMatch = !isTerminalThread && (!codexCommand || codexCommand.name === 'btw') ? promptText.match(/^\/btw(?:\s+([\s\S]+))?$/i) : null;
     if (btwMatch) {
       if (selectedThread.remote) {
-        toast.error('/btw is only available on local Claude and Antigravity threads for now.');
+        toast.error('/btw requires a local Codex, Claude or Antigravity thread.');
         return;
       }
       const question = btwMatch[1]?.trim();
@@ -8298,6 +8436,10 @@ const App: React.FC = () => {
       }
     }
     if (activePendingHandover) {
+      if (selectedThreadCodex && selectedThread.codexPlanMode) {
+        toast.error('Exit plan mode before sending this task to another machine.');
+        return;
+      }
       const submittedThreadId = selectedThreadId;
       let targetMachine: RemoteMachineEntry | null = null;
       if (activePendingHandover.machineId !== null) {
@@ -8502,7 +8644,7 @@ const App: React.FC = () => {
     // custom Claude command named /goal still reaches the CLI's expander.
     // Antigravity runs /goal natively: the text goes to agy as typed, and the
     // turn lasts until agy reports the goal done (or the user stops it).
-    const goalMatch = promptText.match(/^\/goal(?:\s+([\s\S]+))?$/i);
+    const goalMatch = codexCommand ? null : promptText.match(/^\/goal(?:\s+([\s\S]+))?$/i);
     const goalSub = (goalMatch?.[1]?.trim() ?? '').toLowerCase();
     const activeGoalRun = activeCodexGoalRunId(
       activeRunsByThreadRef.current[selectedThreadId],
@@ -8527,7 +8669,7 @@ const App: React.FC = () => {
     // queued as plain follow-up text. Claude-backed threads fall through:
     // Claude Code has its own /review, expanded CLI-side like any other
     // slash command.
-    const reviewCommand = parseCodexReviewCommand(promptText);
+    const reviewCommand = codexCommand ? null : parseCodexReviewCommand(promptText);
     if (reviewCommand && !selectedThreadClaudeBacked) {
       handleReviewCommand(promptText);
       return;
@@ -8566,12 +8708,16 @@ const App: React.FC = () => {
     const submittedThreadId = selectedThreadId;
     const submittedInput = draftText;
     const submittedAttachments = draftAttachments;
+    // Keep a submitted plan in plan mode even if the user exits while a
+    // transcript or workspace is still being prepared for this turn.
+    const submittedPlan = selectedThreadCodex
+      ? findThread(useOrionStore.getState().threads, submittedThreadId)?.codexPlanMode
+      : undefined;
 
     // Sending an edited earlier message (only an ordinary message: the slash
     // commands above act without consuming the edit). Cut the transcript
-    // before it and drop the provider sessions (no CLI can rewind its own
-    // conversation); the fresh session's first turn carries the kept
-    // messages as context.
+    // before it. A completed Codex turn can anchor a native fork, otherwise
+    // pass the kept messages as text to a new provider session.
     const pendingEdit = editingMessages[submittedThreadId];
     if (pendingEdit) {
       if (isSending || pendingTurnStartsRef.current.has(submittedThreadId)) {
@@ -8619,10 +8765,15 @@ const App: React.FC = () => {
               (message) => message.role === 'agent' && message.kind === 'agent-run'
             ).length;
             const editedThread = findThread(useOrionStore.getState().threads, editedThreadId);
-            const context = buildEditedThreadContext(keptMessages);
+            const previous = keptMessages.at(-1);
+            const point = !editedThread?.remote && selectedAgentModel?.providerId === 'codex' &&
+              previous?.status === 'done' && previous.codexCheckpoint?.sessionId === editedThread?.agentSessionIds?.codex
+              ? previous.codexCheckpoint : undefined;
+            const context = point ? '' : buildEditedThreadContext(keptMessages);
             updateThread(editedThreadId, {
-              agentSessionIds: {},
-              pendingForkProviders: undefined,
+              agentSessionIds: point ? { codex: point.sessionId } : {},
+              pendingForkProviders: point ? ['codex'] : undefined,
+              codexForkPoint: point,
               // A Codex goal lived in the dropped session.
               goal: undefined,
               pendingResumeContext: context || undefined,
@@ -8668,7 +8819,11 @@ const App: React.FC = () => {
     }
     let result: { ok: boolean; error?: string };
     try {
-      const turnStart = startTurnForThread(submittedThreadId, promptText, submittedAttachments);
+      const turnStart = startTurnForThread(
+        submittedThreadId, promptText, submittedAttachments,
+        undefined, undefined, undefined, undefined, undefined,
+        submittedPlan === undefined ? undefined : { codexPlan: submittedPlan }
+      );
       // The sent draft is gone from disk too (after the turn's synchronous
       // start, so it never delays it).
       composerDraft.flush();
@@ -8753,13 +8908,14 @@ const App: React.FC = () => {
     }
   }, [agentModels, threads]);
 
-  const runningAgentMessageModelId = (threadId: string) => {
+  const runningAgentMessage = (threadId: string) => {
     const messages = loadedMessages(threadId);
     if (!messages?.length) return undefined;
-    return [...messages]
-      .reverse()
-      .find((message) => message.role === 'agent' && message.kind === 'agent-run' && message.status === 'running')
-      ?.modelId;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index];
+      if (message.role === 'agent' && message.kind === 'agent-run' && message.status === 'running') return message;
+    }
+    return undefined;
   };
 
   const selectedRemoteRunning = Boolean(selectedThread?.remote) && selectedThread?.status === 'running';
@@ -8781,13 +8937,15 @@ const App: React.FC = () => {
       setComposerMenuSection((section) => (section === 'agent' ? null : section));
     }
   }, [accessModeLocked, isNativeSubagentThread, selectedTerminalRunning]);
+  const runningMessage = composerIsSending && selectedThread ? runningAgentMessage(selectedThread.id) : undefined;
   const steerSupported =
     composerIsSending &&
     Boolean(selectedThread) &&
+    !runningMessage?.steerDisabled &&
     resolveActiveRunSteerSupport({
       trackedRun: activeRunId ? activeRunMetaRef.current.get(activeRunId) : undefined,
       remoteActive: selectedThread ? remoteActiveRunsRef.current.get(selectedThread.id) : undefined,
-      runningMessageModelId: selectedThread ? runningAgentMessageModelId(selectedThread.id) : undefined,
+      runningMessageModelId: runningMessage?.modelId,
       remoteHostModelId: selectedThread?.remote?.hostSettings?.modelId,
       remoteRunning: selectedRemoteRunning,
       threadModelId: selectedThread?.modelId ?? defaultAgentModelId,
@@ -8805,7 +8963,7 @@ const App: React.FC = () => {
     remoteActiveRunsRef,
     runOutputMessages,
     agentModels,
-    runningAgentMessageModelId,
+    runningAgentMessage,
     pendingRemoteSteersRef,
     removeQueuedThreadMessage,
     restoreComposerDraft,
@@ -8838,6 +8996,8 @@ const App: React.FC = () => {
     cancelled: () => boolean,
     {
       queueFallback = true,
+      clientUserMessageId = crypto.randomUUID() as string,
+      originalQueue,
       beforeInject,
       onValidationError,
     }: {
@@ -8847,6 +9007,8 @@ const App: React.FC = () => {
        * which stays in that machine's queue).
        */
       queueFallback?: boolean;
+      clientUserMessageId?: string;
+      originalQueue?: Thread;
       /** Last gate before the message goes into the turn (a remote command's claim). */
       beforeInject?: () => Promise<boolean>;
       /** Called when pre-flight validation rejects a steer attachment. */
@@ -8857,11 +9019,18 @@ const App: React.FC = () => {
     // Fallback for every path that can't inject: hold the message and let the
     // queue-dispatch effect send it — immediately if the thread is idle,
     // otherwise the moment the current turn ends. Never interrupts anything.
+    const restore = (unconfirmed = false) => {
+      const current = findThread(useOrionStore.getState().threads, threadId);
+      if (current) updateThread(threadId, queueAfterSteer(current, {
+        id: clientUserMessageId, text: promptText, attachments,
+        ...(unconfirmed ? { deliveryUnconfirmed: true } : {}),
+      }, originalQueue));
+    };
     const queueForTurnEnd = (): SteerOutcome => {
       if (cancelled()) return 'cancelled';
       if (!queueFallback) return 'unsteered';
       pinThreadToBottom(threadId);
-      queueMessageToThread(threadId, { text: promptText, attachments });
+      restore();
       return 'queued';
     };
     const target = steerTargetForThread(threadId);
@@ -8975,18 +9144,24 @@ const App: React.FC = () => {
       if (!(await beforeInject()) || cancelled()) return 'cancelled';
       if (activeRunsByThreadRef.current[threadId] !== target.runId) return queueForTurnEnd();
     }
-    let steerResult: boolean | { ok: false; validationError: true; error: string } = false;
+    let steerResult: Awaited<ReturnType<NonNullable<typeof window.orion>['steerAgentTurn']>> = false;
     try {
       steerResult =
         (await window.orion?.steerAgentTurn?.(
           target.runId,
           prepared.agentPrompt,
-          prepared.turnAttachments
+          prepared.turnAttachments,
+          { clientUserMessageId, rawText: promptText }
         )) ?? false;
     } catch {
-      steerResult = false;
+      // IPC can fail after the host wrote the message to the provider.
+      steerResult = { ok: false, deliveryUnconfirmed: true };
     }
     const classified = classifySteerTurnResult(steerResult);
+    if (classified.status === 'unconfirmed') {
+      if (queueFallback) restore(true);
+      return 'unconfirmed';
+    }
     if (classified.status === 'validation_error') {
       // Pre-flight rejected an invalid attachment: surface the exact error
       // immediately, restore the editable draft, keep the active turn running,
@@ -9003,11 +9178,12 @@ const App: React.FC = () => {
       // Stopped while the push was landing. A paired controller's message
       // that did go in is delivered: say so (and show it), or that machine
       // would send it again. The stopped run itself is left as Stop left it.
-      if (injected && !queueFallback) {
+      if (injected) {
         addMessageToThread(threadId, {
           role: 'user',
           content: prepared.userContent,
           attachments: prepared.turnAttachments,
+          steerClientId: clientUserMessageId,
           steer: true,
         });
         return 'steered';
@@ -9024,21 +9200,36 @@ const App: React.FC = () => {
       }
       return queueForTurnEnd();
     }
-    recordSteeredMessage(threadId, target.runId, prepared);
+    recordSteeredMessage(threadId, target.runId, { ...prepared, clientUserMessageId });
     return 'steered';
   };
 
   const steerWithContent = (
     threadId: string,
     promptText: string,
-    attachments: FileAttachment[]
+    attachments: FileAttachment[],
+    clientUserMessageId: string = crypto.randomUUID(),
+    originalQueue?: Thread
   ): Promise<SteerOutcome> => {
     // enqueue captures cancellation identity and publishes the reservation
     // synchronously. Later submissions preserve user order through preflight,
     // IPC dispatch, and linked-task consumption.
+    const pending = pendingRemoteSteersRef.current;
+    pending.set(threadId, (pending.get(threadId) ?? 0) + 1);
+    const content = remoteSteerContent(promptText, attachments);
+    pendingRemoteSteers.add(threadId, {
+      id: clientUserMessageId, content, attachments, state: 'sending',
+      ts: new Date().toISOString(), earlierIds: steeredMessageIds(loadedMessages(threadId), content),
+    });
     return steeringCoordinatorRef.current.enqueue(threadId, (cancelled) =>
-      performSteerWithContent(threadId, promptText, attachments, cancelled)
-    );
+      performSteerWithContent(threadId, promptText, attachments, cancelled, { clientUserMessageId, originalQueue })
+    ).finally(() => {
+      pendingRemoteSteers.remove(threadId, clientUserMessageId);
+      const count = (pending.get(threadId) ?? 1) - 1;
+      if (count > 0) pending.set(threadId, count);
+      else pending.delete(threadId);
+      setQueueRetryTick((tick) => tick + 1);
+    });
   };
 
   // The approval card's "What it will do": a hidden turn on the
@@ -9084,16 +9275,16 @@ const App: React.FC = () => {
           .getState()
           .threads.find((candidate) => candidate.id === threadId)
           ?.queuedMessages?.find((q) => q.id === queuedId);
-        if (!queued) return;
+        if (!queued || queued.deliveryUnconfirmed) return;
         await steerRemoteThread(threadId, queued.text, queued.attachments ?? [], queuedId);
         return;
       }
       if (!steerTargetForThread(threadId)) return;
       const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
       const queued = thread?.queuedMessages?.find((q) => q.id === queuedId);
-      if (!queued) return;
+      if (!queued || queued.deliveryUnconfirmed) return;
       removeQueuedThreadMessage(threadId, queuedId);
-      await steerWithContent(threadId, queued.text, queued.attachments ?? []);
+      await steerWithContent(threadId, queued.text, queued.attachments ?? [], queued.id, thread);
     };
   });
   const steerQueuedMessage = useCallback((threadId: string, queuedId: string) => {
@@ -9129,7 +9320,7 @@ const App: React.FC = () => {
       // machine reports.
       for (const candidate of state.threads) {
         if (candidate.id === rootThread.id || !threadIds.has(candidate.id) || !candidate.remote) continue;
-        if ((candidate.queuedMessages?.length ?? 0) > 0) updateThread(candidate.id, { queuedMessages: [] });
+        if ((candidate.queuedMessages?.length ?? 0) > 0) updateThread(candidate.id, { queuedMessages: [], queuePaused: undefined });
         const hostThreadId = candidate.remote.threadId;
         if (candidate.status === 'running' && hostThreadId && window.orion?.remoteStopTurn) {
           void window.orion
@@ -9162,7 +9353,7 @@ const App: React.FC = () => {
           cancelPendingSteers(threadIds);
           const queued = rootThread.queuedMessages ?? [];
           if (queued.length > 0) {
-            updateThread(rootThread.id, { queuedMessages: [] });
+            updateThread(rootThread.id, { queuedMessages: [], queuePaused: undefined });
           }
           if (restoreRootQueueToComposer && queued.length > 0) {
             const restorable = queued.filter((q) => !(q.continuation && isLegacySubagentReportText(q.text)));
@@ -9174,7 +9365,7 @@ const App: React.FC = () => {
           for (const stoppedThread of stoppedThreads) {
             if (stoppedThread.status === 'running') updateThread(stoppedThread.id, { status: 'idle' });
             if (stoppedThread.id !== rootThread.id && (stoppedThread.queuedMessages?.length ?? 0) > 0) {
-              updateThread(stoppedThread.id, { queuedMessages: [] });
+              updateThread(stoppedThread.id, { queuedMessages: [], queuePaused: undefined });
             }
           }
         }
@@ -9192,7 +9383,7 @@ const App: React.FC = () => {
       // and deliberately discards it along with descendant queues.
       const queued = rootThread.queuedMessages ?? [];
       if (queued.length > 0) {
-        updateThread(rootThread.id, { queuedMessages: [] });
+        updateThread(rootThread.id, { queuedMessages: [], queuePaused: undefined });
       }
       if (restoreRootQueueToComposer && queued.length > 0) {
         const restorable = queued.filter((q) => !(q.continuation && isLegacySubagentReportText(q.text)));
@@ -9206,7 +9397,7 @@ const App: React.FC = () => {
       for (const stoppedThread of stoppedThreads) {
         if (stoppedThread.status === 'running') updateThread(stoppedThread.id, { status: 'idle' });
         if (stoppedThread.id !== rootThread.id && (stoppedThread.queuedMessages?.length ?? 0) > 0) {
-          updateThread(stoppedThread.id, { queuedMessages: [] });
+          updateThread(stoppedThread.id, { queuedMessages: [], queuePaused: undefined });
         }
         if (stoppedThread.spawnId) {
           updateThread(stoppedThread.id, { spawnId: undefined });
@@ -9276,7 +9467,7 @@ const App: React.FC = () => {
       // composer rather than out to that machine once it stops.
       const queued = selectedThread?.queuedMessages ?? [];
       if (queued.length > 0) {
-        updateThread(stoppedThreadId, { queuedMessages: [] });
+        updateThread(stoppedThreadId, { queuedMessages: [], queuePaused: undefined });
         composerDraft.setText((current) => [...queued.map((q) => q.text), current].filter(Boolean).join('\n\n'));
         composerDraft.setAttachments((current) => [...queued.flatMap((q) => q.attachments ?? []), ...current]);
       }
@@ -10051,6 +10242,7 @@ const App: React.FC = () => {
         const outcome = await steeringCoordinatorRef.current.enqueue(threadId, (cancelled: () => boolean) =>
           performSteerWithContent(threadId, promptText, attachments, cancelled, {
             queueFallback: false,
+            clientUserMessageId: command.clientUserMessageId,
             beforeInject: async () => {
               claimed = await claimRemoteSideEffect(canPrepare, () => claimStart(threadId));
               if (claimed) {
@@ -10087,6 +10279,9 @@ const App: React.FC = () => {
           })
         );
         if (outcome === 'steered') return { ok: true, threadId };
+        if (outcome === 'unconfirmed') {
+          return { ok: false, threadId, deliveryUnconfirmed: true, error: 'Steer delivery could not be confirmed.' };
+        }
         return {
           ok: false,
           threadId,
@@ -10602,7 +10797,11 @@ const App: React.FC = () => {
           // Main serves remote snapshots and transcripts from disk. Do not
           // expose a successful mutation until the exact thread state the
           // controller will immediately read has crossed that boundary.
-          outcome = await persistSuccessfulRemoteCommand(outcome, flushOrionThreadsSave);
+          const deliveredSteer = request.command.kind === 'steerTurn' && outcome.ok;
+          const persisted = await persistSuccessfulRemoteCommand(outcome, flushOrionThreadsSave);
+          // A failed save must not convert an accepted steer to a rejection.
+          if (deliveredSteer && !persisted.ok) toast.error(persisted.error);
+          else outcome = persisted;
         } catch (error) {
           outcome = { ok: false, error: error instanceof Error ? error.message : String(error) };
         }
@@ -10808,6 +11007,7 @@ const App: React.FC = () => {
     setSkillsPopoverOpen(false);
     setComposerMenuOpen(false);
     setComposerMenuSection(null);
+    setInitialSkillsSubtab('skills');
     setSettingsTab('skills');
     setSettingsOpen(true);
   }, []);
@@ -10970,6 +11170,7 @@ const App: React.FC = () => {
     appUpdateBusy,
     whatsNew,
     setSettingsOpen,
+    initialSkillsSubtab,
     settingsTab,
     setSettingsTab,
     handleOpenSkillInEditor,
@@ -11159,12 +11360,14 @@ const App: React.FC = () => {
       const paneRunId = activeRunsByThread[threadId];
       const paneRemoteRunning = Boolean(thread.remote) && thread.status === 'running';
       const paneSending = Boolean(paneRunId) || paneRemoteRunning;
+      const paneRun = paneSending ? runningAgentMessage(threadId) : undefined;
       const paneSteerSupported =
         paneSending &&
+        !paneRun?.steerDisabled &&
         resolveActiveRunSteerSupport({
           trackedRun: paneRunId ? activeRunMetaRef.current.get(paneRunId) : undefined,
           remoteActive: remoteActiveRunsRef.current.get(threadId),
-          runningMessageModelId: runningAgentMessageModelId(threadId),
+          runningMessageModelId: paneRun?.modelId,
           remoteHostModelId: thread.remote?.hostSettings?.modelId,
           remoteRunning: paneRemoteRunning,
           threadModelId: thread.modelId ?? defaultAgentModelId,
@@ -11289,6 +11492,7 @@ const App: React.FC = () => {
     widths.push(estimateChipWidth(selectedAccessModeLabel, 7.4, 60));
     if (!isTerminalThread) widths.push(34);
     if (!isTerminalThread && selectedThreadSkillProvider) widths.push(34);
+    if (selectedThreadCodex && !selectedThread?.remote) widths.push(34); // Context usage.
     widths.push(34); // File attachment picker.
     widths.push(36); // Send, or stop while a run is in flight.
     if (isSending && composerHasDraft) {
@@ -11677,6 +11881,9 @@ const App: React.FC = () => {
                   <span className="settings-check">{selected && <Check size={17} />}</span>
                   <span>
                     {option.label}
+                    {option.description && (
+                      <span className="codex-settings-row-description">{option.description}</span>
+                    )}
                     {option.default ? ' (default)' : ''}
                   </span>
                 </button>
@@ -11696,6 +11903,20 @@ const App: React.FC = () => {
         </div>
       )}
       {agentSettingsOptionsBody}
+      {composerIsSending && activeRunId && selectedThread && !selectedThread.remote &&
+        selectedAgentModel?.providerId === 'codex' && normalizedProviderSettings.codex?.options?.codexStepSwitching &&
+        activeRunMetaRef.current.get(activeRunId)?.modelId?.startsWith('codex:') &&
+        activeRunMetaRef.current.get(activeRunId)?.steerSupported &&
+        !activeRunMetaRef.current.get(activeRunId)?.isCodexGoal && (
+        <button className="codex-settings-row" onClick={async () => {
+          const result = await window.orion?.codexStepSettings({
+            threadId: selectedThread.id, runId: activeRunId, modelId: selectedAgentModel.id,
+            effort: selectedCodexReasoning, tier: selectedCodexServiceTier,
+          }).catch(() => null);
+          if (result?.ok) toast.success('Applied to the next step of this turn.');
+          else toast.error(result?.error || 'Could not change the running turn.');
+        }}>Apply to this turn too</button>
+      )}
     </>
   ) : null;
 
@@ -11990,10 +12211,10 @@ const App: React.FC = () => {
     () => (gitState?.branches ?? []).filter((branch) => !branch.current).map((branch) => branch.name),
     [gitState?.branches]
   );
-  // Whether /btw can run: local Claude and Antigravity sessions.
+  // Whether /btw can run on the current machine.
   const btwAvailable =
     !selectedThread?.remote &&
-    (selectedAgentModel?.providerId === 'claude' || selectedAgentModel?.providerId === 'antigravity');
+    (selectedThreadCodex || selectedAgentModel?.providerId === 'claude' || selectedAgentModel?.providerId === 'antigravity');
 
   const agentsThreadPanelVisible =
     !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');
@@ -12008,6 +12229,21 @@ const App: React.FC = () => {
         split={threadPanes.length > 1}
       />
       {composerGitBar}
+      {selectedThreadCodex && selectedThread.codexPlanMode && !selectedThread.remote && !isNativeSubagentThread && (
+        <CodexPlanBar
+          threadId={selectedThread.id}
+          busy={composerIsSending || Boolean(editingMessages[selectedThread.id]) || selectedThreadWorkspaceUnavailable}
+          onExit={() => updateThread(selectedThread.id, { codexPlanMode: false })}
+          onImplement={() => {
+            if (composerDraft.hasActiveContent() || pendingHandoverByThread[selectedThread.id]) {
+              toast.error('Finish editing the draft or switching machines before implementing the plan.');
+              return;
+            }
+            updateThread(selectedThread.id, { codexPlanMode: false });
+            void sendMessage('Implement the proposed plan.');
+          }}
+        />
+      )}
       {editingMessages[selectedThread.id] && (
         <div className="mx-auto mb-2 flex w-full max-w-[var(--chat-column-width,760px)] items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] text-[var(--text-secondary)]">
           <span className="min-w-0 flex-1">
@@ -12047,6 +12283,9 @@ const App: React.FC = () => {
         modelAvailable={selectedAgentModel?.available !== false}
         claudeBacked={selectedThreadClaudeBacked}
         btwAvailable={btwAvailable}
+        codexRemote={Boolean(selectedThread.remote)}
+        persistentAvailable={selectedCodexReasoningOptions.some((option) => option.value === 'persistent')}
+        fastAvailable={codexServiceTierOptions.some((option) => option.value === 'priority')}
         isTerminalThread={isTerminalThread}
         isNativeSubagentThread={isNativeSubagentThread}
         workspaceUnavailable={selectedThreadWorkspaceUnavailable}
@@ -12236,6 +12475,18 @@ const App: React.FC = () => {
             )}
           </div>
 
+          {selectedThreadCodex && selectedAgentModel && !selectedThread.remote && !isNativeSubagentThread && (
+            <CodexContext
+              key={selectedThread.id}
+              ref={codexContextRef}
+              thread={selectedThread}
+              model={selectedAgentModel.label}
+              busy={composerIsSending || selectedThreadWorkspaceUnavailable || Boolean(pendingHandoverByThread[selectedThread.id]) || Boolean(selectedThread.pendingForkProviders?.includes('codex'))}
+              contextMode={codexContextModeLabel(selectedAgentModel, normalizedProviderSettings.codex?.options?.codexContextManagementMode)}
+              onCompact={() => void compactCodexThread(selectedThread)}
+              onUsage={() => { setSettingsTab('usage'); setSettingsOpen(true); }}
+            />
+          )}
           {composerControlsCompact ? (
             /* No room for a chip per control: everything but the model picker
                folds into one menu whose groups expand in place. */

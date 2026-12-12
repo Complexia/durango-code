@@ -3,6 +3,8 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { agentProviders, fallbackAgentModels, findAgentModel } from '../src/agentCatalog';
+import { runCodexCommand } from '../src/app/codexComposerActions';
+import { parseCodexCommand } from '../src/app/slashCommands';
 import { ModelPickerPopover } from '../src/app/ModelPickerPopover';
 import {
   activeCodexGoalRunId,
@@ -171,6 +173,28 @@ assert.equal(
   '/btw succeeds during a Claude turn even after picking a different Claude model or effort'
 );
 
+assert.equal(
+  validateBtwSessionContext({
+    providerId: 'codex',
+    hasActiveRun: true,
+    activeRunModelId: 'codex:gpt-5.4',
+    latestRunModelId: 'codex:gpt-5.4',
+    findModel,
+  }).ok,
+  true,
+  'Codex can answer /btw on a fork during its own turn'
+);
+assert.equal(
+  validateBtwSessionContext({
+    providerId: 'codex',
+    hasActiveRun: false,
+    latestRunModelId: 'claude:claude-opus-5-5',
+    findModel,
+  }).ok,
+  false,
+  'switching to Codex cannot fork a stale session'
+);
+
 // 5. Updating model and reasoning effort mid-turn in the store leaves the
 //    active run status and streaming transcript intact, and records localEditedSettings
 //    for remote mirrors whose host baseline omitted effort.
@@ -261,6 +285,53 @@ assert.equal(
   );
   const toSend = remoteTurnSettingsToSend(updatedMirror, 'antigravity');
   assert.equal(toSend.reasoningEffort, 'high', 'next remote turn sends newly picked effort');
+
+  // Native commands act on the selected thread only. Session maintenance
+  // never becomes a prompt, including while the session is still inherited.
+  const model = findModel('codex:gpt-5.4')!;
+  const current = () => useOrionStore.getState().threads.find((t) => t.id === threadId)!;
+  const actions: string[] = [];
+  const command = (text: string) => runCodexCommand({
+    command: parseCodexCommand(text)!,
+    thread: current(),
+    model,
+    busy: current().status === 'running',
+    hasAttachments: false,
+    clear: () => actions.push('clear'),
+    openReasoning: noop,
+    openStatus: () => actions.push('status'),
+    openSettings: noop,
+    compact: () => actions.push('compact'),
+    archive: noop,
+    togglePin: noop,
+    rename: noop,
+    branch: async () => {},
+    worktree: async () => {},
+    setReasoning: (effort) => actions.push(String(effort)),
+    setTier: (tier) => actions.push(tier),
+  });
+  useOrionStore.getState().updateThread(threadId, {
+    modelId: model.id, agentSessionIds: { codex: 'native-thread' },
+  });
+  assert.equal(command('/status'), undefined);
+  assert.equal(command('/compact'), undefined);
+  assert.equal(command('/plan risky change'), undefined);
+  assert.equal(current().codexPlanMode, undefined);
+  assert.deepEqual(actions, ['clear', 'status']);
+  useOrionStore.getState().updateThread(threadId, { status: 'idle', pendingForkProviders: ['codex'] });
+  command('/compact');
+  assert.deepEqual(actions, ['clear', 'status']);
+  useOrionStore.getState().updateThread(threadId, { pendingForkProviders: undefined });
+  command('/compact');
+  assert.deepEqual(actions.slice(-2), ['clear', 'compact']);
+  assert.equal(command('/plan risky change'), 'risky change');
+  assert.equal(current().codexPlanMode, true);
+  assert.equal(command('/plan'), undefined);
+  assert.equal(current().codexPlanMode, false);
+  command('/reasoning high');
+  assert.deepEqual(actions.slice(-2), ['high', 'clear']);
+  command('/fast on');
+  assert.deepEqual(actions.slice(-2), ['priority', 'clear']);
 
   useOrionStore.setState({ threads: prevThreads, transcripts: prevTranscripts });
 }

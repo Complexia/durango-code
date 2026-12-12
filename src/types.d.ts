@@ -1298,6 +1298,7 @@ export type RemoteCommandRequest = {
     projectId?: string;
     modelId?: string;
     accessMode?: 'read-only' | 'workspace-write' | 'full-access';
+    clientUserMessageId?: string;
     /** steerTurn: caller's accessMode ceiling (target thread accessMode must not exceed this). */
     callerAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
     /**
@@ -2681,6 +2682,11 @@ type OrionCodexBrowserIntegrationStatus = {
         reasoningVariants?: string[];
         reasoningEfforts?: string[];
         defaultReasoningEffort?: string;
+        inputModalities?: Array<'text' | 'image' | 'audio'>;
+        codexServiceTiers?: Array<{ id: string; name: string; description: string }>;
+        supportsImageDetailOriginal?: boolean;
+        supportsExperimentalContext?: boolean;
+        contextWindow?: number;
         available: boolean;
         unavailableReason?: string;
       }>>;
@@ -2980,6 +2986,8 @@ type OrionCodexBrowserIntegrationStatus = {
       dismissWhatsNew: () => Promise<{ ok: boolean }>;
       runAgentTurn: (input: {
         runId?: string;
+        clientUserMessageId?: string;
+        codexQueued?: boolean;
         threadId: string;
         /** The transcript message the run writes to (forwarded to remote controllers). */
         outputMessageId?: string;
@@ -3001,8 +3009,9 @@ type OrionCodexBrowserIntegrationStatus = {
           size: number;
         }>;
         accessMode: 'read-only' | 'workspace-write' | 'auto' | 'full-access';
-        codexReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+        codexReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
         codexServiceTier?: 'default' | 'priority';
+        codexUserText?: string;
         claudeReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultracode' | 'ultrathink';
         claudeContextWindow?: '200k' | '1m';
         grokReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
@@ -3012,6 +3021,7 @@ type OrionCodexBrowserIntegrationStatus = {
         resumeSessionId?: string;
         /** Fork resumeSessionId into a new session instead of resuming it in place (branched threads). */
         forkSession?: boolean;
+        codexLastTurnId?: string;
         /** One-shot side question (/btw): never touches the thread's persistent claude session. */
         aside?: boolean;
         /**
@@ -3024,6 +3034,10 @@ type OrionCodexBrowserIntegrationStatus = {
         hopDepth?: number;
         /** Machine IDs already visited in a remote agent hop chain (cycle guard). */
         remoteOriginChain?: string[];
+        /** A context-only turn. Never submit this as a user prompt. */
+        codexCompact?: boolean;
+        /** A collaboration mode override for this turn. */
+        codexPlan?: boolean;
         /** Codex goal run (/goal): drive the turn over `codex app-server` and pursue the goal across turns. */
         codexGoal?: { action: 'set' | 'resume'; objective?: string; tokenBudget?: number };
         /** Preserved branch context used only when starting a fresh Codex goal thread. */
@@ -3047,6 +3061,9 @@ type OrionCodexBrowserIntegrationStatus = {
           codexMemoryExternalContextMode?: 'inherit' | 'enabled' | 'disabled';
           codexPersonality?: 'inherit' | 'none' | 'friendly' | 'pragmatic';
           codexDeveloperInstructions?: string;
+          codexAskForApproval?: boolean;
+          codexStepSwitching?: boolean;
+          codexPromptSuggestions?: boolean;
           experimentalMemory?: boolean;
           chrome?: boolean;
           browserControl?: boolean;
@@ -3089,12 +3106,13 @@ type OrionCodexBrowserIntegrationStatus = {
       steerAgentTurn: (
         runId: string,
         text: string,
-        attachments?: Array<{ path: string; mimeType?: string }>
-      ) => Promise<boolean | { ok: false; validationError: true; error: string }>;
+        attachments?: Array<{ path: string; mimeType?: string }>,
+        options?: { clientUserMessageId?: string; rawText?: string }
+      ) => Promise<boolean | { ok: false; validationError: true; error: string } | { ok: false; deliveryUnconfirmed: true }>;
       getClaudeQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
       answerClaudeQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;
       getCodexQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
-      answerCodexQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>, text?: string) => Promise<boolean | 'delivered'>;
+      answerCodexQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>, text?: string) => Promise<boolean | 'delivered' | 'unconfirmed'>;
       /** Stop only a completed Claude turn's remaining local shell tasks and settle its runtime. */
       discardClaudeBackgroundShellTasks: (runId: string) => Promise<{
         ok: boolean;
@@ -3194,7 +3212,9 @@ type OrionCodexBrowserIntegrationStatus = {
       onAgentTurnEvent: (cb: (event: {
         runId: string;
         threadId: string;
-        type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title';
+        type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title' | 'codexStats' | 'codexPlan';
+        codexCheckpoint?: { sessionId: string; turnId: string };
+        planRevision?: { streamed: string; text: string };
         /** prompt-suggestion events only: the agent's predicted next user prompt for this thread. */
         suggestion?: string;
         /** session-title events only: native thread title streamed by the provider (e.g. ACP session_info_update). */
@@ -3286,6 +3306,17 @@ type OrionCodexBrowserIntegrationStatus = {
         goal?: import('./store').ThreadGoal | null;
       }) => void) => () => void;
       /** Codex goal ops (pause/clear/status refresh) when no goal run is live. */
+      codexStepSettings: (input: {
+        runId: string; threadId: string; modelId: string; effort: string; tier: string;
+      }) => Promise<{ ok: boolean; error?: string }>;
+      codexThreadCommand: (input: {
+        sessionId: string;
+        threadId: string;
+        projectPath: string;
+        action: 'terminals' | 'terminate' | 'clean' | 'memories' | 'enableMemory' | 'disableMemory' | 'limits' | 'search' | 'voice';
+        processId?: string;
+        query?: string;
+      }) => Promise<{ ok: boolean; text?: string; error?: string }>;
       codexGoalCommand: (input: {
         sessionId: string;
         threadId: string;
@@ -3855,7 +3886,8 @@ type OrionCodexBrowserIntegrationStatus = {
           | 'ultra'
           | 'max'
           | 'ultracode'
-          | 'ultrathink';
+          | 'ultrathink'
+          | 'persistent';
         codexServiceTier?: 'default' | 'priority';
         claudeContextWindow?: '200k' | '1m';
         prompt: string;
@@ -3883,6 +3915,7 @@ type OrionCodexBrowserIntegrationStatus = {
       /** Message into a host thread's running turn; ok = it is in the turn. */
       remoteSteerTurn: (input: {
         machineId: string;
+        clientUserMessageId?: string;
         threadId: string;
         prompt: string;
         attachments?: import('./store').FileAttachment[];
@@ -3890,10 +3923,11 @@ type OrionCodexBrowserIntegrationStatus = {
         hopDepth?: number;
         remoteOriginChain?: string[];
         fromAgent?: boolean;
-      }) => Promise<{ ok: boolean; error?: string }>;
+      }) => Promise<{ ok: boolean; error?: string; deliveryUnconfirmed?: boolean }>;
       remoteRendererReady: () => Promise<{ ok: boolean }>;
       remoteClaimCommand: (input: { commandId: string; threadId?: string }) => Promise<{ ok: boolean }>;
       reportRemoteCommandResult: (payload: {
+        deliveryUnconfirmed?: boolean;
         commandId: string;
         ok: boolean;
         threadId?: string;

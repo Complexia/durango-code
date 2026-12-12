@@ -4,6 +4,8 @@ import {
   buildSlashCommandCandidates,
   filterSlashCommands,
   getSlashToken,
+  parseCodexCommand,
+  parseCodexThreadAction,
   parseCodexReviewCommand,
 } from '../src/app/slashCommands.ts';
 
@@ -89,5 +91,39 @@ assert.equal(
   false,
   'Overridden Antigravity commands must be filtered out'
 );
+
+const codexContext = { providerId: 'codex', isTerminal: false, claudeBacked: false };
+const codexSkills = ['compact', 'plan', 'fast', 'my-skill'].map(name => ({ name, description: name, argumentHint: '' }));
+const codexCandidates = buildSlashCommandCandidates(codexContext, codexSkills);
+const names = codexCandidates.map(({ command }) => command.name);
+assert.equal(names.length, new Set(names).size, 'native commands take precedence over homonymous skills');
+for (const name of [
+  'status', 'compact', 'plan', 'fork', 'side', 'btw', 'fast', 'reasoning', 'persistent', 'memories',
+  'terminals', 'search', 'usage', 'mcp', 'voice', 'init', 'worktree', 'new', 'rename', 'pin', 'archive',
+]) {
+  assert.ok(names.includes(name), 'Codex menu lists /' + name);
+  assert.deepEqual(parseCodexCommand('/' + name), { name, argument: '' });
+}
+assert.ok(names.includes('my-skill'));
+for (const name of ['/my-skill', '/plan-release task', '/compact/a.md', '/review base main', '/goal status', '/model']) {
+  assert.equal(parseCodexCommand(name), null, name + ' retains its other handler');
+}
+assert.deepEqual(parseCodexCommand('  /PLAN  /review\nasync tasks  '), { name: 'plan', argument: '/review\nasync tasks' });
+const restrictedNames = buildSlashCommandCandidates({
+  ...codexContext, fastAvailable: false, persistentAvailable: false,
+}, codexSkills).map(({ command }) => command.name);
+assert.ok(!restrictedNames.includes('fast') && !restrictedNames.includes('persistent'));
+const remoteNames = buildSlashCommandCandidates({ ...codexContext, remote: true }, codexSkills).map(({ command }) => command.name);
+assert.ok(remoteNames.includes('reasoning'));
+for (const name of ['plan', 'compact', 'side', 'btw', 'terminals', 'memories', 'worktree', 'search']) assert.ok(!remoteNames.includes(name));
+assert.deepEqual(parseCodexThreadAction('terminals', ''), { action: 'terminals' });
+assert.deepEqual(parseCodexThreadAction('terminals', 'stop 12'), { action: 'terminate', processId: '12' });
+assert.deepEqual(parseCodexThreadAction('terminals', 'clean'), { action: 'clean' });
+for (const invalid of ['stop', 'stop 12 13', 'clean 12', 'kill all']) assert.equal(parseCodexThreadAction('terminals', invalid), null);
+assert.deepEqual(parseCodexThreadAction('memories', 'ON'), { action: 'enableMemory' });
+assert.deepEqual(parseCodexThreadAction('memories', 'off'), { action: 'disableMemory' });
+assert.equal(parseCodexThreadAction('memories', 'clean'), null);
+assert.equal(parseCodexThreadAction('search', ''), null);
+assert.deepEqual(parseCodexThreadAction('search', 'plan review'), { action: 'search', query: 'plan review' });
 
 console.log('slash command tests passed');

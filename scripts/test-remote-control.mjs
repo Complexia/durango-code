@@ -736,12 +736,14 @@ if (
         t: 'steerTurn',
         threadId: 't-ro',
         prompt: 'steer read-only thread',
+        clientUserMessageId: '9b13e0eb-f110-42f4-b7e8-0767e7e32f1c',
         callerAccessMode: 'workspace-write',
         hopDepth: 1,
         remoteOriginChain: ['machine-a'],
       });
       assert.equal(goodSteer.ok, true);
       const lastSteerCmd = dispatchedCommands.at(-1);
+      assert.equal(lastSteerCmd.clientUserMessageId, '9b13e0eb-f110-42f4-b7e8-0767e7e32f1c');
       assert.equal(lastSteerCmd.hopDepth, 1);
       assert.deepEqual(lastSteerCmd.remoteOriginChain, ['machine-a', 'pinned-v2-dev']);
       assert.equal(hopRestrictionCalls.length, 1, 'claimed steerTurn must invoke applyRemoteHopRestriction');

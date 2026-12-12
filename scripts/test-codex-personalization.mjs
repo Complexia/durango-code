@@ -19,6 +19,7 @@ import {
 const astraModel = { slug: 'gpt-6-astra' };
 const contextFlag = 'features.context_management.experimental_mode';
 assert.deepEqual(codexModelConfig(astraModel), { [contextFlag]: true });
+assert.deepEqual(codexModelConfig({ ...astraModel, supportsExperimentalContext: false }), {});
 assert.deepEqual(codexModelConfig(astraModel, { codexContextManagementMode: 'inherit' }), { [contextFlag]: true });
 assert.deepEqual(codexModelConfig(astraModel, { codexContextManagementMode: 'disabled' }), { [contextFlag]: false });
 assert.deepEqual(codexModelConfig(astraModel, { codexContextManagementMode: 'codex' }), {});

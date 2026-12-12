@@ -606,7 +606,7 @@ export const createCodexBotHarness = ({
       ...(instructions ? { developerInstructions: instructions } : {}),
     };
     if (resumeSessionId) {
-      const response = await peer.request('thread/resume', { threadId: resumeSessionId, ...threadParams }, { timeoutMs: handshakeTimeoutMs });
+      const response = await peer.request('thread/resume', { threadId: resumeSessionId, ...threadParams, excludeTurns: true }, { timeoutMs: handshakeTimeoutMs });
       opening.check();
       // Signed out is the machine's problem, not the session's: move the reply.
       if (response.error) fail(response.error, isHarnessUnavailableError(errorText(response.error)) ? {} : { resumeFailed: true });

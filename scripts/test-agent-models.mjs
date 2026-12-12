@@ -17,6 +17,7 @@ import {
   codexModelsFromAppServerList,
   codexModelsFromCache,
   codexReasoningEffortForModel,
+  codexServiceTierForModel,
   configureAgentModelsCache,
   getAgentModels,
   groupAntigravityModelRows,
@@ -552,6 +553,38 @@ assert.deepEqual(
   'Codex discovery should read its model cache in priority order with per-model tiers'
 );
 assert.deepEqual(codexModelsFromCache(undefined), [], 'a missing Codex cache yields no models');
+
+{
+  const cached = {
+    slug: 'catalog-test',
+    visibility: 'list',
+    supports_image_detail_original: true,
+    supports_experimental_context: false,
+    context_window: 272000,
+    input_modalities: ['image', 'audio', 9],
+    service_tiers: [{ id: 'priority', name: 'Fast', description: 'Higher usage' }],
+  };
+  const [row] = codexModelsFromCache({ models: [cached] });
+  assert.deepEqual(row.inputModalities, ['image', 'audio']);
+  assert.equal(row.supportsExperimentalContext, false);
+  assert.equal(row.supportsImageDetailOriginal, true);
+  assert.equal(row.contextWindow, 272000);
+  assert.equal(row.codexServiceTiers[0].description, 'Higher usage');
+  assert.equal(codexServiceTierForModel(row, 'priority'), 'priority');
+  const [fresh] = await listCodexModels({
+    fresh: true, checkAvailable: async () => true, readCache: async () => ({ models: [cached] }),
+    probeLive: async () => codexModelsFromAppServerList({ data: [{
+      model: cached.slug, serviceTiers: [], inputModalities: ['text', 'audio'],
+      supportedReasoningEfforts: [{ reasoningEffort: 'persistent' }, { reasoningEffort: 'medium' }],
+    }] }),
+  });
+  assert.equal(fresh.supportsImageDetailOriginal, true, 'fresh probe retains cache-only capabilities');
+  assert.equal(fresh.supportsExperimentalContext, false);
+  assert.deepEqual(fresh.inputModalities, ['text', 'audio']);
+  assert.equal(codexServiceTierForModel(fresh, 'priority'), 'default', 'current catalog removed Fast');
+  assert.equal(codexReasoningEffortForModel(fresh, 'persistent'), 'persistent');
+  assert.equal(codexReasoningEffortForModel(row, 'persistent'), 'medium', 'unsupported models never force persistence');
+}
 
 // Grok: models_cache.json keyed by id in picker order.
 assert.deepEqual(

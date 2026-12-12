@@ -74,6 +74,7 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
               // A branched thread's first turn forks the inherited session
               // and reports the fork's id; from here on resume in place.
               pendingForkProviders: thread.pendingForkProviders?.filter((p) => p !== providerId),
+              ...(providerId === 'codex' ? { codexForkPoint: undefined } : {}),
             }
           : thread
       ),
@@ -257,7 +258,9 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
       status: 'idle',
       modelId: options?.modelId ?? inheritedModelId ?? get().defaultModelId ?? defaultAgentModelId,
       accessMode: options?.accessMode ?? lastProjectThread?.accessMode ?? 'full-access',
-      codexReasoningEffort: lastProjectThread?.codexReasoningEffort,
+      // Persistent mode can keep spending tokens after a reply. Opt in per thread.
+      codexReasoningEffort: lastProjectThread?.codexReasoningEffort === 'persistent'
+        ? undefined : lastProjectThread?.codexReasoningEffort,
       codexServiceTier: lastProjectThread?.codexServiceTier,
       claudeReasoningEffort: lastProjectThread?.claudeReasoningEffort,
       claudeContextWindow: lastProjectThread?.claudeContextWindow,
@@ -571,6 +574,7 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
         threads: replaceThreadAt(state.threads, idx, {
           ...target,
           queuedMessages: nextQueued,
+          ...(!nextQueued.length ? { queuePaused: undefined } : {}),
         }),
       };
     }),

@@ -102,6 +102,21 @@ for (const stop of [false, true]) {
   }
 }
 
+// A completion may retain an async question as its answer is in flight.
+// Missing acknowledgement cannot turn that copy into an automatic replay.
+{
+  const completed = createCompletedCodexQuestions();
+  const pending = request('Which design?');
+  const result = await completed.deliver('run', pending.requestId, { 0: ['B'] }, 'B', {
+    async answerAsyncUserInput() {
+      completed.retain('run', [pending]);
+      return 'unconfirmed';
+    },
+  });
+  assert.equal(result, 'unconfirmed');
+  assert.deepEqual(completed.list(), []);
+}
+
 // Cancellation must also survive asynchronous preparation of a follow-up.
 {
   const coordinator = createThreadSteeringCoordinator();
