@@ -28,6 +28,8 @@ import {
 } from './compositor-stream.js';
 import { groundSpatialTarget, isVisualOrCanvasPage } from './spatial-grounding.js';
 import {
+  evalInShadowWorld,
+  waitForShadowChange,
   isShadowEngineAttached,
   markShadowEngineDirty,
   resolveShadowBackendNodeId,
@@ -474,7 +476,7 @@ const recordOutline = (tab, snapshot, internal) => {
 
 export const snapshotTab = async (
   tab,
-  { maxChars, maxLines, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline', internal = false, semanticContext } = {}
+  { cursor, maxChars, maxLines, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline', internal = false, semanticContext } = {}
 ) => {
   const { cdp } = tab;
   if (!tab.enabledOopifSessions) tab.enabledOopifSessions = new Set();
@@ -514,7 +516,8 @@ export const snapshotTab = async (
     !hasStaleNonPasswordShadowTaint(tab);
   if (canUseShadowEngine && textMode) {
     const extracted = await shadowExtractText(tab, {
-      maxChars,
+      // Only walk beyond the requested budget when paging or filtering.
+      maxChars: cursor || query ? 80_000 : maxChars,
       secretTaintedSids: collectShadowSecretTaintedSids(tab),
     });
     if (extracted && typeof extracted.text === 'string') {
@@ -531,6 +534,7 @@ export const snapshotTab = async (
         url: extracted.url || getTabUrl(tab),
         title: extracted.title ?? getTabTitle(tab),
         bodyText: extracted.text,
+        cursor,
         notes,
         maxChars,
         maxLines,
@@ -575,7 +579,7 @@ export const snapshotTab = async (
         const allocateRef = beginRefGeneration(tab.refs, { preserveExisting: preserveRefs });
         const normalizedQuery = typeof query === 'string' ? query : '';
         const isUnfiltered = !interactiveOnly && !normalizedQuery.trim();
-        const prevSnapshot = diff && isUnfiltered ? tab.lastSnapshot : null;
+        const prevSnapshot = diff && isUnfiltered && !cursor ? tab.lastSnapshot : null;
         const snapshot = buildSnapshotFromShadowTree({
           tabId: tab.id,
           url: shadowSnap.url || getTabUrl(tab),
@@ -583,6 +587,7 @@ export const snapshotTab = async (
           tree,
           allocateRef,
           semanticContext,
+          cursor,
           maxChars,
           notes,
           interactiveOnly: Boolean(interactiveOnly),
@@ -825,6 +830,7 @@ export const snapshotTab = async (
       frames,
       extraFrames,
       maskedNodeIds: masked,
+      cursor,
       maxChars,
       maxLines,
       notes,
@@ -836,7 +842,7 @@ export const snapshotTab = async (
   const allocateRef = beginRefGeneration(tab.refs, { preserveExisting: preserveRefs });
   const normalizedQuery = typeof query === 'string' ? query : '';
   const isUnfiltered = !interactiveOnly && !normalizedQuery.trim();
-  const prevSnapshot = diff && isUnfiltered ? tab.lastSnapshot : null;
+  const prevSnapshot = diff && isUnfiltered && !cursor ? tab.lastSnapshot : null;
   const snapshot = buildSnapshot({
     tabId: tab.id,
     url: getTabUrl(tab),
@@ -847,6 +853,7 @@ export const snapshotTab = async (
     maskedNodeIds: masked,
     allocateRef,
     semanticContext,
+    cursor,
     maxChars,
     notes,
     interactiveOnly: Boolean(interactiveOnly),
@@ -1203,7 +1210,14 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
     for (const [ref, meta] of tab.refs.meta.entries()) {
       const active = tab.refs.map.has(ref) || Boolean(tab.refs.shadowIds?.has(ref));
       if (!active) continue;
-      const score = scoreSemanticCandidate(meta, { clauses, wantName, wantRole, kind, preferValues });
+      // Literal role locators skip aliases and fuzzy scoring. Keep ties in
+      // document order even when a dropdown has preferred option values.
+      let score = 0;
+      if (spec.exactRole === true) {
+        if (normalizeMatchName(meta?.role) !== wantRole || (wantName && normalizeMatchName(meta?.name) !== wantName)) continue;
+      } else {
+        score = scoreSemanticCandidate(meta, { clauses, wantName, wantRole, kind, preferValues });
+      }
       if (score !== null && matchesWithin(semanticContext, ref, within)) {
         const entry = { ref, meta, score, docOrder };
         if (VISUAL_INTERACTIVE_KINDS.has(kind) && meta?.visibleBox === false) {
@@ -4635,7 +4649,7 @@ export const evaluateAction = async (tab, args) => {
   return text;
 };
 
-export const waitForAction = async (tab, args) => {
+export const waitForAction = async (tab, args, { signal } = {}) => {
   const text = args.text;
   const textGone = args.text_gone ?? args.textGone;
   const urlIncludes = args.url_includes ?? args.url ?? args.urlIncludes;
@@ -4644,33 +4658,51 @@ export const waitForAction = async (tab, args) => {
   }
   const timeout = clampTimeout(args.timeout_ms ?? args.timeout ?? args.timeoutMs, WAIT_FOR_DEFAULT_TIMEOUT_MS, NAVIGATION_MAX_TIMEOUT_MS);
   const started = Date.now();
+  const deadline = started + timeout;
+  const urlMatches = () => !urlIncludes || getTabUrl(tab).includes(String(urlIncludes));
+  const expression = `globalThis.__durangoShadow.checkText(${JSON.stringify(String(text || ''))},${JSON.stringify(String(textGone || ''))})`;
   const check = async () => {
-    if (urlIncludes && !getTabUrl(tab).includes(String(urlIncludes))) return false;
-    if (text || textGone) {
-      let body = '';
-      try {
-        const { result } = await tab.cdp.send(
-          'Runtime.evaluate',
-          { expression: 'document.body ? document.body.innerText : ""', returnByValue: true },
-          2_000
-        );
-        body = String(result?.value ?? '');
-      } catch {
-        return false;
-      }
-      if (text && !body.includes(String(text))) return false;
-      if (textGone && body.includes(String(textGone))) return false;
+    if (!urlMatches()) return false;
+    if (!text && !textGone) return true;
+    const budget = Math.min(2_000, Math.max(1, deadline - Date.now()));
+    if (isShadowEngineAttached(tab)) {
+      // Evaluate in the isolated world, so only a boolean crosses the bridge.
+      const result = await evalInShadowWorld(tab, expression, { timeoutMs: budget, retryOnce: false });
+      if (result.ok && typeof result.value === 'boolean') return result.value;
+      if (result.navInterrupted || signal?.aborted || Date.now() >= deadline) return false;
     }
-    return true;
+    // No isolated world (e.g. a frame transition). Keep the condition private
+    // and don't treat a missing document or evaluation failure as text_gone.
+    try {
+      const { result, exceptionDetails } = await tab.cdp.send(
+        'Runtime.evaluate',
+        { expression: 'document.body ? document.body.innerText : null', returnByValue: true },
+        Math.min(budget, Math.max(1, deadline - Date.now()))
+      );
+      const body = result?.value;
+      return !exceptionDetails && typeof body === 'string' &&
+        (!text || body.includes(String(text))) && (!textGone || !body.includes(String(textGone)));
+    } catch {
+      return false;
+    }
   };
-  while (Date.now() - started < timeout) {
+  for (;;) {
+    if (signal?.aborted) throw new Error('Browser wait cancelled.');
     if (tab.dialog) {
       throw new Error(`A ${tab.dialog.type} dialog opened while waiting: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`);
     }
-    if (await check()) {
+    // Observe before checking. A mutation can arrive while CDP is replying.
+    const observed = tab.shadowDirtySeq || 0;
+    const epoch = tab.navEpoch;
+    const matched = await check();
+    if (signal?.aborted) throw new Error('Browser wait cancelled.');
+    if (matched && epoch === tab.navEpoch && urlMatches()) {
       return `Condition met after ${((Date.now() - started) / 1000).toFixed(1)} s in tab ${tab.id}. Now at ${pageLine(tab)}.`;
     }
-    await sleep(100);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    // A bounded fallback covers renderer transitions and non-DOM changes.
+    await waitForShadowChange(tab, observed, Math.min(100, remaining), signal);
   }
   throw new Error(`Timed out after ${Math.round(timeout / 1000)} s waiting in tab ${tab.id}. Now at ${pageLine(tab)}.`);
 };

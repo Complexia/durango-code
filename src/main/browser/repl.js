@@ -779,6 +779,8 @@ export const createBrowserReplManager = ({
       }
 
       if (toolName === 'browser_snapshot') {
+        const nextCursor = scrubbedResult?.data?.nextCursor;
+        const continuation = nextCursor ? { nextCursor } : {};
         if (rawArgs.mode === 'text') {
           const hasImage = Array.isArray(scrubbedResult?.images) && scrubbedResult.images.length > 0;
           if (hasImage) {
@@ -787,16 +789,21 @@ export const createBrowserReplManager = ({
               const imageId = `img_${call.nextImageId++}`;
               const mimeType = lastImg.mimeType || 'image/jpeg';
               call.capturedImages.set(imageId, { data: lastImg.data, mimeType });
-              return { text, refs: [], image: { __browserReplImageId: imageId, mimeType } };
+              return { ...continuation, text, refs: [], image: { __browserReplImageId: imageId, mimeType } };
             }
           }
-          return { text, refs: [] };
+          return { ...continuation, text, refs: [] };
         }
         const parsedRefs = parseSnapshotRefs(text);
         const interactiveOnly =
           rawArgs.interactiveOnly === true || rawArgs.interactive_only === true;
         const query = rawArgs.query;
-        const filtered = filterSnapshotResult(text, parsedRefs, { interactiveOnly, query });
+        // String queries have already been applied to the full tree. Reapplying
+        // them line-by-line drops controls with a matching sibling cell, as well
+        // as the continuation marker. Regex queries are REPL-only.
+        const filtered = typeof query === 'object' && query?.__regex
+          ? filterSnapshotResult(text, parsedRefs, { interactiveOnly, query })
+          : { text, refs: interactiveOnly ? parsedRefs.filter((r) => INTERACTIVE_ROLES.has(r.role.toLowerCase())) : parsedRefs };
         const hasImage = Array.isArray(scrubbedResult?.images) && scrubbedResult.images.length > 0;
         if (hasImage) {
           const lastImg = scrubbedResult.images[scrubbedResult.images.length - 1];
@@ -808,6 +815,7 @@ export const createBrowserReplManager = ({
               mimeType,
             });
             return {
+              ...continuation,
               text: filtered.text,
               refs: filtered.refs,
               image: {
@@ -817,7 +825,7 @@ export const createBrowserReplManager = ({
             };
           }
         }
-        return { text: filtered.text, refs: filtered.refs };
+        return { ...continuation, text: filtered.text, refs: filtered.refs };
       }
 
       if (TEXT_AND_REFS_TOOLS.has(toolName)) {

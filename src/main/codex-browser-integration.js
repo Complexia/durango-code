@@ -182,16 +182,23 @@ export const probeCodexBrowserIntegration = async (runCommand, readSkill = readF
   };
 };
 
-// Choose once at run start. Auto is the only setting that opts into both
-// signed-in extensions. Do not move an in-flight task to a different profile.
+// Choose once at run start. Auto picks one extension. Only the explicit
+// dual setting enables both extensions in the same run.
 export const resolveCodexBrowserRun = async ({
   options, accessMode, appServer, review, builtin, chromeConnected, cuaOverride, probe,
 }) => {
   const mode = codexBrowserUseMode(options, { chromeConnected });
   const eligible = appServer && !review && accessMode !== 'read-only';
-  if (mode !== 'extension' && mode !== 'auto') return { options, host: false };
+  if (mode !== 'extension' && mode !== 'auto' && mode !== 'dual') return { options, host: false };
   const choose = (browserUseMode) => ({ options: { ...options, browserUseMode }, host: false });
   if (!eligible) return choose('builtin');
+  if (mode === 'dual') {
+    // Like manual ChatGPT selection, try the actual extension without a CLI
+    // probe. No alternate Chrome transport for runs without an Orion bridge.
+    if (!builtin) return choose('disabled');
+    if (cuaOverride?.enabled === false) return choose('durango-chrome');
+    return { options, host: true };
+  }
   if (mode === 'auto' && chromeConnected && builtin) return choose('durango-chrome');
   const unavailable = () => ({ ...choose('builtin'), unavailable: true });
   if (cuaOverride?.enabled === false) return unavailable();

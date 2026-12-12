@@ -394,7 +394,76 @@ function runBrowserReplWorker(req) {
         },
       });
 
+      // Locators only build a semantic target in the guest. Resolve it afresh
+      // through the usual tool dispatch, including its tab and access checks.
+      const locatorOptions = (opts, allowed) => {
+        if (opts === undefined) return {};
+        if (!isPlainObj(opts) || Object.keys(opts).some(key => !allowed.includes(key))) {
+          throw new TypeError('Expected locator options with only: ' + allowed.join(', '));
+        }
+        return { ...opts };
+      };
+      const locatorString = (value, label) => {
+        if (typeof value !== 'string' || !value.trim()) throw new TypeError(label + ' must be a non-empty string.');
+        return value.trim();
+      };
+      const roleTarget = (role, opts) => {
+        const { name, exact } = locatorOptions(opts, ['name', 'exact']);
+        if (exact !== undefined && exact !== true) throw new TypeError('Role locators require exact name matching.');
+        const target = { role: locatorString(role, 'role') };
+        if (name !== undefined) target.name = locatorString(name, 'name');
+        return target;
+      };
+      const roleLocator = (spec, tab) => {
+        const target = () => {
+          if (spec.text) throw new TypeError('Follow filter({ hasText }) with getByRole() for the child control.');
+          return { ...spec, strict: true, exactRole: true };
+        };
+        const options = (opts, allowed = ['snapshot']) => {
+          if (!tab && activeTab) throw new Error('Tab changed. Create a new locator on the selected tab.');
+          return { ...locatorOptions(opts, allowed), tab };
+        };
+        const position = (nth) => {
+          if (!Number.isSafeInteger(nth) || nth < 0) throw new TypeError('nth needs a zero-based integer.');
+          if (spec.nth !== undefined || spec.text) throw new TypeError('Use nth once, on the final control.');
+          return roleLocator({ ...spec, nth }, tab);
+        };
+        const fill = (field, opts) => pageApi.fill([{ ...target(), ...field }], options(opts, ['snapshot', 'submit', 'submitQuery', 'submitRef']));
+        return Object.freeze({
+          filter(opts) {
+            if (spec.text || spec.within || spec.nth !== undefined) throw new TypeError('Filter the parent role once, before getByRole().');
+            const { hasText } = locatorOptions(opts, ['hasText']);
+            return roleLocator({ ...spec, text: locatorString(hasText, 'hasText') }, tab);
+          },
+          getByRole(role, opts) {
+            if (spec.within || spec.nth !== undefined) throw new TypeError('Use one parent role and apply nth to the final control.');
+            return roleLocator({ ...roleTarget(role, opts), within: spec }, tab);
+          },
+          nth: position,
+          first() { return position(0); },
+          click(opts) {
+            return pageApi.click(target(), options(opts, ['snapshot', 'button', 'modifiers', 'double', 'captureClipboard']));
+          },
+          hover() { return pageApi.hover(target(), options()); },
+          scrollIntoView() { return pageApi.scroll({ ...target(), ...options(), intoView: true }); },
+          fill(value, opts) {
+            if (typeof value !== 'string') throw new TypeError('fill needs a string value.');
+            return fill({ value }, opts);
+          },
+          check(opts) { return fill({ checked: true }, opts); },
+          uncheck(opts) { return fill({ checked: false }, opts); },
+          selectOption(values, opts) {
+            const list = Array.isArray(values) ? Array.from(values) : [values];
+            if (!list.length || !list.every(value => typeof value === 'string')) throw new TypeError('selectOption needs a string or string array.');
+            return pageApi.select(target(), list, options(opts));
+          },
+        });
+      };
+
       const pageApi = {
+        getByRole(role, opts) {
+          return roleLocator(roleTarget(role, opts), activeTab);
+        },
         get tab() {
           return activeTab;
         },
@@ -461,6 +530,7 @@ function runBrowserReplWorker(req) {
           return attachTextToString({
             text: res && typeof res.text === 'string' ? res.text : '',
             refs: res && Array.isArray(res.refs) ? res.refs : [],
+            ...(res?.nextCursor ? { nextCursor: res.nextCursor } : {}),
           });
         },
         click(refOrPt, opts) {

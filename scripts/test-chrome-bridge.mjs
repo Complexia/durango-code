@@ -34,6 +34,7 @@ import {
   shouldAutoInstallChromeNativeHost,
   supportedChromiumBrowsers,
 } from '../src/main/browser/chrome-bridge.js';
+import { createBrowserReplManager } from '../src/main/browser/repl.js';
 import { createChromeWsServer } from '../src/main/browser/ws-transport.js';
 import { packageChromeExtension } from './package-chrome-extension.mjs';
 import {
@@ -128,6 +129,8 @@ try {
     const tokenPath = path.join(testRoot, 'host-roundtrip.token');
     const expectedToken = await ensureChromeBridgeAuthToken(tokenPath);
     const receivedByServer = [];
+    let oversizedHandled;
+    const oversizedReady = new Promise(resolve => { oversizedHandled = resolve; });
     const server = net.createServer((conn) => {
       let buf = '';
       conn.on('data', (chunk) => {
@@ -139,6 +142,7 @@ try {
           if (line) {
             const msg = JSON.parse(line);
             receivedByServer.push(msg);
+            if (msg.id === 555) oversizedHandled();
             if (msg.event === 'auth' || msg.id === 555) {
               // Do not echo auth frame or oversized-RPC error reply back to Chrome.
             } else if (msg.id === 99) {
@@ -184,7 +188,9 @@ try {
     await replyReady;
     // Trigger >1 MiB host-to-extension rejection
     child.stdin.write(encodeNativeMessage({ id: 100 }));
-    await sleep(80);
+    // Keep the pipe open until the native host has read the full payload and
+    // replied. A fixed delay can close it mid-write under parallel test load.
+    await Promise.race([oversizedReady, new Promise(resolve => setTimeout(resolve, 5000).unref())]);
     child.stdin.end();
     await new Promise((resolve) => child.once('exit', resolve));
     await new Promise((resolve) => server.close(resolve));
@@ -1312,6 +1318,10 @@ try {
 
     setBrowserManager(mockBuiltinManager, { screenshotsDirectory: shotsDir });
     setChromeBridge(bridge);
+    const dualOffline = await runBrowserTool('browser_status', {}, { ...CHROME_CTX, browserMode: 'dual' });
+    assert.match(dualOffline.text, /Durango Chrome · disconnected/);
+    assert.match(dualOffline.text, /ChatGPT Chrome · private host started/);
+    assert.doesNotMatch(dualOffline.text, /ChatGPT Chrome · connected/);
 
     // Auth rejection test: unauthenticated or wrong-token client is rejected & cannot inject tabs
     {
@@ -1355,6 +1365,7 @@ try {
     let scrollIntoViewCallsDuringAnnotate = 0;
     let trackingAnnotate = false;
     let delayedEnterNav = null;
+    let pagedNodes = null;
     const runtimeEvalExprs = [];
     const rpcLog = [];
     const mockTelemetryByTab = new Map();
@@ -1551,7 +1562,7 @@ try {
                 });
               } else {
                 reply({
-                  nodes: [
+                  nodes: pagedNodes ?? [
                     { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['form', '3', '4', '5'], backendDOMNodeId: 1 },
                     { nodeId: 'form', parentId: '1', role: { value: 'form' }, name: { value: 'Profile' }, childIds: ['2'] },
                     { nodeId: '2', parentId: 'form', role: { value: 'button' }, name: { value: 'Save' }, backendDOMNodeId: 10 },
@@ -1737,6 +1748,20 @@ try {
     assert.match(status1.text, /1 personal user Chrome tab hidden/);
     assert.match(status1.text, /include_user_tabs: true/);
     assert.doesNotMatch(status1.text, /mail\.example\.com\/inbox/, 'personal user Chrome URL hidden by default');
+
+    assert.doesNotMatch(status1.text, /cua_repl|private host/);
+    const dualCtx = { ...CHROME_CTX, browserMode: 'dual' };
+    const dualStatus = await runBrowserTool('browser_status', {}, dualCtx);
+    assert.match(dualStatus.text, /Durango Chrome · connected/);
+    assert.match(dualStatus.text, /ChatGPT Chrome · private host started.*cua_repl/);
+    assert.doesNotMatch(dualStatus.text, /mail\.example\.com/);
+    const dualReadOnly = { ...dualCtx, accessMode: 'read-only' };
+    const readStatus = await runBrowserTool('browser_status', { include_user_tabs: true }, dualReadOnly);
+    assert.doesNotMatch(readStatus.text, /cua_repl|Chrome|mail\.example\.com/);
+    assert.equal((await runBrowserTool('browser_snapshot', { tab: 'c1' }, dualReadOnly)).ok, false);
+    const dualUnshared = await runBrowserTool('browser_click', { tab: 'c1', x: 25, y: 35 }, dualCtx);
+    assert.equal(dualUnshared.ok, false, 'dual mode preserves Durango tab sharing permissions');
+    assert.match(dualUnshared.text, /Let agent use this tab/);
 
     const statusAll = await runBrowserTool('browser_status', { include_user_tabs: true }, CHROME_CTX);
     assert.equal(statusAll.ok, true);
@@ -2411,6 +2436,29 @@ try {
       assert.match(textToolRes.text, /\(text\)/);
       assert.doesNotMatch(textToolRes.text, /\[ref=e\d+\]/, 'text mode omits snapshot refs');
 
+      // A native snapshot query already matched the row via its sibling
+      // cell. REPL filtering must keep the adjacent action and continuation.
+      pagedNodes = Array.from({ length: 20 }, (_, i) => [
+        { nodeId: `r${i}`, role: { value: 'row' }, childIds: [`t${i}`, `b${i}`] },
+        { nodeId: `t${i}`, parentId: `r${i}`, role: { value: 'cell' }, name: { value: `Ticket ${1000 + i}` } },
+        { nodeId: `b${i}`, parentId: `r${i}`, role: { value: 'button' }, name: { value: 'Inspect' }, backendDOMNodeId: 700 + i },
+      ]).flat();
+      try {
+        const found = await runBrowserTool('browser_repl', { tab: 'c2', code: `
+          const firstPage = await page.find('Ticket', { maxChars: 400 });
+          if (!firstPage.nextCursor || !firstPage.refs.length) throw Error('Missing first page');
+          const lastPage = await page.find('Ticket', { cursor: firstPage.nextCursor });
+          if (lastPage.nextCursor || !lastPage.refs.length) throw Error('Missing last page');
+          const rowRefs = [...firstPage.refs, ...lastPage.refs];
+          return rowRefs.length === 20 && new Set(rowRefs.map(r => r.ref)).size === 20 &&
+            rowRefs.every(r => r.name === 'Inspect');
+        ` }, CHROME_CTX);
+        assert.equal(found.ok, true, found.text);
+        assert.match(found.text, /true/);
+      } finally {
+        pagedNodes = null;
+      }
+
       // browser_repl page.text() helper
       const replText = await runBrowserTool(
         'browser_repl',
@@ -2969,6 +3017,91 @@ try {
       assert.match(replSem.text, /Upload avatar/);
       assert.match(replSem.text, /Clicked e\d+ \(button \\?"Save\\?"\)/);
 
+      // Resolve the scope and its control in the same freshly captured tree.
+      const viaLocator = await runBrowserTool('browser_repl', {
+        tab: 'c2',
+        code: `
+          const save = page.getByRole('form').filter({ hasText: 'Profile' }).getByRole('button', { name: 'SAVE' });
+          for (const [locator, error] of [
+            [page.getByRole('button', { name: 'Sav' }), /No element matched/],
+            [page.getByRole('searchbox', { name: 'Search' }), /No element matched/],
+            [page.getByRole('button'), /Ambiguous target/],
+            [page.getByRole('form').filter({ hasText: 'Missing' }).getByRole('button'), /No element matched/],
+          ]) {
+            try {
+              await locator.click();
+              throw new Error('Unsafe locator was accepted');
+            } catch (err) {
+              if (!error.test(err.message)) throw err;
+            }
+          }
+          return (await save.click()).text;
+        `,
+      }, CHROME_CTX);
+      assert.equal(viaLocator.ok, true, viaLocator.text);
+      assert.match(viaLocator.text, /Clicked e\d+ \(button "Save"\)/);
+
+      // Count SDK calls at the worker boundary. Chains remain lazy and keep
+      // their original tab when reused across invocations after page.use().
+      const calls = [];
+      const worker = createBrowserReplManager({
+        runTool: async (name, args) => {
+          calls.push({ name, args });
+          return { ok: true, text: 'ok' };
+        },
+      });
+      try {
+        const setup = await worker.run({ tab: 'c2', code: `
+          state.row = page.getByRole('row').filter({ hasText: 'Ticket 1299' });
+          state.inspect = state.row.getByRole('button', { name: 'Inspect' });
+        ` }, CHROME_CTX);
+        assert.equal(setup.ok, true, setup.text);
+        assert.equal(calls.length, 0);
+        const actions = await worker.run({ tab: 't1', code: `
+          await state.inspect.click({ captureClipboard: true });
+          await state.inspect.first().hover();
+          await state.inspect.nth(2).scrollIntoView();
+          await state.row.getByRole('textbox').fill('Beta', { submitQuery: 'Save' });
+          await state.row.getByRole('checkbox').check();
+          await state.row.getByRole('checkbox').uncheck();
+          await state.row.getByRole('combobox').selectOption('Blue');
+        ` }, CHROME_CTX);
+        assert.equal(actions.ok, true, actions.text);
+        assert.deepEqual(calls.map(c => c.name), ['browser_click', 'browser_hover', 'browser_scroll',
+          'browser_fill', 'browser_fill', 'browser_fill', 'browser_select']);
+        for (const { args } of calls) {
+          assert.equal(args.tab, 'c2');
+          const target = args.fields?.[0] ?? args;
+          assert.deepEqual(target.within, { role: 'row', text: 'Ticket 1299' });
+          assert.equal(target.strict, true);
+          assert.equal(target.exactRole, true);
+        }
+        assert.equal(calls[0].args.name, 'Inspect');
+        assert.equal(calls[0].args.capture_clipboard, true);
+        assert.equal(calls[1].args.nth, 0);
+        assert.equal(calls[2].args.nth, 2);
+        assert.equal(calls[2].args.into_view, true);
+        assert.equal(calls[3].args.fields[0].value, 'Beta');
+        assert.equal(calls[3].args.submit_query, 'Save');
+        assert.equal(calls[4].args.fields[0].checked, true);
+        assert.equal(calls[5].args.fields[0].checked, false);
+        assert.deepEqual(calls[6].args.values, ['Blue']);
+        for (const code of [
+          'page.getByRole("button", { name: /Save/ }).click()',
+          'page.getByRole("row").filter({ hasText: "" }).getByRole("button").click()',
+          'state.row.click()',
+          'state.inspect.getByRole("button").click()',
+          'state.inspect.click({ ref: "e1" })',
+          'state.inspect.nth(-1).click()',
+        ]) {
+          const result = await worker.run({ code: 'await ' + code }, CHROME_CTX);
+          assert.equal(result.ok, false, code);
+        }
+        assert.equal(calls.length, 7, 'invalid chains must fail before dispatch');
+      } finally {
+        worker.disposeAll();
+      }
+
       // browser_batch description includes self-documenting param cheat-sheet
       const batchToolDef = browserMcpToolDefinitions('full-access').find((t) => t.name === 'browser_batch');
       assert.ok(batchToolDef, 'browser_batch tool definition present');
@@ -3336,6 +3469,12 @@ try {
     assert.equal(isChromeExtensionAllowed({ browserMode: 'chrome', accessMode: 'full-access' }), false);
     assert.equal(isChromeExtensionAllowed({ browserMode: 'external', accessMode: 'full-access' }), false);
 
+    assert.equal(browserModeFor('codex', { browserUseMode: 'dual' }, 'read-only'), 'builtin');
+    assert.equal(browserModeFor('codex', { browserUseMode: 'dual' }, 'workspace-write'), 'dual');
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'dual', accessMode: 'workspace-write' }), true);
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'dual', accessMode: 'read-only' }), false);
+    assert.equal(hasBuiltinBrowser('dual'), true);
+    assert.match(signedInBrowserFor('dual'), /target: "chrome".*cua_repl/);
     assert.equal(hasBuiltinBrowser('durango-chrome'), true);
     const durangoSignedIn = signedInBrowserFor('durango-chrome');
     assert.match(durangoSignedIn, /target: "chrome"/);

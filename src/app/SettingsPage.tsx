@@ -2249,8 +2249,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     <div className="setting-label">
                       <div className="setting-label-title">Codex</div>
                       <div className="setting-label-desc">
-                        Auto uses the Durango extension when connected, then the ChatGPT extension if set up.
-                        Codex checks at the start of each run and uses the built-in browser for public pages and previews.
+                        Auto picks one extension per run, preferring Durango. Choose Both Chrome extensions to use
+                        Durango and ChatGPT in the same run. Each extension handles its own permissions.
                       </div>
                     </div>
                     <div className="browser-use-mode-options" role="group" aria-label="Codex browser use mode">
@@ -2258,7 +2258,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         [
                           { value: 'disabled', label: 'Off' },
                           { value: 'builtin', label: 'Built-in only' },
-                          { value: 'auto', label: 'Auto (both Chrome extensions)' },
+                          { value: 'auto', label: 'Auto' },
+                          { value: 'dual', label: 'Both Chrome extensions' },
                           { value: 'durango-chrome', label: 'Your Chrome (Durango Extension) + Built-in' },
                           { value: 'extension', label: 'Your Chrome (ChatGPT ext) + built-in' },
                           { value: 'mcp', label: 'Your Chrome (MCP) + built-in' },
@@ -2283,7 +2284,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     </div>
                   </div>
 
-                  {(codexBrowserMode === 'extension' || codexBrowserMode === 'auto') && (
+                  {(codexBrowserMode === 'extension' || codexBrowserMode === 'auto' || codexBrowserMode === 'dual') && (
                     <div className="setting-row">
                       <div className="setting-label">
                         <div className="setting-label-title">OpenAI ChatGPT extension setup (Codex only)</div>

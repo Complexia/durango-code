@@ -3051,7 +3051,7 @@ type OrionCodexBrowserIntegrationStatus = {
           chrome?: boolean;
           browserControl?: boolean;
           browserAutoConnect?: boolean;
-          browserUseMode?: 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'auto' | 'mcp';
+          browserUseMode?: 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'auto' | 'dual' | 'mcp';
           browser?: 'builtin' | 'durango-chrome' | 'chrome' | 'off';
           antigravitySandbox?: boolean;
           antigravityAgent?: string;

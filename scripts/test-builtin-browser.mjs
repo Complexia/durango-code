@@ -249,7 +249,7 @@ try {
   const truncated = buildSnapshot({ tabId: 't1', url: 'u', title: 't', nodes: long, allocateRef: beginRefGeneration(createRefState()), maxChars: 2000 });
   assert.ok(truncated.text.length <= 2000 + 120);
   assert.ok(truncated.truncatedLines > 300);
-  assert.match(truncated.text, /… \d+ more lines \(pass a larger max_chars/);
+  assert.match(truncated.text, /… \d+ more lines \(browser_snapshot cursor="/);
   assert.equal(clampSnapshotMaxChars(10), 400);
   assert.equal(clampSnapshotMaxChars(1e9), 60000);
   assert.equal(clampSnapshotMaxChars(undefined), 20000);

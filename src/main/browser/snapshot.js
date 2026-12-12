@@ -7,6 +7,8 @@
 //   - textbox "Email" [ref=e2] [focused]
 //   - button "Continue" [ref=e3]
 
+import { createHash } from 'node:crypto';
+
 export const SNAPSHOT_DEFAULT_MAX_CHARS = 20_000;
 export const SNAPSHOT_MIN_MAX_CHARS = 400;
 export const SNAPSHOT_MAX_MAX_CHARS = 60_000;
@@ -255,12 +257,22 @@ export const matchesQueryClauses = (haystack, clauses) => {
   return clauses.some((tokens) => tokens.every((token) => lower.includes(token)));
 };
 
-const itemMatchesQuery = (item, clauses) => {
-  const haystack =
-    item.text !== undefined
-      ? `text ${item.text}`
-      : `${item.role} ${item.name} ${item.props.join(' ')}`;
-  return matchesQueryClauses(haystack, clauses);
+const searchableItem = (item) =>
+  item.text !== undefined ? `text ${item.text}` : `${item.role} ${item.name} ${item.props.join(' ')}`;
+
+// A row label and the control it describes are frequently in different cells.
+// Match across those cells, but don't promote a nested table/list's hits to
+// every ancestor. The unfiltered tree still owns ref allocation and targeting.
+const isRecord = (item) => item.role === 'row' || item.role === 'listitem';
+const recordMatchesQuery = (record, clauses) => {
+  const parts = [searchableItem(record)];
+  const visit = (item) => {
+    if (isRecord(item)) return;
+    parts.push(searchableItem(item));
+    item.children?.forEach(visit);
+  };
+  record.children.forEach(visit);
+  return matchesQueryClauses(parts.join(' '), clauses);
 };
 
 const markQueryMatched = (item) =>
@@ -271,7 +283,7 @@ const markQueryMatched = (item) =>
 const filterByQuery = (items, clauses) => {
   const out = [];
   for (const item of items) {
-    if (itemMatchesQuery(item, clauses)) {
+    if (isRecord(item) ? recordMatchesQuery(item, clauses) : matchesQueryClauses(searchableItem(item), clauses)) {
       out.push(markQueryMatched(item));
       continue;
     }
@@ -321,6 +333,7 @@ const filterInteractive = (items, parentRole = null) => {
  * @param {Map<number, Array>} [input.frames]  child-frame AX nodes keyed by the owner <iframe>'s backendDOMNodeId
  * @param {Set<number>} [input.maskedNodeIds]   backendDOMNodeIds whose values must not be shown (password fields)
  * @param {(backendNodeId: number) => string} input.allocateRef
+ * @param {string} [input.cursor]     continuation from a truncated snapshot
  * @param {number} [input.maxChars]
  * @param {string[]} [input.notes]       extra lines under the header (e.g. an open dialog)
  * @param {boolean} [input.interactiveOnly] keep only interactive controls and their ancestor context containers
@@ -337,6 +350,7 @@ export const buildSnapshot = ({
   maskedNodeIds = new Set(),
   allocateRef,
   semanticContext,
+  cursor,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   maxLines = null,
   notes = [],
@@ -505,6 +519,7 @@ export const buildSnapshot = ({
       title,
       bodyText,
       notes,
+      cursor,
       maxChars,
       maxLines,
       query,
@@ -518,6 +533,7 @@ export const buildSnapshot = ({
     title,
     allItems,
     refCount,
+    cursor,
     maxChars,
     notes,
     interactiveOnly,
@@ -537,6 +553,7 @@ export const buildSnapshotFromShadowTree = ({
   tree = [],
   allocateRef,
   semanticContext,
+  cursor,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   maxLines = null,
   notes = [],
@@ -641,6 +658,7 @@ export const buildSnapshotFromShadowTree = ({
       title,
       bodyText,
       notes,
+      cursor,
       maxChars,
       maxLines,
       query,
@@ -653,6 +671,7 @@ export const buildSnapshotFromShadowTree = ({
     title,
     allItems,
     refCount,
+    cursor,
     maxChars,
     notes,
     interactiveOnly,
@@ -668,6 +687,7 @@ export const buildReadableTextFromAXTree = ({
   frames = new Map(),
   extraFrames = [],
   maskedNodeIds = new Set(),
+  cursor,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   maxLines = null,
   notes = [],
@@ -682,6 +702,7 @@ export const buildReadableTextFromAXTree = ({
     extraFrames,
     maskedNodeIds,
     allocateRef: null,
+    cursor,
     maxChars,
     maxLines,
     notes,
@@ -693,7 +714,24 @@ export const buildReadableTextFromAXTree = ({
 const formatTabHeaderLine = (tabId, resolvedUrl, cleanTitle, suffix = '') =>
   `Tab ${tabId} · ${resolvedUrl}${cleanTitle ? ` · ${JSON.stringify(cleanTitle)}` : ''}${suffix}`;
 
-const serializeSnapshotItems = (items, { budget, headerLen }) => {
+// On repeated simple rows, inline static values in order and leave controls
+// on their own lines (one actionable ref per line for consumers). A focused
+// query returning a few rows still exposes the individual cell refs.
+const compactRow = (row) => {
+  if (row.children.length < 2) return null;
+  const cells = [];
+  for (const cell of row.children) {
+    if (!CELL_ROLES.has(cell.role) || cell.props.length) return null;
+    if (cell.children.length) {
+      if (cell !== row.children.at(-1) || cell.name || !cells.length) return null;
+      return { cells, children: cell.children };
+    }
+    cells.push(cell.name);
+  }
+  return { cells, children: [] };
+};
+
+const serializeSnapshotItems = (items) => {
   let elementCount = 0;
   let interactiveCount = 0;
   let textNodeCount = 0;
@@ -712,13 +750,13 @@ const serializeSnapshotItems = (items, { budget, headerLen }) => {
   };
   countStats(items);
   const isMostlyPlainText = interactiveCount === 0 && elementCount <= 4 && textNodeCount > 0;
-  const textLimit = isMostlyPlainText
-    ? Math.min(PLAIN_TEXT_MAX, Math.max(TEXT_MAX, Math.floor((budget - headerLen - 64) * 0.85)))
-    : TEXT_MAX;
+  // Vary the page size, never the underlying lines a cursor refers to.
+  const textLimit = isMostlyPlainText ? PLAIN_TEXT_MAX : TEXT_MAX;
 
   const lines = [];
   const serialize = (list, depth) => {
     const indent = '  '.repeat(depth);
+    const manyRows = list.length >= 8 && list.some((item) => item.role === 'row');
     for (const item of list) {
       if (item.text !== undefined) {
         const rendered = item.text.length > textLimit ? `${item.text.slice(0, textLimit - 1)}…` : item.text;
@@ -729,12 +767,65 @@ const serializeSnapshotItems = (items, { budget, headerLen }) => {
       if (item.name) parts.push(JSON.stringify(item.name));
       if (item.ref) parts.push(`[ref=${item.ref}]`);
       parts.push(...item.props);
+      const compact = manyRows && item.role === 'row' ? compactRow(item) : null;
+      if (compact) parts.push(`[cells=${JSON.stringify(compact.cells)}]`);
       lines.push(parts.join(' '));
-      serialize(item.children, depth + 1);
+      serialize(compact?.children ?? item.children, depth + 1);
     }
   };
   serialize(items, 0);
-  return { lines, isMostlyPlainText };
+  return { lines };
+};
+
+// Stateless, content-bound cursors. Only hash truncated or resumed output.
+// Re-read the live page on each call; never replay old refs across navigation.
+const snapshotPage = ({ lines, scope, cursor, available, lineCap = Infinity }) => {
+  // Only fingerprint the prefix already returned. A first-page text read
+  // can stop walking the DOM at its normal budget, and later pages can
+  // extract a larger prefix without invalidating the cursor.
+  const signature = (index, column) => createHash('sha256')
+    .update(JSON.stringify([scope, index, column]))
+    .update(lines.slice(0, index).join('\n'))
+    .update(lines[index].slice(0, column))
+    .digest('hex').slice(0, 16);
+  let index = 0;
+  let column = 0;
+  if (cursor !== undefined && cursor !== null) {
+    const match = typeof cursor === 'string' && /^(\d{1,9})-(\d{1,9})-([0-9a-f]{16})$/.exec(cursor);
+    if (match) {
+      index = Number(match[1]);
+      column = Number(match[2]);
+    }
+    if (!match || index >= lines.length || column > lines[index].length || match[3] !== signature(index, column)) {
+      throw new Error('Snapshot cursor expired or invalid. Restart browser_snapshot without cursor and keep the same tab, mode and filters while paging.');
+    }
+  }
+  const page = [];
+  let remaining = Math.max(80, available);
+  for (; index < lines.length && page.length < lineCap; index++) {
+    const line = lines[index].slice(column);
+    // Avoid separating the compact row label from its action at a page break.
+    const next = lines[index + 1];
+    if (page.length && next && line.length + 1 + next.length > remaining &&
+        line.includes('[cells=') && indentDepth(next) > indentDepth(line)) break;
+    if (line.length > remaining) {
+      // Prefer complete lines. A single over-budget line must also make progress.
+      if (!page.length) {
+        if (/[\uD800-\uDBFF]/.test(line[remaining - 1])) remaining--;
+        page.push(line.slice(0, remaining));
+        column += remaining;
+      }
+      break;
+    }
+    page.push(line);
+    column = 0;
+    remaining -= line.length + 1;
+  }
+  return {
+    page,
+    remainingLines: lines.length - index,
+    nextCursor: index < lines.length ? `${index}-${column}-${signature(index, column)}` : undefined,
+  };
 };
 
 const formatSnapshotItems = ({
@@ -743,6 +834,7 @@ const formatSnapshotItems = ({
   title,
   allItems,
   refCount,
+  cursor,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   notes = [],
   interactiveOnly = false,
@@ -769,14 +861,14 @@ const formatSnapshotItems = ({
   // Pages that are mostly plain text (e.g. raw JSON/text API responses wrapped in
   // <pre> with no interactive controls) benefit from showing far more than 400 chars
   // per text node so the caller does not need a follow-up evaluate call to read them.
-  const { lines, isMostlyPlainText } = serializeSnapshotItems(visibleItems, { budget, headerLen });
+  const { lines } = serializeSnapshotItems(visibleItems);
 
   // When returning a filtered view (query / interactive_only), also build a lightweight
   // unfiltered baseline from the same tree so a subsequent click/action can emit a compact
   // diff instead of dumping a full 20 KB page outline.
   let baselineSnapshot = null;
   if (isFiltered) {
-    const full = serializeSnapshotItems(allItems, { budget: SNAPSHOT_DEFAULT_MAX_CHARS, headerLen });
+    const full = serializeSnapshotItems(allItems);
     if (full.lines.length > 0) {
       baselineSnapshot = {
         url: resolvedUrl,
@@ -795,31 +887,19 @@ const formatSnapshotItems = ({
     );
   }
 
-  let used = headerLen;
-  let kept = 0;
-  const keptLines = [];
-  for (const line of lines) {
-    if (used + 1 + line.length > budget) {
-      // Never drop the very first line on a mostly plain-text page if JSON escaping
-      // pushed a single long text node slightly past the budget.
-      if (kept === 0 && isMostlyPlainText) {
-        const avail = Math.max(80, budget - used - 4);
-        keptLines.push(`${line.slice(0, avail - 2)}…"`);
-        kept = 1;
-      }
-      break;
-    }
-    used += 1 + line.length;
-    keptLines.push(line);
-    kept += 1;
-  }
-  const truncatedLines = lines.length - kept;
-  const output = [...header, ...keptLines];
-  if (truncatedLines > 0) {
-    output.push(`… ${truncatedLines} more lines (pass a larger max_chars, up to ${SNAPSHOT_MAX_MAX_CHARS}, to see them)`);
+  const { page, remainingLines: truncatedLines, nextCursor } = snapshotPage({
+    lines,
+    scope: [tabId, resolvedUrl, mode, queryRaw, interactiveOnly],
+    cursor,
+    available: budget - headerLen - 1,
+  });
+  const output = [...header, ...page];
+  if (nextCursor) {
+    output.push(`… ${truncatedLines} more lines (browser_snapshot cursor="${nextCursor}" with the same filters, or narrow query)`);
   }
   return {
     text: output.join('\n'),
+    ...(nextCursor ? { nextCursor } : {}),
     refCount,
     lineCount: lines.length,
     truncatedLines,
@@ -1284,6 +1364,7 @@ export const formatReadableTextSnapshot = ({
   title,
   bodyText = '',
   notes = [],
+  cursor,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   maxLines = null,
   query = '',
@@ -1312,15 +1393,6 @@ export const formatReadableTextSnapshot = ({
     text = filterReadableTextByQuery(text, queryClauses);
   }
 
-  let truncatedByLines = false;
-  if (lineCap !== null && text) {
-    const nonEmptyLines = text.split('\n').filter((line) => line.trim().length > 0);
-    if (nonEmptyLines.length > lineCap) {
-      truncatedByLines = true;
-      text = `${nonEmptyLines.slice(0, lineCap).join('\n')}\n… (${nonEmptyLines.length - lineCap} more lines; pass a larger max_lines or query to see more)`;
-    }
-  }
-
   if (!text) {
     text =
       queryClauses.length > 0
@@ -1329,23 +1401,27 @@ export const formatReadableTextSnapshot = ({
   }
 
   const headerText = header.join('\n');
-  const maxBodyChars = Math.max(200, budget - headerText.length - 80);
-  let truncated = truncatedByLines;
-  let finalBody = text;
-  if (finalBody.length > maxBodyChars) {
-    truncated = true;
-    finalBody = `${finalBody.slice(0, maxBodyChars).trimEnd()}\n… (truncated at ${budget} chars; pass a larger max_chars, up to ${SNAPSHOT_MAX_MAX_CHARS}, or a query to narrow)`;
+  const lines = lineCap ? text.split('\n').filter((line) => line.trim()) : text.split('\n');
+  const { page, remainingLines, nextCursor } = snapshotPage({
+    lines,
+    scope: [tabId, resolvedUrl, 'text', queryRaw, lineCap],
+    cursor,
+    available: budget - headerText.length - 2,
+    lineCap: lineCap ?? Infinity,
+  });
+  if (nextCursor) {
+    const reason = page.length === lineCap ? `${remainingLines} more lines` : `truncated at ${budget} chars`;
+    page.push(`… (${reason}, browser_snapshot mode="text" cursor="${nextCursor}" with the same filters)`);
   }
-
-  const fullText = `${headerText}\n\n${finalBody}`;
   return {
-    text: fullText,
+    text: `${headerText}\n\n${page.join('\n')}`,
+    ...(nextCursor ? { nextCursor } : {}),
     refCount: 0,
-    lineCount: finalBody.split('\n').length,
-    truncatedLines: truncated ? 1 : 0,
+    lineCount: page.length,
+    truncatedLines: remainingLines,
     url: resolvedUrl,
     title: cleanTitle,
-    lines: finalBody.split('\n'),
+    lines: page,
     header,
     mode: 'text',
   };

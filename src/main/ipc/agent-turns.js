@@ -783,7 +783,6 @@ export function registerAgentTurnIpc({
           probe: getCodexBrowserIntegrationStatus,
         });
         runtimeInput = { ...runtimeInput, providerOptions: route.options, codexDesktopHostMissing: route.unavailable === true };
-        orionMcp?.setBrowserMode?.(browserModeFor('codex', route.options, accessMode, { chromeConnected }));
         if (route.host) {
           // Keep extension sessions off the shared server. The signing key
           // lives in the main process and each endpoint belongs to one run.
@@ -795,6 +794,9 @@ export function registerAgentTurnIpc({
             runtimeInput.codexDesktopHostMissing = true;
           }
         }
+        // Advertise the dual route only after this run owns a private host.
+        const browserMode = browserModeFor('codex', route.options, accessMode, { chromeConnected });
+        orionMcp?.setBrowserMode?.(browserMode === 'dual' && !browserHost ? 'durango-chrome' : browserMode);
       }
       // Per-process Codex flags cannot be isolated on a shared server. Keep
       // those uncommon customized runs on the direct path; ordinary turns use

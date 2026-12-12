@@ -16,11 +16,20 @@ const route = (browserUseMode, extra) => resolveCodexBrowserRun({
 for (const mode of [undefined, 'builtin', 'disabled', 'durango-chrome', 'mcp']) {
   assert.equal((await route(mode, { chromeConnected: true })).host, false);
 }
-for (const mode of ['auto', 'extension']) {
+for (const mode of ['auto', 'extension', 'dual']) {
   for (const context of [{ accessMode: 'read-only' }, { review: true }, { appServer: false }, { cuaOverride: { enabled: false } }]) {
     assert.equal((await route(mode, context)).host, false);
   }
 }
+for (const chromeConnected of [true, false]) {
+  const selected = await route('dual', { chromeConnected });
+  assert.equal(selected.options.browserUseMode, 'dual');
+  assert.equal(selected.host, true, 'explicit dual requests a private host regardless of Durango connection');
+}
+assert.equal((await route('dual', { accessMode: 'read-only', chromeConnected: true })).options.browserUseMode, 'builtin');
+assert.equal((await route('dual', { review: true })).options.browserUseMode, 'builtin');
+assert.equal((await route('dual', { builtin: false })).options.browserUseMode, 'disabled');
+assert.equal((await route('dual', { cuaOverride: { enabled: false } })).options.browserUseMode, 'durango-chrome');
 assert.equal((await route('extension', { chromeConnected: true })).host, true);
 assert.equal((await route('auto', { chromeConnected: true })).options.browserUseMode, 'durango-chrome');
 for (const ready of [true, false]) {

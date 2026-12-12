@@ -45,6 +45,7 @@ import {
   ensureShadowEngine,
   invalidateShadowEngine,
   isShadowEngineAttached,
+  markShadowEngineDirty,
   shadowFillBatch,
   shadowPrepareClick,
   shadowRemoveOverlay,
@@ -1513,6 +1514,50 @@ try {
     assert.match(snap2.text, new RegExp(`button "Shadow Save" \\[ref=${shadowBtnRef}\\]`), 'shadow ref stays stable across DOM mutations');
     assert.match(snap2.text, /Added dynamically/);
 
+    // The second render must wake a text waiter even while a previous
+    // mutation is still dirty. The check must not consume the snapshot cache.
+    {
+      isolatedCtx.__durangoShadowNotify = () => markShadowEngineDirty(shadowTab);
+      const progress = dom.makeNode('p');
+      const status = dom.makeText('Still waiting');
+      progress.appendChild(status);
+      dom.body.appendChild(progress);
+      dom.triggerMutation();
+      const dirtySeq = shadowTab.shadowDirtySeq;
+      const pending = waitForAction(shadowTab, {
+        text: 'Dashboard', text_gone: 'Still waiting', url_includes: '/dashboard', timeout_ms: 1000,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(shadowTab.shadowWaiters?.size, 1);
+      status.nodeValue = 'Finished';
+      dom.triggerMutation(progress);
+      assert.equal(shadowTab.shadowDirtySeq, dirtySeq + 1);
+      assert.match(await pending, /Condition met/);
+      assert.equal(shadowTab.shadowWaiters, undefined);
+      assert.match((await snapshotTab(shadowTab, { preserveRefs: true })).text, /Finished/);
+      delete isolatedCtx.__durangoShadowNotify;
+    }
+
+    // A change during the CDP response is observed before subscribing.
+    {
+      let calls = 0;
+      const tab = { id: 'c20', cdp: { send: async () => {
+        if (++calls === 1) markShadowEngineDirty(tab);
+        return { result: { value: calls === 1 ? null : 'Ready' } };
+      } } };
+      await waitForAction(tab, { textGone: 'Loading' });
+      assert.equal(calls, 2, 'a missing document must not satisfy text_gone');
+      const controller = new AbortController();
+      const waiting = waitForAction(tab, { text: 'Not ready' }, { signal: controller.signal });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(tab.shadowWaiters?.size, 1);
+      controller.abort();
+      await assert.rejects(waiting, /cancelled/);
+      assert.equal(tab.shadowWaiters, undefined);
+      await assert.rejects(waitForAction(tab, { text: 'Missing', timeout_ms: 100 }), /Timed out/);
+      assert.equal(tab.shadowWaiters, undefined);
+    }
+
     // Tainted contentEditable + tainted text input masked in snapshot
     const ceRef = snap2.text.match(/textbox "Secret Note" \[ref=(e\d+)\]/)?.[1];
     const ceSid = resolveRef(shadowTab.refs, ceRef).shadowId;
@@ -2345,6 +2390,59 @@ try {
         /- cell "12ms"/,
         'rich cell containing a link does not duplicate link text as cell name'
       );
+
+      // A filter on a static cell must preserve the action in its sibling.
+      const context = await snapshotTab(tableTab, { query: 'Latency', preserveRefs: true });
+      assert.match(context.text, /link "12ms"/);
+      assert.doesNotMatch(context.text, /columnheader "Metric"/);
+
+      // Both tree providers use the same compact format, pagination guard
+      // and logical ref sequence. Simulate a session with five-digit refs.
+      {
+        const tree = Array.from({ length: 300 }, (_, i) => {
+          const id = i * 6 + 1;
+          return { r: 'row', id, c: [
+            { r: 'cell', n: `Ticket ${1001 + i}`, id: id + 1 },
+            { r: 'cell', n: 'Team 1', id: id + 2 },
+            { r: 'cell', n: 'Queued', id: id + 3 },
+            { r: 'cell', id: id + 4, c: [{ r: 'button', n: 'Inspect', id: id + 5 }] },
+          ] };
+        });
+        const flatten = ({ r, id, n, c = [] }, parentId) => [
+          { role: { value: r }, nodeId: id, backendDOMNodeId: id, childIds: c.map(child => child.id), parentId, name: { value: n } },
+          ...c.flatMap(child => flatten(child, id)),
+        ];
+        const nodes = tree.flatMap(row => flatten(row, undefined));
+        for (const build of [buildSnapshotFromShadowTree, buildSnapshot]) {
+          const take = (opts = {}) => build({
+            tree, nodes, tabId: 'c1', url: 'https://example.org/',
+            allocateRef: (backendId, meta) => `e${30_000 + (backendId ?? meta.shadowId)}`, ...opts,
+          });
+          const full = take({ maxChars: 60_000 });
+          assert.equal(full.nextCursor, undefined);
+          assert.equal(full.text.match(/button "Inspect"/g)?.length, 300);
+          assert.match(full.text, /Ticket 1300.*\n.*button "Inspect" \[ref=e31800\]/);
+          const row = take({ query: 'Ticket 1300 Inspect' });
+          assert.match(row.text, /cell "Ticket 1300"/);
+          assert.match(row.text, /button "Inspect" \[ref=e31800\]/);
+          assert.doesNotMatch(row.text, /Ticket 1299/);
+          const interactive = take({ query: 'Ticket 1300', interactiveOnly: true });
+          assert.match(interactive.text, /button "Inspect" \[ref=e31800\]/);
+          assert.doesNotMatch(interactive.text, /Queued/);
+          const first = take({ maxChars: 400 });
+          assert.ok(first.nextCursor);
+          assert.ok(first.text.includes(first.nextCursor));
+          assert.doesNotMatch(first.text, /pass a larger/);
+          assert.throws(() => take({ cursor: first.nextCursor, tabId: 'c2' }), /cursor expired/);
+          assert.throws(() => take({ cursor: first.nextCursor, query: 'Ticket' }), /cursor expired/);
+          const second = take({ maxChars: 60_000, cursor: first.nextCursor });
+          assert.equal(second.nextCursor, undefined);
+          assert.deepEqual(
+            [...first.text.split('\n').slice(1, -1), ...second.text.split('\n').slice(1)],
+            full.lines, 'resuming with a larger budget neither drops nor repeats a row'
+          );
+        }
+      }
 
       // A row may have no own accessible name. Scope against sibling cell text
       // even when the previously requested outline omitted the metric column.
@@ -3535,6 +3633,27 @@ try {
         assert.match(lineCapped.text, /5\. Story headline number 5/);
         assert.doesNotMatch(lineCapped.text, /6\. Story headline number 6/);
         assert.match(lineCapped.text, /15 more lines/);
+        const resumed = formatReadableTextSnapshot({
+          tabId: 'c209', url: 'https://news.ycombinator.com/', title: 'Hacker News',
+          bodyText: manyLines, maxLines: 5, cursor: lineCapped.nextCursor,
+        });
+        assert.match(resumed.text, /6\. Story headline number 6/);
+        assert.doesNotMatch(resumed.text, /5\. Story headline number 5/);
+        assert.throws(() => formatReadableTextSnapshot({
+          tabId: 'c209', url: 'https://news.ycombinator.com/', title: 'Hacker News',
+          bodyText: 'changed', maxLines: 5, cursor: resumed.nextCursor,
+        }), /cursor expired/);
+        let cursor;
+        const chunks = [];
+        const bodyText = '🧭'.repeat(1100);
+        do {
+          const result = formatReadableTextSnapshot({ tabId: 'c209', bodyText, maxChars: 400, cursor });
+          assert.ok(result.lines[0].length && result.lines[0].length % 2 === 0);
+          chunks.push(result.lines[0]);
+          assert.ok(chunks.length < 20, 'cursor must make progress on an over-budget line');
+          cursor = result.nextCursor;
+        } while (cursor);
+        assert.equal(chunks.join(''), bodyText);
 
         const charCapped = formatReadableTextSnapshot({
           tabId: 'c209',

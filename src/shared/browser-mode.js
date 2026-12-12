@@ -3,7 +3,7 @@
 // SettingsPage.tsx) so displayed selections always match runtime behavior.
 
 export const CLAUDE_BROWSER_MODES = ['builtin', 'chrome', 'durango-chrome', 'off'];
-export const CODEX_BROWSER_USE_MODES = ['disabled', 'builtin', 'durango-chrome', 'extension', 'auto', 'mcp'];
+export const CODEX_BROWSER_USE_MODES = ['disabled', 'builtin', 'durango-chrome', 'extension', 'auto', 'dual', 'mcp'];
 
 /**
  * Effective Claude browser setting (migrating the old `chrome: true` toggle).
@@ -49,9 +49,9 @@ export const universalProviderBrowserSetting = (providerOptions, { chromeConnect
  * Which browsers a run gets. The built-in browser comes with every mode but
  * 'off'; 'durango-chrome' (Durango Chrome Extension, available to every
  * provider), 'chrome' (Claude in Chrome) and 'external' (Codex's Chrome
- * extension or chrome-devtools MCP on the user's Chrome) add the user's
- * signed-in Chrome on top, for anything behind a login.
- * @returns {'builtin' | 'durango-chrome' | 'chrome' | 'external' | 'off'}
+ * extension or chrome-devtools MCP) add signed-in Chrome. Codex 'dual'
+ * keeps both Chrome extensions available for the same run.
+ * @returns {'builtin' | 'durango-chrome' | 'chrome' | 'external' | 'dual' | 'off'}
  */
 export const browserModeFor = (providerId, providerOptions, accessMode, { chromeConnected = false } = {}) => {
   const options = providerOptions && typeof providerOptions === 'object' ? providerOptions : {};
@@ -64,8 +64,8 @@ export const browserModeFor = (providerId, providerOptions, accessMode, { chrome
   if (providerId === 'codex') {
     const mode = codexBrowserUseMode(options, { chromeConnected });
     if (mode === 'disabled') return 'off';
-    // Only the explicit Auto choice opts in to both extensions. Start
-    // conservatively until the launcher has resolved the installed tools.
+    if (mode === 'dual') return accessMode === 'read-only' ? 'builtin' : 'dual';
+    // Auto chooses a single extension at launch.
     if (mode === 'auto') return accessMode !== 'read-only' && chromeConnected ? 'durango-chrome' : 'builtin';
     if (mode === 'durango-chrome') return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
     if (mode === 'builtin') return 'builtin';
@@ -79,12 +79,12 @@ export const browserModeFor = (providerId, providerOptions, accessMode, { chrome
 
 /** Whether a run with this browser mode lists the browser_* tools. */
 export const hasBuiltinBrowser = (mode) =>
-  mode === 'builtin' || mode === 'durango-chrome' || mode === 'chrome' || mode === 'external';
+  mode === 'builtin' || mode === 'durango-chrome' || mode === 'chrome' || mode === 'external' || mode === 'dual';
 
 /**
  * Whether a run is permitted to enumerate or drive signed-in Chrome tabs via
  * the Durango Chrome Extension. Fails closed in read-only mode and whenever
- * `browserMode` is not `'durango-chrome'`.
+ * the selected mode excludes the Durango extension.
  */
 export const isChromeExtensionAllowed = ({ browserMode, accessMode } = {}) =>
-  accessMode !== 'read-only' && browserMode === 'durango-chrome';
+  accessMode !== 'read-only' && (browserMode === 'durango-chrome' || browserMode === 'dual');

@@ -20,13 +20,13 @@ export const isShadowContextError = (err) =>
 
 // Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
 export const SHADOW_RUNTIME_SOURCE = `(() => {
-  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 6) {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 7) {
     if (typeof globalThis.__durangoShadow.onReuse === 'function') {
       globalThis.__durangoShadow.onReuse();
     }
     return {
       ok: true,
-      version: 6,
+      version: 7,
       reused: true,
       pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
     };
@@ -139,6 +139,9 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   let mutationSeq = 0;
   let lastMutationAt = 0;
   let dirty = true;
+  // Text waits do not consume the cached tree. While dirty, request just one
+  // additional notification per failed check, even for a second SPA render.
+  let notifyNextChange = false;
   let snapshotVersion = 0;
   let lastSnapshotCache = null;
   let lastActiveEl = null;
@@ -242,9 +245,10 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   };
 
   const markDirtyInternal = () => {
-    const wasClean = !dirty;
+    const notify = !dirty || notifyNextChange;
     dirty = true;
-    if (wasClean && typeof globalThis.__durangoShadowNotify === 'function') {
+    notifyNextChange = false;
+    if (notify && typeof globalThis.__durangoShadowNotify === 'function') {
       try {
         globalThis.__durangoShadowNotify(String(snapshotVersion));
       } catch {}
@@ -420,6 +424,21 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         } catch {
           if (tableEl.querySelector('th, [scope], [headers]')) layout = false;
         }
+      }
+    }
+    // Headerless dashboards often repeat an action in the same column.
+    // Keep these rows targetable, without expanding presentation tables or
+    // sampling every row in long lists. Exclude nested layout controls.
+    if (layout && !rawRole && tableEl.rows?.length >= 3) {
+      const rows = tableEl.rows;
+      const width = rows[0].cells.length;
+      if (width >= 2 && rows[1].cells.length === width && rows[2].cells.length === width) {
+        const actionColumn = (row) => {
+          const action = row.querySelector('button, input, [role="button"]');
+          return action?.closest('table') === tableEl ? action.closest('td')?.cellIndex : undefined;
+        };
+        const column = actionColumn(rows[0]);
+        if (column != null && actionColumn(rows[1]) === column && actionColumn(rows[2]) === column) layout = false;
       }
     }
     if (cache) cache.set(tableEl, layout);
@@ -2157,7 +2176,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   };
 
   globalThis.__durangoShadow = {
-    version: 6,
+    version: 7,
     getElement,
     snapshot,
     extractText,
@@ -2173,11 +2192,19 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     markDirty,
     onReuse,
     getMutationSeq: () => mutationSeq,
+    checkText(text, gone) {
+      ensureObserver();
+      const body = document.body;
+      const visible = body?.innerText || '';
+      const matches = Boolean(body) && (!text || visible.includes(text)) && (!gone || !visible.includes(gone));
+      notifyNextChange = !matches;
+      return matches;
+    },
   };
 
   return {
     ok: true,
-    version: 6,
+    version: 7,
     reused: false,
     pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
   };

@@ -7,6 +7,8 @@
 //   5. 10-step compiled playbook replay (0 LLM calls; < 1,000ms)
 //   6. 50-item authenticated same-origin API shortcut read & write (< 250ms each)
 //   7. 2FA barrier clearance -> Co-Pilot auto-resume latency (< 500ms after post-auth navigation)
+//   8. Live compositor frame-buffer access
+//   9. React timers, delayed fetches, forms, dense and virtualized tables, recovery
 //
 // Run:
 //   node scripts/run-electron-test.mjs scripts/test-browser-benchmarks.mjs
@@ -19,7 +21,8 @@ import { performance } from 'node:perf_hooks';
 import { app, BrowserWindow, dialog } from 'electron';
 
 import { createBrowserManager } from '../src/main/browser/manager.js';
-import { runBrowserTool, setBrowserManager } from '../src/main/browser-tools.js';
+import { dashboardRoutes, benchmarkInteractions } from './browser-interaction-benchmark.mjs';
+import { disposeBrowserReplAll, runBrowserTool, setBrowserManager } from '../src/main/browser-tools.js';
 import { compileTrajectoryToPlaybook, replayPlaybook } from '../src/main/browser/playbooks.js';
 import { createBrowserCopilotHub } from '../src/main/browser/copilot.js';
 import {
@@ -207,9 +210,11 @@ const main = async () => {
       </body>
       </html>`;
 
+    const serveDashboard = await dashboardRoutes();
     const server = http.createServer((request, response) => {
       const parsed = new URL(request.url, 'http://127.0.0.1');
       const pathname = parsed.pathname;
+      if (serveDashboard(pathname, response)) return;
 
       if (pathname === '/slow-font.woff2') {
         slowRequests.font += 1;
@@ -752,8 +757,19 @@ const main = async () => {
       console.log(`  6. 50-item API shortcut GET / POST:         ${fmtMs(results.apiRead50Ms)} / ${fmtMs(results.apiWriteMs)} [target < 250ms]`);
       console.log(`  7. 2FA clearance -> Co-Pilot auto-resume:   ${fmtMs(results.twoFaAutoResumeMs)} [target < 500ms]`);
       console.log(`  8. Live compositor RAM buffer read:         ${results.liveBufferReadMs !== null ? fmtMs(results.liveBufferReadMs) : 'n/a (hidden compositor)'} [target < 5ms]`);
+      const interactions = await benchmarkInteractions(run, origin, manager);
+      const { version } = JSON.parse(await fs.readFile('package.json', 'utf8'));
+      const report = { version, engine: process.versions.chrome, results, interactions };
+      console.log('React interaction benchmarks (7 trials per task)');
+      for (const [name, row] of Object.entries(interactions)) {
+        console.log(`  ${name} p50 ${fmtMs(row.medianMs)}, ${row.passed}/7 correct, ~${row.estimatedTokens} output tokens total`);
+      }
+      if (process.env.DURANGO_BROWSER_BENCHMARK_REPORT) {
+        await fs.writeFile(process.env.DURANGO_BROWSER_BENCHMARK_REPORT, JSON.stringify(report, null, 2) + '\n');
+      }
       console.log('browser benchmarks: ok');
     } finally {
+      await disposeBrowserReplAll();
       manager.closeAll();
       server.close();
       window.destroy();

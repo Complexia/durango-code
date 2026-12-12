@@ -35,14 +35,27 @@ watch, take over and hand back.
   screenshots as `{type:'image', data, mimeType}`) when present, else one text
   block.
 
-Browser modes come from `browserModeFor`: `builtin`, `durango-chrome` (Durango
-Chrome Extension, available to every provider), `chrome` (Claude in Chrome),
-`external` (Codex's ChatGPT Chrome extension, or chrome-devtools-mcp attached to
-the user's Chrome) or `off`. **Every mode but `off` lists the `browser_*`
-tools** (`hasBuiltinBrowser`); `durango-chrome`, `chrome` and `external` add the
-user's signed-in Chrome on top. Read only drops signed-in Chrome mutations and
-lists only the read-only tools (`browser_status`, `browser_snapshot`,
-`browser_console`, `browser_network`).
+Every mode except `off` exposes the built-in `browser_*` tools. The
+`browserModeFor` resolver distinguishes `builtin`, `durango-chrome` (Durango
+extension for all providers), `chrome` (Claude in Chrome), `external` (Codex
+ChatGPT extension or chrome-devtools-mcp), and `dual` (Codex with both Chrome
+extensions). Read only restricts agents to built-in tabs and four tools
+(`browser_status`, `browser_snapshot`, `browser_console`, `browser_network`).
+
+### Codex with both Chrome extensions
+
+In Settings → Computer Use → Browser use, **Auto** chooses a single extension at
+the start of a run, preferring Durango when connected. **Both Chrome extensions**
+opts into simultaneous access. In that mode, `browser_status` reports the
+Durango connection and whether a private ChatGPT browser host started. Use
+`browser_open({ url, target: "chrome" })` for Durango tabs and `cua_repl` with
+Chrome for OpenAI tabs. Keep each tab with the extension that opened it.
+
+Only the ChatGPT extension can confirm its connection and handle site access
+requests. Durango starts a private Codex app-server for that run and checks
+session and turn ownership for each host request. Durango's sharing rules and
+OpenAI's site approvals remain independent. If the private host fails to start
+or the user disabled `cua_repl`, the Durango bridge remains available.
 
 ### Durango Chrome Extension (universal signed-in Chrome)
 
@@ -196,7 +209,40 @@ The user's logins live in their Chrome, never in the built-in browser
   and are checked again a period later. A later call naming the closed tab
   says why. `browser_open` reminds the agent to close the new tab.
 
+## Waiting and navigating long pages
+
+`browser_wait_for` and `page.waitFor()` check the current text immediately, then
+wake on document changes. The isolated observer can notify a pending text
+check even if the cached outline is already dirty. URL changes and updates
+without a mutation notification still get a bounded timer fallback.
+
+On a truncated outline or text read, pass the returned `cursor` to
+`browser_snapshot` on the same tab with the same mode and filters. The REPL
+returns `nextCursor` on `page.snapshot()`, `page.find()` and `page.text()`.
+A cursor checks the previously delivered prefix on each read. Restart at
+the beginning when that content changes. Paging covers the extracted tree
+or text and cannot reveal rows an application has yet to render.
+
+A string query for a row label also returns the row’s controls. In the REPL
+a locator can target the control directly. It resolves again at action time
+and requires one match unless you choose a position.
+
+```js
+const ticket = page.getByRole('row').filter({ hasText: 'Ticket 1299' });
+await ticket.getByRole('button', { name: 'Inspect' }).click();
+```
+
 ## Tests
+
+Run `DURANGO_BROWSER_BENCHMARK_REPORT=/tmp/browser.json bun run test:browser-benchmarks`
+from the app directory to save a report for release comparisons. Use a distinct
+path per build. Compare medians on the same machine and Chromium version.
+The production React fixture runs locally in Electron. It exercises delayed
+renders, slow HTTP responses, controlled fields, repeated actions, recycled
+table rows and recovery after failed assertions. Each task has seven trials.
+Incorrect or stale results fail the suite. Output tokens are estimated at
+four characters per token from tool response text and exclude model input
+and reasoning. The report records the exact character counts too.
 
 `bun run test:builtin-browser` (Electron): policy, ownership, refs, snapshot
 format, settings migration, the Claude/shim tool sync, and an end-to-end run

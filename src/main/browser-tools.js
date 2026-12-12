@@ -208,7 +208,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_status',
     description:
-      "List your active browser tabs across Durango Code's built-in browser (tN) and your signed-in Chrome via the Durango Chrome Extension (cN, when connected), with their URL, title, backend, owner and whether the user is controlling them. By default, personal unshared user tabs are omitted (with a count) for privacy and brevity; pass `include_user_tabs: true` only when you need to find a tab the user already has open.",
+      "Report browser capabilities for this run and list your active browser tabs across Durango Code's built-in browser (tN) and your signed-in Chrome via the Durango Chrome Extension (cN, when connected), with their URL, title, backend, owner and whether the user is controlling them. By default, personal unshared user tabs are omitted (with a count) for privacy and brevity; pass `include_user_tabs: true` only when you need to find a tab the user already has open.",
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -282,7 +282,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_snapshot',
-    description: `Read a tab as an accessibility outline (default \`mode: "outline"\`, including cross-origin iframes when attached: one line per element with its role, name, state and ref e.g. [ref=e12]) OR as clean readable plain text (\`mode: "text"\`, ideal for reading article prose, infoboxes/tables, or docs without writing JS selectors). \`query\` supports \`|\` OR clauses (e.g. "Population|Elevation"). Action tools already return an updated outline (or compact diff) inline, so call browser_snapshot mainly for \`mode: "text"\` reads, screenshots, filtered lookups (\`interactive_only\` / \`query\`), or after async page changes. ${UNTRUSTED_NOTE}`,
+    description: `Read a tab as an accessibility outline (default \`mode: "outline"\`, including cross-origin iframes when attached: repeated table rows group static values, controls retain their role, name, state and ref e.g. [ref=e12]) OR as clean readable plain text (\`mode: "text"\`, ideal for reading article prose, infoboxes/tables, or docs without writing JS selectors). \`query\` supports \`|\` OR clauses (e.g. "Population|Elevation"). Action tools already return an updated outline (or compact diff) inline, so call browser_snapshot mainly for \`mode: "text"\` reads, screenshots, filtered lookups (\`interactive_only\` / \`query\`), or after async page changes. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -315,7 +315,11 @@ export const BROWSER_TOOLS = [
         query: {
           type: 'string',
           description:
-            'Optional case-insensitive search filter (supports `|` OR clauses, e.g. "Population|Elevation"; matches role, name, text, or value in outline mode, or filters paragraphs/table rows with context in text mode).',
+            'Optional case-insensitive search filter (supports `|` OR clauses, e.g. "Population|Elevation"; matches role, name, text, or value in outline mode, keeps neighboring actions in matching rows and list items, or filters paragraphs/table rows with context in text mode).',
+        },
+        cursor: {
+          type: 'string',
+          description: 'Continuation from a truncated outline or text snapshot. Keep the tab, mode and filters unchanged. Restart without cursor if the page changed.',
         },
         max_chars: {
           type: 'integer',
@@ -723,7 +727,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_repl',
-    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. Note: \`browser_repl\` runs outside the page DOM—wrap any \`document\`/\`window\` access in \`await page.evaluate(() => ...)\`. Scope repeated controls with { role: "button", name: "Edit", within: { role: "row", text: "Beta" } }. Prefer semantic targets (\`{ role, name }\` / \`{ query }\`) and \`await page.waitFor({ textGone: ... })\` after async SPA updates so re-renders never break on stale refs. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab?, mode?, query?, interactiveOnly?, maxChars? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts, opts?), page.snapshot({ mode?, interactiveOnly?, query?, maxChars?, screenshot?, annotate?, region? }) -> { text, refs, image? } (\`query\` supports \`|\` OR clauses; screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.screenshot({ region?, annotate?, mode?, query? }?) -> { text, refs, image? }, page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrTargetOrPt, { captureClipboard?, ... }?), page.clipboard({ action?: "read"|"arm"|"clear", clear?, path?, offset?, limit? }?) -> { text, captured, json?, source, ... }, page.drag(from, to, { steps?, snapshot? }?), page.fill(fields, { submitRef?, submitQuery?, submit? }?), page.type(refOrTarget, text, opts?), page.select(refOrTarget, values), page.press(key), page.hover(refOrTargetOrPt), page.scroll(opts?), page.upload(refOrTarget, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, textBody?, body?, bodyUnavailableReason? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. Note: \`browser_repl\` runs outside the page DOM—wrap any \`document\`/\`window\` access in \`await page.evaluate(() => ...)\`. Use strict, reusable locators: await page.getByRole("row").filter({ hasText: "Beta" }).getByRole("button", { name: "Edit" }).click(). Role and optional name match exactly (case-insensitive). One optional parent scope, hasText matches a substring. Use .first() or .nth(i) on the final target to choose among matches. Actions: .click(), .hover(), .scrollIntoView(), .fill(text), .selectOption(values), .check(), .uncheck(). Prefer semantic targets (\`{ role, name }\` / \`{ query }\`) and \`await page.waitFor({ textGone: ... })\` after async SPA updates so re-renders never break on stale refs. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab?, mode?, query?, interactiveOnly?, maxChars? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts, opts?), page.snapshot({ mode?, interactiveOnly?, query?, maxChars?, cursor?, screenshot?, annotate?, region? }) -> { text, refs, nextCursor?, image? } (\`query\` supports \`|\` OR clauses; screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.screenshot({ region?, annotate?, mode?, query? }?) -> { text, refs, image? }, page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrTargetOrPt, { captureClipboard?, ... }?), page.clipboard({ action?: "read"|"arm"|"clear", clear?, path?, offset?, limit? }?) -> { text, captured, json?, source, ... }, page.drag(from, to, { steps?, snapshot? }?), page.fill(fields, { submitRef?, submitQuery?, submit? }?), page.type(refOrTarget, text, opts?), page.select(refOrTarget, values), page.press(key), page.hover(refOrTargetOrPt), page.scroll(opts?), page.upload(refOrTarget, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, textBody?, body?, bodyUnavailableReason? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1022,13 +1026,15 @@ export const BUILTIN_BROWSER_TIPS = builtinBrowserTips(null);
 
 /** The tools that reach the user's signed-in Chrome in this mode, as prompt text; null when none. */
 export const signedInBrowserFor = (mode) =>
-  mode === 'durango-chrome'
-    ? 'browser_open({ url, target: "chrome" }) via the Durango Chrome Extension (use target: "chrome" for anything behind a login, and target: "builtin" for local dev servers and public previews)'
-    : mode === 'chrome'
-      ? 'Claude in Chrome (the mcp__claude-in-chrome__* tools)'
-      : mode === 'external'
-        ? "the Chrome tools described in this session's browser environment note"
-        : null;
+  mode === 'dual'
+    ? 'browser_open({ url, target: "chrome" }) via Durango or cua_repl with Chrome via ChatGPT. Check browser_status and keep each tab with the extension that opened it'
+    : mode === 'durango-chrome'
+      ? 'browser_open({ url, target: "chrome" }) via the Durango Chrome Extension (use target: "chrome" for anything behind a login, and target: "builtin" for local dev servers and public previews)'
+      : mode === 'chrome'
+        ? 'Claude in Chrome (the mcp__claude-in-chrome__* tools)'
+        : mode === 'external'
+          ? "the Chrome tools described in this session's browser environment note"
+          : null;
 
 // Login pages: an auth-looking path or host, or a password field in the page.
 const SIGN_IN_URL = /^https?:\/\/(?:(?:accounts|login|signin|auth|sso|id)\.[^/]+|[^/]+\/(?:[^?#]*\/)?(?:log-?in|sign-?in|signon|auth(?:orize)?|oauth2?|sso|session\/new)(?:[/?#.]|$))/i;
@@ -1207,7 +1213,7 @@ const chromePermissionError = (browserMode, accessMode) =>
       ? 'The browser is turned off for this provider in Durango Code settings.'
       : 'Signed-in Chrome access via the Durango Chrome Extension is disabled for this session (current mode is built-in only). Enable "Your Chrome (Durango Extension) + Built-in" in Settings → Computer Use → Browser use.';
 
-const statusText = async (caller, { chromeAllowed = false, includeUserTabs = false } = {}) => {
+const statusText = async (caller, { browserMode, chromeAllowed = false, includeUserTabs = false } = {}) => {
   const mgr = getBrowserManager();
   const chrome = getChromeBridge();
   const builtinTabs = mgr ? mgr.tabsVisibleTo(caller) : [];
@@ -1218,11 +1224,23 @@ const statusText = async (caller, { chromeAllowed = false, includeUserTabs = fal
     chromeTabs = chrome.tabsVisibleTo(caller);
   }
 
+  // The Codex host grants access per turn. Only cua_repl can confirm the
+  // ChatGPT extension is live or enumerate its tabs under its own permissions.
+  const sections = [];
+  if (chromeAllowed && browserMode === 'dual') {
+    sections.push([
+      'Built-in · browser_open({ url, target: "builtin" }) for previews.',
+      `Durango Chrome · ${chromeConnected ? 'connected' : 'disconnected'} · browser_open({ url, target: "chrome" }).`,
+      'ChatGPT Chrome · private host started · use cua_repl with Chrome to check the connection and handle site approvals. Keep tabs with their original extension.',
+    ].join('\n'));
+  } else if (chromeAllowed && !chromeConnected) {
+    sections.push('Durango Chrome · disconnected.');
+  }
   if (builtinTabs.length === 0 && !chromeConnected) {
-    return 'The built-in browser has no tabs you can use. Open one with browser_open.';
+    sections.push('The built-in browser has no tabs you can use.' + (caller.accessMode === 'read-only' ? '' : ' Open one with browser_open.'));
+    return sections.join('\n\n');
   }
 
-  const sections = [];
   if (builtinTabs.length > 0 || !chromeConnected) {
     if (builtinTabs.length === 0) {
       sections.push('Built-in browser · 0 tabs.');
@@ -1651,6 +1669,7 @@ const runBrowserToolUnscrubbed = async (
         return {
           ok: true,
           text: await statusText(caller, {
+            browserMode,
             chromeAllowed,
             includeUserTabs: args.include_user_tabs === true,
           }),
@@ -1911,12 +1930,14 @@ const runBrowserToolUnscrubbed = async (
             }
             if (tab.lastBlocked) notes.push(`(Last navigation was blocked: ${tab.lastBlocked})`);
             const screenshotOnly = args.mode === 'screenshot';
+            let nextCursor;
             let snapshotText = `Tab ${tab.id} · ${pageLine(tab)}`;
             if (notes.length > 0 && screenshotOnly) {
               snapshotText = `${snapshotText}\n${notes.join('\n')}`;
             }
             if (!screenshotOnly || args.annotate === true) {
               const snapshot = await snapshotTab(tab, {
+                cursor: args.cursor,
                 maxChars: args.max_chars,
                 maxLines: args.max_lines,
                 notes,
@@ -1925,9 +1946,14 @@ const runBrowserToolUnscrubbed = async (
                 query: typeof args.query === 'string' ? args.query : '',
                 mode: args.mode === 'text' ? 'text' : 'outline',
               });
-              if (!screenshotOnly) snapshotText = snapshot.text;
+              if (!screenshotOnly) {
+                snapshotText = snapshot.text;
+                nextCursor = snapshot.nextCursor;
+              }
             }
-            const hinted = (result) => withSignInHint(result, tab, signedInBrowser, snapshotText);
+            const hinted = (result) => withSignInHint(
+              nextCursor ? { ...result, data: { nextCursor } } : result, tab, signedInBrowser, snapshotText
+            );
             const wantsScreenshot = screenshotOnly || args.screenshot === true || Boolean(args.region);
             if (!wantsScreenshot) return hinted({ ok: true, text: snapshotText });
             try {
@@ -2148,7 +2174,7 @@ const runBrowserToolUnscrubbed = async (
       case 'browser_wait_for': {
         const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(false));
         rememberLastTab(caller, tab);
-        const text = await backend.runOnTab(tab, caller, () => waitForAction(tab, args), { mutating: false });
+        const text = await backend.runOnTab(tab, caller, () => waitForAction(tab, args, { signal }), { mutating: false });
         return { ok: true, text };
       }
 
