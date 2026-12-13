@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import { app } from 'electron';
+import { durangoCallOptions, durangoMcpHint } from './durango-mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -49,7 +50,7 @@ const withTimeout = (promise, ms, message) => {
 const errorText = (error) => String(error?.message ?? error ?? 'Unknown error').slice(0, 300);
 
 /** The bridge's tool definitions (MCP tools/list shape) for a run with `names` loadable. */
-export const onDemandMcpToolDefinitions = (names = [], { secretRefs = true } = {}) =>
+export const onDemandMcpToolDefinitions = (names = [], { secretRefs = true, durangoHint = '' } = {}) =>
   names.length === 0
     ? []
     : [
@@ -58,7 +59,7 @@ export const onDemandMcpToolDefinitions = (names = [], { secretRefs = true } = {
           description:
             `Load the tools of an app the user connected (an MCP server such as Notion or Gmail). Apps you can load: ${names.join(', ')}. ` +
             `Their tools are not loaded until you load the app, so load one only when the task needs it. ` +
-            `Returns each tool's name, description and input schema; call them with ${CALL_APP_TOOL_NAME}.`,
+            `Returns each tool's name, description and input schema; call them with ${CALL_APP_TOOL_NAME}.${durangoHint}`,
           inputSchema: {
             type: 'object',
             properties: {
@@ -139,6 +140,7 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
   let closed = false;
 
   const names = () => [...byName.keys()];
+  const durangoHint = durangoMcpHint(byName.get('durango'));
 
   const connectApp = (name) => {
     let pending = loaded.get(name);
@@ -186,7 +188,7 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
   const load = async (args = {}) => {
     const requested = [...new Set((Array.isArray(args.apps) ? args.apps : []).map(appName).filter(Boolean))];
     if (requested.length === 0) {
-      return { ok: true, text: `Apps you can load: ${names().join(', ') || 'none'}.` };
+      return { ok: true, text: `Apps you can load: ${names().join(', ') || 'none'}.${durangoHint}` };
     }
     const unknown = requested.filter((name) => !byName.has(name));
     const results = await Promise.all(
@@ -257,14 +259,18 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     }
     const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? args.arguments : {};
     try {
-      const result = await connection.client.callTool({ name: toolName, arguments: toolArgs });
+      const serverEntry = byName.get(name);
+      const result = await connection.client.callTool(
+        { name: toolName, arguments: toolArgs },
+        undefined,
+        durangoCallOptions(serverEntry, toolName)
+      );
       const safeResult = typeof redact === 'function' ? redact(result) : result;
       const content = Array.isArray(safeResult?.content) ? safeResult.content : [];
       const text = content
         .filter((block) => block?.type === 'text')
         .map((block) => block.text)
         .join('\n');
-      const serverEntry = byName.get(name);
       const mcpApp = extractMcpAppFromToolResult(result, {
         serverName: name,
         serverId: serverEntry?.id,
@@ -418,5 +424,5 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     );
   };
 
-  return { names, has, getServerMeta, load, call, readResource, listToolsForApp, callToolForApp, close };
+  return { names, durangoHint, has, getServerMeta, load, call, readResource, listToolsForApp, callToolForApp, close };
 };

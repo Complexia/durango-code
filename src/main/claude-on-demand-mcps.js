@@ -13,6 +13,8 @@
 // the exact same code.
 // ---------------------------------------------------------------------------
 
+import { durangoMcpHint } from './durango-mcp.js';
+
 export const CLAUDE_MCP_SYNC_TIMEOUT_MS = 20_000;
 export const CLAUDE_MCP_LOAD_TIMEOUT_MS = 30_000;
 
@@ -155,7 +157,8 @@ export const loadToolsDescription = (session) =>
   "Load the tools of an app the user connected (an MCP server such as Notion or Gmail), then call them directly. " +
   "Their tools are not loaded until you load the app, so load one only when the task needs it. " +
   `Apps available when this session started: ${availableClaudeMcpList(session)}. ` +
-  "Call with no apps for the current list. If a tool of an app you loaded earlier is missing, load the app again.";
+  "Call with no apps for the current list. If a tool of an app you loaded earlier is missing, load the app again." +
+  durangoMcpHint(session.orionMcpServers?.durango);
 
 // `load_tools`: connects the named servers mid-turn. Loads are queued so
 // concurrent calls never race the control channel. Never throws: the agent
@@ -165,7 +168,7 @@ export const loadClaudeMcpServers = (session, apps, options = {}) => {
     const available = session.orionMcpServers ?? {};
     const requested = [...new Set((Array.isArray(apps) ? apps : []).map((app) => String(app).trim().replace(/^@/, '')).filter(Boolean))];
     if (requested.length === 0) {
-      return `Apps you can load: ${availableClaudeMcpList(session)}.`;
+      return `Apps you can load: ${availableClaudeMcpList(session)}.${durangoMcpHint(available.durango)}`;
     }
     const unknown = requested.filter((name) => !(name in available));
     const wanted = requested.filter((name) => name in available);

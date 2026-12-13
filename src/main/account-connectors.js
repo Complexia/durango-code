@@ -19,6 +19,7 @@ const RUN_WAIT_MS = 4_000;
 export const createAccountConnectors = ({
   getClient,
   isSignedIn,
+  getThreadDurangoMcp,
   reservedNames = new Set(),
   now = Date.now,
   runWaitMs = RUN_WAIT_MS,
@@ -64,13 +65,15 @@ export const createAccountConnectors = ({
     }
     const pending = load();
     if (waitMs === undefined) return pending;
-    // A turn takes the last good list over waiting on a slow refresh.
+    // A signed-in turn can still use the built-in server when the listing
+    // fails. Reserve null for signed-out or superseded requests.
+    const fallback = () => cached?.value ?? { connectors: [] };
     let timer;
     const deadline = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(cached?.value ?? null), waitMs);
+      timer = setTimeout(() => resolve(fallback()), waitMs);
     });
     try {
-      const value = await Promise.race([pending.catch(() => cached?.value ?? null), deadline]);
+      const value = await Promise.race([pending.catch(fallback), deadline]);
       return requested === generation ? value : null;
     } finally {
       clearTimeout(timer);
@@ -97,19 +100,28 @@ export const createAccountConnectors = ({
      * HTTP MCP entries (the shape resolveOrionMcpsForRun returns) for a run.
      * `taken` are the names already in use (Durango Code's own servers).
      */
-    async forRun({ taken = [] } = {}) {
+    async forRun({ taken = [], threadMcps } = {}) {
       const requested = generation;
       let value;
       try {
         value = await current({ waitMs: runWaitMs });
       } catch (error) {
         console.warn('Durango connectors unavailable for this run:', error?.message ?? error);
-        return [];
       }
-      if (requested !== generation || !value?.connectors?.length) return [];
-      const used = new Set(taken);
+      if (requested !== generation || !value) return [];
+      const used = new Set(threadMcps ? threadMcps.servers.map((server) => server.name) : taken);
       const servers = [];
-      for (const connector of value.connectors) {
+      // Only interactive thread runs request the built-in server. A failed
+      // connector listing need not disable Durango itself (or vice versa).
+      if (threadMcps && getThreadDurangoMcp) {
+        const durango = await getThreadDurangoMcp(threadMcps).catch(() => null);
+        if (requested !== generation) return [];
+        if (durango) {
+          servers.push(durango);
+          used.add(durango.name);
+        }
+      }
+      for (const connector of value.connectors ?? []) {
         if (used.has(connector.serverName) || reservedNames.has(connector.serverName)) continue;
         used.add(connector.serverName);
         servers.push({

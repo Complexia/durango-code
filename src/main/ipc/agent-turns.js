@@ -474,7 +474,7 @@ export function registerAgentTurnIpc({
       const accountMcps =
         input.aside || input.codexReview
           ? []
-          : await accountConnectors.forRun({ taken: orionMcps.servers.map((server) => server.name) });
+          : await accountConnectors.forRun({ threadMcps: orionMcps });
       if (startupController.signal.aborted) {
         const aborted = startingAgentRuns.get(runId);
         return aborted?.abortError ? { ok: false, error: aborted.abortError } : { ok: true, runId };

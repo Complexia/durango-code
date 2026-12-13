@@ -685,6 +685,7 @@ export const withoutNativeMcps = (servers, sources, providerId, defaultCwd) => {
     const identity = mcpIdentity(server, defaultCwd);
     const sameName = sources.filter((source) =>
       (source.scope === 'plugin' ? `plugin:${source.plugin}:${source.name}` : source.name) === server.name);
+    if (server.builtinDurango && sameName.length) return false;
     return !(identity && sameName.length > 0 && sameName.every((source) =>
       source.enabled && mcpIdentity(source, defaultCwd) === identity));
   });
@@ -752,6 +753,9 @@ const codexDiscoveryErrorMessage = (error) => {
 
 export const withoutCodexNativeMcps = async (servers, options = {}) => {
   if (!servers?.length) return servers ?? [];
+  // The built-in lives behind orion.call_app_tool, never in Codex config.
+  // Don't spawn 'codex mcp list' on every turn just to add it.
+  if (servers.length === 1 && servers[0].builtinDurango) return servers;
   let sources;
   try {
     // A cached list or failed discovery cannot establish that names are safe.

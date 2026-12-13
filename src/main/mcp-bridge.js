@@ -479,7 +479,9 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
         // The user's other machines, while remote control can reach one.
         ...(session.machinesEnabled ? machineMcpToolDefinitions(session.accessMode, { hopDepth: session.hopDepth }) : []),
         // The run's MCP servers load on demand (mcp-on-demand.js).
-        ...onDemandMcpToolDefinitions(session.onDemandMcps?.names() ?? []),
+        ...onDemandMcpToolDefinitions(session.onDemandMcps?.names() ?? [], {
+          durangoHint: session.onDemandMcps?.durangoHint,
+        }),
         // Restyling Durango Code itself (theme-tools.js).
         ...themeMcpToolDefinitions(session.accessMode),
         // Using Durango Code's own window (app-tools.js).

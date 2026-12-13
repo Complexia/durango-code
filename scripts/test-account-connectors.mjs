@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 
+import { threadDurangoMcp, durangoMcpHint } from '../src/main/durango-mcp.js';
 import { createDurangoClient } from '../src/main/durango-client.js';
 import { createAccountConnectors } from '../src/main/account-connectors.js';
 
@@ -170,6 +171,60 @@ listResponse = {
   assert.deepEqual(await connectors.forRun(), []);
   assert.deepEqual(await connectors.list(), { ok: true, signedIn: false, connectors: [] });
   assert.equal(listCalls, 0);
+}
+
+// The hosted MCP uses the signed-in device even with no connected apps.
+// Use only fixtures here: listing and resolving servers never contacts MCP.
+{
+  const origin = 'https://durango.sh';
+  const key = { key: 'dgo_device', origin, baseUrl: origin };
+  let credential = key;
+  let signedIn = true;
+  let listingFails = false;
+  let peeks = 0;
+  const account = createAccountConnectors({
+    isSignedIn: async () => signedIn,
+    getClient: () => ({
+      listConnectors: async () => {
+        if (listingFails) throw new Error('offline');
+        return { connectors: [], authorization: 'Bearer stale' };
+      },
+    }),
+    getThreadDurangoMcp: (mcps) => threadDurangoMcp({
+      peek: async () => { peeks++; return credential; },
+    }, mcps),
+  });
+  const run = (servers = [], needsSignIn = []) => account.forRun({ threadMcps: { servers, needsSignIn } });
+  const [builtin] = await run();
+  assert.deepEqual(builtin, {
+    name: 'durango', transport: 'http', url: 'https://mcp.durango.sh/mcp',
+    headers: { Authorization: 'Bearer dgo_device' }, builtinDurango: true,
+  });
+  assert.match(durangoMcpHint(builtin), /generate_video/);
+  assert.equal(durangoMcpHint({ url: 'https://other.example/mcp' }), '');
+  assert.deepEqual(await account.list(), { ok: true, signedIn: true, connectors: [] });
+  assert.deepEqual(await account.forRun(), [], 'bot runs do not inherit the built-in');
+  assert.deepEqual(await run([{ name: 'durango', url: 'https://other.example/mcp' }]), []);
+  assert.deepEqual(await run([{ name: 'studio', url: builtin.url }]), []);
+  assert.deepEqual(await run([], ['durango']), [], 'never silently switch an explicit OAuth account');
+  signedIn = false;
+  assert.deepEqual(await run(), []);
+  assert.equal(peeks, 1, 'signed-out and overridden connections never read the device key');
+  signedIn = true;
+  listingFails = true;
+  assert.deepEqual(await run(), [builtin], 'connector outage does not hide Durango');
+  for (credential of [null, { ...key, baseUrl: base }, { ...key, origin: base }, { ...key, key: 'session' }]) {
+    assert.deepEqual(await run(), []);
+  }
+  let finish;
+  credential = new Promise((resolve) => { finish = resolve; });
+  const beforeSwitch = run();
+  await new Promise((resolve) => setImmediate(resolve));
+  account.clear();
+  finish(key);
+  assert.deepEqual(await beforeSwitch, [], 'account changed during credential resolution');
+  credential = { ...key, key: 'dgo_next' };
+  assert.equal((await run())[0].headers.Authorization, 'Bearer dgo_next');
 }
 
 server.closeAllConnections?.();

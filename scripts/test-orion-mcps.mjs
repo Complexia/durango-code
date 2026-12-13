@@ -777,12 +777,43 @@ await server.connect(new StdioServerTransport());
   assert.throws(() => orionMcps.museOrionMcpServers(run.servers), /Muse does not support HTTP MCP servers: @open, @secure/);
   assert.deepEqual(Object.keys(orionMcps.museOrionMcpServers(run.servers.filter((server) => server.transport === 'stdio'))), ['local_tools']);
 
+  const builtIn = {
+    name: 'durango', transport: 'http', url: 'https://mcp.durango.sh/mcp',
+    headers: { Authorization: 'Bearer dgo_fixture' }, builtinDurango: true,
+  };
+  // Exercise the on-demand path without a real generation or device key.
+  {
+    const { createOnDemandMcps } = await import('../src/main/mcp-on-demand.js');
+    const calls = [];
+    const apps = createOnDemandMcps([builtIn], {
+      connect: async (server) => {
+        assert.equal(server.headers.Authorization, 'Bearer dgo_fixture');
+        return {
+          listTools: async () => ({ tools: [{ name: 'generate_video', inputSchema: { type: 'object' } }] }),
+          callTool: async (request, _schema, options) => {
+            calls.push({ request, options });
+            return { content: [{ type: 'text', text: 'job_id' }] };
+          },
+          close: async () => {},
+        };
+      },
+    });
+    const request = { app: 'durango', tool: 'generate_video', arguments: { prompt: 'fixture' } };
+    assert.equal((await apps.call(request, { accessMode: 'read-only' })).ok, false);
+    assert.equal(calls.length, 0);
+    assert.match((await apps.load({ apps: ['durango'] })).text, /generate_video/);
+    assert.equal((await apps.call(request)).text, 'job_id');
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].options.timeout > 600_000);
+    assert.deepEqual(calls[0].request.arguments, request.arguments);
+    await apps.close();
+  }
   // --- Bridge providers: the run's servers load on demand through `orion` ---------------
   {
     const net = await import('node:net');
     const registration = await registerMcpBridgeForRun({
       getSender: () => null, threadId: 'on-demand', runId: 'on-demand', projectPath: testRoot,
-      providerId: 'kimi', accessMode: 'full-access', userServers: run.servers,
+      providerId: 'kimi', accessMode: 'full-access', userServers: [...run.servers, builtIn],
     });
     assert.ok(registration, 'bridge registered');
     try {
@@ -815,6 +846,9 @@ await server.connect(new StdioServerTransport());
       assert.ok(toolNames.includes('load_tools') && toolNames.includes('call_app_tool'));
       assert.match(listed.tools.find((tool) => tool.name === 'load_tools').description, /open/);
       assert.match((await ask('load_tools', {})).text, /Apps you can load: .*open/);
+      assert.match(listed.tools.find((tool) => tool.name === 'load_tools').description, /generate_video/);
+      assert.match((await ask('load_tools', {})).text, /generate_image/);
+      assert.doesNotMatch(JSON.stringify(listed), /dgo_fixture/);
       const loadedOpen = await ask('load_tools', { apps: ['@open', 'missing'] });
       assert.equal(loadedOpen.ok, true, loadedOpen.text);
       const payload = JSON.parse(loadedOpen.text);
@@ -1014,6 +1048,9 @@ await server.connect(new StdioServerTransport());
       },
     },
   };
+  await syncClaudeOrionMcpServers(session, orionMcps.claudeOrionMcpServers([builtIn]));
+  assert.match(loadToolsDescription(session), /generate_video/);
+  assert.doesNotMatch(loadToolsDescription(session), /dgo_fixture/);
   assert.deepEqual(await syncClaudeOrionMcpServers(session, {}), {}, 'no Orion MCPs: no control request');
   assert.deepEqual(await syncClaudeOrionMcpServers(session, claude), {});
   assert.equal(calls.length, 0, 'a turn never connects servers the agent has not loaded');

@@ -81,6 +81,7 @@ import { ensureBundledSkills } from './main/skills.js';
 import { flushSkillUsage } from './main/skills-usage.js';
 import { listMcps, setMcpEnabled } from './main/mcps.js';
 import { addOrionMcp, cancelOrionMcpSignIn, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpServerConnection, updateOrionMcp } from './main/orion-mcps.js';
+import { threadDurangoMcp } from './main/durango-mcp.js';
 import { createAccountConnectors } from './main/account-connectors.js';
 import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp } from './main/provider-mcps.js';
 import { callMcpAppTool, createMcpAppFrame, handleMcpAppFrameRequest, MCP_APP_FRAME_PROTOCOL, readMcpAppResource, revokeMcpAppFrame, revokeMcpAppToolApproval } from './main/mcp-apps.js';
@@ -881,7 +882,13 @@ const durangoProfileMemory = createProfileMemoryCache({ getClient: () => durango
 // added to runs next to Durango Code's own MCP servers while signed in.
 const accountConnectors = createAccountConnectors({
   getClient: () => durangoClient,
-  isSignedIn: async () => durangoMock || Boolean(await readAccountSession()),
+  isSignedIn: async () => {
+    if (durangoMock) return true;
+    const session = await readAccountSession();
+    return Boolean(session?.token && (!session.expiresAt || Date.parse(session.expiresAt) > Date.now()));
+  },
+  getThreadDurangoMcp: durangoMock ? null : (mcps) =>
+    threadDurangoMcp(durangoCredentials, mcps),
   reservedNames: reservedNicknames,
 });
 // Lazily connect an already-signed-in user (startup) or a fresh sign-in, off

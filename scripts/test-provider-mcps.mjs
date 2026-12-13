@@ -417,6 +417,9 @@ try {
       providerMcps.withoutCodexNativeMcps(requested, { codexPath: '/nonexistent-codex-binary-for-test' }),
       /Codex CLI could not be found on PATH/
     );
+    const builtin = { name: 'durango', builtinDurango: true, transport: 'http', url: 'https://mcp.durango.sh/mcp' };
+    assert.deepEqual(await providerMcps.withoutCodexNativeMcps([builtin], { codexPath: '/nonexistent-codex-binary-for-test' }), [builtin]);
+    assert.deepEqual(providerMcps.withoutNativeMcps([builtin], [{ name: 'durango', enabled: true }], 'codex'), []);
     assert.deepEqual(await providerMcps.withoutCodexNativeMcps([]), [], 'no Orion servers requires no discovery');
   } finally {
     await fs.writeFile(fakeCodex, originalCodexScript);
