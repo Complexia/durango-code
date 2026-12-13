@@ -127,6 +127,40 @@ assert.match(done, /Released 1\.0\.205\./, 'the final answer stays');
 assert.match(done, /is it finished\?/, 'the steered message stays');
 assert.doesNotMatch(done, /steer-receipt/, 'no receipt once the run is over');
 
+// A turn diff can arrive after the answer, including in saved transcripts.
+const progress = 'Checking the release.\n\n';
+const content = progress + 'Published successfully.';
+const lateDiff = step('diff', {
+  key: 'codex-diff:turn',
+  type: 'tool',
+  kind: 'edit',
+  title: 'Turn changes',
+  contentOffset: content.length,
+});
+const finished = codex({
+  ...after,
+  status: 'done',
+  completedAt: '2026-11-15T07:40:00.000Z',
+  content,
+  activities: [step('check', { contentOffset: progress.length }), lateDiff],
+});
+const folded = html([codex(before), steer, finished]);
+assert.match(folded, /is it finished\?/);
+assert.match(folded, /Published successfully\./, 'late diff cannot fold away the answer');
+assert.doesNotMatch(folded, /Checking the release|Building 1\.0\.205|Turn changes|agent-steps/);
+const trailing = html([{
+  ...finished,
+  content: content + '\n\n ',
+  activities: [...finished.activities!, step('hook', { contentOffset: content.length + 2 })],
+}]);
+assert.match(trailing, /Published successfully\./, 'skip trailing steps and whitespace even without a steer');
+assert.doesNotMatch(trailing, /Checking the release|agent-steps/);
+
+const onlyDiff = html([{ ...finished, activities: [lateDiff] }]);
+assert.match(onlyDiff, /Checking the release.*Published successfully/s, 'preserve all text when the only step follows it');
+const interrupted = html([{ ...finished, status: 'stopped', content: progress, activities: [finished.activities![0]] }]);
+assert.doesNotMatch(interrupted, /Checking the release/, 'do not promote progress on an interrupted run');
+
 // --- Stopped after a steer: the run's own outcome shows, not the steer caption ----------------
 const stopped = html([before, steer, { ...after, status: 'stopped', statusText: 'Stopped.', completedAt: after.ts }]);
 assert.match(stopped, /agent-status-line"><span>Stopped\./);

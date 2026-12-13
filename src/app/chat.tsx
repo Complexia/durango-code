@@ -418,12 +418,26 @@ const runPartHasSteps = (message: Message) =>
     (activity) => !activity.visual && !activity.mcpApp && !activity.theme && !isSteerReadActivity(activity)
   );
 
-/**
- * What a run part shows: everything ('open'), what came after its last step
- * plus its visuals ('tail', a folded run's answer), or only its visuals
- * ('visuals', a folded run's earlier parts).
- */
 type RunPartFold = 'open' | 'tail' | 'visuals';
+
+const visibleRunSegments = (segments: AgentRunSegment[], fold: RunPartFold, completed: boolean) => {
+  if (fold === 'open') return segments;
+
+  // A diff or hook may arrive after the reply. For a completed run, fold up
+  // to the step *before* the last nonblank text, hiding later steps too.
+  // Keep the whole answer together across visuals and /btw asides.
+  const answerEnd = fold === 'tail' && completed
+    ? segments.findLastIndex((segment) => segment.kind === 'text' && segment.text.trim().length > 0)
+    : -1;
+  const boundary = segments.findLastIndex((segment, index) =>
+    segment.kind === 'activities' && (answerEnd < 0 || index < answerEnd)
+  );
+  return segments.filter((segment, index) => {
+    if (segment.kind === 'activities') return false;
+    if (segment.kind === 'text' || segment.kind === 'btw') return fold === 'tail' && index > boundary;
+    return true; // Visuals, MCP apps and theme cards stay pinned in every part.
+  });
+};
 
 const AgentRunHeader: React.FC<{
   running: boolean;
@@ -538,16 +552,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
     }
     return new Set(latest.values());
   }, [segments]);
-  const lastStepIndex = segments.reduce((last, segment, index) => (segment.kind === 'activities' ? index : last), -1);
-  // Visuals (show_html), MCP Apps (SEP-1865) and theme cards stay visible when the steps around them fold.
-  const isPinned = (segment: (typeof segments)[number]) =>
-    segment.kind === 'visual' || segment.kind === 'mcp-app' || segment.kind === 'theme';
-  const visibleSegments =
-    fold === 'visuals'
-      ? segments.filter(isPinned)
-      : fold === 'tail' && lastStepIndex >= 0
-        ? [...segments.slice(0, lastStepIndex + 1).filter(isPinned), ...segments.slice(lastStepIndex + 1)]
-        : segments;
+  const visibleSegments = visibleRunSegments(segments, fold, message.status === 'done');
   const lastSegment = segments.at(-1);
   // Between steps (or before the first), say the agent is thinking.
   const thinking =
