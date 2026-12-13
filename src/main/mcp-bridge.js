@@ -1404,7 +1404,9 @@ export const registerMcpBridgeForRun = async ({
       tokenRoot = plugin.tokenRoot;
       tokenRootCreated = true;
     }
-    const onDemandMcps = createOnDemandMcps(userServers);
+    const onDemandMcps = createOnDemandMcps(userServers, {
+      mediaRoot: accessMode === 'full-access' || accessMode === 'workspace-write' ? projectPath : null,
+    });
     const session = {
       token,
       getSender,

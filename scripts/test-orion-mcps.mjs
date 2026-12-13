@@ -808,6 +808,86 @@ await server.connect(new StdioServerTransport());
     assert.deepEqual(calls[0].request.arguments, request.arguments);
     await apps.close();
   }
+  // The built-in model bridge handles project files without exposing the
+  // machine's filesystem to saved connectors or embedded MCP Apps.
+  {
+    const { createOnDemandMcps } = await import('../src/main/mcp-on-demand.js');
+    const root = path.join(testRoot, 'media');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, 'frame.png'), 'frame');
+    await fs.symlink(testRoot, path.join(root, 'outside'));
+    await fs.writeFile(path.join(testRoot, 'outside.png'), 'outside');
+    const calls = [];
+    const transfers = [];
+    const tools = ['generate_video', 'wait_for_job', 'upload_image', 'upload_video'].map((name) =>
+      ({ name, inputSchema: { type: 'object', properties: { source_images: {}, source: {} } } }));
+    const connect = async () => ({
+      listTools: async () => ({ tools }),
+      callTool: async (request) => {
+        calls.push(request);
+        const job = request.name === 'generate_video' ? { id: 'job', status: 'running' }
+          : { id: 'job', status: 'completed', data: [{ id: 'v1', url: 'https://example.invalid/' }, { id: 'v2' }] };
+        return { content: [{ type: 'text', text: JSON.stringify(job) }] };
+      },
+      close: async () => {},
+    });
+    const originalFetch = globalThis.fetch;
+    const apps = createOnDemandMcps([builtIn], { connect, mediaRoot: root });
+    const invoke = (tool, args, opts) => apps.call({ app: 'durango', tool, arguments: args }, opts);
+    try {
+      globalThis.fetch = async (url, options) => {
+        transfers.push({ url, options });
+        if (options.body) return Response.json({ id: 'uploaded' });
+        if (url.endsWith('/v2')) return new Response('not available', { status: 503 });
+        return new Response('video', { headers: { 'content-type': 'video/mp4' } });
+      };
+      const saved = createOnDemandMcps([{ ...builtIn, builtinDurango: false }], { connect, mediaRoot: root });
+      assert.doesNotMatch((await saved.load({ apps: ['durango'] })).text, /download_video|output_path/);
+      await saved.close();
+      const loaded = await apps.load({ apps: ['durango'] });
+      assert.match(loaded.text, /download_video/);
+      assert.match(loaded.text, /output_path/);
+      assert.equal((await apps.listToolsForApp('durango')).some((t) => t.name === 'download_video'), false);
+      assert.equal((await invoke('download_video', { video_id: 'v1' }, { accessMode: 'read-only' })).ok, false);
+      assert.equal((await invoke('download_video', { video_id: '../v1' })).ok, false);
+      assert.equal((await invoke('generate_video', { output_path: 'outside/clip.mp4' })).ok, false);
+      assert.equal((await invoke('generate_video', { source_images: ['outside/outside.png'] })).ok, false);
+      assert.equal((await invoke('upload_image', { source: '../outside.png' })).ok, false);
+      assert.equal(calls.length + transfers.length, 0);
+      const queued = await invoke('generate_video', { source_images: ['frame.png', 'https://example.org/end.png'], output_path: 'clip.mp4' });
+      assert.equal(queued.ok, true, queued.text);
+      assert.deepEqual(calls[0].arguments, { source_images: ['data:image/png;base64,ZnJhbWU=', 'https://example.org/end.png'] });
+      const done = await invoke('wait_for_job', { id: 'job', kind: 'video_generation' });
+      const result = JSON.parse(done.text);
+      assert.equal(result.files[0].bytes, 5);
+      assert.match(result.download_error, /503/);
+      assert.match(result.next_step, /download_video/);
+      assert.equal(result.data[1].id, 'v2');
+      assert.equal(await fs.readFile(path.join(root, 'clip.mp4'), 'utf8'), 'video');
+      assert.equal((await invoke('generate_video', { output_path: 'clip.mp4' })).ok, false);
+      assert.equal((await invoke('download_video', { video_id: 'v1', output_path: 'clip.mp4' })).ok, false);
+      assert.equal(calls.length, 2);
+      assert.equal(transfers.length, 2);
+      assert.equal((await invoke('download_video', { video_id: 'v1' })).ok, true);
+      for (const [tool, source] of [['upload_image', 'frame.png'], ['upload_video', 'clip.mp4']]) {
+        const upload = await invoke(tool, { source, folder_id: 'f1' });
+        assert.equal(upload.ok, true, upload.text);
+        const form = transfers.at(-1).options.body;
+        assert.equal(form.get('folder_id'), 'f1');
+        assert.equal(form.get('file').name, source);
+        assert.equal(form.get('file').size, 5);
+      }
+      for (const { url, options } of transfers) {
+        assert.equal(new URL(url).origin, 'https://durango.sh');
+        assert.equal(options.headers.Authorization, 'Bearer dgo_fixture');
+        assert.equal(options.redirect, 'error');
+      }
+      assert.equal((await fs.readdir(root)).some((name) => name.endsWith('.part')), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await apps.close();
+    }
+  }
   // --- Bridge providers: the run's servers load on demand through `orion` ---------------
   {
     const net = await import('node:net');

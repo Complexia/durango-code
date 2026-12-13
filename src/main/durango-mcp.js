@@ -8,8 +8,12 @@ const DURANGO_MCP_URL = 'https://mcp.durango.sh/mcp';
 const isDurangoMcp = (server) =>
   server?.url === DURANGO_MCP_URL || server?.url === DURANGO_MCP_URL + '/';
 
+export const isBuiltinDurango = (server) =>
+  server?.builtinDurango === true && server.name === 'durango' && server.transport === 'http' &&
+  server.url === DURANGO_MCP_URL && /^Bearer dgo_\S+$/.test(server.headers?.Authorization);
+
 export const durangoMcpHint = (server) => isDurangoMcp(server)
-  ? ' Load durango for list_models, generate_video, generate_image, generate_speech, edit_video and other Durango tools. Generation uses account credits. For video jobs use wait=false, then wait_for_job with the returned id.'
+  ? ' Load durango for list_models, generate_video, generate_image, generate_speech, edit_video and other Durango tools. Generation uses account credits. Check estimate_video before generating. For video jobs use wait=false, then wait_for_job with the returned id.'
   : '';
 
 // The hosted server waits up to 120s by default (600s on request) before

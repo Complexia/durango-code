@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import { app } from 'electron';
+import { createDurangoMedia } from './durango-media.js';
 import { durangoCallOptions, durangoMcpHint } from './durango-mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -131,11 +132,13 @@ const listAllTools = async (client) => {
  * headers }` or `{ name, transport: 'stdio', command, args, env, cwd }`).
  * Connections are made on first load and closed with `close()`.
  */
-export const createOnDemandMcps = (servers = [], { connect = defaultConnect, timeoutMs = CONNECT_TIMEOUT_MS } = {}) => {
+export const createOnDemandMcps = (servers = [], { connect = defaultConnect, timeoutMs = CONNECT_TIMEOUT_MS, mediaRoot = null } = {}) => {
   const byName = new Map();
   for (const server of Array.isArray(servers) ? servers : []) {
     if (server?.name && !byName.has(server.name)) byName.set(server.name, server);
   }
+  const media = createDurangoMedia(byName.get('durango'), mediaRoot);
+  const modelTools = (name, tools) => name === 'durango' && media ? media.modelTools(tools) : tools;
   const loaded = new Map(); // name -> Promise<{ client, tools }>
   let closed = false;
 
@@ -197,7 +200,7 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
         .map(async (name) => {
           try {
             const { tools } = await connectApp(name);
-            return { name, tools };
+            return { name, tools: modelTools(name, tools) };
           } catch (error) {
             return { name, error: errorText(error) };
           }
@@ -243,8 +246,9 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     } catch (error) {
       return { ok: false, text: `Could not connect ${name}: ${errorText(error)}` };
     }
-    const visibleTools = connection.tools.filter(isModelVisibleMcpTool);
-    const toolDef = connection.tools.find((tool) => tool.name === toolName);
+    const tools = modelTools(name, connection.tools);
+    const visibleTools = tools.filter(isModelVisibleMcpTool);
+    const toolDef = tools.find((tool) => tool.name === toolName);
     if (!toolDef) {
       return {
         ok: false,
@@ -260,11 +264,14 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? args.arguments : {};
     try {
       const serverEntry = byName.get(name);
-      const result = await connection.client.callTool(
-        { name: toolName, arguments: toolArgs },
+      const remote = (input) => connection.client.callTool(
+        { name: toolName, arguments: input },
         undefined,
         durangoCallOptions(serverEntry, toolName)
       );
+      const result = name === 'durango' && media
+        ? await media.call(toolName, toolArgs, remote)
+        : await remote(toolArgs);
       const safeResult = typeof redact === 'function' ? redact(result) : result;
       const content = Array.isArray(safeResult?.content) ? safeResult.content : [];
       const text = content
@@ -417,6 +424,7 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
 
   const close = async () => {
     closed = true;
+    media?.close();
     const pending = [...loaded.values()];
     loaded.clear();
     await Promise.all(
