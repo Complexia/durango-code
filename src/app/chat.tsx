@@ -24,6 +24,7 @@ import {
   MarkdownBaseDirContext,
   MarkdownContent,
   MarkdownRemoteContext,
+  MarkdownReplyContext,
   StreamingMarkdownContent,
   ThreadReferenceText,
 } from './markdown';
@@ -525,6 +526,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
   statusLine,
 }: AgentRunPartProps) {
   const isRunning = message.status === 'running';
+  const reply = useMemo(() => ({ id: message.id, running: isRunning }), [message.id, isRunning]);
   const hasContent = message.content.trim().length > 0;
   // A long run carries hundreds of activities; sorting them into segments is
   // only redone when the run itself (or its /btw asides) changed. A steered
@@ -627,7 +629,9 @@ const AgentRunPart = React.memo(function AgentRunPart({
         ) : segment.kind === 'btw' ? (
           <React.Fragment key={`btw-${segment.exchange.id}`}>{renderBtwAside?.(segment.exchange)}</React.Fragment>
         ) : segment.text.trim() ? (
-          <StreamingMarkdownContent key={`text-${segment.startOffset}`} content={segment.text} refLinks />
+          <MarkdownReplyContext.Provider key={`text-${segment.startOffset}`} value={reply}>
+            <StreamingMarkdownContent content={segment.text} refLinks />
+          </MarkdownReplyContext.Provider>
         ) : null
       )}
       {thinking && !lastSegment && <ThinkingRow label={message.preparationStage} />}
@@ -833,7 +837,9 @@ export const ChatMessage = React.memo(function ChatMessage({
       }`}
     >
       {message.role === 'agent' ? (
-        <StreamingMarkdownContent content={message.content} refLinks />
+        <MarkdownReplyContext.Provider value={{ id: message.id, running: false }}>
+          <StreamingMarkdownContent content={message.content} refLinks />
+        </MarkdownReplyContext.Provider>
       ) : (
         <>
           {message.content && (

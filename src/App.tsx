@@ -254,6 +254,7 @@ import {
   type PendingHandoverTarget,
 } from './app/threadHandover';
 import { useRemoteThreadSync, type RemoteThreadSync } from './app/useRemoteThreadSync';
+import { preserveCompletedReplyImages } from './app/markdown';
 import { buildPromptWithAttachments, saveFilesAsAttachments } from './app/attachments';
 import {
   AgentFamilySwitcher,
@@ -565,6 +566,29 @@ const renderThreadStatusDot = (thread: Thread) => {
       title={failed ? 'Failed — not opened yet' : 'Finished — not opened yet'}
     />
   );
+};
+
+const replyBaseDirs = (thread: Thread | undefined, projectPath?: string) => {
+  // Candidate dirs for resolving relative media paths in agent markdown: the
+  // thread's project dir, plus the grok CLI's per-session dir — Grok Imagine
+  // saves generated images there (~/.grok/sessions/<encoded-cwd>/<session-id>/
+  // images/N.jpg) and references them relative to it, not to the project.
+  const grokSessionId = thread?.agentSessionIds?.grok;
+  return projectPath
+    ? grokSessionId
+      ? [projectPath, `~/.grok/sessions/${encodeURIComponent(projectPath)}/${grokSessionId}`]
+      : [projectPath]
+    : [];
+};
+
+const preserveRunImages = (threadId: string, messageId: string) => {
+  const state = useOrionStore.getState();
+  const thread = findThread(state.threads, threadId);
+  const message = state.transcripts[threadId]?.messages.findLast((m) => m.id === messageId);
+  if (thread && !thread.remote && message?.role === 'agent') {
+    const dir = thread.durangoWorkspace?.workingDir ?? findProjectById(state, thread.projectId)?.path;
+    preserveCompletedReplyImages(message.content, replyBaseDirs(thread, dir), message.id);
+  }
 };
 
 const App: React.FC = () => {
@@ -1120,16 +1144,7 @@ const App: React.FC = () => {
       const projectPath = workspaceUnavailable
         ? undefined
         : (thread?.durangoWorkspace?.workingDir ?? project?.path);
-      // Candidate dirs for resolving relative media paths in agent markdown: the
-      // thread's project dir, plus the grok CLI's per-session dir — Grok Imagine
-      // saves generated images there (~/.grok/sessions/<encoded-cwd>/<session-id>/
-      // images/N.jpg) and references them relative to it, not to the project.
-      const grokSessionId = thread?.agentSessionIds?.grok;
-      const mediaBaseDirs = projectPath
-        ? grokSessionId
-          ? [projectPath, `~/.grok/sessions/${encodeURIComponent(projectPath)}/${grokSessionId}`]
-          : [projectPath]
-        : [];
+      const mediaBaseDirs = replyBaseDirs(thread, projectPath);
       return { project, workspacePending, workspaceRemoving, workspaceUnavailable, projectPath, mediaBaseDirs };
     },
     [noProject, projects, workspaceRemovalThreadIds, workspaceSetupThreadIds]
@@ -4437,6 +4452,7 @@ const App: React.FC = () => {
           }
           if (info.status && info.status !== 'running') {
             flushChunkBuffers();
+            preserveRunImages(target.threadId, target.messageId);
             const failed = info.status === 'error';
             const stopped = info.status === 'stopped';
             updateThreadMessage(target.threadId, target.messageId, {
@@ -4601,8 +4617,12 @@ const App: React.FC = () => {
         enqueueTextChunk(tracked.threadId, tracked.messageId, event.chunk);
       }
 
-      if (event.type === 'done') {
+      if (event.type === 'done' || event.type === 'error') {
         flushChunkBuffers();
+        preserveRunImages(tracked.threadId, tracked.messageId);
+      }
+
+      if (event.type === 'done') {
         // Agents/workflows can re-invoke Claude and keep the thread working.
         // Shell-only work follows Claude Code's monitor semantics: the turn is
         // finished, but the process remains visible and explicitly stoppable.
@@ -4695,7 +4715,6 @@ const App: React.FC = () => {
       }
 
       if (event.type === 'error') {
-        flushChunkBuffers();
         if (event.error) {
           appendToThreadMessage(tracked.threadId, tracked.messageId, `\n\n${event.error}`);
         }

@@ -1,5 +1,6 @@
 import React, { useContext, useRef, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type ExtraProps } from 'react-markdown';
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import remarkGfm from 'remark-gfm';
 import { MessageCircle, MessageSquare } from 'lucide-react';
 import { toast } from 'sonner';
@@ -44,6 +45,58 @@ export const markdownUrlTransform = (url: string) =>
     ? url
     : defaultUrlTransform(url);
 
+// Scope only agent replies. File previews, bot messages, and paired machines
+// keep their existing live media resolution.
+export const MarkdownReplyContext = React.createContext<{ id: string; running: boolean } | null>(null);
+
+const localReplyImage = (src: string, baseDirs: string[], messageId: string) => {
+  if (!imageFileNamePattern.test(src) || src.startsWith('//')) return null;
+  if (/^[a-z][\w+.-]*:/i.test(src) && !isLocalFilePath(src) && !/^file:\/\//i.test(src)) return null;
+  const local = localMediaSrc(src, baseDirs);
+  // A workspace may have been detached by the time we reopen the thread.
+  const url = local === src ? 'orion-attachment://local/media?' : local + '&';
+  return url + new URLSearchParams({ message: messageId, source: decodeMediaPath(src) });
+};
+
+// A background thread may never mount, and lazy images may never scroll into
+// view. Collect its images once at completion using the same Markdown parsing
+// and path previews as the transcript, including paths containing spaces.
+export const replyImageUrls = (content: string, baseDirs: string[], messageId: string) => {
+  if (!/\.(?:apng|avif|gif|jpe?g|png|svg|webp)\b/i.test(content)) return [];
+  const tree = fromMarkdown(normalizeMarkdownLocalTargets(content)) as MarkdownNode;
+  remarkMediaPathPreviews()(tree);
+  const urls = new Set<string>();
+  const definitions = new Map<string, string>();
+  const references = new Set<string>();
+  const visit = (node: MarkdownNode) => {
+    if (node.type === 'definition' && node.identifier && node.url && !definitions.has(node.identifier)) {
+      definitions.set(node.identifier, node.url);
+    }
+    if (node.type === 'imageReference' && node.identifier) references.add(node.identifier);
+    if (node.type === 'image' && node.url) {
+      const url = localReplyImage(node.url, baseDirs, messageId);
+      if (url) urls.add(url);
+    }
+    node.children?.forEach(visit);
+  };
+  visit(tree);
+  for (const id of references) {
+    const src = definitions.get(id);
+    const url = src && localReplyImage(src, baseDirs, messageId);
+    if (url) urls.add(url);
+  }
+  return [...urls];
+};
+
+export const preserveCompletedReplyImages = (content: string, baseDirs: string[], messageId: string) => {
+  try {
+    const urls = replyImageUrls(content, baseDirs, messageId);
+    if (urls.length) void window.orion?.preserveReplyImages?.(urls).catch(() => {});
+  } catch {
+    // Malformed Markdown must never interrupt turn completion.
+  }
+};
+
 export const MarkdownMedia: React.FC<{
   src?: string;
   alt?: string;
@@ -54,6 +107,12 @@ export const MarkdownMedia: React.FC<{
   const remoteTarget = useContext(MarkdownRemoteContext);
   const sourceAccount = useSourceAttachmentAccount();
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const reply = useContext(MarkdownReplyContext);
+  const replyUrl = reply && !remoteTarget && src ? localReplyImage(src, baseDirs, reply.id) : null;
+  // A screenshot shown mid-turn can be gone by the time the agent finishes.
+  React.useEffect(() => {
+    if (reply?.running && replyUrl) void window.orion?.preserveReplyImages?.([replyUrl]).catch(() => {});
+  }, [reply?.running, replyUrl]);
   if (!src) return null;
 
   // Durango Source description images load through the main process with
@@ -66,7 +125,7 @@ export const MarkdownMedia: React.FC<{
       ? src
       : remoteTarget
         ? remoteMediaSrc(src, remoteTarget, remoteTarget.threadId ? [] : baseDirs)
-        : localMediaSrc(src, baseDirs));
+        : replyUrl ?? localMediaSrc(src, baseDirs));
 
   // A preview of a path the agent only mentioned disappears when the file
   // isn't there; an image the agent embedded keeps its broken-image marker.
@@ -240,6 +299,7 @@ export const ThreadReferenceText: React.FC<{ text: string }> = React.memo(({ tex
 
 type MarkdownNode = {
   type: string;
+  identifier?: string;
   value?: string;
   url?: string;
   alt?: string;

@@ -1,3 +1,7 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createAttachmentProtocolHandler, preserveReplyImages } from '../src/main/attachment-protocol.js';
 import assert from 'node:assert/strict';
 import { mock } from 'bun:test';
 import React from 'react';
@@ -7,6 +11,8 @@ import { create } from 'zustand';
 mock.module('../src/store', () => ({ useOrionStore: create(() => ({ threads: [] })) }));
 const {
   MarkdownBaseDirContext,
+  MarkdownReplyContext,
+  replyImageUrls,
   MarkdownContent,
   StreamingMarkdownContent,
   normalizeMarkdownLocalTargets,
@@ -177,5 +183,77 @@ const botMentioned = mentionedMediaPaths(
   ].join('\n')
 );
 assert.deepEqual(botMentioned.paths, [deviceShot, desktopShot, parenShot]);
+
+
+// A background reply can finish without rendering. Load the actual Markdown
+// URLs from a fresh protocol handler after landing removes the whole tree.
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'reply-images-'));
+try {
+  const workspace = path.join(tmp, 'workspace');
+  const attachments = path.join(tmp, 'attachments');
+  await fs.mkdir(workspace);
+  const shot = path.join(workspace, 'desktop shot.jpg').replaceAll('\\', '/');
+  const content = [
+    `![Home](${shot})`,
+    '![Detail](detail%20view.png)',
+    '![missing](absent.png)',
+    '![online](https://example.com/site.png)',
+    '![video](screen.mp4)',
+    '![source](/api/source/repos/org/repo/attachments/att_x)',
+    '`![example](sample.jpg)`',
+  ].join('\n\n');
+  const preview = (id: string, dirs: string[]) => {
+    const markup = renderToStaticMarkup(
+      <MarkdownReplyContext.Provider value={{ id, running: false }}>
+        <MarkdownBaseDirContext.Provider value={dirs}>
+          <StreamingMarkdownContent content={content} refLinks />
+        </MarkdownBaseDirContext.Provider>
+      </MarkdownReplyContext.Provider>
+    );
+    return [...markup.matchAll(/<img[^>]+src="([^"]+)"/g)].map((m) => m[1].replaceAll('&amp;', '&'));
+  };
+  const serve = (url: string) =>
+    createAttachmentProtocolHandler({ getAttachmentDirectoryPath: () => attachments })(new Request(url));
+
+  await fs.writeFile(shot, 'original');
+  await fs.writeFile(path.join(workspace, 'detail view.png'), 'detail');
+  const urls = replyImageUrls(content, [workspace], 'first');
+  assert.equal(urls.length, 3, 'only local images, including the missing one');
+  assert.deepEqual(replyImageUrls(codeSafe, [workspace], 'first'), []);
+  assert.deepEqual(
+    replyImageUrls('![Detail][shot]\n\n[shot]: detail%20view.png\n[unused]: private.png', [workspace], 'first'),
+    [urls[1]]
+  );
+  assert.deepEqual(replyImageUrls(`See \`${shot}\``, [], 'first'), [urls[0]]);
+  assert.equal(await (await serve(urls[0])).text(), 'original', 'live before snapshot');
+  await Promise.all([preserveReplyImages(attachments, urls), preserveReplyImages(attachments, urls)]);
+  assert.equal((await fs.readdir(attachments)).length, 2);
+  await fs.writeFile(shot, 'replacement');
+  await preserveReplyImages(attachments, urls);
+  await preserveReplyImages(attachments, replyImageUrls(content, [workspace], 'second'));
+  await fs.rm(workspace, { recursive: true });
+
+  const [home, detail, missing, online] = preview('first', []);
+  assert.equal(await (await serve(home)).text(), 'original');
+  assert.equal(await (await serve(detail)).text(), 'detail', 'relative target survives loss of base dirs');
+  assert.equal((await serve(missing)).status, 404);
+  assert.equal(online, 'https://example.com/site.png');
+  assert.equal(await (await serve(preview('second', [tmp])[0])).text(), 'replacement');
+  assert.equal((await serve(preview('unrelated', [tmp])[0])).status, 404);
+  assert.equal((await serve(`orion-attachment://local/media?path=${encodeURIComponent(shot)}`)).status, 404);
+
+  const disguised = path.join(tmp, 'fake.jpg');
+  const secret = path.join(tmp, 'private.txt');
+  await fs.writeFile(secret, 'private');
+  await fs.symlink(secret, disguised);
+  const unsafe = new URL(home);
+  unsafe.searchParams.set('message', 'unsafe');
+  unsafe.searchParams.set('path', disguised);
+  await preserveReplyImages(attachments, [unsafe.href]);
+  assert.equal((await serve(unsafe.href)).status, 404);
+  assert.equal((await fs.readdir(attachments)).length, 4);
+} finally {
+  await fs.rm(tmp, { recursive: true, force: true });
+}
 
 console.log('media path preview tests passed');

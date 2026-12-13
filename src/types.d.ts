@@ -2653,6 +2653,7 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       getPathForFile: (file: File) => string;
+      preserveReplyImages: (urls: string[]) => Promise<void>;
       saveAttachment: (input: {
         name: string;
         mimeType: string;

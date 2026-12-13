@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { writeFileAtomic } from './atomic-write.js';
+import { createSerialQueue } from './lib/async.js';
 import { getMimeTypeForMediaPath, mediaPreviewExtensions } from './media.js';
 import { ATTACHMENT_RESPONSE_CSP, ATTACHMENT_SVG_RESPONSE_CSP } from '../renderer-csp.js';
 
@@ -28,7 +31,7 @@ const openVerifiedRegularFile = async (canonicalCandidate) => {
   if (!canonicalCandidate || isUnsafeWindowsPath(canonicalCandidate)) return null;
   let handle = null;
   try {
-    const flags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+    const flags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0) | (fsSync.constants.O_NONBLOCK ?? 0);
     handle = await fs.open(canonicalCandidate, flags);
     const [stats, lstats] = await Promise.all([handle.stat(), fs.lstat(canonicalCandidate)]);
     if (
@@ -51,6 +54,80 @@ const isInsideDirectory = (candidate, directory) => {
   if (!candidate || !directory) return false;
   const prefix = directory.endsWith(path.sep) ? directory : `${directory}${path.sep}`;
   return candidate.startsWith(prefix);
+};
+
+const localCandidates = (url) => {
+  const paths = [];
+  for (const raw of url.searchParams.getAll('path')) {
+    const trimmed = raw.trim();
+    if (!trimmed || isUnsafeWindowsPath(trimmed)) continue;
+    const expanded = /^~[\\/]/.test(trimmed)
+      ? path.join(os.homedir(), trimmed.slice(2))
+      : trimmed;
+    if (!isUnsafeWindowsPath(expanded)) paths.push(path.resolve(expanded));
+  }
+  return paths;
+};
+
+// Use the original Markdown target, not the resolved path. A relative link's
+// base directory can disappear or change after landing. Message ids are UUIDs,
+// so reusing a screenshot filename on another turn keeps both versions.
+const replyImagePath = (directory, url) => {
+  const message = url.searchParams.get('message');
+  const source = url.searchParams.get('source');
+  if (!directory || !message || !source || !getMimeTypeForMediaPath(source).startsWith('image/')) return null;
+  const hash = createHash('sha256').update(JSON.stringify([message, source])).digest('hex');
+  return path.join(directory, `reply-${hash}${path.extname(source).toLowerCase()}`);
+};
+
+const MAX_REPLY_IMAGE_BYTES = 25 * 1024 * 1024;
+// Many images may mount together. Bound memory to one image across IPC calls.
+const replyCopies = createSerialQueue();
+
+const copyReplyImage = async (url, destination) => {
+  // The streaming view and turn completion may both request the same copy.
+  if (await fs.lstat(destination).catch(() => null)) return;
+  const mime = getMimeTypeForMediaPath(destination);
+  for (const candidate of localCandidates(url)) {
+    const canonical = await fs.realpath(candidate).catch(() => null);
+    if (!canonical || getMimeTypeForMediaPath(canonical) !== mime) continue;
+    const opened = await openVerifiedRegularFile(canonical);
+    if (!opened) continue;
+    const { handle, stats } = opened;
+    try {
+      if (!stats.size || stats.size > MAX_REPLY_IMAGE_BYTES) return;
+      // Read only the verified descriptor, bounded even if the file grows.
+      const data = Buffer.allocUnsafe(stats.size);
+      let offset = 0;
+      while (offset < data.length) {
+        const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+        if (!bytesRead) return;
+        offset += bytesRead;
+      }
+      await writeFileAtomic(destination, data, { mode: 0o600 });
+      return;
+    } finally {
+      await handle.close();
+    }
+  }
+};
+
+// Only the desktop bridge can request a copy. Loading a protocol URL (e.g.
+// from a Markdown preview) never causes writes or downloads remote media.
+export const preserveReplyImages = async (directory, urls) => {
+  if (!Array.isArray(urls)) return;
+  for (const raw of urls.slice(0, 32)) {
+    try {
+      if (typeof raw !== 'string' || raw.length > 32768) continue;
+      const url = new URL(raw);
+      if (url.protocol !== 'orion-attachment:' || url.host !== 'local' || url.pathname !== '/media') continue;
+      const destination = replyImagePath(directory, url);
+      if (!destination) continue;
+      await replyCopies.enqueue(() => copyReplyImage(url, destination));
+    } catch {
+      // A missing source or a full disk must not affect the turn or other images.
+    }
+  }
 };
 
 const responseSecurityHeaders = (isSvg) => ({
@@ -139,7 +216,6 @@ export const createAttachmentProtocolHandler = ({
       // reference (e.g. a relative markdown path resolved against the project
       // dir and against the grok session dir) — serve the first that exists
       // within the attachment directory or as a verified local media preview.
-      const requestedPaths = url.searchParams.getAll('path');
       const rawAttachmentDir =
         typeof getAttachmentDirectoryPath === 'function' ? getAttachmentDirectoryPath() : null;
       const attachmentDir =
@@ -151,19 +227,10 @@ export const createAttachmentProtocolHandler = ({
       const canonicalAttachmentDir = attachmentDir
         ? await fs.realpath(attachmentDir).catch(() => null)
         : null;
-      const candidatePaths = [];
-      if (requestedPaths.length) {
-        for (const requestedPath of requestedPaths) {
-          if (typeof requestedPath !== 'string') continue;
-          const trimmed = requestedPath.trim();
-          if (!trimmed || isUnsafeWindowsPath(trimmed)) continue;
-          const expanded = /^~[\\/]/.test(trimmed)
-            ? path.join(os.homedir(), trimmed.slice(2))
-            : trimmed;
-          if (isUnsafeWindowsPath(expanded)) continue;
-          candidatePaths.push(path.resolve(expanded));
-        }
-      } else if (attachmentDir) {
+      const candidatePaths = localCandidates(url);
+      const snapshot = replyImagePath(attachmentDir, url);
+      if (snapshot) candidatePaths.unshift(snapshot);
+      if (!url.searchParams.has('path') && !snapshot && attachmentDir) {
         candidatePaths.push(
           path.resolve(
             attachmentDir,

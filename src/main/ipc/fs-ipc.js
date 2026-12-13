@@ -11,6 +11,7 @@ import { findProjectIcon } from '../project-icon.js';
 import { resolveAttachmentMimeType } from '../acp-prompt-blocks.js';
 import { SUPPORTED_IMAGE_MIME_TYPES, validateImageBuffer } from '../image-validation.js';
 import { commandSucceeds, commitMessageForEntries, getCurrentGitBranch, getGitRoot, getGitStateForPath, getGitStatusMap, invalidateTreeGitStatusCache, readGitStatusEntries, validateNewBranchName } from '../git-utils.js';
+import { preserveReplyImages } from '../attachment-protocol.js';
 import { ensureMediaExtension, sanitizeAttachmentName } from '../media.js';
 import { convertHeicToJpeg, isHeicInput, jpegNameForHeic } from '../heic.js';
 import { getAttachmentDirectoryPath, getNoProjectDirectoryPath } from '../paths.js';
@@ -1034,6 +1035,9 @@ export function registerFsIpc({
     }
   };
 
+  ipcMain.handle('attachment:preserveReplyImages', (_event, urls) =>
+    preserveReplyImages(getAttachmentDirectoryPath(), urls)
+  );
   ipcMain.handle('attachment:save', saveAttachment);
   ipcMain.handle('attachment:saveImage', saveAttachment);
 

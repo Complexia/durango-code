@@ -109,6 +109,7 @@ const orionApi: OrionBridgeApi = {
   renamePath: (oldPath, newPath) => ipcRenderer.invoke(IPC_CHANNELS.fs.renamePath, oldPath, newPath),
   showFileTreeMenu: (input) => ipcRenderer.invoke(IPC_CHANNELS.fs.showFileTreeMenu, input),
   confirmDeletePath: (input) => ipcRenderer.invoke(IPC_CHANNELS.fs.confirmDeletePath, input),
+  preserveReplyImages: (urls) => ipcRenderer.invoke(IPC_CHANNELS.fs.preserveReplyImages, urls),
   saveAttachment: (input) => ipcRenderer.invoke(IPC_CHANNELS.fs.saveAttachment, input),
   // Kept for one release so a renderer hot-reload can still talk to an older
   // preload/main pair while Orion is being restarted after an update.

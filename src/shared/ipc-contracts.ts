@@ -82,6 +82,7 @@ export const IPC_CHANNELS = {
     renamePath: 'fs:renamePath',
     showFileTreeMenu: 'fileTree:showContextMenu',
     confirmDeletePath: 'fileTree:confirmDelete',
+    preserveReplyImages: 'attachment:preserveReplyImages',
     saveAttachment: 'attachment:save',
     saveImageAttachment: 'attachment:saveImage',
   },
