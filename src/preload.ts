@@ -21,6 +21,9 @@ const subscribeVoid = (channel: string, callback: () => void): (() => void) => {
 };
 
 const orionApi: OrionBridgeApi = {
+  onBuildOpenRequest: (callback) => subscribeVoid(IPC_CHANNELS.build.openRequest, callback),
+  takeBuildOpenRequest: () => ipcRenderer.invoke(IPC_CHANNELS.build.takeOpenRequest),
+  answerBuildOpenRequest: (projectId, accepted) => ipcRenderer.invoke(IPC_CHANNELS.build.answerOpenRequest, projectId, accepted),
   // Settings → Cosmetics → Text size: zooms the whole window.
   setZoomFactor: (factor) => {
     if (typeof factor === 'number' && Number.isFinite(factor) && factor >= 0.5 && factor <= 2) {

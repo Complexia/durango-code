@@ -92,6 +92,7 @@ import { isThemeAssetName, isVideoAsset } from './ui-themes.js';
 import { setThemeToolsClient, setThemeToolsMetrics } from './main/theme-tools.js';
 import { communityGalleryUrl, configureCommunityThemes, installCommunityTheme, previewCommunityTheme, setSharedThemeListed, shareTheme, themeInstallLinkSlug, unshareTheme } from './main/theme-community.js';
 import { createThreadOpenLinks } from './main/thread-links.js';
+import { createBuildOpenLinks } from './main/build-links.js';
 import { configureT3Themes, exportThemeToT3, importT3Theme, t3FileName } from './main/theme-t3.js';
 import { createBrowserManager } from './main/browser/manager.js';
 import {
@@ -1274,6 +1275,7 @@ const handleThemeInstallLink = (rawUrl) => {
 
 // orion://thread/<id> (a thread link in a bot reply on durango.sh): opens that thread here.
 const threadOpenLinks = createThreadOpenLinks({ protocol: appProtocol, getWindow: () => getAppWindows()[0] ?? null });
+const buildOpenLinks = createBuildOpenLinks({ protocol: appProtocol, getWindow: () => getAppWindows()[0] ?? null });
 
 app.on('second-instance', (_event, argv) => {
   const callbackUrl = argv.find((arg) => isDesktopAuthCallbackUrl(arg));
@@ -1284,6 +1286,7 @@ app.on('second-instance', (_event, argv) => {
   if (themeLink) handleThemeInstallLink(themeLink);
   const threadLink = argv.find((arg) => arg.startsWith(`${appProtocol}://thread/`));
   if (threadLink) threadOpenLinks.handle(threadLink);
+  argv.some((arg) => buildOpenLinks.handle(arg));
 
   const [window] = getAppWindows();
   if (window) {
@@ -1296,6 +1299,7 @@ app.on('open-url', (event, url) => {
   event.preventDefault();
   if (handleThemeInstallLink(url)) return;
   if (threadOpenLinks.handle(url)) return;
+  if (buildOpenLinks.handle(url)) return;
   void handleDesktopAuthCallback(url);
 });
 
@@ -1830,6 +1834,7 @@ app.whenReady().then(async () => {
   if (startupThemeLink) pendingThemeInstall = themeInstallLinkSlug(startupThemeLink, appProtocol);
   const startupThreadLink = process.argv.find((arg) => arg.startsWith(`${appProtocol}://thread/`));
   if (startupThreadLink) threadOpenLinks.handle(startupThreadLink);
+  process.argv.some((arg) => buildOpenLinks.handle(arg));
 
   // Register custom protocols first, then open the main window immediately so
   // first paint never waits on background maintenance, CLI/device setup, or
@@ -3004,6 +3009,8 @@ const { cloudErrorMessage, pushOrionSourceControl } = cloudIpc;
 let botsIpc = null;
 const durangoIpc = registerDurangoIpc({
   accountConnectors,
+  buildOpenLinks,
+  isBuildWindow: (event) => mainWindowWebContentsIds.has(event.sender.id) && event.senderFrame === event.sender.mainFrame,
   clearAccountSession,
   cloudErrorMessage,
   dispatchRemoteCommand,

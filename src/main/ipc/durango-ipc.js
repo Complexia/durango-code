@@ -36,12 +36,15 @@ import { sendToAllWindows } from '../events.js';
 import { externalWebUrl } from '../linked-navigation.js';
 import { canControlRemoteMachines, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, remoteUserAction, setRemoteThreadState, stopRemoteTurn, steerRemoteTurn } from '../remote-control.js';
 import { formatThreadForAgent, readThreadForAgent } from '../thread-reader.js';
-import { bundledCliEntry, bundledCliError, bundledCliVersion, readCliCredential, runBundledCli } from '../bundled-cli.js';
+import { bundledCliEntry, bundledCliError, bundledCliVersion, cliUsesOrigin, readCliCredential, runBundledCli } from '../bundled-cli.js';
+import { openBuildProject } from '../build-links.js';
 import { cliSupportsClone, createSourceCheckout } from '../source-checkout.js';
 import { durangoWorkspaceStatus } from '../durango-workspaces.js';
 
 export function registerDurangoIpc({
   accountConnectors,
+  buildOpenLinks,
+  isBuildWindow,
   clearAccountSession,
   cloudErrorMessage,
   dispatchRemoteCommand,
@@ -149,6 +152,37 @@ export function registerDurangoIpc({
     (await dispatchProjectsWithRepoIds(configuredProjects)).find(
       (project) => project.repoId === repoId && project.path && existsSync(project.path)
     ) ?? null;
+
+  const readBuildUser = async () => {
+    const session = await readAccountSession().catch(() => null);
+    if (!session?.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) return null;
+    return session.user?.id ?? null;
+  };
+  ipcMain.handle('build:takeOpenRequest', async (event) => {
+    if (!isBuildWindow(event) || !buildOpenLinks.hasPending()) return null;
+    return buildOpenLinks.take(event.sender, await readBuildUser());
+  });
+  ipcMain.handle('build:answerOpenRequest', async (event, projectId, accepted) => {
+    const request = isBuildWindow(event) && buildOpenLinks.answer(event.sender, projectId, accepted);
+    if (!request) return { ok: false, error: 'Open the project again from Durango Build.' };
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    event.sender.once('destroyed', stop);
+    try {
+      return await openBuildProject({
+        projectId: request.projectId, userId: request.userId,
+        readUser: readBuildUser,
+        prepareCli: async () => cliUsesOrigin(getDurangoWebUrl().toString()) && (await signInBundledCli()).signedIn,
+        readCliUser: async () => (await readCliCredential())?.user?.id ?? null,
+        runCli: runBundledCli,
+        findProject: existingSourceProject,
+        readRepoId: async (dir) => (await getCloudRepoLink(dir).catch(() => null))?.repoId ?? null,
+        signal: controller.signal,
+      });
+    } finally {
+      event.sender.off('destroyed', stop);
+    }
+  });
 
   // Clones a Durango Source repository this machine doesn't have and adds it as
   // a project (main/source-checkout.js), for runs started from Durango or a

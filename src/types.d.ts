@@ -3466,6 +3466,11 @@ type OrionCodexBrowserIntegrationStatus = {
       botFileLinks: (input: { ids: string[] }) => Promise<{ ok: boolean; files?: import('./app/bots').BotFileLink[]; error?: string }>;
       botRefs: (input: { changes: string[]; threads: string[] }) => Promise<{ ok: boolean; error?: string } & Partial<import('./app/botRefs').BotRefs>>;
       takeThreadOpenRequest: () => Promise<string | null>;
+      onBuildOpenRequest: (callback: () => void) => () => void;
+      takeBuildOpenRequest: () => Promise<string | null>;
+      answerBuildOpenRequest: (projectId: string, accepted: boolean) => Promise<
+        { ok: true; projectId: string; path: string; name: string; reused: boolean } | { ok: false; error: string }
+      >;
       onThreadOpenRequest: (callback: (threadId: string) => void) => () => void;
       /**
        * A bot reply's Ship button (confirm first). With `threadId`: the ship request goes to the

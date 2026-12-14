@@ -10,6 +10,11 @@ export type OrionBridgeBrowserApi = OrionBridgeApi['browser'];
  * `ipcMain.handle` / `ipcMain.on` / `webContents.send` endpoint in main.
  */
 export const IPC_CHANNELS = {
+  build: {
+    openRequest: 'build:openRequest',
+    takeOpenRequest: 'build:takeOpenRequest',
+    answerOpenRequest: 'build:answerOpenRequest',
+  },
   themes: {
     list: 'themes:list',
     setActive: 'themes:setActive',

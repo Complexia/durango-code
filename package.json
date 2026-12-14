@@ -65,6 +65,7 @@
     "test:app-tools": "node scripts/run-electron-test.mjs scripts/test-app-tools.mjs",
     "test:devices": "node scripts/run-electron-test.mjs scripts/test-devices.mjs",
     "test:durango-dispatch": "node --no-warnings --experimental-strip-types scripts/test-durango-dispatch.mjs",
+    "test:build-links": "node --no-warnings scripts/test-build-links.mjs",
     "test:bot-replies": "node --no-warnings scripts/test-bot-replies.mjs",
     "test:bot-harness-lanes": "node --no-warnings scripts/test-bot-harness-lanes.mjs",
     "test:claude-connectors": "node --no-warnings scripts/test-claude-connectors.mjs",

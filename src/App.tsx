@@ -396,7 +396,7 @@ import {
   rootFileDropOverlayLabel,
   useBotFileDropHandler,
 } from './app/rootFileDrop';
-import { useBotRefLinks } from './app/botRefLinks';
+import { useBuildOpenLinks } from './app/buildLinks';
 import { BotsTabLoading, loadBotsWorkspace } from './app/SidebarModeHeader';
 import {
   normalizeRepositoryPath,
@@ -2666,10 +2666,12 @@ const App: React.FC = () => {
     // Keep the editor mounted only while it still belongs to the active
     // thread. Leaving Code preserves any open-file state; reopening it
     // goes through handleSetActiveTab, which switches the workspace root.
-    if (activeTab === 'code' && (activeWorkspaceUnavailable || workingDirChanged)) {
+    // A Build handoff selects the project and opens its checkout together.
+    // Keep Code open when the editor already points to that exact folder.
+    if (activeTab === 'code' && (activeWorkspaceUnavailable || (workingDirChanged && workspacePath !== activeWorkingDir))) {
       setActiveTab('agents');
     }
-  }, [activeWorkspaceUnavailable, activeWorkingDir, activeTab, setActiveTab]);
+  }, [activeWorkspaceUnavailable, activeWorkingDir, activeTab, setActiveTab, workspacePath]);
 
   // Models eligible for the hidden text-generation turns. The Claude Code CLI
   // pseudo-model is an interactive terminal, and OpenCode's non-interactive
@@ -4930,6 +4932,13 @@ const App: React.FC = () => {
     },
     []
   );
+
+  useBuildOpenLinks({
+    ready: storeHydrated && !storageStartupBlocked && !accountLoading && !showOnboardingModal && !repositoryOperationBusy,
+    userId: accountState.authenticated ? accountState.user?.id ?? null : null,
+    signIn: handleStartAccountAuth,
+    guard: guardCodeWorkspaceSwitch,
+  });
 
   const handleSetActiveTab = useCallback(
     async (tab: 'agents' | 'code') => {

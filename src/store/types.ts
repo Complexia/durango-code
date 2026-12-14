@@ -27,6 +27,8 @@ export type Project = {
   id: string;
   name: string;
   path: string;
+  /** Only set for verified local checkouts opened from Durango Build. */
+  buildProjectId?: string;
   antigravityOverrides?: AntigravityScopeOverrides;
 };
 

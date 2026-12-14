@@ -1,0 +1,146 @@
+import { lstat, mkdir, readdir } from 'node:fs/promises';
+import path from 'node:path';
+import { chooseCheckoutDir, CLONE_TIMEOUT_MS, sourceCheckoutRoot } from './source-checkout.js';
+
+const isProjectId = (id) => typeof id === 'string' && /^project_[a-z0-9]{20}$/.test(id);
+
+// Reject URL normalization, encoded separators, credentials, ports, query,
+// fragment, extra arguments and paths. Only a Build ID crosses the boundary.
+export const buildOpenLinkId = (raw, protocol) => {
+  const prefix = protocol + '://build/';
+  if (typeof raw !== 'string' || !raw.startsWith(prefix)) return null;
+  const id = raw.slice(prefix.length);
+  return isProjectId(id) ? id : null;
+};
+
+// A link that launched the app waits for hydration. A renderer may only answer
+// its own pending request, once. A later URL never changes an open dialog.
+export const createBuildOpenLinks = ({ protocol, getWindow }) => {
+  let pending = null;
+  let offered = null;
+  return {
+    hasPending: () => Boolean(pending),
+    handle(raw) {
+      const id = buildOpenLinkId(raw, protocol);
+      if (!id) return false;
+      if (offered?.sender.isDestroyed()) offered.detach();
+      if (offered?.projectId === id) return true;
+      pending = id;
+      const window = getWindow();
+      if (window && !window.isDestroyed()) {
+        window.webContents.send('build:openRequest');
+        if (window.isMinimized()) window.restore();
+        window.show();
+        window.focus();
+      }
+      return true;
+    },
+    take(sender, userId) {
+      if (!pending || offered || sender.isDestroyed()) return null;
+      const projectId = pending;
+      const onNavigation = (details, _url, sameDocument, mainFrame) => {
+        if ((details?.isMainFrame ?? mainFrame) && !(details?.isSameDocument ?? sameDocument)) reoffer();
+      };
+      const detach = () => {
+        sender.removeListener('did-start-navigation', onNavigation);
+        sender.removeListener('render-process-gone', reoffer);
+        sender.removeListener('destroyed', reoffer);
+        offered = null;
+      };
+      const reoffer = () => {
+        // A renderer restart loses the dialog. A new renderer must request
+        // and confirm the project anew, never inherit a prior answer.
+        pending ??= projectId;
+        detach();
+      };
+      offered = { sender, userId, projectId, detach };
+      pending = null;
+      sender.on('did-start-navigation', onNavigation);
+      sender.once('render-process-gone', reoffer);
+      sender.once('destroyed', reoffer);
+      return projectId;
+    },
+    answer(sender, projectId, accepted) {
+      if (!offered || offered.sender !== sender || offered.projectId !== projectId) return null;
+      const request = offered;
+      request.detach();
+      return accepted === true ? request : null;
+    },
+  };
+};
+
+class BuildOpenError extends Error {}
+const fail = (message) => { throw new BuildOpenError(message); };
+
+const contents = async (dir) => {
+  try {
+    const entry = await lstat(dir);
+    if (!entry.isDirectory() || entry.isSymbolicLink()) fail('Choose a regular project folder to open in Code.');
+    return (await readdir(dir)).length;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 0;
+    throw error;
+  }
+};
+
+// Use the bundled CLI's Build checkout. It authenticates both status and clone,
+// records the repository link and leaves environment files in the vault.
+// Never embed a URL, branch, shell string or directory supplied by a deep link.
+export const openBuildProject = async ({
+  projectId, userId, readUser, prepareCli, readCliUser, runCli, findProject, readRepoId,
+  root = sourceCheckoutRoot, signal,
+}) => {
+  try {
+    if (!isProjectId(projectId)) fail('Open this project again from Durango Build.');
+    const checkUser = async (withCli = true) => {
+      if (signal?.aborted) fail('Opening the project was cancelled.');
+      if (!userId || (await readUser()) !== userId) fail('Sign in to Durango Code and reopen the project from Build.');
+      if (withCli && (await readCliUser()) !== userId) {
+        fail('Use the same Durango account in Code and the CLI, then reopen the project from Build.');
+      }
+    };
+    await checkUser(false);
+    if (!(await prepareCli())) fail('Sign in to the Durango Code CLI and reopen this project from Build.');
+    await checkUser();
+    const status = await runCli(['build', 'status', projectId, '--json'], { signal });
+    const project = status?.json?.project;
+    const repo = project?.repo;
+    if (status?.code !== 0 || !status.json?.ok || project?.id !== projectId ||
+      typeof repo?.id !== 'string' || !/^[a-z0-9]{20}$/.test(repo.id) ||
+      typeof repo.cloneUrl !== 'string' ||
+      !/^https:\/\/git\.(?:durango\.sh|orioncode\.xyz)\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-][A-Za-z0-9._-]*\.git$/.test(repo.cloneUrl)) {
+      fail('Couldn’t access this Build repository. Check your account and project access.');
+    }
+    await checkUser();
+    const existing = await findProject(repo.id);
+    const parent = root();
+    if (!path.isAbsolute(parent)) fail('Choose an absolute checkout folder in Code.');
+    if (!existing) await mkdir(parent, { recursive: true });
+    const dir = existing?.path || await chooseCheckoutDir(parent, { repoId: repo.id, name: repo.name }, readRepoId);
+    if (!path.isAbsolute(dir)) fail('Choose an absolute project folder in Code.');
+    const reused = Boolean(await contents(dir));
+    if (!reused) {
+      if (existing) fail('The existing repository folder is missing. Check it before opening the project.');
+      await checkUser();
+      const result = await runCli(['build', 'clone', projectId, dir, '--json'], {
+        cwd: parent, timeout: CLONE_TIMEOUT_MS, signal,
+      });
+      const clone = result?.json;
+      if (result?.code !== 0 || !clone?.ok || clone.project?.id !== projectId || clone.repoId !== repo.id ||
+          typeof clone.path !== 'string' || path.resolve(clone.path) !== path.resolve(dir) || !(await contents(dir))) {
+        fail('Code couldn’t verify the clone. Check your project access and local checkout folder.');
+      }
+    }
+    // Git config also finds a parent repository from a nested folder. Only
+    // accept the checkout root or an actual linked worktree.
+    const metadata = await lstat(path.join(dir, '.git'));
+    if ((!metadata.isDirectory() && !metadata.isFile()) || (await readRepoId(dir)) !== repo.id) {
+      fail('That folder belongs to a different repository. Open the correct folder in Code.');
+    }
+    await checkUser();
+    return { ok: true, projectId, path: dir, name: path.basename(dir), reused };
+  } catch (error) {
+    // CLI failures can include paths, private project data or credentials.
+    return { ok: false, error: error instanceof BuildOpenError ? error.message : 'Couldn’t open the Build project. Check your connection, sign-in and checkout folder.' };
+  }
+};

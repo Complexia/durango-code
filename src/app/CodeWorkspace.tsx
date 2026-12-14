@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { FileText, Folder, FolderOpen, Monitor, RefreshCw, Search, X } from 'lucide-react';
+import { ArrowUpRight, FileText, Folder, FolderOpen, Monitor, RefreshCw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { findProjectById, isNoProjectId, useOrionStore } from '../store';
 import { CodeEditorPane } from './CodeEditorPane';
+import { buildStudioUrl } from './buildLinks';
 import {
   isPreviewFilePath,
   MAX_WATCHED_EDITOR_FILES,
@@ -85,6 +86,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
     (isNoProjectId(selectedProjectId) ? null : (projects[0] ?? null));
 
   const [treeRoot, setTreeRoot] = useState<string | null>(null);
+  const buildUrl = treeRoot && buildStudioUrl(projects.find((project) => project.path === treeRoot)?.buildProjectId);
   const [treeItems, setTreeItems] = useState<FileTreeItem[]>([]);
   const [treeRefreshToken, setTreeRefreshToken] = useState(0);
   const [explorerFilter, setExplorerFilter] = useState('');
@@ -541,6 +543,16 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
           </div>
         </div>
 
+        {buildUrl && (
+          <button
+            type="button"
+            className="mx-2 mb-1 inline-flex items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            onClick={() => void window.orion?.openExternalUrl(buildUrl)}
+            title="Open this project in Durango Build"
+          >
+            Return to Build <ArrowUpRight size={13} aria-hidden="true" />
+          </button>
+        )}
         {treeRoot && (
           <div className="px-2 pb-1.5 pt-1">
             <div className="flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[color-mix(in_srgb,var(--bg-base)_55%,transparent)] px-2 focus-within:border-[var(--border-strong)]">
