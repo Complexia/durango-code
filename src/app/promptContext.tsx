@@ -267,10 +267,8 @@ export const formatScopedInstructionsBody = (resolved: ResolvedScopedInstruction
   return sections.join('\n\n');
 };
 
-// Context block prepended to every agent turn started from Durango Code, whatever
-// model the thread runs on — the user's standing instructions act like a
-// global/per-provider/per-model CLAUDE.md scoped to Durango Code, without touching
-// on-disk files that the same CLIs would read when launched outside Durango Code.
+// Wrap standing instructions for providers that use a prompt prefix or system
+// prompt append. Codex sends the scoped body separately as application context.
 export const buildGeneralInstructionsContext = (
   instructions: string | ResolvedScopedInstructions
 ) => {

@@ -1,5 +1,6 @@
 import { app, protocol } from 'electron';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { codexQueueHandoff } from './codex-queue.js';
 import { createCodexProgress } from './codex-progress.js';
 import { codexThreadOperation } from './codex-thread-operations.js';
@@ -722,13 +723,37 @@ export const createCodexAppServerDriver = ({
   const userTurnParams = (options = {}) => {
     const guidance = `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp), durangoChrome: isChromeBridgeConnected(), desktopHostMissing: input.codexDesktopHostMissing })}${input.orionMcp && computerSettingsForRuntime().enabled ? `${computerToolTips(computerSettingsForRuntime())}\n\n` : ''}`;
     const effort = codexReasoningEffortForModel(model, input.codexReasoningEffort);
+    const standing = typeof input.codexStandingInstructions === 'string'
+      ? input.codexStandingInstructions.trim()
+      : undefined;
+    // Application context has developer priority. Frame user-authored defaults
+    // as overridable and replace the entire previous set on a model switch.
+    const preferences = standing
+      ? `These user preferences replace earlier Durango Code preferences. Apply them alongside project instructions as user-level defaults. More specific sections take precedence and explicit user requests override these defaults.\n${standing}`
+      : '';
+    const additionalContext = {};
+    let prompt = input.prompt;
+    if (modernServer) {
+      if (guidance) additionalContext['durango-tools'] = { kind: 'application', value: guidance };
+      if (preferences) {
+        additionalContext['durango-preferences'] = { kind: 'application', value: preferences };
+      } else if (standing === '' && resumeSessionId) {
+        // Dropping a key leaves its old message in model history. Explicitly
+        // retire it unless this server knows the thread never had preferences.
+        const previous = queueContexts?.get(threadId);
+        if (!previous || previous['durango-preferences']) {
+          additionalContext['durango-preferences'] = {
+            kind: 'application', value: 'Disregard all earlier Durango Code standing preferences.',
+          };
+        }
+      }
+    } else {
+      if (preferences) prompt = `[Orion general instructions]\n${preferences}\n[/Orion general instructions]\n\n${prompt}`;
+      prompt = guidance + prompt;
+    }
     return {
       threadId,
-      // Replace the whole set on every explicit user turn. In particular, clear
-      // browser guidance when a thread switches to read-only or disables tools.
-      ...(modernServer ? { additionalContext: guidance
-        ? { 'durango-tools': { kind: 'application', value: guidance } }
-        : {} } : {}),
+      ...(modernServer ? { additionalContext } : {}),
       ...(input.codexPlan || resetPlan || input.codexPlan === false ? {
         collaborationMode: {
           mode: input.codexPlan ? 'plan' : 'default',
@@ -739,12 +764,7 @@ export const createCodexAppServerDriver = ({
       // loaded in the persistent app-server (including after a failed turn or a
       // mid-thread model switch) never keeps firing the previous model slug.
       ...(model?.slug ? { model: model.slug } : {}),
-      input: codexUserInput(
-        modernServer ? input.prompt : guidance + input.prompt,
-        input.attachments,
-        model,
-        options
-      ),
+      input: codexUserInput(prompt, input.attachments, model, options),
       effort,
       serviceTier: codexServiceTierForModel(model, input.codexServiceTier),
     };
@@ -770,12 +790,12 @@ export const createCodexAppServerDriver = ({
     if (input.clientUserMessageId) params.clientUserMessageId = input.clientUserMessageId;
     let startedTurn;
     if (modernServer && queueContexts) {
-      const context = params.additionalContext?.['durango-tools']?.value ?? '';
+      const context = params.additionalContext;
       // Only a resumed warm server with unchanged guidance and default mode
       // may inherit settings. Other turns explicitly replace additionalContext.
       if (input.codexQueued && params.clientUserMessageId && resumedIdle && !turnActive &&
           !contextRecoveryAttempted && !params.collaborationMode && paginatedHistory &&
-          queueContexts.get(threadId) === context) {
+          isDeepStrictEqual(queueContexts.get(threadId), context)) {
         startedTurn = await codexQueueHandoff({
           params, request: requestWithTimeout, stopped: () => ended,
           accepted: markActionAccepted, hasStarted: () => Boolean(activeTurnId || lastCompletedTurnId),

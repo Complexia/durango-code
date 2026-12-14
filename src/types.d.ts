@@ -3013,6 +3013,7 @@ type OrionCodexBrowserIntegrationStatus = {
         codexReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
         codexServiceTier?: 'default' | 'priority';
         codexUserText?: string;
+        codexStandingInstructions?: string;
         claudeReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultracode' | 'ultrathink';
         claudeContextWindow?: '200k' | '1m';
         grokReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';

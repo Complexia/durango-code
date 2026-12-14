@@ -6,18 +6,19 @@ import { createCodexProgress } from '../src/main/codex-progress.js';
 import { getCachedProviderUsageLimits, recordCodexLimitUpdate } from '../src/main/provider-usage-limits.js';
 
 const model = { id: 'codex:test', slug: 'test' };
-const run = async (input, replies = {}) => {
+const run = async (input, replies = {}, { queueContexts, resumeSessionId = 'T' } = {}) => {
   const wire = [], events = [], sessions = [], errors = [];
   const send = (method, params, id) => driver.handleMessage({ method, params: { threadId: 'T', ...params }, id });
   const defaultResult = {
     initialize: { userAgent: 'orion/0.177.3 (test)' },
-    'thread/resume': { thread: { id: 'T', historyMode: 'paginated' } },
+    'thread/start': { thread: { id: 'T' } },
+    'thread/resume': { thread: { id: 'T', historyMode: 'paginated', status: { type: 'idle' } } },
     'thread/fork': { thread: { id: 'fork' } },
     'turn/start': { turn: { id: 'one' } },
     'turn/settings/update': { status: 'applied' },
   };
   const driver = createCodexAppServerDriver({
-    model, input: { threadId: 'local', prompt: 'question', ...input }, resumeSessionId: 'T',
+    model, input: { threadId: 'local', prompt: 'question', ...input }, resumeSessionId, queueContexts,
     accessMode: 'workspace-write', cwd: process.cwd(),
     child: { stdin: { write(line) {
       const packet = JSON.parse(line);
@@ -61,6 +62,51 @@ async function test() {
   const invalid = await run({ forkSession: true }, { 'thread/fork': { thread: { id: 'T' } } });
   assert.equal(invalid.params('turn/start'), undefined);
   assert.equal(invalid.errors.length, 1);
+
+  const standing = 'Use Bun.\n\n[Provider instructions — Codex]\nBe concise.\n\n[Model instructions — Test]\nInclude examples.';
+  const settingsInput = { codexStandingInstructions: standing, providerOptions: { codexDeveloperInstructions: 'Separate config' } };
+  const queueContexts = new Map();
+  const fresh = await run(settingsInput, {}, { resumeSessionId: null, queueContexts });
+  assert.equal(fresh.params('thread/start').config.developer_instructions, 'Separate config');
+  const first = fresh.params('turn/start');
+  assert.deepEqual(first.input, [{ type: 'text', text: 'question' }]);
+  const preferences = first.additionalContext['durango-preferences'];
+  assert.equal(preferences.kind, 'application');
+  assert.match(preferences.value, /explicit user requests override/);
+  assert.ok(preferences.value.endsWith(standing));
+  const withTools = await run({
+    ...settingsInput,
+    orionMcp: { command: 'example', args: [] },
+    providerOptions: { browserUseMode: 'builtin' },
+  });
+  const toolsContext = withTools.params('turn/start').additionalContext;
+  assert.equal(toolsContext['durango-tools'].kind, 'application');
+  assert.deepEqual(toolsContext['durango-preferences'], preferences);
+
+  // Queue handoff can only inherit the exact same context. The stub returns
+  // no queue data so the unchanged case falls back after checking the queue.
+  const queued = { ...settingsInput, codexQueued: true, clientUserMessageId: 'queued' };
+  const same = await run(queued, {}, { queueContexts });
+  assert.ok(same.params('thread/queue/list'));
+  const changed = await run({ ...queued, codexStandingInstructions: 'Prefer brevity.' }, {}, { queueContexts });
+  assert.equal(changed.params('thread/queue/list'), undefined);
+  assert.ok(changed.params('turn/start').additionalContext['durango-preferences'].value.endsWith('Prefer brevity.'));
+  const cleared = await run({ ...queued, codexStandingInstructions: '  ' }, {}, { queueContexts });
+  assert.equal(cleared.params('thread/queue/list'), undefined);
+  const reset = cleared.params('turn/start').additionalContext['durango-preferences'];
+  assert.match(reset.value, /Disregard all earlier/);
+  const cold = await run({ codexStandingInstructions: '' });
+  assert.deepEqual(cold.params('turn/start').additionalContext['durango-preferences'], reset);
+  const empty = await run({ codexStandingInstructions: '' }, {}, { resumeSessionId: null, queueContexts });
+  assert.deepEqual(empty.params('turn/start').additionalContext, {});
+  const stillEmpty = await run({ ...queued, codexStandingInstructions: '' }, {}, { queueContexts });
+  assert.ok(stillEmpty.params('thread/queue/list'));
+  assert.deepEqual(stillEmpty.params('turn/start').additionalContext, {});
+
+  const legacy = await run(settingsInput, { initialize: { userAgent: 'orion/0.176.0 (test)' } });
+  const legacyTurn = legacy.params('turn/start');
+  assert.equal(legacyTurn.additionalContext, undefined);
+  assert.ok(legacyTurn.input[0].text.endsWith(standing + '\n[/Orion general instructions]\n\nquestion'));
 
   const plan = await run({ codexPlan: true });
   const start = plan.params('turn/start');

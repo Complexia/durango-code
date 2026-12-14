@@ -5615,12 +5615,12 @@ const App: React.FC = () => {
         ].filter((part): part is string => Boolean(part && part.trim()));
         antigravitySystemPromptAppend = parts.join('\n\n');
       } else {
-        // Sits just below the general instructions block.
         addAgentContext(durangoMemoryBlock);
-        // The user's standing instructions bind every model run through Durango Code,
-        // layering global, provider-specific, and model-specific guidance. Added last
-        // so the block sits topmost on ordinary prompts.
-        addAgentContext(buildGeneralInstructionsContext(scopedInstructions));
+        // The Codex driver chooses native context or the legacy prompt prefix
+        // after negotiating the app-server version.
+        if (model.providerId !== 'codex') {
+          addAgentContext(buildGeneralInstructionsContext(scopedInstructions));
+        }
       }
 
       // Auto-generate a relevant thread title from the first user message (like Codex / T3 Code)
@@ -5830,6 +5830,7 @@ const App: React.FC = () => {
         ...(model.providerId === 'codex'
           ? {
               ...(turnOptions?.codexCompact ? { codexCompact: true } : { codexPlan }),
+              codexStandingInstructions: formatScopedInstructionsBody(scopedInstructions),
               // Never resolve a skill out of the surrounding instructions or a pasted attachment.
               codexUserText: !omitUserMessage && /(^\s*\/|\$|\[@)/.test(promptText) ? promptText : '',
               ...(!omitUserMessage ? { clientUserMessageId } : {}),
