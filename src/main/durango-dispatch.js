@@ -37,7 +37,9 @@ export const DISPATCH_ACCESS_MODES = ['read-only', 'workspace-write', 'full-acce
  */
 // 'project-notes': threads read their project's notes with the project_notes
 // tool (project-notes-tool.js), so Durango pastes none into bot-started threads.
-export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes'];
+// 'access-modes': understands canonical access modes ('read-only',
+// 'workspace-write', 'full-access') in addition to legacy 'ask' / 'auto-edit'.
+export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes'];
 /** Most models a machine lists to Durango (OpenCode alone can have hundreds). */
 export const MAX_REGISTERED_MODELS = 1000;
 /**
@@ -106,10 +108,18 @@ export const normalizeDispatchSettings = (raw) => {
   };
 };
 
-/** "ask" runs Read only; anything else runs with this Mac's limit. */
+/**
+ * Clamp a dispatch's requested access mode against this machine's configured
+ * ceiling (`read-only` | `workspace-write` | `full-access`).
+ * Legacy values: "ask" → read-only; "auto-edit" / null → machine ceiling.
+ * Unknown strings fail closed to read-only.
+ */
 export const clampDispatchAccessMode = (requested, ceiling) => {
   const limit = DISPATCH_ACCESS_MODES.includes(ceiling) ? ceiling : defaultDispatchSettings.accessMode;
-  return requested === 'ask' ? 'read-only' : limit;
+  if (requested === null || requested === undefined || requested === 'auto-edit') return limit;
+  const wanted =
+    requested === 'ask' ? 'read-only' : DISPATCH_ACCESS_MODES.includes(requested) ? requested : 'read-only';
+  return DISPATCH_ACCESS_MODES.indexOf(wanted) <= DISPATCH_ACCESS_MODES.indexOf(limit) ? wanted : limit;
 };
 
 /**
