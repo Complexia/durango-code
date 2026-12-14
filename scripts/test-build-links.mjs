@@ -26,11 +26,12 @@ const events = [];
 const sender = Object.assign(new EventEmitter(), { send: (...args) => events.push(args), isDestroyed: () => false });
 let window;
 const links = createBuildOpenLinks({ protocol: 'orion', getWindow: () => window });
+const take = () => links.take(sender, async () => userId);
 assert.equal(links.handle(link + '?cmd='), false);
-assert.equal(links.take(sender, userId), null);
+assert.equal(await take(), null);
 assert.equal(links.handle(link), true);
-assert.equal(links.take(sender, userId), id);
-assert.equal(links.take(sender, userId), null);
+assert.equal(await take(), id);
+assert.equal(await take(), null);
 assert.equal(links.answer({}, id, true), null);
 assert.equal(links.answer(sender, 'something-else', true), null);
 assert.equal(links.answer(sender, id, false), null);
@@ -38,29 +39,58 @@ assert.equal(links.answer(sender, id, true), null);
 window = { webContents: sender, isDestroyed: () => false, isMinimized: () => false, show() {}, focus() {} };
 assert.equal(links.handle(link), true);
 assert.deepEqual(events, [['build:openRequest']]);
-assert.equal(links.take(sender, userId), id);
-assert.equal(links.answer(sender, id, true).userId, userId);
+assert.equal(await take(), id);
+const confirmed = links.answer(sender, id, true);
+assert.equal(confirmed.userId, userId);
+confirmed.dispose();
 assert.equal(links.answer(sender, id, true), null);
 for (const signal of ['did-start-navigation', 'render-process-gone', 'destroyed']) {
   links.handle(link);
-  assert.equal(links.take(sender, userId), id);
+  assert.equal(await take(), id);
   sender.emit('did-start-navigation', { isMainFrame: false });
   sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
   assert.equal(links.hasPending(), false);
   sender.emit(signal, { isMainFrame: true, isSameDocument: false });
   assert.equal(links.answer(sender, id, true), null);
-  assert.equal(links.take(sender, userId), id);
+  assert.equal(await take(), id);
   links.answer(sender, id, false);
   assert.equal(sender.listenerCount(signal), 0);
 }
 const second = 'project_abcdefghijklmnopqrst';
+const lostEvents = ['did-start-navigation', 'render-process-gone', 'destroyed'];
+const loseDocument = (event) => sender.emit(event, { isMainFrame: true, isSameDocument: false });
+const assertClean = () => {
+  for (const event of lostEvents) assert.equal(sender.listenerCount(event), 0, event);
+};
+for (const event of lostEvents) {
+  // Main-frame navigation can reuse the same WebContents while the first
+  // identity lookup is pending. An old result must not claim the new offer.
+  const identity = Promise.withResolvers();
+  links.handle(link);
+  const stale = links.take(sender, () => identity.promise);
+  assert.equal(links.answer(sender, id, true), null);
+  loseDocument(event);
+  assertClean();
+  assert.equal(await take(), id);
+  identity.resolve('old-account');
+  assert.equal(await stale, null);
+  const current = links.answer(sender, id, true);
+  assert.equal(current.userId, userId);
+  current.dispose();
+  assertClean();
+}
 links.handle(link);
-assert.equal(links.take(sender, userId), id);
+assert.equal(await links.take(sender, async () => { throw new Error('Account unavailable'); }), null);
+assertClean();
+assert.equal(await take(), id);
+links.answer(sender, id, false);
+links.handle(link);
+assert.equal(await take(), id);
 links.handle('orion://build/' + second);
-assert.equal(links.take(sender, userId), null);
+assert.equal(await take(), null);
 assert.equal(links.answer(sender, second, true), null);
 links.answer(sender, id, false);
-assert.equal(links.take(sender, userId), second);
+assert.equal(await take(), second);
 links.answer(sender, second, false);
 
 const scratch = await mkdtemp(path.join(tmpdir(), 'build-handoff-'));
@@ -140,6 +170,68 @@ try {
     runCli: async (args) => args[1] === 'status' ? status() : ok({ project: { id }, repoId: repo.id, path: actual }),
   });
   assert.equal(wrongClone.ok, false);
+
+  // Resolve each async step manually. Even a CLI that reports success after
+  // cancellation cannot publish an obsolete checkout to another document.
+  for (const [phase, event, expectedClones] of [
+    ['account', 'destroyed', 0],
+    ['before-clone', 'did-start-navigation', 0],
+    ['clone', 'render-process-gone', 1],
+    ['final-account', 'did-start-navigation', 1],
+  ]) {
+    const paused = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const suspend = async (at, value) => {
+      if (phase === at) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return value;
+    };
+    links.handle(link);
+    assert.equal(await take(), id);
+    const request = links.answer(sender, id, true);
+    sender.emit('did-start-navigation', { isMainFrame: false });
+    sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
+    assert.equal(request.signal.aborted, false);
+    let clones = 0;
+    let credentials = 0;
+    let preparations = 0;
+    const checkout = openBuildProject({
+      ...options,
+      root: () => path.join(scratch, phase),
+      signal: request.signal,
+      readUser: () => suspend('account', userId),
+      prepareCli: async () => { preparations += 1; return true; },
+      readCliUser: () => {
+        credentials += 1;
+        return suspend(clones ? 'final-account' : credentials === 3 ? 'before-clone' : '', userId);
+      },
+      runCli: async (args, { signal }) => {
+        assert.equal(signal, request.signal);
+        if (args[1] !== 'clone') return status();
+        clones += 1;
+        return suspend('clone', await runCli(args));
+      },
+    });
+    await Promise.race([paused.promise, checkout.then(() => assert.fail('Did not pause at ' + phase))]);
+    links.handle('orion://build/' + second);
+    loseDocument(event);
+    assert.equal(request.signal.aborted, true);
+    assertClean();
+    assert.equal(await take(), second);
+    resume.resolve();
+    const result = await checkout;
+    request.dispose();
+    assert.equal(result.ok, false, phase);
+    assert.match(result.error, /cancelled/);
+    assert.equal(preparations, phase === 'account' ? 0 : 1);
+    assert.equal(clones, expectedClones);
+    assert.equal(links.answer(sender, id, true), null);
+    links.answer(sender, second, false);
+    assert.equal(links.hasPending(), false);
+    assertClean();
+  }
 } finally {
   await rm(scratch, { recursive: true, force: true });
 }

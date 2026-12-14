@@ -23,7 +23,7 @@ export const createBuildOpenLinks = ({ protocol, getWindow }) => {
     handle(raw) {
       const id = buildOpenLinkId(raw, protocol);
       if (!id) return false;
-      if (offered?.sender.isDestroyed()) offered.detach();
+      if (offered?.sender.isDestroyed()) offered.lost();
       if (offered?.projectId === id) return true;
       pending = id;
       const window = getWindow();
@@ -35,36 +35,60 @@ export const createBuildOpenLinks = ({ protocol, getWindow }) => {
       }
       return true;
     },
-    take(sender, userId) {
+    async take(sender, readUser) {
       if (!pending || offered || sender.isDestroyed()) return null;
       const projectId = pending;
+      const controller = new AbortController();
       const onNavigation = (details, _url, sameDocument, mainFrame) => {
-        if ((details?.isMainFrame ?? mainFrame) && !(details?.isSameDocument ?? sameDocument)) reoffer();
+        if ((details?.isMainFrame ?? mainFrame) && !(details?.isSameDocument ?? sameDocument)) lost();
       };
-      const detach = () => {
+      const dispose = () => {
         sender.removeListener('did-start-navigation', onNavigation);
-        sender.removeListener('render-process-gone', reoffer);
-        sender.removeListener('destroyed', reoffer);
-        offered = null;
+        sender.removeListener('render-process-gone', lost);
+        sender.removeListener('destroyed', lost);
       };
-      const reoffer = () => {
-        // A renderer restart loses the dialog. A new renderer must request
-        // and confirm the project anew, never inherit a prior answer.
-        pending ??= projectId;
-        detach();
+      const lost = () => {
+        dispose();
+        if (offered === request) {
+          // A restarted renderer may show a new dialog. Already confirmed
+          // work is cancelled, never replayed or allowed to consume a new URL.
+          pending ??= projectId;
+          offered = null;
+        }
+        controller.abort();
       };
-      offered = { sender, userId, projectId, detach };
+      // Reserve the link and watch the document before the first await.
+      // The WebContents itself survives reloads and renderer crashes.
+      const request = { sender, projectId, userId: null, ready: false, lost, dispose, signal: controller.signal };
+      offered = request;
       pending = null;
       sender.on('did-start-navigation', onNavigation);
-      sender.once('render-process-gone', reoffer);
-      sender.once('destroyed', reoffer);
+      sender.once('render-process-gone', lost);
+      sender.once('destroyed', lost);
+      try {
+        request.userId = await readUser();
+      } catch {
+        lost();
+        return null;
+      }
+      if (offered !== request) return null;
+      if (sender.isDestroyed()) {
+        lost();
+        return null;
+      }
+      request.ready = true;
       return projectId;
     },
     answer(sender, projectId, accepted) {
-      if (!offered || offered.sender !== sender || offered.projectId !== projectId) return null;
+      if (!offered?.ready || offered.sender !== sender || offered.projectId !== projectId) return null;
       const request = offered;
-      request.detach();
-      return accepted === true ? request : null;
+      offered = null;
+      if (accepted !== true || sender.isDestroyed()) {
+        request.dispose();
+        return null;
+      }
+      // The IPC handler releases the document listeners in its finally block.
+      return request;
     },
   };
 };
@@ -92,17 +116,25 @@ export const openBuildProject = async ({
 }) => {
   try {
     if (!isProjectId(projectId)) fail('Open this project again from Durango Build.');
-    const checkUser = async (withCli = true) => {
+    const checkActive = () => {
       if (signal?.aborted) fail('Opening the project was cancelled.');
+    };
+    const checkUser = async (withCli = true) => {
+      checkActive();
       if (!userId || (await readUser()) !== userId) fail('Sign in to Durango Code and reopen the project from Build.');
+      checkActive();
       if (withCli && (await readCliUser()) !== userId) {
         fail('Use the same Durango account in Code and the CLI, then reopen the project from Build.');
       }
+      checkActive();
     };
     await checkUser(false);
+    checkActive();
     if (!(await prepareCli())) fail('Sign in to the Durango Code CLI and reopen this project from Build.');
     await checkUser();
+    checkActive();
     const status = await runCli(['build', 'status', projectId, '--json'], { signal });
+    checkActive();
     const project = status?.json?.project;
     const repo = project?.repo;
     if (status?.code !== 0 || !status.json?.ok || project?.id !== projectId ||
@@ -113,6 +145,7 @@ export const openBuildProject = async ({
     }
     await checkUser();
     const existing = await findProject(repo.id);
+    checkActive();
     const parent = root();
     if (!path.isAbsolute(parent)) fail('Choose an absolute checkout folder in Code.');
     if (!existing) await mkdir(parent, { recursive: true });
@@ -122,15 +155,18 @@ export const openBuildProject = async ({
     if (!reused) {
       if (existing) fail('The existing repository folder is missing. Check it before opening the project.');
       await checkUser();
+      checkActive();
       const result = await runCli(['build', 'clone', projectId, dir, '--json'], {
         cwd: parent, timeout: CLONE_TIMEOUT_MS, signal,
       });
+      checkActive();
       const clone = result?.json;
       if (result?.code !== 0 || !clone?.ok || clone.project?.id !== projectId || clone.repoId !== repo.id ||
           typeof clone.path !== 'string' || path.resolve(clone.path) !== path.resolve(dir) || !(await contents(dir))) {
         fail('Code couldn’t verify the clone. Check your project access and local checkout folder.');
       }
     }
+    checkActive();
     // Git config also finds a parent repository from a nested folder. Only
     // accept the checkout root or an actual linked worktree.
     const metadata = await lstat(path.join(dir, '.git'));
@@ -138,6 +174,7 @@ export const openBuildProject = async ({
       fail('That folder belongs to a different repository. Open the correct folder in Code.');
     }
     await checkUser();
+    checkActive();
     return { ok: true, projectId, path: dir, name: path.basename(dir), reused };
   } catch (error) {
     // CLI failures can include paths, private project data or credentials.

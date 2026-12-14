@@ -160,16 +160,13 @@ export function registerDurangoIpc({
   };
   ipcMain.handle('build:takeOpenRequest', async (event) => {
     if (!isBuildWindow(event) || !buildOpenLinks.hasPending()) return null;
-    return buildOpenLinks.take(event.sender, await readBuildUser());
+    return buildOpenLinks.take(event.sender, readBuildUser);
   });
   ipcMain.handle('build:answerOpenRequest', async (event, projectId, accepted) => {
     const request = isBuildWindow(event) && buildOpenLinks.answer(event.sender, projectId, accepted);
     if (!request) return { ok: false, error: 'Open the project again from Durango Build.' };
-    const controller = new AbortController();
-    const stop = () => controller.abort();
-    event.sender.once('destroyed', stop);
     try {
-      return await openBuildProject({
+      const result = await openBuildProject({
         projectId: request.projectId, userId: request.userId,
         readUser: readBuildUser,
         prepareCli: async () => cliUsesOrigin(getDurangoWebUrl().toString()) && (await signInBundledCli()).signedIn,
@@ -177,10 +174,11 @@ export function registerDurangoIpc({
         runCli: runBundledCli,
         findProject: existingSourceProject,
         readRepoId: async (dir) => (await getCloudRepoLink(dir).catch(() => null))?.repoId ?? null,
-        signal: controller.signal,
+        signal: request.signal,
       });
+      return request.signal.aborted ? { ok: false, error: 'Opening the project was cancelled.' } : result;
     } finally {
-      event.sender.off('destroyed', stop);
+      request.dispose();
     }
   });
 
