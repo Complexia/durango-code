@@ -21,6 +21,7 @@ import {
   isPdfFilePath,
   isPreviewFilePath,
   isVideoFilePath,
+  textPreviewFormat,
 } from '../src/app/codeFiles';
 import { stepLightboxIndex, useImageLightbox } from '../src/app/imageLightbox';
 import {
@@ -84,6 +85,11 @@ for (const filePath of [null, undefined, '', '/tmp/clip.mp4.txt', '/tmp/clip.mp4
 }
 assert.equal(isPreviewFilePath('/tmp/report.PDF'), true);
 assert.equal(isPreviewFilePath('/tmp/source.ts'), false);
+assert.equal(isPreviewFilePath('/tmp/page.html'), false, 'HTML uses the editable text buffer');
+assert.equal(textPreviewFormat('/tmp/page.HTML'), 'HTML');
+assert.equal(textPreviewFormat('remote://machine/site/index.htm'), 'HTML');
+assert.equal(textPreviewFormat('/tmp/README.MD'), 'Markdown');
+assert.equal(textPreviewFormat('/tmp/page.html.ts'), null);
 const literalPath = '/tmp/録画 100%20 #1?.mp4';
 const previewUrl = new URL(codeFilePreviewSrc(literalPath, 3));
 assert.equal(previewUrl.searchParams.get('path'), literalPath);

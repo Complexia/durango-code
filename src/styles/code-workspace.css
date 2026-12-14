@@ -353,7 +353,7 @@
   background: #252526;
 }
 
-.markdown-view-toggle {
+.editor-view-toggle {
   position: absolute;
   top: 9px;
   right: 12px;
@@ -369,7 +369,7 @@
   backdrop-filter: blur(8px);
 }
 
-.markdown-view-toggle button {
+.editor-view-toggle button {
   display: inline-flex;
   width: 27px;
   height: 25px;
@@ -384,17 +384,17 @@
   transition: background var(--transition-fast), color var(--transition-fast);
 }
 
-.markdown-view-toggle button:hover {
+.editor-view-toggle button:hover {
   background: rgb(255 255 255 / 7%);
   color: #dedee0;
 }
 
-.markdown-view-toggle button.active {
+.editor-view-toggle button.active {
   background: #454549;
   color: #fff;
 }
 
-.markdown-view-toggle button:focus-visible {
+.editor-view-toggle button:focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: 1px;
 }

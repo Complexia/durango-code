@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { activityLabel, buildAgentRunSegments } from '../src/app/activity';
 import { ChatMessage } from '../src/app/chat';
 import {
+  buildHtmlPreviewDocument,
   buildVisualDocument,
   clampVisualHeight,
   normalizeVisualHtml,
@@ -24,6 +25,14 @@ import type { AgentActivity, Message } from '../src/store';
 assert.equal(VISUAL_SANDBOX, 'allow-scripts', 'never allow-same-origin: the page must not reach the app');
 assert.match(VISUAL_CSP, /default-src 'none'/);
 assert.match(VISUAL_CSP, /connect-src 'none'/);
+const page = '<!doctype html><html class="light"><head><style>body{margin:0}</style></head><body><script>const example = "<head>"</script></body></html>';
+const preview = buildHtmlPreviewDocument('\uFEFF' + page);
+assert.ok(!preview.includes('\uFEFF'), 'strip a leading BOM before embedding the document');
+assert.ok(preview.endsWith(page), 'Code preview preserves page attributes, styles and script literals');
+assert.ok(preview.startsWith(`<!DOCTYPE html>\n<meta http-equiv="Content-Security-Policy" content="${VISUAL_CSP}">`));
+assert.ok(preview.indexOf('RTCPeerConnection') >= 0 && preview.indexOf('RTCPeerConnection') < preview.indexOf(page));
+assert.doesNotMatch(preview, /data-theme|durango-visual/, 'no chat theme or message protocol injected');
+
 const doc = buildVisualDocument('<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://x.test"><link rel="stylesheet" href="https://x.test/a.css"><base href="https://x.test/"></head><body><h1>Hi</h1></body></html>', {
   '--foreground': '#fff',
   '--evil': 'red;}</style><script>alert(1)</script>',

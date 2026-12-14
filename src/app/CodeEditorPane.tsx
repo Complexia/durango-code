@@ -3,7 +3,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Code2, Eye, FileText, Monitor, RefreshCw } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useOrionStore } from '../store';
-import { codeFilePreviewSrc, isPdfFilePath, isVideoFilePath } from './codeFiles';
+import { codeFilePreviewSrc, isPdfFilePath, isVideoFilePath, textPreviewFormat } from './codeFiles';
+import { buildHtmlPreviewDocument, VISUAL_SANDBOX } from './visualDocument';
 import { getLanguageFromPath } from './language';
 import { MarkdownBaseDirContext, MarkdownContent, MarkdownRemoteContext } from './markdown';
 import { openRemoteLinkedFileInCode } from './remoteLinkedFiles';
@@ -57,7 +58,7 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
     );
   const editorContainerRef = useRef<HTMLDivElement>(null);
   const [editorBottomPadding, setEditorBottomPadding] = useState(280);
-  const [markdownViews, setMarkdownViews] = useState<Record<string, 'code' | 'preview'>>({});
+  const [textViews, setTextViews] = useState<Record<string, 'code' | 'preview'>>({});
   const [refreshingRemote, setRefreshingRemote] = useState(false);
 
   useEffect(() => () => flushEditorBuffers(), [activeFilePath]);
@@ -101,12 +102,13 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
   }, [activeFilePath, closeFile, onRequestCloseFile]);
 
   const currentLanguage = activeFilePath ? getLanguageFromPath(activeFilePath) : 'plaintext';
-  const isMarkdownFile = Boolean(activeFilePath?.toLowerCase().endsWith('.md'));
+  const format = textPreviewFormat(activeFilePath);
   const isPdfFile = isPdfFilePath(activeFilePath);
   const isVideoFile = isVideoFilePath(activeFilePath);
   const isRemoteFile = Boolean(activeFile?.remote);
-  const markdownView = activeFilePath
-    ? (markdownViews[activeFilePath] ?? (isRemoteFile ? 'preview' : 'code'))
+  // Running inline HTML scripts requires choosing Preview, even for remote files.
+  const textView = activeFilePath
+    ? (textViews[activeFilePath] ?? (isRemoteFile && format === 'Markdown' ? 'preview' : 'code'))
     : 'code';
   const activeBuffer =
     activeFilePath && activeFile
@@ -151,10 +153,10 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
     }
   }, [activeFile?.remote, refreshingRemote]);
 
-  const setMarkdownView = useCallback(
+  const setTextView = useCallback(
     (view: 'code' | 'preview') => {
       if (!activeFilePath) return;
-      setMarkdownViews((current) =>
+      setTextViews((current) =>
         current[activeFilePath] === view ? current : { ...current, [activeFilePath]: view }
       );
     },
@@ -214,7 +216,16 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
                   title={activeFilePath.split(/[\\/]/).pop() ?? 'PDF preview'}
                 />
               </div>
-            ) : isMarkdownFile && markdownView === 'preview' ? (
+            ) : format === 'HTML' && textView === 'preview' ? (
+              <iframe
+                key={activeFilePath}
+                className="block h-full w-full border-0 bg-white"
+                title="HTML preview"
+                sandbox={VISUAL_SANDBOX}
+                referrerPolicy="no-referrer"
+                srcDoc={buildHtmlPreviewDocument(activeBuffer ?? '')}
+              />
+            ) : format === 'Markdown' && textView === 'preview' ? (
               <div className="markdown-preview" role="tabpanel" aria-label="Markdown preview">
                 <MarkdownRemoteContext.Provider value={markdownRemoteTarget}>
                   <MarkdownBaseDirContext.Provider value={markdownBaseDirs}>
@@ -245,27 +256,27 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
               </React.Suspense>
             )}
 
-            {isMarkdownFile && !activeFile.preview && (
-              <div className="markdown-view-toggle" role="tablist" aria-label="Markdown view">
+            {format && !activeFile.preview && (
+              <div className="editor-view-toggle" role="tablist" aria-label={`${format} view`}>
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={markdownView === 'preview'}
-                  aria-label="Preview Markdown"
-                  title="Preview Markdown"
-                  className={markdownView === 'preview' ? 'active' : ''}
-                  onClick={() => setMarkdownView('preview')}
+                  aria-selected={textView === 'preview'}
+                  aria-label={`Preview ${format}`}
+                  title={`Preview ${format}`}
+                  className={textView === 'preview' ? 'active' : ''}
+                  onClick={() => setTextView('preview')}
                 >
                   <Eye size={15} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={markdownView === 'code'}
-                  aria-label="Show Markdown source"
-                  title="Show Markdown source"
-                  className={markdownView === 'code' ? 'active' : ''}
-                  onClick={() => setMarkdownView('code')}
+                  aria-selected={textView === 'code'}
+                  aria-label={`Show ${format} source`}
+                  title={`Show ${format} source`}
+                  className={textView === 'code' ? 'active' : ''}
+                  onClick={() => setTextView('code')}
                 >
                   <Code2 size={15} aria-hidden="true" />
                 </button>

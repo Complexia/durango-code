@@ -145,6 +145,29 @@ export function normalizeVisualHtml(html: string): string {
     .trim();
 }
 
+const VISUAL_SECURITY_META = [
+  `<meta http-equiv="Content-Security-Policy" content="${VISUAL_CSP}">`,
+  '<meta charset="utf-8">',
+  '<meta name="referrer" content="no-referrer">',
+  '<meta http-equiv="x-dns-prefetch-control" content="off">',
+];
+
+const DISABLE_WEB_RTC = `["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel"].forEach(function(k){try{Object.defineProperty(window,k,{value:undefined,writable:false,configurable:false});}catch(e){}});`;
+
+/**
+ * Code tab: keep the file's own styles, document attributes and scripts intact.
+ * Start the implicit head with the sandbox policy before any file content.
+ * The same about:srcdoc navigation guard as show_html applies here.
+ */
+export function buildHtmlPreviewDocument(html: string): string {
+  return [
+    '<!DOCTYPE html>',
+    ...VISUAL_SECURITY_META,
+    `<script>${DISABLE_WEB_RTC}</script>`,
+    html.replace(/^\uFEFF/, ''),
+  ].join('\n');
+}
+
 // --- bootstrap ---------------------------------------------------------------
 
 /**
@@ -159,7 +182,7 @@ export const VISUAL_BOOTSTRAP = `(function(){
 var S=${JSON.stringify(VISUAL_MESSAGE_SOURCE)},P=window.parent,sent=0,seen={};
 function post(m){try{m.source=S;P.postMessage(m,"*");}catch(e){}}
 function report(text){text=String(text||"Script error").slice(0,${MAX_VISUAL_ERROR_CHARS});if(seen[text]||sent>=8)return;seen[text]=1;sent++;post({type:"error",message:text});}
-["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel"].forEach(function(k){try{Object.defineProperty(window,k,{value:undefined,writable:false,configurable:false});}catch(e){}});
+${DISABLE_WEB_RTC}
 window.addEventListener("error",function(e){if(!(e instanceof ErrorEvent))return;report(e.message||"Script error");e.preventDefault();});
 window.addEventListener("unhandledrejection",function(e){var r=e.reason;report("Unhandled promise rejection: "+(r&&r.message?r.message:String(r)));e.preventDefault();});
 document.addEventListener("securitypolicyviolation",function(e){var u=e.blockedURI||"";report("Blocked by sandbox: "+(e.effectiveDirective||e.violatedDirective||"policy")+(u&&u!=="inline"&&u!=="eval"?" "+u.slice(0,120):""));});
@@ -195,10 +218,7 @@ export function buildVisualDocument(html: string, themeVars: Record<string, stri
     '<!DOCTYPE html>',
     '<html lang="en" data-theme="dark">',
     '<head>',
-    `<meta http-equiv="Content-Security-Policy" content="${VISUAL_CSP}">`,
-    '<meta charset="utf-8">',
-    '<meta name="referrer" content="no-referrer">',
-    '<meta http-equiv="x-dns-prefetch-control" content="off">',
+    ...VISUAL_SECURITY_META,
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<style>:root{${declarations.join(';')}}\n${BASE_STYLE}</style>`,
     `<script>${VISUAL_BOOTSTRAP}</script>`,

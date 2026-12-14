@@ -6,6 +6,13 @@ export const isPdfFilePath = (filePath: string | null | undefined) =>
 export const isVideoFilePath = (filePath: string | null | undefined) =>
   Boolean(filePath && /\.(mp4|webm|mov|m4v|ogv|mkv|avi)$/i.test(filePath));
 
+// Text previews still use the regular editor buffer for edits, saves and recovery.
+export function textPreviewFormat(filePath: string | null | undefined) {
+  if (filePath && /\.html?$/i.test(filePath)) return 'HTML';
+  if (filePath && /\.md$/i.test(filePath)) return 'Markdown';
+  return null;
+}
+
 export const isPreviewFilePath = (filePath: string | null | undefined) =>
   isPdfFilePath(filePath) || isVideoFilePath(filePath);
 
