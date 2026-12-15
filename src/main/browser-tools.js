@@ -634,7 +634,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_run',
-    description: `Execute a multi-step browser goal fast using saved playbooks, speculative pipelines, and the Browser Motor Cortex. Attempts 0-LLM deterministic replay of a matching saved playbook first (with surgical single-step auto-healing), otherwise executes 2–6 speculative steps per fast LLM turn. Escalates immediately on CAPTCHA, 2FA, login walls, or user Take Over. Pass \`save_playbook: true\` (or a new \`playbook\` name) to compile clean non-secret flows into reusable muscle memory. ${UNTRUSTED_NOTE}`,
+    description: `Execute a multi-step browser goal fast using saved playbooks, speculative pipelines, and the Browser Motor Cortex. Use browser_playbook list/get to inspect workflows. Supply an exact ID to replay one. Without an ID, the model chooses steps from the goal. Escalates immediately on CAPTCHA, 2FA, login walls, or user Take Over. Pass save_playbook: true to record a clean flow. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -646,14 +646,14 @@ export const BROWSER_TOOLS = [
           enum: ['builtin', 'chrome'],
           description: 'Which browser to use when opening a new tab: "builtin" (default) or "chrome" (signed-in Chrome).',
         },
-        playbook: { type: 'string', description: 'Optional playbook id/name to replay (or save under on a new flow).' },
+        playbook: { type: 'string', description: 'Exact ID from browser_playbook list to replay. With save_playbook, a plain name labels a new recording.' },
         params: {
           type: 'object',
           additionalProperties: true,
           description: 'Optional parameter values substituted into `{{param}}` templates when replaying a playbook.',
         },
         save_playbook: { type: 'boolean', description: 'Compile and save a clean non-secret trajectory as a reusable playbook on success.' },
-        use_playbook: { type: 'boolean', description: 'Attempt 0-LLM replay of a matching saved playbook before running the Motor Cortex (default true).' },
+        use_playbook: { type: 'boolean', description: 'Allow replay of an explicitly specified playbook ID (default true).' },
         read_only: { type: 'boolean', description: 'Restrict execution strictly to read-only inspection steps (blocks all mutating actions).' },
         model: { type: 'string', description: 'Optional inference model override for the Motor Cortex.' },
         max_turns: {
@@ -692,7 +692,7 @@ export const BROWSER_TOOLS = [
           enum: ['list', 'get', 'run', 'delete', 'routes'],
           description: 'Operation: "list", "get", "run", "delete", or "routes".',
         },
-        id: { type: 'string', description: 'Playbook id (`<host>::<slug>`) or slug for "get", "run", or "delete".' },
+        id: { type: 'string', description: 'Exact playbook ID from list (`<host>::<slug>`). Get also accepts a slug.' },
         origin: { type: 'string', description: 'Optional origin URL/host filter (e.g. "https://dashboard.stripe.com").' },
         query: { type: 'string', description: 'Optional search query for "list" or "routes", OR a text filter applied to the final snapshot when `action` is "run".' },
         max_chars: {
@@ -2338,7 +2338,7 @@ const runBrowserToolUnscrubbed = async (
           url: typeof args.url === 'string' && args.url.trim() ? args.url.trim() : null,
           tab: rawTabId,
           target,
-          playbook: typeof args.playbook === 'string' && args.playbook.trim() ? args.playbook.trim() : null,
+          playbook: args.playbook,
           params: args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? args.params : {},
           savePlaybook: args.save_playbook === true,
           usePlaybook: args.use_playbook !== false,
@@ -2450,10 +2450,10 @@ const runBrowserToolUnscrubbed = async (
           return { ok: true, text: `Deleted playbook ${args.id}.`, data: { deleted: true, id: args.id } };
         }
         if (action === 'run') {
-          const lookup = args.id || args.query;
-          if (!lookup) return fail('browser_playbook action "run" requires `id` (or `query`).');
-          const found = await store.get(lookup, { origin: typeof args.origin === 'string' ? args.origin : '' });
-          if (!found) return fail(`Playbook not found: ${lookup}`);
+          const lookup = typeof args.id === 'string' ? args.id.trim() : '';
+          if (!lookup) return fail('browser_playbook action "run" requires an exact playbook ID from list.');
+          const found = await store.get(lookup, { origin: typeof args.origin === 'string' ? args.origin : '', exactId: true });
+          if (!found) return fail('No matching playbook ID for this origin. Use browser_playbook list.');
           const effectiveReadOnly = args.read_only === true || accessMode === 'read-only';
           const target = args.target === 'chrome' ? 'chrome' : 'builtin';
           const stepContext = {

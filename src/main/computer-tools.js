@@ -342,11 +342,11 @@ export const COMPUTER_TOOLS = [
         },
         playbook: {
           type: 'string',
-          description: 'Optional playbook ID or name to replay first.',
+          description: 'Exact ID from computer_playbook list. Inspect with get before replay. Omit for model-driven execution.',
         },
         use_playbook: {
           type: 'boolean',
-          description: 'Try matching saved playbooks before running the Motor Cortex loop (default true).',
+          description: 'Allow replay of an explicitly specified playbook ID (default true).',
         },
         save_playbook: {
           type: 'boolean',
@@ -390,7 +390,7 @@ export const COMPUTER_TOOLS = [
         },
         query: {
           type: 'string',
-          description: 'Filter or fuzzy lookup query (for list, get, run).',
+          description: 'Filter or fuzzy lookup query for list and get only. Run requires an exact ID.',
         },
         app: {
           type: 'string',
@@ -1509,10 +1509,10 @@ export const createComputerManager = ({
         : { ok: false, text: `Desktop playbook "${args.id}" not found or is built-in.` };
     }
     if (action === 'run') {
-      const lookup = args.id || args.query;
-      if (!lookup) return { ok: false, text: 'computer_playbook action "run" requires `id` or `query`.' };
-      const pb = await resolvedPlaybookStore.get(lookup, { app: args.app, includeBuiltins: true });
-      if (!pb) return { ok: false, text: `Desktop playbook "${lookup}" not found.` };
+      const lookup = typeof args.id === 'string' ? args.id.trim() : '';
+      if (!lookup) return { ok: false, text: 'computer_playbook action "run" requires an exact playbook ID from list.' };
+      const pb = await resolvedPlaybookStore.get(lookup, { app: args.app, includeBuiltins: true, exactId: true });
+      if (!pb) return { ok: false, text: 'No matching playbook ID for this app. Use computer_playbook list.' };
       return withActiveControl({
         threadId,
         actionLabel: `Playbook: ${pb.name || pb.id}`,

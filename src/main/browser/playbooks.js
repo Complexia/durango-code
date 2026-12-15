@@ -598,10 +598,15 @@ export const createPlaybookStore = ({ filePath = null } = {}) => {
     return records;
   };
 
-  const get = async (idOrSlug, { origin = '' } = {}) => {
+  const get = async (idOrSlug, { origin = '', exactId = false } = {}) => {
     const needle = String(idOrSlug || '').trim();
     if (!needle) return null;
     const data = await readStoreFile(resolvePath());
+    // Only discovery may resolve names or slugs across saved workflows.
+    if (exactId) {
+      const record = data.playbooks[needle];
+      return record?.id === needle && (!origin || normalizeOrigin(record.origin) === normalizeOrigin(origin)) ? record : null;
+    }
     if (data.playbooks[needle]) return data.playbooks[needle];
     if (origin) {
       const candidateId = playbookIdFor(origin, needle);

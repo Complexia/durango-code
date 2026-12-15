@@ -1001,7 +1001,7 @@ const resolveBatchMutationPreview = ({ rawSteps, refMetaMap, origin = '', fallba
 
 /**
  * Executes a high-level browser goal end-to-end:
- * 1. Tries 0-LLM deterministic replay of a matching saved playbook (with surgical auto-healing)
+ * 1. Replays a saved playbook only when the caller supplies its exact ID
  * 2. Runs the fast Browser Motor Cortex speculative loop (2-6 steps per LLM turn)
  * 3. Compiles & saves a clean playbook when requested (never if secrets were touched)
  */
@@ -1184,21 +1184,25 @@ export const runBrowserGoal = async ({
 
   // --- Phase 1: Try 0-LLM deterministic playbook replay first ----------------
   let existingPlaybook = null;
-  let playbookNotFound = false;
-  if (playbook || usePlaybook !== false) {
+  // A custom name on a save request names the new recording. A saved
+  // workflow is selected only by its explicit host::slug ID.
+  const namingRecording = savePlaybook && typeof playbook === 'string' && !playbook.includes('::');
+  if (playbook && usePlaybook !== false && !namingRecording) {
     const initialState = activeTab ? await inspectCurrent() : null;
     if (initialState) {
       pageState = initialState;
       captureRefMeta(initialState);
     }
     const matchOrigin = extractOriginFromUrlOrState(url, initialState);
-    if (typeof playbook === 'object' && playbook && Array.isArray(playbook.steps)) {
-      existingPlaybook = playbook;
-    } else if (typeof playbook === 'string' && playbook.trim()) {
-      existingPlaybook = await store.get(playbook.trim(), { origin: matchOrigin });
-      if (!existingPlaybook) playbookNotFound = true;
-    } else if (usePlaybook !== false && matchOrigin) {
-      existingPlaybook = await store.findMatching({ origin: matchOrigin, intent: cleanGoal });
+    if (typeof playbook === 'string' && playbook.trim()) {
+      existingPlaybook = await store.get(playbook.trim(), { origin: matchOrigin, exactId: true });
+    }
+    if (!existingPlaybook) {
+      return finalize({
+        ok: false, status: 'failed', reason: 'playbook_not_found', playbookNotFound: true,
+        message: 'Use browser_playbook list to select an exact playbook ID for this origin.',
+        stepsExecuted: 0, llmCalls: 0, turns: 0, activeTab, latencyMs: Date.now() - startedAt,
+      });
     }
   }
 
@@ -1653,8 +1657,7 @@ export const runBrowserGoal = async ({
     if (parsed.status === 'done') {
       // Optional playbook compilation & save on clean success
       let savedPlaybook = null;
-      const shouldSave = savePlaybook === true || (typeof playbook === 'string' && playbook.trim() && !existingPlaybook);
-      if (shouldSave) {
+      if (savePlaybook === true) {
         if (synthesizedScripts > 0) {
           savedPlaybook = {
             saved: false,
@@ -1723,7 +1726,6 @@ export const runBrowserGoal = async ({
         result: parsed.result,
         ...(parsed.data !== undefined ? { data: parsed.data } : {}),
         usedPlaybook: false,
-        ...(playbookNotFound ? { playbookNotFound: true } : {}),
         savedPlaybook,
         stepsExecuted: totalStepsExecuted,
         llmCalls: totalLlmCalls,

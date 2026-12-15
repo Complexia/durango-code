@@ -2516,6 +2516,28 @@ setInterval(() => {}, 1000);
       assert.equal(pbList.ok, true);
       assert.match(pbList.text, /Save File Via Menu/);
 
+      const notificationFlow = await turboStore.save({
+        name: 'Enable email notifications', app: 'FakeMail',
+        steps: [{ action: 'menu', menu_path: ['Settings', 'Enable email notifications'] }],
+      });
+      const actions = [];
+      const runGoal = (goal, playbook) => runDesktopMotorCortex({
+        goal, playbook, app: 'FakeMail', playbookStore: turboStore,
+        executeStep: async (step) => { actions.push(step); return { ok: true }; },
+        getSnapshot: async () => ({ text: 'Mock', refs: [], items: [] }),
+        complete: async () => JSON.stringify({ done: true, summary: 'No changes' }),
+      });
+      for (const goal of ['Disable email notifications', 'View email notifications', notificationFlow.name]) {
+        const result = await runGoal(goal);
+        assert.equal(result.turns, 1, result.summary);
+        assert.equal(result.replayUsed, false);
+      }
+      for (const id of ['Disable email notifications', notificationFlow.slug, notificationFlow.name, notificationFlow]) {
+        assert.equal((await runGoal('Inspect email', id)).ok, false);
+      }
+      assert.equal(await turboStore.get(notificationFlow.id, { app: 'Mail', exactId: true }), null);
+      assert.deepEqual(actions, []);
+
       // 6. computer_run hits Phase A 0-LLM playbook replay without calling any model!
       let modelCalled = false;
       const savedCortexConfig = getComputerMotorCortexConfig();
@@ -2525,6 +2547,7 @@ setInterval(() => {}, 1000);
       try {
         const replayGoal = await runDesktopMotorCortex({
           goal: 'Save current document via menu',
+          playbook: goodCompile.playbook.id,
           app: 'Google Chrome',
           playbookStore: turboStore,
           executeStep: async (step) => ({ ok: true, text: `ran ${step.action}` }),
@@ -2584,6 +2607,11 @@ setInterval(() => {}, 1000);
           assert.equal(pbGet.ok, true, pbGet.text);
           assert.match(pbGet.text, /app_action": "launch"/);
 
+          for (const input of [{ query: goodCompile.playbook.name }, { id: 'Save current document' }]) {
+            const refused = await runComputerTool('computer_playbook', { action: 'run', ...input },
+              { threadId: 'turbo-mt', accessMode: 'full-access' });
+            assert.equal(refused.ok, false, refused.text);
+          }
           const pbRun = await runComputerTool(
             'computer_playbook',
             { action: 'run', id: goodCompile.playbook.id },

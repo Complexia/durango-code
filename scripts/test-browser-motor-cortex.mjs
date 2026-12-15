@@ -626,7 +626,7 @@ try {
     const secondRun = await runBrowserGoal({
       goal: 'Open workspace settings and read plan tier',
       url: 'https://app.example.com/home',
-      playbook: 'read-plan-tier',
+      playbook: firstRun.savedPlaybook.id,
       playbookStore: store,
       inspectState: async () => simState,
       runStep: simRunStep,
@@ -638,6 +638,29 @@ try {
     assert.equal(secondRun.usedPlaybook, true);
     assert.equal(secondRun.llmCalls, 0);
     assert.equal(cortexCalls, 2);
+
+    const saved = await store.save({
+      origin: 'https://app.example.com',
+      name: 'Enable email notifications',
+      steps: [{ action: 'click', role: 'button', name: 'Enable email notifications' }],
+    });
+    const actions = [];
+    const runGoal = (goal, playbook) => runBrowserGoal({
+      goal, playbook, tab: 't1', playbookStore: store,
+      inspectState: async () => simState,
+      runStep: async (tool) => { actions.push(tool); return { ok: true }; },
+      complete: async () => JSON.stringify({ status: 'done', result: 'No changes' }),
+    });
+    for (const goal of ['Disable email notifications', 'View email notifications', saved.name]) {
+      const result = await runGoal(goal);
+      assert.equal(result.llmCalls, 1, result.text);
+      assert.ok(!result.usedPlaybook);
+    }
+    for (const id of [saved.slug, saved.name, saved, 'other.example.com::missing']) {
+      assert.equal((await runGoal('Inspect email', id)).reason, 'playbook_not_found');
+    }
+    assert.equal(await store.get(saved.id, { origin: 'https://other.example.com', exactId: true }), null);
+    assert.deepEqual(actions, []);
   }
 
   // =========================================================================
@@ -884,7 +907,7 @@ try {
     );
     assert.equal(roGoalRun.ok, true, `read_only browser_run with url succeeds: ${roGoalRun.text}`);
     assert.match(roGoalRun.text, /saved_playbook=demo\.example\.com::demo-ro-read/);
-    assert.match(roGoalRun.text, /playbook_lookup=not_found/);
+    assert.doesNotMatch(roGoalRun.text, /playbook_lookup=not_found/, "naming a new recording does not initiate replay");
     assert.match(roGoalRun.text, /turns=1/);
 
     // Replay that saved read-only playbook with read_only: true in 0 LLM calls!
@@ -1023,6 +1046,10 @@ try {
     currentUrl = 'https://demo.example.com/start';
     currentTitle = 'Start Page';
     currentHtmlState = 'start';
+    for (const input of [{ query: 'demo-continue' }, { id: 'demo-continue' }]) {
+      assert.equal((await runBrowserTool('browser_playbook', { action: 'run', ...input, tab: 't1' }, ctx)).ok, false);
+    }
+    assert.equal(currentUrl, 'https://demo.example.com/start');
     const replayRes = await runBrowserTool(
       'browser_playbook',
       { action: 'run', id: 'demo.example.com::demo-continue', tab: 't1' },

@@ -942,13 +942,25 @@ export const createDesktopPlaybookStore = ({ filePath = null } = {}) => {
     return records;
   };
 
-  const get = async (idOrQuery, { app = '', bundleId = '', includeBuiltins = true } = {}) => {
+  const get = async (idOrQuery, { app = '', bundleId = '', includeBuiltins = true, exactId = false } = {}) => {
     const needle = String(idOrQuery || '').trim();
     if (!needle) return null;
 
     const data = await readStoreFile(resolvePath());
     const persisted = Object.values(data.playbooks);
     const pool = includeBuiltins ? [...persisted, ...BUILTIN_DESKTOP_RECIPES] : persisted;
+
+    // Search is useful for discovery. A run needs a unique, explicit ID
+    // and an exact app or bundle match when the caller specifies one.
+    if (exactId) {
+      const matches = pool.filter((rec) => rec.id === needle);
+      if (matches.length !== 1) return null;
+      const [rec] = matches;
+      if (app && (rec.app || rec.bundleId) &&
+          ![rec.app, rec.bundleId].map(normalizeAppKey).includes(normalizeAppKey(app))) return null;
+      if (bundleId && normalizeAppKey(rec.bundleId) !== normalizeAppKey(bundleId)) return null;
+      return rec;
+    }
 
     const lower = needle.toLowerCase();
     const slug = slugify(needle, '');

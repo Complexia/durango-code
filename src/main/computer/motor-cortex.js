@@ -820,17 +820,13 @@ export const runDesktopMotorCortex = async ({
   };
 
   // --- Phase A: 0-LLM Playbook Replay ----------------------------------------
-  if (playbook || usePlaybook !== false) {
-    let matchedPlaybook = null;
-    if (playbook && typeof playbook === 'object' && Array.isArray(playbook.steps)) {
-      matchedPlaybook = playbook;
-    } else if (typeof playbook === 'string' && playbook.trim()) {
-      matchedPlaybook = await store.get(playbook.trim(), { app, includeBuiltins: true });
-    } else if (usePlaybook !== false) {
-      matchedPlaybook = await store.get(cleanGoal, { app, includeBuiltins: false });
-    }
-
-    if (matchedPlaybook) {
+  if (playbook && usePlaybook !== false) {
+    const matchedPlaybook = typeof playbook === 'string' && playbook.trim()
+      ? await store.get(playbook.trim(), { app, includeBuiltins: true, exactId: true })
+      : null;
+    if (!matchedPlaybook) {
+      return makeResult({ summary: 'Use computer_playbook list to select an exact playbook ID for this app.' });
+    } else {
       const replayBound = createDeadlineSignal(signal, deadline);
       let replayRes;
       try {
