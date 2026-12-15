@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import { app } from 'electron';
+import { discoverAppTools } from './app-tool-discovery.js';
 import { createDurangoMedia } from './durango-media.js';
 import { durangoCallOptions, durangoMcpHint } from './durango-mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -58,9 +59,8 @@ export const onDemandMcpToolDefinitions = (names = [], { secretRefs = true, dura
         {
           name: LOAD_TOOLS_TOOL_NAME,
           description:
-            `Load the tools of an app the user connected (an MCP server such as Notion or Gmail). Apps you can load: ${names.join(', ')}. ` +
-            `Their tools are not loaded until you load the app, so load one only when the task needs it. ` +
-            `Returns each tool's name, description and input schema; call them with ${CALL_APP_TOOL_NAME}.${durangoHint}`,
+            `Load the tools of an app the user connected via MCP. Apps you can load: ${names.join(', ')}. ` +
+            `For relevant tasks check here before using a browser. Search with query for matching schemas, then use ${CALL_APP_TOOL_NAME}. Large apps list names unless queried.${durangoHint}`,
           inputSchema: {
             type: 'object',
             properties: {
@@ -68,6 +68,10 @@ export const onDemandMcpToolDefinitions = (names = [], { secretRefs = true, dura
                 type: 'array',
                 items: { type: 'string' },
                 description: 'Names of the apps to load. Omit to list the apps that can be loaded.',
+              },
+              query: {
+                type: 'string',
+                description: 'With apps, search names and descriptions by keywords or exact tool names. Returns up to two schemas per app.',
               },
             },
           },
@@ -206,26 +210,24 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
           }
         })
     );
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
     const apps = results.map((result) =>
       result.error
         ? { app: result.name, error: result.error }
-        : {
-            app: result.name,
-            tools: result.tools.filter(isModelVisibleMcpTool).map((tool) => ({
-              name: tool.name,
-              ...(tool.description ? { description: tool.description } : {}),
-              inputSchema: tool.inputSchema ?? { type: 'object' },
-            })),
-          }
+        : discoverAppTools(result.name, result.tools.filter(isModelVisibleMcpTool), query)
     );
+    const ok = apps.some((entry) => entry.tools);
     const payload = {
       apps,
       ...(unknown.length > 0 ? { notConnected: unknown, available: names() } : {}),
-      note: apps.some((entry) => entry.tools)
-        ? `Call these tools with ${CALL_APP_TOOL_NAME} ({ app, tool, arguments }).`
-        : 'No tools loaded.',
+      note: [
+        apps.some((entry) => entry.available || entry.moreMatches)
+          ? 'For more schemas, repeat load_tools with the same apps and query set to a tool name or keywords.'
+          : '',
+        apps.some((entry) => entry.tools?.length) ? `Call these tools with ${CALL_APP_TOOL_NAME} ({ app, tool, arguments }).` : '',
+      ].filter(Boolean).join(' ') || 'No tools loaded.',
     };
-    return { ok: apps.some((entry) => entry.tools), text: JSON.stringify(payload, null, 2) };
+    return { ok, text: JSON.stringify(payload) };
   };
 
   /** call_app_tool: resolves with `{ ok, text, content?, mcpApp? }`. */

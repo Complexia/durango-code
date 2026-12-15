@@ -678,7 +678,7 @@ export const loadableAppsNote = (names, { viaCallAppTool = false } = {}) => {
   const list = Array.isArray(names) ? names.filter((name) => typeof name === 'string' && name) : [];
   if (!list.length) return '';
   return viaCallAppTool
-    ? `(Connected apps available on demand for this reply: ${list.join(', ')}. Call load_tools({ apps: [...] }) to load an app's tools, then call_app_tool({ app, tool, arguments }) to call them directly here.)`
+    ? `(Connected apps available on demand for this reply: ${list.join(', ')}. Call load_tools({ apps: [app], query: "keywords" }) for matching schemas, then call_app_tool({ app, tool, arguments }) to call them directly here.)`
     : `(Connected apps available on demand via load_tools for this reply: ${list.join(', ')}. Call load_tools({ apps: [...] }) first, then call their tools directly here as mcp__<app>__<tool>.)`;
 };
 

@@ -6,7 +6,7 @@ import { createCodexProgress } from '../src/main/codex-progress.js';
 import { getCachedProviderUsageLimits, recordCodexLimitUpdate } from '../src/main/provider-usage-limits.js';
 
 const model = { id: 'codex:test', slug: 'test' };
-const run = async (input, replies = {}, { queueContexts, resumeSessionId = 'T' } = {}) => {
+const run = async (input, replies = {}, { queueContexts, resumeSessionId = 'T', accessMode = 'workspace-write' } = {}) => {
   const wire = [], events = [], sessions = [], errors = [];
   const send = (method, params, id) => driver.handleMessage({ method, params: { threadId: 'T', ...params }, id });
   const defaultResult = {
@@ -19,7 +19,7 @@ const run = async (input, replies = {}, { queueContexts, resumeSessionId = 'T' }
   };
   const driver = createCodexAppServerDriver({
     model, input: { threadId: 'local', prompt: 'question', ...input }, resumeSessionId, queueContexts,
-    accessMode: 'workspace-write', cwd: process.cwd(),
+    accessMode, cwd: process.cwd(),
     child: { stdin: { write(line) {
       const packet = JSON.parse(line);
       wire.push(packet);
@@ -82,6 +82,23 @@ async function test() {
   const toolsContext = withTools.params('turn/start').additionalContext;
   assert.equal(toolsContext['durango-tools'].kind, 'application');
   assert.deepEqual(toolsContext['durango-preferences'], preferences);
+  const withApps = {
+    orionMcp: { command: 'example', args: [], onDemandAppNames: ['futuremail', 'durango-notion'] },
+    providerOptions: { browserUseMode: 'builtin' },
+  };
+  const guidance = async (input, mode) => (await run(input, {}, { accessMode: mode }))
+    .params('turn/start').additionalContext['durango-tools']?.value ?? '';
+  const base = toolsContext['durango-tools'].value;
+  const note = await guidance(withApps);
+  assert.match(note, /^On-demand MCP apps \[futuremail, durango-notion\].*load_tools.*query.*before browsing.*call_app_tool/);
+  assert.ok(note.endsWith(base));
+  assert.doesNotMatch(await guidance(withApps, 'read-only'), /futuremail/);
+  const many = await guidance({ ...withApps, orionMcp: {
+    ...withApps.orionMcp, onDemandAppNames: ['untrusted\ntext', ...Array.from({ length: 100 }, (_, i) => 'app-' + i)],
+  } });
+  assert.doesNotMatch(many.slice(0, many.length - base.length), /untrusted|app-99/);
+  assert.match(many, /load_tools\(\{\}\) lists all/);
+  assert.ok(many.length - base.length < 360);
 
   // Queue handoff can only inherit the exact same context. The stub returns
   // no queue data so the unchanged case falls back after checking the queue.

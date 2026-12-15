@@ -517,7 +517,7 @@ const loadToolsTool = (appLoader) => ({
         items: { type: 'string' },
         description: 'Names of the Durango Code tools to load, e.g. ["spawn_subagent"]. Omit tools and apps to list what you can load.',
       },
-      ...(appLoader?.inputSchema?.properties?.apps ? { apps: appLoader.inputSchema.properties.apps } : {}),
+      ...appLoader?.inputSchema?.properties,
     },
   },
   annotations: { readOnlyHint: true },
@@ -725,7 +725,7 @@ const runLoadTools = async (args, all, { loadedTools, callOrion, compactTools = 
     );
   }
   if (apps.length > 0) {
-    const result = await callOrion(LOAD_TOOLS, { apps });
+    const result = await callOrion(LOAD_TOOLS, { apps, ...(typeof args.query === 'string' ? { query: args.query } : {}) });
     ok = ok || result.ok;
     sections.push(result.text);
   }

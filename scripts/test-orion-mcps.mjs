@@ -888,6 +888,54 @@ await server.connect(new StdioServerTransport());
       await apps.close();
     }
   }
+  // Search a large catalog without connecting unrelated apps or exposing
+  // app-only tools, even through the index and fallback paths.
+  {
+    const { createOnDemandMcps } = await import('../src/main/mcp-on-demand.js');
+    const connections = [];
+    let listings = 0;
+    const catalog = [
+      { name: 'internal_email', _meta: { ui: { visibility: ['app'] } } },
+      { name: 'search_emails', inputSchema: { type: 'object', required: ['q'] } },
+      { name: 'get_email_events', description: 'Delivery events for a message.', inputSchema: { type: 'object' } },
+      { name: 'bulk_export', inputSchema: { type: 'object', description: 'x'.repeat(9000) } },
+      ...Array.from({ length: 50 }, (_, i) => ({ name: 'other_' + i, description: 'x'.repeat(1000) })),
+    ];
+    const apps = createOnDemandMcps([{ name: 'mail' }, { name: 'other' }], {
+      connect: async ({ name }) => {
+        connections.push(name);
+        return {
+          listTools: async () => { listings++; return { tools: catalog }; },
+          callTool: async ({ name }) => ({ content: [{ type: 'text', text: name }] }),
+          close: async () => {},
+        };
+      },
+    });
+    const lookup = async (query) => {
+      const result = await apps.load({ apps: ['mail'], query });
+      assert.ok(result.ok);
+      assert.doesNotMatch(result.text, /internal_email/);
+      return JSON.parse(result.text).apps[0];
+    };
+    try {
+      assert.match((await apps.load({ query: 'email' })).text, /mail, other/);
+      assert.deepEqual(connections, []);
+      const [hit, index] = await Promise.all([lookup('EMAIL delivery'), lookup()]);
+      assert.deepEqual(hit.tools, [catalog[2], catalog[1]]);
+      assert.equal(index.available.length, 53);
+      assert.deepEqual(index.tools, []);
+      assert.deepEqual((await lookup('export')).moreMatches, ['bulk_export']);
+      assert.deepEqual((await lookup('bulk_export')).tools, [catalog[3]], 'exact lookup returns the entire large schema');
+      assert.equal((await lookup('other')).moreMatches.length, 48);
+      assert.deepEqual((await lookup('other_49, other_1')).tools.map(t => t.name), ['other_1', 'other_49']);
+      assert.equal((await lookup('internal_email')).noMatches, true);
+      assert.equal((await apps.call({ app: 'mail', tool: 'get_email_events' })).text, 'get_email_events');
+      assert.deepEqual(connections, ['mail']);
+      assert.equal(listings, 1);
+    } finally {
+      await apps.close();
+    }
+  }
   // --- Bridge providers: the run's servers load on demand through `orion` ---------------
   {
     const net = await import('node:net');
@@ -898,6 +946,7 @@ await server.connect(new StdioServerTransport());
     assert.ok(registration, 'bridge registered');
     try {
       assert.deepEqual(registration.userServers, [], 'provider intakes get only the bridge');
+      assert.deepEqual(registration.onDemandAppNames, [...run.servers, builtIn].map((server) => server.name));
       assert.equal(registration.pluginDir, null, 'non-plugin providers skip writing per-run plugin files');
       const cursorRegistration = await registerMcpBridgeForRun({
         getSender: () => null, threadId: 'on-demand-cursor', runId: 'on-demand-cursor', projectPath: testRoot,

@@ -245,7 +245,7 @@ export const createWarmHarnessProcesses = ({
  */
 export const BOT_HARNESS_CONNECTORS_NOTE = [
   '## Connectors',
-  "Your Durango account's connected apps (such as `durango-notion` and others) and any MCP servers connected to Durango Code are available directly in your replies on this machine, next to its files, through `load_tools` and `call_app_tool` on your `durango_bot` MCP server. Their tools load on demand: call `load_tools({ apps: [...] })` (or with no apps to list what is available) to get each tool's name and input schema, then call `call_app_tool({ app, tool, arguments })`. Use them directly here — don't hand work that uses them to a Durango Code thread or a cloud task just for connector access.",
+  "Your Durango account's connected apps (such as `durango-notion` and others) and any MCP servers connected to Durango Code are available directly in your replies on this machine, next to its files, through `load_tools` and `call_app_tool` on your `durango_bot` MCP server. Use `load_tools({})` to list apps or `load_tools({ apps: [app], query: \"keywords\" })` for matching tool schemas, then `call_app_tool({ app, tool, arguments })`. Use them directly here — don't hand work that uses them to a Durango Code thread or a cloud task just for connector access.",
 ].join('\n\n');
 
 const str = (value) => (typeof value === 'string' ? value : '');

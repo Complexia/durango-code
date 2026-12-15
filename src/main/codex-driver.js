@@ -45,6 +45,21 @@ import { snapShotOutlinePromptText } from './snapshot-format.js';
 // review/start can resume the current thread, preserving the conversation
 // context that `codex exec review` would discard.
 
+// Codex defers even the loader's description. Surface only this run's app
+// identifiers before the browser instructions, without connecting any servers.
+const appDiscoveryNote = (names, accessMode) => {
+  if (!names?.length || accessMode === 'read-only') return '';
+  const shown = [];
+  let remaining = 96;
+  for (const name of names) {
+    if (typeof name !== 'string' || name.length > remaining || !/^[a-z0-9_-]+$/i.test(name)) continue;
+    shown.push(name);
+    remaining -= name.length + 2;
+  }
+  const more = shown.length < names.length ? ' (load_tools({}) lists all)' : '';
+  return `On-demand MCP apps [${shown.join(', ')}]${more}. For matching tasks try mcp__orion__load_tools({apps:[app], query:"keywords"}) before browsing, even if the app's tools aren't listed. Use call_app_tool to run them.\n\n`;
+};
+
 // Mirrors the --config overrides the codex exec path builds in
 // commandForModel; app-server takes them as a config map on thread/start.
 export const codexAppServerConfig = (model, input) => {
@@ -721,7 +736,13 @@ export const createCodexAppServerDriver = ({
   const codexSkillInputs = (text) => resolveCodexInputs(text, cwd, threadId, requestWithTimeout);
 
   const userTurnParams = (options = {}) => {
-    const guidance = `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp), durangoChrome: isChromeBridgeConnected(), desktopHostMissing: input.codexDesktopHostMissing })}${input.orionMcp && computerSettingsForRuntime().enabled ? `${computerToolTips(computerSettingsForRuntime())}\n\n` : ''}`;
+    const guidance = appDiscoveryNote(input.orionMcp?.onDemandAppNames, accessMode) +
+      codexBrowserEnvironmentNote(input.providerOptions, accessMode, {
+        builtinAvailable: Boolean(input.orionMcp),
+        durangoChrome: isChromeBridgeConnected(),
+        desktopHostMissing: input.codexDesktopHostMissing,
+      }) +
+      (input.orionMcp && computerSettingsForRuntime().enabled ? `${computerToolTips(computerSettingsForRuntime())}\n\n` : '');
     const effort = codexReasoningEffortForModel(model, input.codexReasoningEffort);
     const standing = typeof input.codexStandingInstructions === 'string'
       ? input.codexStandingInstructions.trim()

@@ -1458,6 +1458,7 @@ export const registerMcpBridgeForRun = async ({
       // config, Muse root) get only the bridge: the run's own servers load
       // on demand through it.
       userServers: [],
+      onDemandAppNames: onDemandMcps.names(),
       hasOnDemandServer: (name) => onDemandMcps.has(name),
       getOnDemandServerMeta: (name) => onDemandMcps.getServerMeta?.(name) ?? null,
       // Settled browser mode after provider-specific fallbacks (Codex's

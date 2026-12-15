@@ -167,7 +167,7 @@ try {
   const loader = compactTools[0];
   assert.match(loader.description, /one-line summary only/);
   assert.match(loader.description, /With `apps`: Load the tools of an app the user connected .*notion/, 'the app loader is merged in');
-  assert.deepEqual(Object.keys(loader.inputSchema.properties), ['tools', 'apps']);
+  assert.deepEqual(Object.keys(loader.inputSchema.properties), ['tools', 'apps', 'query']);
   assert.equal(loader.annotations.readOnlyHint, true);
 
   const fullSize = size(fullTools);
@@ -195,8 +195,10 @@ try {
   const appLoad = await compact.call('tools/call', { name: 'load_tools', arguments: { apps: ['notion', 'show_html'] } });
   assert.equal(appLoad.result.isError, false);
   assert.match(text(appLoad), /"name": "show_html"/, 'a Durango Code tool passed as an app loads as a tool');
-  assert.match(text(appLoad), /"app": "notion"[\s\S]*"name": "search"/, 'apps load through the app');
+  assert.match(text(appLoad), /"app":"notion"[\s\S]*"name":"search"/, 'apps load through the app');
   assert.deepEqual(forwarded.filter((request) => request.tool === 'load_tools').at(-1).args, { apps: ['notion'] });
+  const miss = await compact.call('tools/call', { name: 'load_tools', arguments: { apps: ['notion'], query: 'unmatched' } });
+  assert.deepEqual(JSON.parse(text(miss)).apps[0], { app: 'notion', tools: [], available: ['search'], noMatches: true });
   const appCall = await compact.call('tools/call', { name: 'call_app_tool', arguments: { app: 'notion', tool: 'search', arguments: { q: 'x' } } });
   assert.equal(appCall.result.isError, false);
   assert.equal(text(appCall), 'found');
@@ -281,7 +283,7 @@ try {
   assert.match(text(fullBad), /requires string `model` and `prompt`/, 'the real handler answers');
   assert.equal(forwarded.length, fullBefore + 1);
   const fullLoad = await full.call('tools/call', { name: 'load_tools', arguments: { apps: ['notion'] } });
-  assert.match(text(fullLoad), /"app": "notion"/, 'load_tools is the app loader alone');
+  assert.equal(JSON.parse(text(fullLoad)).apps[0].app, 'notion', 'load_tools is the app loader alone');
 
   console.log('mcp bridge compact listing: ok');
 } catch (error) {
