@@ -265,9 +265,9 @@ export const durangoDispatchLiveRun = (thread: Pick<Thread, 'status' | 'durangoD
 
 /**
  * A thread can retain its dispatch stamp during a later manual turn. Require
- * the actual live run message, including a steer continuation, at Stop time.
+ * the actual live run message, including a steer continuation, for Stop or a live settings change.
  */
-export const canStopDispatch = (
+export const isActiveDispatch = (
   thread: Pick<Thread, 'status' | 'durangoDispatch'> | undefined,
   messages: Message[],
   dispatchId: string,

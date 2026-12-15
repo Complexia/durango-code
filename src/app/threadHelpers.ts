@@ -120,10 +120,14 @@ export const THREADS_VISIBLE_LIMIT = 5;
 // Sidebar v2's first-switch settle covers the threads from before this launch.
 export const APP_LAUNCHED_AT = Date.now();
 
-export type AgentRunStartupResult = { ok: boolean; runId?: string; error?: string };
+export type AgentRunStartupResult = { ok: boolean; runId?: string; error?: string; codexReasoningEffort?: string };
 export type ThreadTurnStartResult =
   | { ok: false; error?: string }
-  | { ok: true; startup: Promise<AgentRunStartupResult> };
+  | {
+      ok: true;
+      startup: Promise<AgentRunStartupResult>;
+      settings?: { modelId: string; reasoningEffort?: string; accessMode?: string };
+    };
 
 // Which group of the composer's overflow menu is expanded, when the controls
 // row is too narrow to show them as separate chips. One at a time.

@@ -1245,6 +1245,7 @@ export type RemoteCommandRequest = {
       | 'answerQuestion'
       | 'userAction'
       | 'threadTurnState'
+      | 'setDispatchPersistence'
       | 'threadState'
       | 'renameThread'
       | 'configureThread'
@@ -1293,6 +1294,9 @@ export type RemoteCommandRequest = {
     /** Files a controller sent with the turn, already saved on this machine. */
     attachments?: import('./store').FileAttachment[];
     threadId?: string;
+    persistent?: boolean;
+    applyNow?: boolean;
+    liveDispatchId?: string;
     /** stopTurn: stop only the run of this Durango dispatch, not a later turn. */
     stopDispatchId?: string;
     projectId?: string;
@@ -3098,7 +3102,7 @@ type OrionCodexBrowserIntegrationStatus = {
         hasChatMentions?: boolean;
         /** Orion MCP servers attached to the thread (loaded even when switched off). */
         mcpServerIds?: string[];
-      }) => Promise<{ ok: boolean; runId?: string; error?: string }>;
+      }) => Promise<{ ok: boolean; runId?: string; error?: string; codexReasoningEffort?: string }>;
       /**
        * Steer: deliver a follow-up into the run in flight without interrupting
        * it (claude folds a mid-turn user message into the running turn, like
@@ -3310,6 +3314,7 @@ type OrionCodexBrowserIntegrationStatus = {
       /** Codex goal ops (pause/clear/status refresh) when no goal run is live. */
       codexStepSettings: (input: {
         runId: string; threadId: string; modelId: string; effort: string; tier: string;
+        persistenceCeiling?: 'read-only' | 'workspace-write' | 'full-access';
       }) => Promise<{ ok: boolean; error?: string }>;
       codexThreadCommand: (input: {
         sessionId: string;
@@ -3946,6 +3951,7 @@ type OrionCodexBrowserIntegrationStatus = {
     /** steerTurn: caller's accessMode ceiling (target thread accessMode must not exceed this). */
     callerAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
         mirrored?: boolean;
+        appliedToTurn?: boolean;
         /** threadTurnState: the thread runs a turn, and the "Needs you" requests it waits on. */
         running?: boolean;
         requests?: Array<{ id: string; action: string; url?: string; threadId?: string }>;

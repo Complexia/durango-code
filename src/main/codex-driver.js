@@ -1897,11 +1897,23 @@ export const createCodexAppServerDriver = ({
     return codexThreadOperation((method, params) => requestWithTimeout(method, params, 5000), options);
   };
 
-  const changeStepSettings = async ({ threadId: owner, model: selected, effort, tier }) => {
+  let stepModel = model;
+  let stepTier = input.codexServiceTier;
+  const changeStepSettings = async ({ threadId: owner, model: selected, effort, tier, persistenceCeiling }) => {
     const turnId = activeTurnId;
     if (!turnId || !selected || input.threadId !== owner || ended || review || manualCompact ||
         input.aside || contextRecoveryActive || !input.providerOptions?.codexStepSwitching) {
       return { ok: false, error: 'This turn cannot switch settings while running.' };
+    }
+    // A remote persistence toggle must not switch model/tier or extend
+    // work that runs above the machine's configured dispatch ceiling.
+    if (persistenceCeiling !== undefined) {
+      const modes = ['read-only', 'workspace-write', 'full-access'];
+      if (modes.indexOf(accessMode) < 0 || modes.indexOf(accessMode) > modes.indexOf(persistenceCeiling) ||
+          selected.id !== stepModel.id || effort !== codexReasoningEffortForModel(selected, effort)) {
+        return { ok: false, error: 'Cannot apply persistence to this turn.' };
+      }
+      tier = stepTier;
     }
     const response = await requestWithTimeout('turn/settings/update', {
       threadId, turnId, model: selected.slug,
@@ -1912,6 +1924,8 @@ export const createCodexAppServerDriver = ({
     if (ended || turnId !== activeTurnId || response.result?.status !== 'applied') {
       return { ok: false, error: 'Codex could not apply settings to that turn.' };
     }
+    stepModel = selected;
+    stepTier = tier;
     callbacks.onActivity({ type: 'result', title: 'Codex settings updated for subsequent steps',
       detail: selected.slug, status: 'done' });
     return { ok: true };

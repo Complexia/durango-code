@@ -268,6 +268,7 @@ export function registerDurangoIpc({
     startRun: ({ dispatch, project, threadId, prompt, accessMode, modelId, reasoningEffort }) =>
       requestDispatchRendererCommand({
         kind: 'runTurn',
+        ...(typeof dispatch.persistent === 'boolean' ? { persistent: dispatch.persistent } : {}),
         ...(threadId ? { threadId } : { projectId: project.id }),
         prompt: prompt.slice(0, 200_000),
         ...(modelId ? { modelId } : {}),
@@ -290,6 +291,8 @@ export function registerDurangoIpc({
           requestedAccessMode: dispatch.accessMode,
         },
       }),
+    setPersistence: (threadId, persistent, applyNow, callerAccessMode, liveDispatchId, authorized) =>
+      requestDispatchRendererCommand({ kind: 'setDispatchPersistence', threadId, persistent, applyNow, callerAccessMode, liveDispatchId }, 30_000, authorized),
     stopRun: (threadId, stopDispatchId) =>
       requestDispatchRendererCommand(
         { kind: 'stopTurn', threadId, stopDispatchId, source: { machineId: 'durango-chat', machineName: 'Durango Chat' } },

@@ -9,6 +9,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
+import { remoteAgentSettingsPatch } from '../src/app/remote-control-policy.ts';
+import { codexReasoningEffortForModel } from '../src/main/models.js';
 import { DurangoError, createDurangoClient } from '../src/main/durango-client.js';
 import {
   DISPATCH_SUMMARY_MAX_CHARS,
@@ -45,7 +47,7 @@ import {
   dispatchRunFinalText,
   durangoDispatchHasNewRuns,
   stampNextBotThreadTurn,
-  canStopDispatch,
+  isActiveDispatch,
   durangoDispatchLiveRun,
   durangoDispatchLiveRunAt,
   durangoDispatchOutcome,
@@ -171,7 +173,7 @@ try {
         { id: 'p1', name: 'futuremail', repoId: 'repo_fm' },
         { id: 'p2', name: 'Billing', repoId: null },
       ],
-      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop'],
+      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode'],
       models: [],
     });
     assert.equal(buildMachinePayload({ machineId: 'd', name: '', platform: 'darwin', projects }).projects.length, 3, 'null allowlist = all projects');
@@ -430,11 +432,11 @@ try {
     assert.ok(canCheckoutDispatch({ origin: 'api', project: { repoId: 'repo_new' } }, null, true), 'API runs clone with this machine sign-in');
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
     );
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], allowedProjectIds: ['p1'], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop'],
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode'],
       "'project-notes': Durango pastes no notes into threads started here"
     );
 
@@ -737,6 +739,95 @@ try {
     assert.equal(dispatchEffort('HIGH', MODELS[0]), 'high');
     assert.equal(dispatchEffort('HIGH', null), 'high');
     assert.equal(dispatchEffort('', MODELS[0]), null);
+  });
+
+  await test('a settings request cannot outlive sign-out during thread lookup', async () => {
+    let updates = 0;
+    const { worker } = makeWorker({ deps: {
+      client: {
+        registerMachine: async () => ({ settingsOnlyClaims: true }),
+        claimDispatch: async () => ({ dispatch: { id: 'stale', threadId: 't', settingsOnly: true, persistent: true } }),
+      },
+      getThread: async () => {
+        worker.accountChanged(false);
+        return { projectId: 'p1' };
+      },
+      setPersistence: async () => { updates++; },
+    } });
+    worker.configure({ settings: { enabled: true }, projects });
+    worker.accountChanged(true);
+    await worker.idle();
+    assert.equal(worker.getState().signedIn, false);
+    assert.equal(updates, 0);
+    assert.equal(worker.getState().running.length, 0);
+    worker.stop();
+  });
+
+  await test('persistence reaches Codex, keeps omitted effort, clears on false and toggles without a turn', async () => {
+    const model = { id: 'codex:fixture', slug: 'fixture', providerId: 'codex', reasoningEfforts: ['medium', 'high', 'persistent'] };
+    const thread = { modelId: model.id, codexReasoningEffort: 'high' };
+    const queue = [
+      { id: 'on', persistent: true, reasoningEffort: 'high' },
+      { id: 'keep', threadId: 't' },
+      { id: 'off', threadId: 't', persistent: false },
+      { id: 'toggle', threadId: 't', persistent: true, settingsOnly: true, prompt: '' },
+      { id: 'step', threadId: 't', liveDispatchId: 'off', persistent: false, settingsOnly: true, applyNow: true, prompt: '' },
+      { id: 'blocked', threadId: 'secret', persistent: false, settingsOnly: true, prompt: '' },
+    ];
+    const launches = [];
+    const toggles = [];
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true, settingsOnlyClaims: true } }));
+    for (const { id } of queue) server.always('POST', `/api/v1/code/dispatches/${id}`, () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async (_req, body) => {
+      assert.equal(body.supportsPersistence, true);
+      if (body.settingsOnly && queue.length && !queue[0].settingsOnly) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        return { json: { dispatch: null } };
+      }
+      if (queue[0]?.id === 'toggle') assert.equal(body.settingsOnly, true);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      return { json: { dispatch: queue.length ? dispatchWire(queue.shift()) : null } };
+    });
+    const select = (persistent, reasoningEffort) => {
+      Object.assign(thread, remoteAgentSettingsPatch(thread, model, { persistent, reasoningEffort }));
+      return { ok: true, threadId: 't', modelId: model.id, reasoningEffort: codexReasoningEffortForModel(model, thread.codexReasoningEffort) };
+    };
+    const { worker } = makeWorker({ deps: {
+      getThread: async id => ({ projectId: id === 'secret' ? 'p3' : 'p1', accessMode: 'full-access' }),
+      startRun: async ({ dispatch, threadId, reasoningEffort, accessMode }) => {
+        const result = select(dispatch.persistent, reasoningEffort);
+        launches.push([threadId, result.reasoningEffort]);
+        return { ...result, accessMode };
+      },
+      setPersistence: async (id, persistent, applyNow, ceiling, liveDispatchId, authorized) => {
+        assert.equal(authorized(), true);
+        if (applyNow) assert.equal(liveDispatchId, 'off');
+        toggles.push([id, persistent, ceiling]);
+        return { ...select(persistent), appliedToTurn: applyNow };
+      },
+    } });
+    worker.configure({ settings: { enabled: true, allowedProjectIds: ['p1'], maxRunning: 1 }, projects });
+    worker.accountChanged(true);
+    for (const id of ['on', 'keep', 'off']) {
+      await waitUntil(() => reports(id).length, id);
+      assert.equal(reports(id)[0].effective.persistent, id !== 'off');
+      assert.equal(reports(id)[0].effective.accessMode, 'read-only');
+      if (id === 'off') await waitUntil(() => reports('step').length, 'settings while busy');
+      await worker.settle({ dispatchId: id, threadId: 't', outcome: 'finished', summary: 'Done' });
+    }
+    await waitUntil(() => reports('blocked').length, 'denied toggle');
+    assert.deepEqual(launches, [[null, 'persistent'], ['t', 'persistent'], ['t', 'medium']]);
+    assert.deepEqual(toggles, [['t', true, 'read-only'], ['t', false, 'read-only']]);
+    assert.equal(reports('toggle')[0].effective.appliedToTurn, false);
+    assert.equal(reports('step')[0].effective.appliedToTurn, true);
+    assert.equal(reports('step')[0].effective.persistent, false);
+    assert.equal(reports('toggle')[0].status, 'finished');
+    assert.equal(reports('toggle')[0].effective.persistent, true);
+    assert.equal(reports('blocked')[0].status, 'failed');
+    assert.deepEqual(remoteAgentSettingsPatch({ codexReasoningEffort: 'high' }, model, { persistent: false }), {});
+    assert.deepEqual(remoteAgentSettingsPatch(thread, { ...model, reasoningEfforts: ['high'] }, { persistent: true }), {});
+    worker.stop();
+    await worker.idle();
   });
 
   await test('a dispatch runs the model and effort it named; an unknown model fails without starting', async () => {
@@ -1540,15 +1631,15 @@ try {
     const prior = agentRun({ status: 'done' });
     const current = agentRun({ id: 'now', status: 'running' });
     const messages = [prior, current];
-    assert.ok(canStopDispatch(thread, messages, 'd1', 'now'));
-    assert.ok(!canStopDispatch(thread, messages, 'd2', 'now'));
-    assert.ok(!canStopDispatch(thread, messages, 'd1', 'wrong'));
+    assert.ok(isActiveDispatch(thread, messages, 'd1', 'now'));
+    assert.ok(!isActiveDispatch(thread, messages, 'd2', 'now'));
+    assert.ok(!isActiveDispatch(thread, messages, 'd1', 'wrong'));
     const edited = { ...thread, durangoDispatch: { ...thread.durangoDispatch, runMessageId: 'replaced' } };
-    assert.ok(!canStopDispatch(edited, messages, 'd1', 'now'));
-    assert.ok(!canStopDispatch({ ...thread, durangoDispatch: { ...thread.durangoDispatch, reportedAt: 'x' } }, messages, 'd1', 'now'));
+    assert.ok(!isActiveDispatch(edited, messages, 'd1', 'now'));
+    assert.ok(!isActiveDispatch({ ...thread, durangoDispatch: { ...thread.durangoDispatch, reportedAt: 'x' } }, messages, 'd1', 'now'));
     const later = agentRun({ id: 'later', status: 'running' });
-    assert.ok(!canStopDispatch(thread, [prior, prior, later], 'd1', 'later'));
-    assert.ok(canStopDispatch(thread, [prior, prior, { ...later, continuation: true }], 'd1', 'later'));
+    assert.ok(!isActiveDispatch(thread, [prior, prior, later], 'd1', 'later'));
+    assert.ok(isActiveDispatch(thread, [prior, prior, { ...later, continuation: true }], 'd1', 'later'));
   });
 
   await test('notices: the live dispatched run, not the person\'s own turn', () => {

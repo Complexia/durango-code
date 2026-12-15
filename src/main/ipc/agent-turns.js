@@ -45,7 +45,7 @@ import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThre
 import { titleFromResponseText, utilityReplyFromOutput } from '../utility-reply.js';
 import { isUtilityOneShotModelAllowed, resolveUtilityOneShotModel, runDirectGeminiApiOneShot } from '../utility-one-shot.js';
 import { readThreadsIndex } from '../thread-storage.js';
-import { clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, resolveLegacyAntigravityModelId } from '../models.js';
+import { clearDiscoveredProviderModels, codexReasoningEffortForModel, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, resolveLegacyAntigravityModelId } from '../models.js';
 import { getNoProjectDirectoryPath } from '../paths.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns } from '../run-registry.js';
 import { checkCommandAvailable, spawnInShell, spawnSpecForArgv } from '../shell-env.js';
@@ -2212,7 +2212,12 @@ export function registerAgentTurnIpc({
       }
 
       turnStarted = true;
-      return { ok: true, runId };
+      return {
+        ok: true, runId,
+        ...(model.providerId === 'codex'
+          ? { codexReasoningEffort: codexReasoningEffortForModel(model, input.codexReasoningEffort) }
+          : {}),
+      };
     } catch (error) {
       console.error('agent:runTurn error', error);
       return { ok: false, error: error?.message ?? String(error) };

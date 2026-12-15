@@ -229,7 +229,7 @@ import {
   applyBotThreadTurnReported,
   botThreadOwner,
   botThreadTurnStateAfterEdit,
-  canStopDispatch,
+  isActiveDispatch,
   dispatchProjectsPayload,
   stampNextBotThreadTurn,
   startDurangoDispatchNotices,
@@ -5792,13 +5792,12 @@ const App: React.FC = () => {
         return { ok: false, error: 'Cancelled.' };
       }
       traceDispatch(runId, preparationStart);
-      const startup = window.orion
-        .runAgentTurn({
-          runId,
-          threadId,
-          outputMessageId: messageId,
-          ...(initialActivities?.length ? { initialActivities } : {}),
-          projectPath: workingDir,
+      const turnInput: Parameters<typeof window.orion.runAgentTurn>[0] = {
+        runId,
+        threadId,
+        outputMessageId: messageId,
+        ...(initialActivities?.length ? { initialActivities } : {}),
+        projectPath: workingDir,
         // The thread's project (project_notes reads its notes by it, wherever the run's folder is).
         projectId: project.id,
         prompt: agentPrompt,
@@ -5887,7 +5886,8 @@ const App: React.FC = () => {
         ...(effectiveRemoteOriginChain && effectiveRemoteOriginChain.length > 0
           ? { remoteOriginChain: effectiveRemoteOriginChain }
           : {}),
-      })
+      };
+      const startup = window.orion.runAgentTurn(turnInput)
         .catch((error): { ok: false; error: string } => ({
           ok: false,
           error: error instanceof Error ? error.message : String(error),
@@ -5933,7 +5933,17 @@ const App: React.FC = () => {
         }
       });
 
-      return { ok: true, startup };
+      return {
+        ok: true,
+        startup,
+        // Capture the selection submitted to the driver, before a local change
+        // to the picker can affect the next turn.
+        settings: {
+          modelId: turnInput.modelId,
+          reasoningEffort: activeThreadReasoningEffort(turnInput),
+          accessMode: turnInput.accessMode,
+        },
+      };
     },
     [
       agentModels,
@@ -9671,6 +9681,40 @@ const App: React.FC = () => {
       if (command.threadId && state.threads.find((candidate) => candidate.id === command.threadId)?.remote) {
         return { ok: false, error: 'That thread runs on another machine.' };
       }
+      if (command.kind === 'setDispatchPersistence') {
+        const { threadId, persistent } = command;
+        if (!threadId || typeof persistent !== 'boolean' || !(await claimRemoteSideEffect(canPrepare, claimStart))) {
+          return { ok: false, error: 'The settings request expired or was cancelled.' };
+        }
+        const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+        if (!thread || thread.remote || thread.subagent || pendingTurnStartsRef.current.has(threadId)) {
+          return { ok: false, error: 'Thread unavailable or still starting. Retry the settings change later.' };
+        }
+        const model = findAgentModel(agentModelsRef.current, thread.modelId);
+        if (model?.providerId !== 'codex' ||
+            (persistent && !codexReasoningOptionsForModel(model).some((item) => item.value === 'persistent'))) {
+          return { ok: false, error: 'Persistent mode is unavailable for this model. Check the Codex catalog.' };
+        }
+        const patch = remoteAgentSettingsPatch(thread, model, { persistent }) as Partial<Thread>;
+        const effort = getEffectiveCodexReasoningEffort(model, { ...thread, ...patch }.codexReasoningEffort);
+        if ((effort === 'persistent') !== persistent) return { ok: false, error: 'Unsupported persistence setting.' };
+        if (Object.keys(patch).length) updateThread(threadId, patch);
+        const runId = activeRunsByThreadRef.current[threadId];
+        const run = runId && activeRunMetaRef.current.get(runId);
+        let appliedToTurn = false;
+        if (command.applyNow && command.liveDispatchId && command.callerAccessMode && runId && run && run.modelId === model.id &&
+            isActiveDispatch(thread, useOrionStore.getState().transcripts[threadId]?.messages ?? [],
+              command.liveDispatchId, runOutputMessages.current.get(runId)?.messageId) &&
+            run.steerSupported && !run.isCodexGoal && normalizedProviderSettings.codex?.options?.codexStepSwitching) {
+          const result = await window.orion?.codexStepSettings({
+            threadId, runId, modelId: model.id, effort,
+            tier: thread.codexServiceTier ?? defaultCodexServiceTier,
+            persistenceCeiling: command.callerAccessMode,
+          }).catch(() => null);
+          appliedToTurn = result?.ok === true;
+        }
+        return { ok: true, threadId, modelId: model.id, reasoningEffort: effort, appliedToTurn };
+      }
       if (command.kind === 'runTurn') {
         const promptText = command.durangoDispatch?.origin === 'chat' ? command.prompt ?? '' : (command.prompt ?? '').trim();
         if (!promptText && !(command.attachments?.length ?? 0)) return { ok: false, error: 'Empty prompt.' };
@@ -9787,6 +9831,7 @@ const App: React.FC = () => {
             patch,
             remoteAgentSettingsPatch(thread, targetModel, {
               reasoningEffort: requestedReasoningEffort,
+              persistent: command.persistent,
               codexServiceTier: requestedCodexServiceTier,
               claudeContextWindow: requestedClaudeContextWindow,
             }) as Partial<Thread>
@@ -9833,6 +9878,7 @@ const App: React.FC = () => {
             const targetModel = findAgentModel(agentModelsRef.current, created.modelId);
             const settingsPatch = remoteAgentSettingsPatch(created, targetModel, {
               reasoningEffort: requestedReasoningEffort,
+              persistent: command.persistent,
               codexServiceTier: requestedCodexServiceTier,
               claudeContextWindow: requestedClaudeContextWindow,
             }) as Partial<Thread>;
@@ -9855,6 +9901,9 @@ const App: React.FC = () => {
           // findAgentModel maps a retired id to its successor: that is not the model asked for.
           if (command.modelId && dispatchModel?.id !== command.modelId) {
             dispatchError = `Durango Code on this machine has no model "${command.modelId}".`;
+          } else if (command.persistent === true && (dispatchModel?.providerId !== 'codex' ||
+            !codexReasoningOptionsForModel(dispatchModel).some((item) => item.value === 'persistent'))) {
+            dispatchError = 'Persistent mode is unavailable for this model. Check the Codex catalog.';
           } else if (command.reasoningEffort) {
             const efforts = remoteModelEfforts(dispatchModel);
             const label = dispatchModel?.label ?? dispatchModelId;
@@ -10098,7 +10147,7 @@ const App: React.FC = () => {
           }
           return { ok: false, error: 'The agent turn could not start.' };
         }
-        let result: { ok: boolean; error?: string };
+        let result: ThreadTurnStartResult;
         try {
           result = await start;
         } catch (error) {
@@ -10112,6 +10161,12 @@ const App: React.FC = () => {
         }
         if (!result.ok && createdThread) {
           useOrionStore.getState().deleteThread(threadId);
+        }
+        if (result.ok && dispatch && result.settings?.modelId.startsWith('codex:')) {
+          // The driver's current model catalog may differ from the picker's.
+          const startup = await result.startup;
+          if (!startup.ok) return { ok: false, threadId, error: startup.error || 'Codex could not start.' };
+          result.settings.reasoningEffort = startup.codexReasoningEffort;
         }
         if (result.ok && dispatch) {
           // From here the settle watcher reports the outcome to Durango Chat.
@@ -10138,6 +10193,7 @@ const App: React.FC = () => {
               ...(startedThread?.modelId ? { modelId: startedThread.modelId } : {}),
               ...(startedEffort ? { reasoningEffort: startedEffort } : {}),
               ...(startedThread?.accessMode ? { accessMode: startedThread.accessMode } : {}),
+              ...(dispatch ? result.settings : {}),
             }
           : { ok: false, ...(createdThread ? {} : { threadId }), error: result.error };
       }
@@ -10201,7 +10257,7 @@ const App: React.FC = () => {
         if (command.stopDispatchId) {
           const runId = mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(threadId);
           const messageId = runId && runOutputMessages.current.get(runId)?.messageId;
-          if (!canStopDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.stopDispatchId, messageId)) {
+          if (!isActiveDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.stopDispatchId, messageId)) {
             return { ok: false, error: 'That dispatch is no longer the running turn.' };
           }
         }

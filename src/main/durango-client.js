@@ -443,6 +443,8 @@ const normalizeDispatch = (dispatch) => {
     modelId: optional(dispatch.modelId),
     /** Provider-agnostic effort ("low" … "max"); the renderer checks it against the turn's model. */
     reasoningEffort: optional(dispatch.reasoningEffort),
+    ...(typeof dispatch.persistent === 'boolean' ? { persistent: dispatch.persistent } : {}),
+    ...(dispatch.settingsOnly === true ? { settingsOnly: true, applyNow: dispatch.applyNow === true, liveDispatchId: optional(dispatch.liveDispatchId) } : {}),
     accessMode:
       dispatch.accessMode === null || dispatch.accessMode === undefined
         ? null
@@ -711,7 +713,7 @@ export const createDurangoClient = ({
     baseUrl,
     // --- Dispatch: agents started from Durango Chat (contracts §7) -----------
     async registerMachine({ machineId, name, platform, projects, capabilities, models, modelsTruncated }) {
-      await request('POST', '/code/machines', {
+      const result = await request('POST', '/code/machines', {
         body: {
           machineId,
           name,
@@ -726,13 +728,13 @@ export const createDurangoClient = ({
           ...(modelsTruncated ? { modelsTruncated: true } : {}),
         },
       });
-      return { ok: true };
+      return { ok: true, ...(result?.settingsOnlyClaims === true ? { settingsOnlyClaims: true } : {}) };
     },
     /** Long-poll for the next dispatch for this machine; `{ dispatch: null }` when none arrived. */
-    async claimDispatch({ machineId, waitMs = DISPATCH_CLAIM_WAIT_MS, signal } = {}) {
+    async claimDispatch({ machineId, waitMs = DISPATCH_CLAIM_WAIT_MS, signal, settingsOnly } = {}) {
       const wait = clampInt(waitMs, 0, DISPATCH_CLAIM_WAIT_MS, DISPATCH_CLAIM_WAIT_MS);
       const data = await request('POST', '/code/dispatches/claim', {
-        body: { machineId, waitMs: wait },
+        body: { machineId, waitMs: wait, supportsPersistence: true, ...(settingsOnly ? { settingsOnly: true } : {}) },
         timeout: wait + (DISPATCH_CLAIM_TIMEOUT_MS - DISPATCH_CLAIM_WAIT_MS),
         signal,
       });

@@ -50,7 +50,7 @@ export const createDispatchRendererCommandRequester = ({
     return ensuringPromise;
   };
 
-  const request = (command, timeoutMs = startTimeoutMs) =>
+  const request = (command, timeoutMs = startTimeoutMs, authorized = () => true) =>
     new Promise((resolve) => {
       const commandId = `${DISPATCH_COMMAND_PREFIX}${randomId()}`;
       const timer = setTimeout(
@@ -58,7 +58,7 @@ export const createDispatchRendererCommandRequester = ({
         timeoutMs
       );
       timer.unref?.();
-      pendingCommands.set(commandId, { resolve, timer, claimed: false });
+      pendingCommands.set(commandId, { resolve, timer, claimed: false, authorized });
 
       const sendNow = () =>
         dispatchRemoteCommand({ commandId, expiresAt: now() + timeoutMs, command });
@@ -88,7 +88,7 @@ export const createDispatchRendererCommandRequester = ({
 
   const claim = ({ commandId } = {}) => {
     const pending = pendingCommands.get(commandId);
-    if (!pending || pending.claimed) return { ok: false };
+    if (!pending || pending.claimed || !pending.authorized()) return { ok: false };
     pending.claimed = true;
     clearTimeout(pending.timer);
     pending.timer = setTimeout(
@@ -109,6 +109,7 @@ export const createDispatchRendererCommandRequester = ({
       reasoningEffort: typeof payload?.reasoningEffort === 'string' ? payload.reasoningEffort : undefined,
       accessMode: typeof payload?.accessMode === 'string' ? payload.accessMode : undefined,
       mirrored: payload?.mirrored === true ? true : undefined,
+      ...(typeof payload?.appliedToTurn === 'boolean' ? { appliedToTurn: payload.appliedToTurn } : {}),
       running: typeof payload?.running === 'boolean' ? payload.running : undefined,
       requests: Array.isArray(payload?.requests)
         ? payload.requests

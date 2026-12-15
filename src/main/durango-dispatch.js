@@ -39,7 +39,7 @@ export const DISPATCH_ACCESS_MODES = ['read-only', 'workspace-write', 'full-acce
 // tool (project-notes-tool.js), so Durango pastes none into bot-started threads.
 // 'access-modes': understands canonical access modes ('read-only',
 // 'workspace-write', 'full-access') in addition to legacy 'ask' / 'auto-edit'.
-export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop'];
+export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode'];
 /** Most models a machine lists to Durango (OpenCode alone can have hundreds). */
 export const MAX_REGISTERED_MODELS = 1000;
 /**
@@ -267,6 +267,20 @@ export const dispatchEffort = (effort, model) => {
   return listed.find((entry) => entry === wanted) ?? listed.find((entry) => modelKey(entry) === modelKey(wanted)) ?? (model ? wanted : wanted.toLowerCase());
 };
 
+// Only renderer-confirmed selections. Never substitute the requested settings.
+export const dispatchSettings = (result) => {
+  if (!result?.modelId) return undefined;
+  const codex = result.modelId.startsWith('codex:');
+  if (codex && !result.reasoningEffort) return undefined;
+  return {
+    modelId: result.modelId,
+    ...(result.reasoningEffort ? { reasoningEffort: result.reasoningEffort } : {}),
+    ...(result.accessMode ? { accessMode: result.accessMode } : {}),
+    persistent: codex && result.reasoningEffort === 'persistent',
+    ...(typeof result.appliedToTurn === 'boolean' ? { appliedToTurn: result.appliedToTurn } : {}),
+  };
+};
+
 export const buildMachinePayload = ({
   machineId,
   name,
@@ -393,6 +407,7 @@ export const createDispatchWorker = ({
   platform = process.platform,
   isSignedIn,
   startRun,
+  setPersistence,
   listModels = async () => [],
   /**
    * ({ repoId, name, signal }) → { id, name, path, repoId }: clones a Durango
@@ -423,6 +438,7 @@ export const createDispatchWorker = ({
   let status = 'off';
   let lastError = null;
   let registeredSignature = null;
+  let settingsOnlyClaims = false;
   let registering = null;
   const running = new Map(); // dispatchId -> entry
   const cancelled = new Set();
@@ -477,7 +493,8 @@ export const createDispatchWorker = ({
       const next = await registrationSignature();
       if (!next) throw new Error('Durango Code could not create a device id for this Mac.');
       if (!force && next.signature === registeredSignature) return next.payload;
-      await client.registerMachine(next.payload);
+      const registration = await client.registerMachine(next.payload);
+      settingsOnlyClaims = registration?.settingsOnlyClaims === true;
       registeredSignature = next.signature;
       return next.payload;
     })();
@@ -570,7 +587,7 @@ export const createDispatchWorker = ({
         void cancelFromChat(entry, 'stop');
         return;
       }
-      void queueReport(entry, { status: 'running', codeThreadId: entry.threadId }).then((beat) => {
+      void queueReport(entry, { status: 'running', codeThreadId: entry.threadId, effective: entry.effective }).then((beat) => {
         if (beat === 'conflict' || beat === 'stop') void cancelFromChat(entry, beat);
       });
     }, beatInterval(entry));
@@ -636,7 +653,7 @@ export const createDispatchWorker = ({
     }
   };
 
-  const handleDispatch = async (dispatch) => {
+  const handleDispatch = async (dispatch, current) => {
     const entry = {
       dispatch,
       project: null,
@@ -656,7 +673,11 @@ export const createDispatchWorker = ({
         release(entry);
         return;
       }
-      if (!String(dispatch.prompt ?? '').trim()) {
+      if (dispatch.settingsOnly && (!dispatch.threadId || typeof dispatch.persistent !== 'boolean')) {
+        await fail(entry, 'Missing thread or persistence setting.');
+        return;
+      }
+      if (!dispatch.settingsOnly && !String(dispatch.prompt ?? '').trim()) {
         await fail(entry, 'The dispatch had an empty prompt.');
         return;
       }
@@ -688,6 +709,37 @@ export const createDispatchWorker = ({
         return;
       }
       entry.project = resolved.project;
+      if (dispatch.settingsOnly) {
+        // A separate renderer command, never a prompt or a stop/restart.
+        const ceiling = settings.accessMode;
+        const authorized = () => current() && settings.accessMode === ceiling &&
+          resolveFollowUpProject(dispatch, followUpThread?.projectId ?? null, projects, settings.allowedProjectIds).ok;
+        if (!authorized()) {
+          entry.settled = true;
+          release(entry);
+          return;
+        }
+        const result = await setPersistence(followUpThreadId, dispatch.persistent, dispatch.applyNow, ceiling, dispatch.liveDispatchId, authorized);
+        if (!result?.ok || !result.modelId || !result.reasoningEffort) {
+          await fail(entry, result?.error || 'Durango Code could not verify the thread setting.');
+          return;
+        }
+        const effective = dispatchSettings(result);
+        if (!effective || effective.persistent !== dispatch.persistent) {
+          await fail(entry, 'Durango Code did not confirm the requested persistence setting.');
+          return;
+        }
+        entry.settled = true;
+        release(entry);
+        const timing = effective.appliedToTurn
+          ? 'Applied to subsequent steps of this turn and saved for future turns.'
+          : dispatch.applyNow ? 'Saved for future turns. No live update confirmed.' : 'Saved for future turns.';
+        await queueReport(entry, {
+          status: 'finished', codeThreadId: followUpThreadId, effective,
+          summary: `Persistent mode ${effective.persistent ? 'on' : 'off'} · ${timing} No turn started.`,
+        }, { retries: reportRetryDelaysMs });
+        return;
+      }
       // A model the caller named must exist here: running the thread's or
       // project's usual model instead would quietly ignore what they asked for.
       // Chat has already chosen advertised tokens. Never remap a stale ID
@@ -731,7 +783,7 @@ export const createDispatchWorker = ({
           accessMode,
           // A follow-up keeps its thread's model unless the caller named one.
           modelId,
-          reasoningEffort: chatChoice
+          reasoningEffort: dispatch.persistent ? 'persistent' : chatChoice
             ? dispatch.reasoningEffort
             : dispatchEffort(dispatch.reasoningEffort, dispatch.modelId ? resolvedModel : null),
         });
@@ -762,6 +814,7 @@ export const createDispatchWorker = ({
         return;
       }
       entry.threadId = result.threadId;
+      entry.effective = dispatchSettings(result);
       publish();
       // The renderer may already have reported a very quick finish; that
       // report is queued behind nothing, so do not send `running` after it.
@@ -769,6 +822,7 @@ export const createDispatchWorker = ({
       const outcome = await queueReport(entry, {
         status: 'running',
         codeThreadId: result.threadId,
+        ...(entry.effective ? { effective: entry.effective } : {}),
         ...(result.threadTitle ? { codeThreadTitle: String(result.threadTitle).slice(0, 200) } : {}),
       });
       if (entry.settled) return;
@@ -822,17 +876,20 @@ export const createDispatchWorker = ({
         await sleep(WINDOW_RECHECK_MS, signal);
         continue;
       }
-      if (atLimit()) {
+      // Never ask an older server for a filtered claim: it could hand us
+      // another launch while the machine is at its user-configured ceiling.
+      const busy = atLimit();
+      if (busy && !settingsOnlyClaims) {
         setStatus('busy', null);
         await waitForSlot(signal);
         continue;
       }
       if (!current()) break;
-      setStatus('listening', null);
+      setStatus(busy ? 'busy' : 'listening', null);
       let claimed;
       try {
         const machineId = await getMachineId();
-        claimed = await client.claimDispatch({ machineId, signal });
+        claimed = await client.claimDispatch({ machineId, signal, ...(busy ? { settingsOnly: true, waitMs: 2500 } : {}) });
         failures = 0;
         reRegistered = false;
       } catch (error) {
@@ -855,7 +912,10 @@ export const createDispatchWorker = ({
       const dispatch = claimed?.dispatch;
       if (!dispatch) continue;
       if (!current() || running.has(dispatch.id) || cancelled.has(dispatch.id)) continue;
-      void handleDispatch(dispatch);
+      if (busy && !dispatch.settingsOnly) continue;
+      // Serialize settings writes so two toggles cannot arrive out of order.
+      if (dispatch.settingsOnly) await handleDispatch(dispatch, current);
+      else void handleDispatch(dispatch, current);
     }
   };
 
@@ -998,6 +1058,7 @@ export const createDispatchWorker = ({
               error: truncateText(error, DISPATCH_ERROR_MAX_CHARS) || 'The agent stopped with an error.',
               ...(seq ? { reportSeq: seq } : {}),
             };
+      if (entry.effective) body.effective = entry.effective;
       const result = await queueReport(entry, body, { retries: reportRetryDelaysMs });
       return { ok: result !== 'failed' && result !== 'retry', result, ...(result === 'retry' ? { retry: true } : {}) };
     },

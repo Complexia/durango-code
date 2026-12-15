@@ -5,7 +5,7 @@ import { codexThreadOperation } from '../src/main/codex-thread-operations.js';
 import { createCodexProgress } from '../src/main/codex-progress.js';
 import { getCachedProviderUsageLimits, recordCodexLimitUpdate } from '../src/main/provider-usage-limits.js';
 
-const model = { id: 'codex:test', slug: 'test' };
+const model = { id: 'codex:test', slug: 'test', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'persistent'] };
 const run = async (input, replies = {}, { queueContexts, resumeSessionId = 'T', accessMode = 'workspace-write' } = {}) => {
   const wire = [], events = [], sessions = [], errors = [];
   const send = (method, params, id) => driver.handleMessage({ method, params: { threadId: 'T', ...params }, id });
@@ -142,6 +142,14 @@ async function test() {
   const settings = { threadId: 'local', model, effort: 'low', tier: 'default' };
   assert.equal((await approval.driver.changeStepSettings(settings)).ok, true);
   assert.equal(approval.params('turn/settings/update').turnId, 'one');
+  const persistent = await run({ ...opts, codexReasoningEffort: 'persistent' });
+  assert.equal(persistent.params('turn/start').effort, 'persistent');
+  const livePersistence = { ...settings, effort: 'persistent', persistenceCeiling: 'read-only' };
+  assert.equal((await approval.driver.changeStepSettings(livePersistence)).ok, false, 'cannot extend work above the dispatch ceiling');
+  assert.equal((await approval.driver.changeStepSettings({ ...livePersistence, persistenceCeiling: 'workspace-write' })).ok, true);
+  assert.equal(approval.wire.at(-1).params.effort, 'persistent');
+  assert.equal(approval.wire.filter(row => row.method === 'turn/start').length, 1);
+  assert.equal((await resumed.driver.changeStepSettings({ ...livePersistence, persistenceCeiling: 'full-access' })).ok, false);
   const unavailable = await run(opts, { 'turn/settings/update': { status: 'targetUnavailable' } });
   assert.equal((await unavailable.driver.changeStepSettings(settings)).ok, false);
   approval.send('item/commandExecution/requestApproval', { turnId: 'another', command: 'test' }, 40);

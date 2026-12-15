@@ -142,6 +142,7 @@ export const remoteAgentSettingsPatch = (
   model: RemoteAgentSettingsModel | undefined,
   input: {
     reasoningEffort?: string;
+    persistent?: boolean;
     codexServiceTier?: string;
     claudeContextWindow?: string;
   }
@@ -149,9 +150,15 @@ export const remoteAgentSettingsPatch = (
   const patch: RemoteAgentSettingsThread = {};
   if (!model?.providerId) return patch;
 
-  if (input.reasoningEffort && remoteModelEfforts(model).includes(input.reasoningEffort)) {
+  // Native Persistent is one Codex effort, not an independent switch. Turning
+  // it off clears only that effort, as /persistent does in the composer.
+  if (input.persistent === false && thread.codexReasoningEffort === 'persistent') {
+    patch.codexReasoningEffort = undefined;
+  }
+  const effort = input.persistent === true && model.providerId === 'codex' ? 'persistent' : input.reasoningEffort;
+  if (effort && remoteModelEfforts(model).includes(effort) && !(input.persistent === false && effort === 'persistent')) {
     const field = EFFORT_FIELD[model.providerId];
-    if (field && thread[field] !== input.reasoningEffort) patch[field] = input.reasoningEffort;
+    if (field && thread[field] !== effort) patch[field] = effort;
   }
 
   if (input.codexServiceTier && model.providerId === 'codex') {
