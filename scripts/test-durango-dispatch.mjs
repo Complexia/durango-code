@@ -765,6 +765,27 @@ try {
     await worker.idle();
   });
 
+  await test('Chat cannot launch a different model whose label matches a retired ID', async () => {
+    const id = 'disp_retired';
+    let claimed = false;
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async () => {
+      if (claimed) return { json: { dispatch: null } };
+      claimed = true;
+      return { json: { dispatch: dispatchWire({ id, origin: 'chat', modelId: 'codex:retired' }) } };
+    });
+    server.always('POST', '/api/v1/code/dispatches/' + id, () => ({ json: { ok: true } }));
+    const { worker, calls } = makeWorker({ deps: { listModels: async () => [{ ...MODELS[1], label: 'codex:retired' }] } });
+    worker.configure({ settings: { enabled: true }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => reports(id).length, 'stale Chat model');
+    worker.stop();
+    await worker.idle();
+    assert.equal(calls.starts.length, 0);
+    assert.equal(reports(id)[0].status, 'failed');
+    assert.match(reports(id)[0].error, /codex:retired.*codex:gpt-6-luna/);
+  });
+
   await test('renderer start failure → failed; heartbeat 409 (cancelled in chat) stops the run', async () => {
     // Start failure.
     {

@@ -224,20 +224,21 @@ const modelKey = (value) => String(value ?? '').trim().toLowerCase();
 
 /**
  * The model a dispatch asked for, from `models` (main's listModels()):
- * its id exactly, else a unique case-insensitive match on id, slug or label
+ * its id exactly, or (unless exactOnly) a unique match on id, slug or label
  * (so "Haiku 5.5" or "claude-haiku-5-5" work as well as the full id).
  * `{ ok: true, model: null }` when the dispatch named none.
  */
-export const resolveDispatchModel = (modelId, models, machineName = 'this machine') => {
+export const resolveDispatchModel = (modelId, models, machineName = 'this machine', { exactOnly = false } = {}) => {
   const wanted = String(modelId ?? '').trim();
   if (!wanted) return { ok: true, model: null };
   const list = Array.isArray(models) ? models : [];
-  const key = modelKey(wanted);
   const exact = list.find((model) => model.id === wanted);
-  const loose = exact
-    ? [exact]
-    : list.filter((model) => [model.id, model.slug, model.label].some((value) => value && modelKey(value) === key));
-  const usable = loose.filter((model) => model.available !== false);
+  let matches = exact ? [exact] : [];
+  if (!exact && !exactOnly) {
+    const key = modelKey(wanted);
+    matches = list.filter((model) => [model.id, model.slug, model.label].some((value) => value && modelKey(value) === key));
+  }
+  const usable = matches.filter((model) => model.available !== false);
   if (usable.length === 1) return { ok: true, model: usable[0] };
   const choices = list
     .filter((model) => model.available !== false)
@@ -247,9 +248,9 @@ export const resolveDispatchModel = (modelId, models, machineName = 'this machin
   if (usable.length > 1) {
     return { ok: false, error: `"${wanted}" matches several models on ${machineName} (${usable.map((model) => model.id).join(', ')}). Pass the full model id.` };
   }
-  if (loose.length > 0) {
-    const reason = loose[0].unavailableReason ? ` ${loose[0].unavailableReason}` : '';
-    return { ok: false, error: `${loose[0].label || loose[0].id} isn't available on ${machineName}.${reason}` };
+  if (matches.length > 0) {
+    const reason = matches[0].unavailableReason ? ` ${matches[0].unavailableReason}` : '';
+    return { ok: false, error: `${matches[0].label || matches[0].id} isn't available on ${machineName}.${reason}` };
   }
   return { ok: false, error: `${machineName} has no model "${wanted}". Models there: ${choices || 'none'}.` };
 };
@@ -660,6 +661,10 @@ export const createDispatchWorker = ({
       entry.project = resolved.project;
       // A model the caller named must exist here: running the thread's or
       // project's usual model instead would quietly ignore what they asked for.
+      // Chat has already chosen advertised tokens. Never remap a stale ID
+      // to another model's label or change an explicit effort on the way to
+      // the renderer, which checks it against the actual thread model.
+      const chatChoice = dispatch.origin === 'chat' && !dispatch.bot && !dispatch.botId;
       const requestedModelId = dispatch.modelId ?? (followUpThreadId ? null : settings.modelId) ?? null;
       let modelId = null;
       let resolvedModel = null;
@@ -668,7 +673,9 @@ export const createDispatchWorker = ({
         // No catalog to check against (it failed to load): let the renderer decide.
         modelId = requestedModelId;
       } else if (requestedModelId) {
-        const model = resolveDispatchModel(requestedModelId, models, await getMachineName());
+        const model = resolveDispatchModel(requestedModelId, models, await getMachineName(), {
+          exactOnly: chatChoice && Boolean(dispatch.modelId),
+        });
         if (!model.ok) {
           // The Settings default is this machine's own choice: fall back to the
           // project's usual model when it's gone, as before.
@@ -695,7 +702,9 @@ export const createDispatchWorker = ({
           accessMode,
           // A follow-up keeps its thread's model unless the caller named one.
           modelId,
-          reasoningEffort: dispatchEffort(dispatch.reasoningEffort, dispatch.modelId ? resolvedModel : null),
+          reasoningEffort: chatChoice
+            ? dispatch.reasoningEffort
+            : dispatchEffort(dispatch.reasoningEffort, dispatch.modelId ? resolvedModel : null),
         });
       } catch (error) {
         result = { ok: false, error: error?.message ?? String(error) };
