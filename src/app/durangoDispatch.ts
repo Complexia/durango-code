@@ -75,7 +75,7 @@ export type DurangoDispatchOutcome =
       waitEnded?: boolean;
       seq: number;
     }
-  | { outcome: 'failed'; error: string; seq: number };
+  | { outcome: 'failed'; error: string; seq: number; stopped?: boolean };
 
 /**
  * A report's sequence number, growing with every report one dispatch sends:
@@ -253,13 +253,30 @@ export const durangoDispatchLiveRunAt = (
   const dispatch = thread.durangoDispatch;
   if (!dispatch || thread.status !== 'running') return null;
   const runs = messages.filter((message) => message.role === 'agent' && message.kind === 'agent-run');
-  const positions = dispatchRunPositions(runs, dispatch.runOffset ?? 0);
+  const offset = dispatch.runOffset ?? 0;
+  if (dispatch.runMessageId && runs[offset]?.id !== dispatch.runMessageId) return null;
+  const positions = dispatchRunPositions(runs, offset);
   const last = positions[positions.length - 1];
   return last !== undefined && last === runs.length - 1 ? { run: runs[last], position: last } : null;
 };
 
 export const durangoDispatchLiveRun = (thread: Pick<Thread, 'status' | 'durangoDispatch'>, messages: Message[]): Message | null =>
   durangoDispatchLiveRunAt(thread, messages)?.run ?? null;
+
+/**
+ * A thread can retain its dispatch stamp during a later manual turn. Require
+ * the actual live run message, including a steer continuation, at Stop time.
+ */
+export const canStopDispatch = (
+  thread: Pick<Thread, 'status' | 'durangoDispatch'> | undefined,
+  messages: Message[],
+  dispatchId: string,
+  activeMessageId: string | undefined
+): boolean => {
+  if (!thread || thread.durangoDispatch?.id !== dispatchId || thread.durangoDispatch.reportedAt || !activeMessageId) return false;
+  const run = durangoDispatchLiveRun(thread, messages);
+  return run?.status === 'running' && run.id === activeMessageId;
+};
 
 /**
  * The run a running non-bot-dispatched turn (Ship button or person) in a
@@ -348,6 +365,7 @@ const runChainOutcome = (
   if (run.status === 'stopped') {
     return {
       outcome: 'failed',
+      ...(!/restart/i.test(run.statusText ?? '') ? { stopped: true } : {}),
       error:
         run.statusText && /restart/i.test(run.statusText)
           ? 'Durango Code quit before the agent finished.'
@@ -396,10 +414,10 @@ export const durangoDispatchOutcome = (
     Partial<Pick<Thread, 'id' | 'projectId' | 'durangoWorkspace' | 'userActions' | 'startedByBot' | 'startedByBotId'>>,
   messages: Message[],
   options?: CompactFileLinksOptions
-): DurangoDispatchOutcome | null => {
+): DurangoDispatchOutcome | { outcome: 'cancelled'; seq: number } | null => {
   const dispatch = thread.durangoDispatch;
   if (!dispatch) return null;
-  return runChainOutcome(
+  const outcome = runChainOutcome(
     thread,
     messages,
     {
@@ -411,6 +429,10 @@ export const durangoDispatchOutcome = (
     },
     options
   );
+  if (outcome?.outcome === 'failed' && outcome.stopped && !isBotDispatchThread(thread)) {
+    return { outcome: 'cancelled', seq: outcome.seq };
+  }
+  return outcome;
 };
 
 const botThreadTurnOutcomeFor = (
@@ -506,7 +528,7 @@ const dispatchWaitingOn = (
 
 // The renderer's dispatch reporter (mounted by App.tsx): report each
 // dispatched thread's outcome back to whoever started it (Durango Chat, a
-// bot) once its run settles (finished → summary, error/stop → failed). Runs
+// bot) once its run settles (finished → summary, error → failed, stop → cancelled). Runs
 // off the persisted thread state, so a run interrupted by a restart is still
 // reported (as failed) on the next launch. A turn that ends while the thread
 // still waits on background work reports as waiting; each turn the thread then
@@ -522,7 +544,7 @@ export type DispatchSettledInput = {
   dispatchId: string;
   threadId: string;
   workspacePath?: string;
-  outcome: 'finished' | 'failed';
+  outcome: 'finished' | 'failed' | 'cancelled';
   summary?: string;
   error?: string;
   waiting?: string[];

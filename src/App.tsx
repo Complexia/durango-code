@@ -229,6 +229,7 @@ import {
   applyBotThreadTurnReported,
   botThreadOwner,
   botThreadTurnStateAfterEdit,
+  canStopDispatch,
   dispatchProjectsPayload,
   stampNextBotThreadTurn,
   startDurangoDispatchNotices,
@@ -9326,14 +9327,16 @@ const App: React.FC = () => {
     stoppedText,
     spawnStoppedText,
     restoreRootQueueToComposer = false,
+    requireInterrupt = false,
   }: {
     rootThreadId: string;
     stoppedText: string;
     spawnStoppedText: string;
     restoreRootQueueToComposer?: boolean;
+    requireInterrupt?: boolean;
   }): Promise<boolean> => {
     const inflightStop = stoppingThreadTreesRef.current.get(rootThreadId);
-    if (inflightStop) return inflightStop;
+    if (inflightStop) return requireInterrupt ? false : inflightStop;
     const runStop = (async (): Promise<boolean> => {
       if (!window.orion?.stopAgentTurn) return false;
       const state = useOrionStore.getState();
@@ -9461,7 +9464,7 @@ const App: React.FC = () => {
 
       // Each Orion child is its own provider runtime, so terminate every active
       // run and dispose every descendant before unblocking the parent's tool.
-      await Promise.allSettled(runsToStop.map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
+      const interrupts = await Promise.allSettled(runsToStop.map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
       await Promise.allSettled(
         stoppedThreads
           .filter((candidate) => candidate.id !== rootThread.id)
@@ -9475,7 +9478,7 @@ const App: React.FC = () => {
           result: spawnStoppedText,
         });
       }
-      return true;
+      return !requireInterrupt || interrupts.every((result) => result.status === 'fulfilled' && result.value);
     })();
     stoppingThreadTreesRef.current.set(rootThreadId, runStop);
     try {
@@ -10112,12 +10115,15 @@ const App: React.FC = () => {
         }
         if (result.ok && dispatch) {
           // From here the settle watcher reports the outcome to Durango Chat.
+          const runMessageId = useOrionStore.getState().transcripts[threadId]?.messages
+            .filter((message) => message.role === 'agent' && message.kind === 'agent-run')[dispatchRunOffset]?.id;
           updateThread(threadId, {
             durangoDispatch: {
               id: dispatch.id,
               sourceUrl: dispatch.sourceUrl,
               startedAt: new Date().toISOString(),
               ...(dispatchRunOffset ? { runOffset: dispatchRunOffset } : {}),
+              ...(runMessageId ? { runMessageId } : {}),
               ...(!createdThread ? { followUp: true } : {}),
             },
           });
@@ -10190,14 +10196,14 @@ const App: React.FC = () => {
         }
         // Claiming yields to main, so resolve the thread again only after main
         // has atomically confirmed that this command is still authorized.
-        const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-        // A cancelled bot task stops its own run only: once that run ended (or
-        // the thread moved on to another turn) nothing here is stopped.
-        if (
-          command.stopDispatchId &&
-          (thread?.durangoDispatch?.id !== command.stopDispatchId || thread.durangoDispatch.reportedAt)
-        ) {
-          return { ok: false, error: 'No running turn on that thread.' };
+        const current = useOrionStore.getState();
+        const thread = current.threads.find((candidate) => candidate.id === threadId);
+        if (command.stopDispatchId) {
+          const runId = mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(threadId);
+          const messageId = runId && runOutputMessages.current.get(runId)?.messageId;
+          if (!canStopDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.stopDispatchId, messageId)) {
+            return { ok: false, error: 'That dispatch is no longer the running turn.' };
+          }
         }
         if (thread && remoteThreadRuntime(thread.modelId) === 'terminal') {
           if (thread.status !== 'running') {
@@ -10218,6 +10224,7 @@ const App: React.FC = () => {
             }.`;
         const stopped = await stopThreadTree({
           rootThreadId: threadId,
+          requireInterrupt: Boolean(command.stopDispatchId),
           stoppedText,
           spawnStoppedText: 'Subagent run was stopped by a paired remote machine before completing.',
         });

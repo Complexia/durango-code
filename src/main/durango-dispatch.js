@@ -39,7 +39,7 @@ export const DISPATCH_ACCESS_MODES = ['read-only', 'workspace-write', 'full-acce
 // tool (project-notes-tool.js), so Durango pastes none into bot-started threads.
 // 'access-modes': understands canonical access modes ('read-only',
 // 'workspace-write', 'full-access') in addition to legacy 'ask' / 'auto-edit'.
-export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes'];
+export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop'];
 /** Most models a machine lists to Durango (OpenCode alone can have hundreds). */
 export const MAX_REGISTERED_MODELS = 1000;
 /**
@@ -378,7 +378,7 @@ const isAbort = (error) =>
  *     this machine's agent models (cached; cheap enough to call before every claim)
  *     threadId set = a follow-up in that thread (project may be null)
  * - getThread(threadId): Promise<{ projectId: string|null, accessMode?: string }|undefined>   undefined = no such thread here
- * - stopRun(threadId, reason): Promise<void>     cancelled from Durango Chat
+ * - stopRun(threadId, dispatchId): Promise<{ok: boolean}>     cancelled from Durango Chat
  * - notify({ dispatch, project, threadId }): void
  * - isOnline(): boolean
  * - canStart(): boolean            a renderer can take commands (a window is open)
@@ -492,7 +492,7 @@ export const createDispatchWorker = ({
 
   const machineIdForReports = async () => (await getMachineId().catch(() => null)) ?? undefined;
 
-  /** One report; resolves to 'ok' | 'conflict' (cancelled/settled elsewhere) | 'failed' | 'retry' (Durango unreachable or 5xx through every retry). */
+  /** One report; resolves to 'ok' | 'stop' (acknowledge once interrupted) | 'conflict' (cancelled/settled elsewhere) | 'failed' | 'retry' (Durango unreachable or 5xx through every retry). */
   const sendReport = async (dispatchId, body, { retries = [] } = {}) => {
     const machineId = await machineIdForReports();
     for (let attempt = 0; ; attempt += 1) {
@@ -500,7 +500,7 @@ export const createDispatchWorker = ({
         await client.reportDispatch(dispatchId, { ...body, ...(machineId ? { machineId } : {}) });
         return 'ok';
       } catch (error) {
-        if (error instanceof DurangoError && error.status === 409) return 'conflict';
+        if (error instanceof DurangoError && error.status === 409) return error.apiCode === 'stop_requested' ? 'stop' : 'conflict';
         if (error instanceof DurangoError && (error.code === 'not_signed_in' || error.status === 404)) {
           log(`report ${body.status} for ${dispatchId} dropped:`, error.message);
           return 'failed';
@@ -530,18 +530,51 @@ export const createDispatchWorker = ({
     publish();
   };
 
-  const cancelFromChat = async (entry) => {
-    if (entry.settled) return;
-    entry.settled = true;
-    cancelled.add(entry.dispatch.id);
-    release(entry);
-    if (entry.threadId) {
-      try {
-        await stopRun(entry.threadId, `Cancelled from ${dispatchSourceLabel(entry.dispatch)}.`);
-      } catch (error) {
-        log('could not stop a cancelled dispatch', error?.message ?? error);
+  // A chat stop needs positive acknowledgement. Keep the slot and retry
+  // if the renderer is unavailable or delivery failed. Older servers and bot
+  // cancellations have already settled the dispatch (ordinary conflict).
+  const cancelFromChat = async (entry, outcome) => {
+    if (entry.settled || entry.stopping) return;
+    entry.stopping = true;
+    entry.stopPending = outcome === 'stop';
+    try {
+      if (entry.threadId && !entry.interrupted) {
+        const result = await stopRun(entry.threadId, entry.dispatch.id);
+        if (entry.settled || (!result?.ok && entry.stopPending)) return;
       }
+      entry.interrupted = true;
+      if (entry.stopPending) {
+        const ack = await queueReport(entry, {
+          status: 'cancelled',
+          ...(entry.threadId ? { codeThreadId: entry.threadId } : {}),
+        }, { retries: reportRetryDelaysMs });
+        if (ack !== 'ok' && ack !== 'conflict') return;
+      }
+      entry.settled = true;
+      cancelled.add(entry.dispatch.id);
+      release(entry);
+    } catch (error) {
+      log('could not stop a cancelled dispatch', error?.message ?? error);
+    } finally {
+      entry.stopping = false;
     }
+  };
+
+  const beatInterval = (entry) => entry.dispatch.sourceChat ? Math.min(heartbeatMs, 10_000) : heartbeatMs;
+
+  const watchRun = (entry) => {
+    if (!signedIn || entry.heartbeat) return;
+    entry.heartbeat = setInterval(() => {
+      if (entry.settled || entry.stopping) return;
+      if (entry.interrupted) {
+        void cancelFromChat(entry, 'stop');
+        return;
+      }
+      void queueReport(entry, { status: 'running', codeThreadId: entry.threadId }).then((beat) => {
+        if (beat === 'conflict' || beat === 'stop') void cancelFromChat(entry, beat);
+      });
+    }, beatInterval(entry));
+    entry.heartbeat.unref?.();
   };
 
   const fail = async (entry, error) => {
@@ -564,7 +597,7 @@ export const createDispatchWorker = ({
     const { dispatch } = entry;
     const wanted = dispatch.project ?? {};
     const abort = new AbortController();
-    let cancelledFromChat = false;
+    let cancelledFromChat = null;
     const beat = async () => {
       if (abort.signal.aborted) return;
       // Turned off, paused or signed out meanwhile: stop cloning.
@@ -573,37 +606,33 @@ export const createDispatchWorker = ({
         return;
       }
       const outcome = await queueReport(entry, { status: 'running' });
-      if (outcome === 'conflict' && !abort.signal.aborted) {
-        cancelledFromChat = true;
+      if ((outcome === 'conflict' || outcome === 'stop') && !abort.signal.aborted) {
+        cancelledFromChat = outcome;
         abort.abort();
       }
     };
     void beat();
-    const timer = setInterval(() => void beat(), heartbeatMs);
+    const timer = setInterval(() => void beat(), beatInterval(entry));
     timer.unref?.();
     try {
       const project = await checkoutProject({ repoId: wanted.repoId, name: wanted.name || null, signal: abort.signal });
-      if (cancelledFromChat) {
-        entry.settled = true;
-        release(entry);
-        return null;
-      }
+      if (cancelledFromChat) return null;
       if (!project?.id) return { ok: false, error: `Durango Code could not add the ${wanted.name || 'Source'} checkout as a project.` };
       // The project is on this machine from now on: advertise it like any other.
       if (!projects.some((candidate) => candidate.id === project.id)) projects = [...projects, project];
       void register().catch(() => {});
       return { ok: true, project };
     } catch (error) {
-      if (cancelledFromChat) {
-        entry.settled = true;
-        release(entry);
-        return null;
-      }
+      if (cancelledFromChat) return null;
       const reason = truncateText(error?.message ?? String(error), DISPATCH_ERROR_MAX_CHARS - 120);
       return { ok: false, error: `Could not check out ${wanted.name || wanted.repoId} from Durango Source: ${reason}` };
     } finally {
       clearInterval(timer);
       abort.abort();
+      if (cancelledFromChat) {
+        watchRun(entry);
+        await cancelFromChat(entry, cancelledFromChat);
+      }
     }
   };
 
@@ -742,21 +771,15 @@ export const createDispatchWorker = ({
         codeThreadId: result.threadId,
         ...(result.threadTitle ? { codeThreadTitle: String(result.threadTitle).slice(0, 200) } : {}),
       });
-      if (outcome === 'conflict') {
-        await cancelFromChat(entry);
+      if (entry.settled) return;
+      watchRun(entry);
+      if (outcome === 'conflict' || outcome === 'stop') {
+        await cancelFromChat(entry, outcome);
         return;
       }
       try {
         notify({ dispatch, project: resolved.project, threadId: result.threadId });
       } catch {}
-      if (entry.settled) return;
-      entry.heartbeat = setInterval(() => {
-        if (entry.settled) return;
-        void queueReport(entry, { status: 'running', codeThreadId: entry.threadId }).then((beat) => {
-          if (beat === 'conflict') void cancelFromChat(entry);
-        });
-      }, heartbeatMs);
-      entry.heartbeat.unref?.();
     } catch (error) {
       if (!entry.settled) await fail(entry, error?.message ?? String(error));
     }
@@ -912,6 +935,11 @@ export const createDispatchWorker = ({
       signedIn = next;
       registeredSignature = null;
       if (!signedIn) stopHeartbeats();
+      else {
+        for (const entry of running.values()) {
+          if (!entry.heartbeat && !entry.settled && (entry.threadId || entry.interrupted)) watchRun(entry);
+        }
+      }
       restart();
     },
     suspend() {
@@ -926,7 +954,7 @@ export const createDispatchWorker = ({
     },
     /**
      * The renderer saw a dispatched thread settle. `outcome`: finished |
-     * failed. Also accepted for dispatches this process no longer tracks
+     * failed | cancelled. Also accepted for dispatches this process no longer tracks
      * (app restarted mid-run), and again for each turn the thread later
      * resumes by itself or the end of its wait (`seq`, the report's sequence
      * number, grows). `{ retry: true }`: not delivered (offline); try again later.
@@ -941,12 +969,17 @@ export const createDispatchWorker = ({
         settled: false,
         reports: Promise.resolve('ok'),
       };
+      // The renderer marks messages stopped before native Stop finishes.
+      // Only the command result can acknowledge a stop in flight.
+      if (outcome === 'cancelled' && entry.stopPending) return { ok: false, retry: true };
       if (entry.settled && running.get(dispatchId) !== entry) return { ok: true, skipped: true };
       entry.settled = true;
       release(entry);
       const isBotDispatch = Boolean(entry.dispatch?.bot || entry.dispatch?.botId);
       const body =
-        outcome === 'finished'
+        outcome === 'cancelled'
+          ? { status: 'cancelled', ...(threadId || entry.threadId ? { codeThreadId: threadId || entry.threadId } : {}) }
+          : outcome === 'finished'
           ? {
               status: 'finished',
               ...(threadId || entry.threadId ? { codeThreadId: threadId || entry.threadId } : {}),

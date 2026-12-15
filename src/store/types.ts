@@ -937,6 +937,8 @@ export type Thread = {
     startedAt: string;
     /** Follow-up: agent runs the thread had before this one (absent = its first run). */
     runOffset?: number;
+    /** Identity at runOffset, so editing history cannot retarget a pending Stop. */
+    runMessageId?: string;
     /** True when this dispatch continued an existing thread rather than creating it. */
     followUp?: boolean;
     /** Set once the outcome went back to Durango Chat. */

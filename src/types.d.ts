@@ -1293,7 +1293,7 @@ export type RemoteCommandRequest = {
     /** Files a controller sent with the turn, already saved on this machine. */
     attachments?: import('./store').FileAttachment[];
     threadId?: string;
-    /** stopTurn: stop only the run of this Durango dispatch (a cancelled bot task), not a later turn. */
+    /** stopTurn: stop only the run of this Durango dispatch, not a later turn. */
     stopDispatchId?: string;
     projectId?: string;
     modelId?: string;
@@ -3527,7 +3527,7 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
         /** The thread's Durango workspace: a bot task's report names the change it holds. */
         workspacePath?: string;
-        outcome: 'finished' | 'failed';
+        outcome: 'finished' | 'failed' | 'cancelled';
         summary?: string;
         error?: string;
         /** The turn ended, but the thread still waits on these (it reports again when it resumes). */

@@ -45,6 +45,7 @@ import {
   dispatchRunFinalText,
   durangoDispatchHasNewRuns,
   stampNextBotThreadTurn,
+  canStopDispatch,
   durangoDispatchLiveRun,
   durangoDispatchLiveRunAt,
   durangoDispatchOutcome,
@@ -170,7 +171,7 @@ try {
         { id: 'p1', name: 'futuremail', repoId: 'repo_fm' },
         { id: 'p2', name: 'Billing', repoId: null },
       ],
-      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes'],
+      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop'],
       models: [],
     });
     assert.equal(buildMachinePayload({ machineId: 'd', name: '', platform: 'darwin', projects }).projects.length, 3, 'null allowlist = all projects');
@@ -429,11 +430,11 @@ try {
     assert.ok(canCheckoutDispatch({ origin: 'api', project: { repoId: 'repo_new' } }, null, true), 'API runs clone with this machine sign-in');
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
     );
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], allowedProjectIds: ['p1'], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes'],
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop'],
       "'project-notes': Durango pastes no notes into threads started here"
     );
 
@@ -462,7 +463,7 @@ try {
     });
     worker.configure({ settings: { enabled: true }, projects });
     worker.accountChanged(true);
-    await waitUntil(() => calls.starts.length === 1 && reports('disp_clone_fail').some((body) => body.status === 'failed'), 'clone, run, and a failed clone');
+    await waitUntil(() => calls.starts.length === 1 && reports('disp_clone').at(-1)?.codeThreadId && reports('disp_clone_fail').some((body) => body.status === 'failed'), 'clone, run, and a failed clone');
     const registration = server.requests.find((request) => request.path === '/api/v1/code/machines');
     assert.ok(registration.body.capabilities.includes(SOURCE_CHECKOUT_CAPABILITY));
     assert.deepEqual(checkouts.map((item) => item.repoId), ['repo_durango', 'repo_broken']);
@@ -837,6 +838,65 @@ try {
     }
   });
 
+  await test('chat stop retries a refused command, waits for native interruption and acknowledges just that dispatch', async () => {
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire({ id: 'scope' }) } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: null } }));
+    let acknowledgements = 0;
+    server.always('POST', '/api/v1/code/dispatches/scope', (_req, body) => {
+      if (body.status === 'running') return { status: 409, json: durangoErrorBody('Stop this dispatch.', 'stop_requested') };
+      if (++acknowledgements === 1) return { status: 503, json: durangoErrorBody('Offline', 'offline') };
+      return { json: { ok: true } };
+    });
+    let confirm;
+    const stopped = new Promise((resolve) => { confirm = resolve; });
+    const attempts = [];
+    const { worker } = makeWorker({ heartbeatMs: 10, deps: {
+      reportRetryDelaysMs: [],
+      stopRun: async (threadId, dispatchId) => {
+        attempts.push([threadId, dispatchId]);
+        if (attempts.length === 1) return { ok: false };
+        await stopped;
+        return { ok: true };
+      },
+    } });
+    worker.configure({ settings: { enabled: true }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => attempts.length === 2, 'retried scoped stop');
+    assert.deepEqual(attempts, [['thread-1', 'scope'], ['thread-1', 'scope']]);
+    assert.equal((await worker.settle({ dispatchId: 'scope', threadId: 'thread-1', outcome: 'cancelled' })).retry, true);
+    assert.ok(reports('scope').every((r) => r.status === 'running'));
+    confirm();
+    await waitUntil(() => worker.getState().running.length === 0, 'acknowledged');
+    assert.equal(attempts.length, 2, 'retry delivery without interrupting again');
+    const ack = { status: 'cancelled', machineId: 'device-uuid-1', codeThreadId: 'thread-1' };
+    assert.deepEqual(reports('scope').filter((r) => r.status !== 'running'), [ack, ack]);
+  });
+
+  await test('chat stop during clone aborts checkout and acknowledges without starting the agent', async () => {
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire({
+      id: 'clone_stop', project: { name: 'new', repoId: 'new' },
+    }) } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: null } }));
+    server.always('POST', '/api/v1/code/dispatches/clone_stop', (_req, body) => body.status === 'running'
+      ? { status: 409, json: durangoErrorBody('Stop this dispatch.', 'stop_requested') }
+      : { json: { ok: true } });
+    let aborted = false;
+    const { worker, calls } = makeWorker({ deps: {
+      checkoutProject: ({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => {
+        aborted = true;
+        reject(new Error('aborted'));
+      })),
+    } });
+    worker.configure({ settings: { enabled: true }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => reports('clone_stop').some((r) => r.status === 'cancelled'), 'clone cancelled');
+    assert.ok(aborted);
+    assert.equal(calls.starts.length, 0);
+    assert.equal(calls.stops.length, 0);
+  });
+
   await test('settle for a dispatch from a previous app session still reports', async () => {
     server.always('POST', '/api/v1/code/dispatches/disp_old', () => ({ json: { ok: true } }));
     const { worker } = makeWorker();
@@ -939,7 +999,7 @@ try {
     assert.equal(outcomeOf({ status: 'idle', messages: [], durangoDispatch: dispatch }), null, 'not started yet');
     assert.deepEqual(outcomeOf({ status: 'done', messages: [run({ status: 'done', content: 'Fixed it.' })], durangoDispatch: dispatch }), { outcome: 'finished', summary: 'Fixed it.', seq: 2 });
     assert.deepEqual(outcomeOf({ status: 'error', messages: [run({ status: 'error', error: 'claude exited with code 1.' })], durangoDispatch: dispatch }), { outcome: 'failed', error: 'claude exited with code 1.', seq: 2 });
-    assert.match(outcomeOf({ status: 'idle', messages: [run({ status: 'stopped' })], durangoDispatch: dispatch }).error, /Stopped in Durango Code/);
+    assert.deepEqual(outcomeOf({ status: 'idle', messages: [run({ status: 'stopped' })], durangoDispatch: dispatch }), { outcome: 'cancelled', seq: 2 });
     assert.match(outcomeOf({ status: 'idle', messages: [run({ status: 'stopped', statusText: 'Interrupted by app restart.' })], durangoDispatch: dispatch }).error, /quit before/);
     assert.equal(outcomeOf({ status: 'done', messages: [run({ status: 'done' })], durangoDispatch: { ...dispatch, reportedAt: 'x' } }), null, 'reported once');
     // A follow-up counts its own run, not the thread's earlier ones.
@@ -1266,7 +1326,7 @@ try {
     assert.deepEqual(outcomeOf({ status: 'error', messages: resumed, durangoDispatch: reportedWaiting }), { outcome: 'failed', error: 'claude exited with code 1.', seq: 4 });
     // A steer splits one run in two: the second half (continuation) is the outcome.
     const steered = [run({ status: 'done', content: 'Halfway.', statusText: 'Steered' }), { id: 's', role: 'user', content: 'also do X', ts: 'x', steer: true }, run({ status: 'stopped', continuation: true })];
-    assert.match(outcomeOf({ status: 'idle', messages: steered, durangoDispatch: dispatch }).error, /Stopped in Durango Code/);
+    assert.deepEqual(outcomeOf({ status: 'idle', messages: steered, durangoDispatch: dispatch }), { outcome: 'cancelled', seq: 4 });
     // A turn the person sent ends the dispatch's chain: theirs isn't reported.
     const personTurn = [run({ status: 'done', content: 'Done.' }), run({ status: 'done', content: 'Their own question.' }), run({ status: 'done', content: 'More of theirs.', continuation: true })];
     assert.equal(outcomeOf({ status: 'done', messages: personTurn, durangoDispatch: { ...dispatch, reportedAt: 'x', reportedSeq: 2 } }), null);
@@ -1473,6 +1533,22 @@ try {
     detail: 'Compare workspaces\n\ncd ~/repo; for w in a b; do git -C ~/.durango/ws/$w add -AN .; done',
     questions: [{ id: 'permission', header: 'Bash', question: 'Claude wants to run a command', options: [{ label: 'Allow once' }, { label: 'Deny' }] }],
     ...fields,
+  });
+
+  await test('dispatch Stop rejects later turns, stale registrations and reported runs on the same thread', () => {
+    const thread = { status: 'running', durangoDispatch: { id: 'd1', runOffset: 1 } };
+    const prior = agentRun({ status: 'done' });
+    const current = agentRun({ id: 'now', status: 'running' });
+    const messages = [prior, current];
+    assert.ok(canStopDispatch(thread, messages, 'd1', 'now'));
+    assert.ok(!canStopDispatch(thread, messages, 'd2', 'now'));
+    assert.ok(!canStopDispatch(thread, messages, 'd1', 'wrong'));
+    const edited = { ...thread, durangoDispatch: { ...thread.durangoDispatch, runMessageId: 'replaced' } };
+    assert.ok(!canStopDispatch(edited, messages, 'd1', 'now'));
+    assert.ok(!canStopDispatch({ ...thread, durangoDispatch: { ...thread.durangoDispatch, reportedAt: 'x' } }, messages, 'd1', 'now'));
+    const later = agentRun({ id: 'later', status: 'running' });
+    assert.ok(!canStopDispatch(thread, [prior, prior, later], 'd1', 'later'));
+    assert.ok(canStopDispatch(thread, [prior, prior, { ...later, continuation: true }], 'd1', 'later'));
   });
 
   await test('notices: the live dispatched run, not the person\'s own turn', () => {
