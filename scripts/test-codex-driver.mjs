@@ -1821,11 +1821,69 @@ assert.deepEqual(
 );
 assert.equal(codexAppServerActivityFromItem({ id: 'call-2', type: 'dynamicToolCall', name: 'wait_for_background_tasks', namespace: 'orion' }, false).toolName, 'orion.wait_for_background_tasks');
 
+// Only retry the resume handshake. Even when a lock is released mid-retry,
+// the native session must receive exactly one copy of the prompt.
+for (const scenario of ['released', 'busy', 'stopped', 'different-error']) {
+  const wire = [];
+  const failures = [];
+  const conflicts = [];
+  let driver;
+  let attempts = 0;
+  driver = createCodexAppServerDriver({
+    child: { stdin: { write(line) {
+      const message = JSON.parse(line);
+      if (message.id === undefined) return;
+      wire.push(message);
+      let error;
+      if (message.method === 'thread/resume') {
+        assert.equal(message.params.threadId, 'saved-thread');
+        attempts++;
+        if (attempts === 1 || scenario === 'busy') {
+          error = { message: 'thread-store conflict: thread saved-thread already has an active writer' };
+        } else if (scenario === 'different-error') {
+          error = { message: 'authentication failed' };
+        }
+      }
+      queueMicrotask(() => driver.handleMessage({
+        id: message.id, ...(error ? { error } : { result: {} }),
+      }));
+    } } },
+    writerRetryDelays: [1, 1],
+    cwd: '/tmp/project', model, input: { prompt: 'follow up' },
+    resumeSessionId: 'saved-thread', accessMode: 'full-access',
+    callbacks: {
+      onWriterConflict: id => {
+        conflicts.push(id);
+        if (scenario === 'stopped') void driver.dispose();
+      },
+      onFatal: (message, meta) => failures.push({ message, meta }),
+      onSessionId: id => assert.equal(id, 'saved-thread'),
+    },
+  });
+  await driver.start();
+  assert.deepEqual(conflicts, ['saved-thread']);
+  assert.deepEqual(wire.map(m => m.method), [
+    'initialize', 'thread/resume',
+    ...(scenario === 'stopped' ? [] : ['thread/resume']),
+    ...(scenario === 'busy' ? ['thread/resume'] : []),
+    ...(scenario === 'released' ? ['turn/start'] : []),
+  ]);
+  if (scenario === 'busy') {
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].meta.code, 'codex_writer_busy');
+    assert.doesNotMatch(failures[0].message, /saved-thread|active writer/);
+  } else if (scenario === 'different-error') {
+    assert.match(failures[0].message, /authentication failed/);
+  } else {
+    assert.deepEqual(failures, []);
+  }
+  await driver.dispose();
+}
+
 // Every resume error must retain the native conversation, including errors
 // that used to be treated as an expired/missing session. Never run the latest
 // prompt in a context-free replacement session.
 for (const reason of [
-  'thread-store conflict: thread saved-thread already has an active writer',
   'Codex app-server connection is closed.',
   'no rollout found for thread saved-thread',
   'authentication failed',

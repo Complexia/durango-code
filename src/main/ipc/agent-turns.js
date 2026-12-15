@@ -1200,7 +1200,7 @@ export function registerAgentTurnIpc({
           }
           finishReasoningActivity();
 
-          if (finalExitCode !== 0 && stderr.trim()) {
+          if (finalExitCode !== 0 && stderr.trim() && fatalMeta?.code !== 'codex_writer_busy') {
             emitAgentEvent(event.sender, {
               runId,
               threadId: input.threadId,
@@ -1417,6 +1417,7 @@ export function registerAgentTurnIpc({
       // the same emit helpers the adapter path uses.
       const sharedDriverCallbacks = {
         onSessionId: (sessionId) => {
+          if (persistentCodexAppServer) codexAppServerLease?.rememberSession(sessionId);
           acceptedCodexSessionId = sessionId;
           ensureCodexSpawnWatcher(sessionId);
           if (input.aside && model.providerId === 'antigravity') {
@@ -1913,6 +1914,9 @@ export function registerAgentTurnIpc({
               accessMode: input.accessMode || 'full-access',
               callbacks: {
                 ...sharedDriverCallbacks,
+                onWriterConflict: (sessionId) => {
+                  if (!persistentCodexAppServer) codexAppServerManager.releaseWriterWhenIdle(sessionId);
+                },
                 onStats: (stats) => {
                   runStats = stats;
                   if (!input.aside && !finalized) emitAgentEvent(event.sender, {

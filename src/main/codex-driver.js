@@ -452,6 +452,7 @@ export const codexReviewTarget = (review) => {
 export const createCodexAppServerDriver = ({
   child,
   queueContexts,
+  writerRetryDelays = [250, 500, 1000, 2000, 3000, 4000],
   cwd,
   model,
   input,
@@ -690,7 +691,7 @@ export const createCodexAppServerDriver = ({
     callbacks.onActionAccepted?.();
   };
 
-  const fail = (error) => {
+  const fail = (error, meta) => {
     if (ended) return;
     ended = true;
     clearUserInputs();
@@ -699,7 +700,7 @@ export const createCodexAppServerDriver = ({
     resolveRecoveryCompaction = null;
     const rawError =
       typeof error === 'string' ? error : error?.message ?? 'Codex app-server protocol error.';
-    callbacks.onFatal(formatCodexErrorMessage(rawError) || rawError);
+    callbacks.onFatal(formatCodexErrorMessage(rawError) || rawError, meta);
   };
 
   const armContinuationTimer = () => {
@@ -1398,8 +1399,23 @@ export const createCodexAppServerDriver = ({
       }
       resetPlan = fork.result?.collaborationMode?.mode === 'plan';
     } else if (resumeSessionId) {
-      const resumed = await openThread('thread/resume', { threadId: resumeSessionId, ...threadParams, excludeTurns: true });
-      if (ended) return;
+      // A retiring server may still own the rollout. Retry only a rejected
+      // resume, never a submitted turn or a transport failure of unknown outcome.
+      const params = { threadId: resumeSessionId, ...threadParams, excludeTurns: true };
+      let resumed;
+      for (let attempt = 0; ; attempt++) {
+        resumed = await openThread('thread/resume', params);
+        if (ended) return;
+        if (!/\balready has an active writer\b/i.test(resumed.error?.message ?? '')) break;
+        if (attempt === 0) callbacks.onWriterConflict?.(resumeSessionId);
+        if (attempt >= writerRetryDelays.length) {
+          return fail('Codex is still using this conversation. Your message was not sent. Try again shortly.', {
+            code: 'codex_writer_busy',
+          });
+        }
+        await new Promise(resolve => setTimeout(resolve, writerRetryDelays[attempt]));
+        if (ended) return;
+      }
       if (resumed.error) {
         // A busy writer, transport failure, or missing rollout does not grant
         // permission to replace the conversation. Retain the stored session

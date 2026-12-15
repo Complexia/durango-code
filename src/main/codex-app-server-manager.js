@@ -193,7 +193,7 @@ export const createCodexAppServerManager = ({
   const scheduleIdleRecycle = () => {
     clearIdleTimer();
     if (permanentlyStopped || activeClients !== 0 || !server) return;
-    const delay = server.unusable || clientsSinceStart >= maxClients ? 0 : idleTimeoutMs;
+    const delay = server.unusable || server.releaseWriters || clientsSinceStart >= maxClients ? 0 : idleTimeoutMs;
     idleTimer = setTimeout(() => {
       idleTimer = null;
       if (activeClients === 0) void stop();
@@ -242,6 +242,8 @@ export const createCodexAppServerManager = ({
         // queue/add inherits additionalContext and cannot replace it. A new
         // server starts with no proof of the previous server's sticky state.
         codexQueueContexts: new Map(),
+        sessions: new Set(),
+        releaseWriters: false,
         unusable: false,
       };
       server = current;
@@ -334,6 +336,9 @@ export const createCodexAppServerManager = ({
       child,
       endpoint: current.endpoint,
       codexQueueContexts: current.codexQueueContexts,
+      rememberSession: (id) => {
+        if (!released && id) current.sessions.add(id);
+      },
       release: () => {
         if (released) return;
         released = true;
@@ -342,6 +347,14 @@ export const createCodexAppServerManager = ({
         scheduleIdleRecycle();
       },
     };
+  };
+
+  // A direct process can hit a writer retained by an idle shared server.
+  // Never interrupt another turn or retire an unrelated replacement server.
+  const releaseWriterWhenIdle = (id) => {
+    if (!server?.sessions.has(id)) return;
+    server.releaseWriters = true;
+    scheduleIdleRecycle();
   };
 
   const snapshot = () => ({
@@ -367,6 +380,7 @@ export const createCodexAppServerManager = ({
 
   return {
     acquire,
+    releaseWriterWhenIdle,
     recycle,
     shutdown: () => stop({ permanent: true }),
     snapshot,

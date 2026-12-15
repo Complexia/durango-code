@@ -274,6 +274,26 @@ const createHarness = ({
 }
 
 {
+  const { manager, servers } = createHarness({ idleTimeoutMs: 60_000 });
+  const prior = await manager.acquire();
+  prior.rememberSession('saved-thread');
+  prior.release();
+  const other = await manager.acquire();
+  manager.releaseWriterWhenIdle('saved-thread');
+  await delay(10);
+  assert.equal(servers[0].signalCode, null, 'an unrelated turn must finish first');
+  other.release();
+  await delay(10);
+  assert.equal(servers[0].signalCode, 'SIGTERM', 'release the writer without waiting for idle timeout');
+  const fresh = await manager.acquire();
+  fresh.release();
+  manager.releaseWriterWhenIdle('saved-thread');
+  await delay(10);
+  assert.equal(servers[1].signalCode, null, 'writer ownership must not leak across servers');
+  await manager.shutdown();
+}
+
+{
   let releaseConnect;
   const connectGate = new Promise((resolve) => {
     releaseConnect = resolve;
