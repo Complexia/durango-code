@@ -223,6 +223,8 @@ try {
       buildDispatchPrompt({ prompt: ' fix it ', sourceChat: { url: 'https://durango.sh/c/abc' } }),
       '[Started from Durango Chat: https://durango.sh/c/abc]\n\nfix it'
     );
+    const prompt = '  Follow these steps:\n\n    preserve indentation\n';
+    assert.equal(buildDispatchPrompt({ origin: 'chat', prompt, threadId: 't1' }), '[Sent from Durango Chat]\n\n' + prompt);
     assert.equal(buildDispatchPrompt({ prompt: 'x', sourceChat: null }), '[Started from Durango Chat]\n\nx');
   });
 

@@ -333,7 +333,8 @@ export const buildDispatchPrompt = (dispatch) => {
   const url = dispatchSourceUrl(dispatch);
   const verb = dispatch?.threadId ? 'Sent from' : 'Started from';
   const header = url ? `[${verb} ${label}: ${url}]` : `[${verb} ${label}]`;
-  return `${header}\n\n${String(dispatch?.prompt ?? '').trim()}`;
+  const prompt = String(dispatch?.prompt ?? '');
+  return `${header}\n\n${dispatch?.origin === 'chat' ? prompt : prompt.trim()}`;
 };
 
 /** A follow-up dispatch the thread took as the reply to its pending "Needs you" request. */

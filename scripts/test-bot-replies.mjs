@@ -293,7 +293,7 @@ try {
     assert.ok(!buildMachinePayload({ machineId: 'm', name: 'Mac', platform: 'darwin', projects: [] }).capabilities.includes(BOT_REPLIES_CAPABILITY));
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'Mac', platform: 'darwin', projects: [], sourceCheckout: true, extraCapabilities: [BOT_REPLIES_CAPABILITY] }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'source-checkout', 'api-source-checkout', BOT_REPLIES_CAPABILITY]
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'source-checkout', 'api-source-checkout', BOT_REPLIES_CAPABILITY]
     );
     let offered = true;
     const registrations = [];

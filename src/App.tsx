@@ -5537,7 +5537,8 @@ const App: React.FC = () => {
       }
       const turnAttachments = [...attachments];
       const userContent = promptText || (attachments.length > 0 ? 'Attached file' : '');
-      let agentPrompt = buildPromptWithAttachments(promptText, attachments);
+      // A dispatch already has its provenance header and the original brief.
+      let agentPrompt = attachments.length ? buildPromptWithAttachments(promptText, attachments) : promptText;
       // Claude and Antigravity expand slash commands (/goal, /compact, …) only
       // at the very start of the prompt, so added context goes after them.
       const preserveSlashCommandStart =
@@ -9668,7 +9669,7 @@ const App: React.FC = () => {
         return { ok: false, error: 'That thread runs on another machine.' };
       }
       if (command.kind === 'runTurn') {
-        const promptText = (command.prompt ?? '').trim();
+        const promptText = command.durangoDispatch?.origin === 'chat' ? command.prompt ?? '' : (command.prompt ?? '').trim();
         if (!promptText && !(command.attachments?.length ?? 0)) return { ok: false, error: 'Empty prompt.' };
         // Main already dropped unknown access modes / effort values; re-validate
         // here so the thread never stores a value the local picker could not set.
