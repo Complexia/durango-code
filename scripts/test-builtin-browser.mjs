@@ -1188,7 +1188,39 @@ try {
       manager.userActions.select({ tabId: parityTabId });
       const activeStatus = await run('browser_status', {}, parityCaller);
       assert.match(activeStatus.text, new RegExp(`- ${parityTabId} · .* · active`), 'visible built-in tab flagged active');
-      manager.userActions.setVisible(false);
+      // Take over must recover the live native view even if its attachment
+      // no longer matches the panel's cached visibility. Keep this test
+      // window hidden and observe the focus request without activating it.
+      {
+        const view = parityTab.view;
+        const wc = view.webContents;
+        const originalFocus = wc.focus;
+        const originalIsFocused = window.isFocused;
+        let focusRequests = 0;
+        wc.focus = () => { focusRequests += 1; };
+        window.isFocused = () => true;
+        try {
+          await wc.executeJavaScript('window.__draft = "keep me"');
+          window.contentView.removeChildView(view);
+          assert.deepEqual(manager.userActions.takeControl({ tabId: parityTabId }), { ok: true });
+          assert.equal(window.contentView.children.at(-1), view, 'the page is back on top for native input');
+          assert.equal(view.getVisible(), true);
+          assert.deepEqual(view.getBounds(), { x: 0, y: 0, width: 800, height: 600 });
+          assert.equal(focusRequests, 1, 'Take over transfers keyboard focus to the page');
+          assert.equal(await wc.executeJavaScript('window.__draft'), 'keep me', 'handoff preserves the document');
+          manager.userActions.setBounds({ x: 0, y: 0, width: 800, height: 600 });
+          assert.equal(focusRequests, 1, 'layout updates leave toolbar focus alone');
+          manager.userActions.releaseControl({ tabId: parityTabId });
+          manager.userActions.setVisible(false);
+          manager.userActions.takeControl({ tabId: parityTabId });
+          assert.equal(focusRequests, 1, 'a hidden tab cannot take focus');
+          assert.equal(view.getVisible(), false);
+          manager.userActions.releaseControl({ tabId: parityTabId });
+        } finally {
+          window.isFocused = originalIsFocused;
+          wc.focus = originalFocus;
+        }
+      }
 
       // 4) Submit/Enter navigation settling updates navEpoch and returns destination page inline.
       const formNav = await run('browser_navigate', { tab: parityTabId, url: `${origin}/nav-submit` }, parityCaller);
@@ -1913,10 +1945,14 @@ try {
         const { tab: driven } = await idleManager.openTabForAgent(idleCaller, { url: `${origin}/two` });
         idleManager.userActions.takeControl({ tabId: driven.id });
         const { tab: watched } = await idleManager.openTabForAgent(idleCaller, { url: `${origin}/two` });
+        await sleep(650);
+        assert.equal(watched.asleep, true, 'an idle hidden tab starts asleep');
         idleManager.userActions.setBounds({ x: 0, y: 0, width: 400, height: 300 });
         idleManager.userActions.setVisible(true);
         idleManager.userActions.select({ tabId: watched.id });
+        assert.equal(watched.view.webContents.getBackgroundThrottling(), false, 'expanding wakes the tab');
         await sleep(3700);
+        assert.equal(watched.asleep, false, 'the expanded page stays awake without agent activity');
         assert.equal(idleManager.tabs.has(tab.id), false, 'an unused agent tab closed by itself');
         assert.ok(idleManager.tabs.has(userTab.tabId), "the person's tab stays");
         assert.ok(idleManager.tabs.has(driven.id), 'a tab the person drives stays');

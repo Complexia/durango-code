@@ -196,10 +196,10 @@ export const createBrowserManager = ({
 
   // ---- Layout -------------------------------------------------------------------
 
-  const attachToWindow = (tab) => {
+  const attachToWindow = (tab, { reattach = false } = {}) => {
     const window = getWindow();
     if (!window || window.isDestroyed()) return;
-    if (tab.window === window) return;
+    if (tab.window === window && !reattach) return;
     try {
       tab.window?.contentView?.removeChildView(tab.view);
     } catch {}
@@ -209,26 +209,26 @@ export const createBrowserManager = ({
     // window keeps a 0×0 viewport.
     tab.view.setBounds(tab.bounds);
     tab.view.setVisible(tab.visible);
+    return window;
   };
 
   const applyLayout = () => {
     for (const tab of tabs.values()) {
-      attachToWindow(tab);
-      const show = tab.id === visibleTabId && panelVisible && panelBounds;
+      const show = Boolean(tab.id === visibleTabId && panelVisible && panelBounds);
+      const revealing = show && !tab.visible;
+      // Rejoin the native view hierarchy on reveal, including for personal
+      // tabs. Routine panel measurements must leave input and focus alone.
+      attachToWindow(tab, { reattach: revealing });
       if (show) {
         tab.bounds = panelBounds;
         tab.view.setBounds(panelBounds);
         tab.shown = true;
-        // Re-adding moves the view above any other child view.
-        try {
-          tab.window?.contentView.addChildView(tab.view);
-        } catch {}
       }
-      const nextVisible = Boolean(show);
-      if (tab.visible !== nextVisible) {
-        tab.visible = nextVisible;
-        tab.view.setVisible(nextVisible);
-      }
+      if (tab.visible === show) continue;
+      tab.visible = show;
+      if (show) resumeTab(tab);
+      else if (!tab.awakeUses) scheduleSleep(tab);
+      tab.view.setVisible(show);
     }
   };
 
@@ -1094,10 +1094,14 @@ export const createBrowserManager = ({
     if (!tabs.has(tab.id) || tab.awakeUses > 0 || tab.asleep) return;
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return;
-    try {
-      wc.setBackgroundThrottling(true);
-    } catch {}
-    tab.asleep = true;
+    // A person can keep using the expanded page without any agent calls.
+    // Still retire idle automation even while the view is on screen.
+    if (!tab.visible) {
+      try {
+        wc.setBackgroundThrottling(true);
+      } catch {}
+      tab.asleep = true;
+    }
     void stopCompositorStream(tab).catch(() => {});
     // Focus emulation also keeps a hidden page rendering on its own.
     if (tab.focusEmulated) void setFocusEmulation(tab, false);
@@ -1106,6 +1110,16 @@ export const createBrowserManager = ({
   const scheduleSleep = (tab) => {
     if (tab.sleepTimer) clearTimeout(tab.sleepTimer);
     tab.sleepTimer = setTimeout(() => sleepTab(tab), awakeIdleMs);
+  };
+
+  const resumeTab = (tab) => {
+    const wc = tab.view.webContents;
+    if (!wc.isDestroyed() && tab.asleep) {
+      try {
+        wc.setBackgroundThrottling(false);
+      } catch {}
+      tab.asleep = false;
+    }
   };
 
   /**
@@ -1125,13 +1139,7 @@ export const createBrowserManager = ({
       tab.awakeUses = Math.max(0, tab.awakeUses - 1);
       if (tab.awakeUses === 0 && tabs.has(tab.id)) scheduleSleep(tab);
     };
-    const wc = tab.view.webContents;
-    if (!wc.isDestroyed() && tab.asleep) {
-      try {
-        wc.setBackgroundThrottling(false);
-      } catch {}
-      tab.asleep = false;
-    }
+    resumeTab(tab);
     if (focus && !tab.focusEmulated && tab.controller !== 'user') await setFocusEmulation(tab, true);
     return release;
   };
@@ -2187,6 +2195,20 @@ export const createBrowserManager = ({
 
   // ---- Renderer (person) actions --------------------------------------------------------
 
+  const giveControlToUser = (tab) => {
+    tab.controller = 'user';
+    void stopCompositorStream(tab).catch(() => {});
+    if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
+    void setFocusEmulation(tab, false);
+
+    // Restore native hit testing and keyboard focus together. Reattach the
+    // existing view, preserving the page, form state and navigation history.
+    // Never pull focus away from a dialog or into a hidden/background tab.
+    if (!tab.visible || tab.dialog || tab.crashed || tab.view.webContents.isDestroyed()) return;
+    const window = attachToWindow(tab, { reattach: true });
+    if (window?.isFocused()) tab.view.webContents.focus();
+  };
+
   const userActions = {
     list: () => state(),
     create: async ({ url, projectPath, threadId } = {}) => {
@@ -2359,10 +2381,7 @@ export const createBrowserManager = ({
     takeControl: ({ tabId }) => {
       const tab = findTab(tabId);
       if (!tab) return { ok: false };
-      tab.controller = 'user';
-      void stopCompositorStream(tab).catch(() => {});
-      if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
-      void setFocusEmulation(tab, false);
+      giveControlToUser(tab);
       scheduleState();
       return { ok: true };
     },
@@ -2395,13 +2414,10 @@ export const createBrowserManager = ({
       tab.ownerKey = USER_OWNER;
       tab.threadId = null;
       tab.agentId = null;
-      tab.controller = 'user';
       for (const [owner, id] of lastTabByOwner) {
         if (id === tab.id) lastTabByOwner.delete(owner);
       }
-      void stopCompositorStream(tab).catch(() => {});
-      if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
-      void setFocusEmulation(tab, false);
+      giveControlToUser(tab);
       scheduleState();
       return { ok: true };
     },

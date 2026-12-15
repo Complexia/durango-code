@@ -114,7 +114,10 @@ The user's logins live in their Chrome, never in the built-in browser
   Mutating tools need ownership; status and snapshots work on any tab of the
   caller's thread family (driver thread + spawned subagent threads; the
   renderer sends child → parent links). User tabs need **Let agent use**.
-- **Take over** sets the controller to `user`; agent actions then fail with
+- **Take over** sets the controller to `user`. It reattaches the visible
+  page to the front of the window and gives it keyboard focus in the active
+  window. **Revoke** does the same for a tab the person shared. Both preserve
+  the loaded document. Agent actions then fail with
   "The user is controlling tab tN; wait or ask them." Real keyboard or mouse
   input in a page delays agent actions for 750 ms. Access is checked again
   after every wait in `runOnTab` and right before an action sends input
@@ -193,13 +196,14 @@ The user's logins live in their Chrome, never in the built-in browser
   result of the action that started it tell the agent what happened.
 - Limits: 6 tabs per owner, 20 in all. A deleted thread's tabs close.
 - Wake and sleep: tabs are created with `backgroundThrottling: false` so a
-  hidden agent tab paints, runs timers and can be captured. 10 s after its last
-  use (`TAB_AWAKE_IDLE_MS`) a tab goes back to Chromium's normal background
+  hidden agent tab paints, runs timers and can be captured. Expanding the panel
+  wakes the selected page and keeps it awake while visible. After 10 s hidden
+  and unused (`TAB_AWAKE_IDLE_MS`), a tab goes back to Chromium's normal background
   throttling and drops CDP focus emulation, which on its own keeps a hidden
   page rendering. Both are needed: re-enabling throttling alone leaves a hidden
   focus-emulated tab running its timers at full rate. Every agent tool call
   (reads included) and every corner-preview `thumbnail` wakes the tab first
-  (`wakeTab`). A visible tab is never throttled by Chromium either way.
+  (`wakeTab`).
 - Idle close: an agent tab nobody has used for 15 minutes
   (`AGENT_TAB_IDLE_CLOSE_MS`) closes by itself, for agents that forget
   `browser_close` or die while their thread still looks busy (a finished
