@@ -1353,6 +1353,12 @@ export type RemoteCommandRequest = {
       /** The new thread's title (a bot's task title). */
       title?: string;
       sourceUrl: string | null;
+      /** Main's local policy snapshot for a Chat follow-up, rechecked when claimed. */
+      threadAccess?: {
+        ceiling: 'read-only' | 'workspace-write' | 'full-access';
+        projectId: string | null;
+        ownerAccessChange: boolean;
+      };
       requestedAccessMode: 'ask' | 'auto-edit' | 'read-only' | 'workspace-write' | 'full-access' | null;
     };
   };

@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-import { remoteAgentSettingsPatch } from '../src/app/remote-control-policy.ts';
+import { claimRemoteThreadStart, remoteAgentSettingsPatch, remoteThreadAccess } from '../src/app/remote-control-policy.ts';
 import { codexReasoningEffortForModel } from '../src/main/models.js';
 import { DurangoError, createDurangoClient } from '../src/main/durango-client.js';
 import {
@@ -173,7 +173,7 @@ try {
         { id: 'p1', name: 'futuremail', repoId: 'repo_fm' },
         { id: 'p2', name: 'Billing', repoId: null },
       ],
-      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode'],
+      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change'],
       models: [],
     });
     assert.equal(buildMachinePayload({ machineId: 'd', name: '', platform: 'darwin', projects }).projects.length, 3, 'null allowlist = all projects');
@@ -458,11 +458,11 @@ try {
     assert.ok(canCheckoutDispatch({ origin: 'api', project: { repoId: 'repo_new' } }, null, true), 'API runs clone with this machine sign-in');
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
     );
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], allowedProjectIds: ['p1'], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode'],
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change'],
       "'project-notes': Durango pastes no notes into threads started here"
     );
 
@@ -664,6 +664,101 @@ try {
     assert.equal(capThreadAccessMode('full-access', 'read-only'), 'read-only');
     assert.equal(capThreadAccessMode('read-only', 'full-access'), 'read-only');
     assert.equal(capThreadAccessMode(undefined, 'full-access'), 'read-only', 'unknown thread access = read-only');
+  });
+
+  await test('a Chat grant cannot cross an account switch during the claim poll', async () => {
+    const before = session.value;
+    server.always('POST', '/api/v1/code/dispatches/claim', () => {
+      session.value = { token: 'other-session', user: { id: 'user_2' } };
+      return { json: { dispatch: dispatchWire({ origin: 'chat', threadId: 't', accessMode: 'full-access', ownerAccessChange: true }) } };
+    });
+    try {
+      await assert.rejects(client.claimDispatch({ machineId: 'm' }), { code: 'account_changed' });
+    } finally {
+      session.value = before;
+    }
+  });
+
+  await test('only an exact Chat grant can raise access on the local renderer thread', () => {
+    const thread = { projectId: 'p1', accessMode: 'read-only' };
+    const threadAccess = { ownerAccessChange: true, projectId: 'p1', ceiling: 'full-access' };
+    const grant = { origin: 'chat', followUp: true, requestedAccessMode: 'full-access', threadAccess };
+    for (const dispatch of [
+      undefined, { ...grant, origin: 'api' }, { ...grant, origin: 'bot' }, { ...grant, botId: 'bot' },
+      { ...grant, followUp: false }, { ...grant, threadAccess: undefined },
+      { ...grant, requestedAccessMode: 'workspace-write' }, { ...grant, requestedAccessMode: 'auto-edit' },
+      ...[{ ceiling: 'workspace-write' }, { projectId: 'p2' }, { ownerAccessChange: false }]
+        .map(change => ({ ...grant, threadAccess: { ...threadAccess, ...change } })),
+    ]) {
+      assert.ok(remoteThreadAccess(thread, 'full-access', dispatch).error);
+    }
+    const keep = { ...grant, requestedAccessMode: null };
+    assert.deepEqual(remoteThreadAccess(thread, 'full-access', keep), { mode: 'read-only', save: false });
+    assert.deepEqual(remoteThreadAccess({ ...thread, accessMode: 'full-access' }, 'workspace-write', {
+      ...keep, threadAccess: { ...threadAccess, ceiling: 'workspace-write' },
+    }), { mode: 'workspace-write', save: false });
+    assert.deepEqual(remoteThreadAccess({ ...thread, accessMode: 'full-access' }, 'full-access', grant),
+      { mode: 'full-access', save: false });
+  });
+
+  await test('stopped Chat thread resumes in place, preserves omitted access and reports the launched selection', async () => {
+    const thread = { id: 'stopped', projectId: 'p1', accessMode: 'read-only', agentSessionIds: { codex: 'session' } };
+    const queue = [
+      { id: 'omit', accessMode: null, prompt: 'full access' },
+      { id: 'workspace', accessMode: 'workspace-write', ownerAccessChange: true },
+      { id: 'raise', accessMode: 'full-access', ownerAccessChange: true },
+      { id: 'same', accessMode: 'full-access', ownerAccessChange: true },
+      { id: 'lower', accessMode: 'read-only' },
+      { id: 'race', accessMode: 'full-access', ownerAccessChange: true },
+      { id: 'denied', accessMode: 'full-access', ownerAccessChange: true },
+    ];
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    for (const { id } of queue) server.always('POST', `/api/v1/code/dispatches/${id}`, () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async (_req, body) => {
+      assert.equal(body.supportsThreadAccessChange, true);
+      await nextTick();
+      return { json: { dispatch: queue.length ? dispatchWire({ origin: 'chat', threadId: thread.id, ...queue.shift() }) : null } };
+    });
+    const settings = { enabled: true, maxRunning: 1, accessMode: 'full-access', allowedProjectIds: ['p1'] };
+    const starts = [];
+    const writes = [];
+    const { worker } = makeWorker({ deps: {
+      getThread: async id => id === thread.id ? thread : undefined,
+      startRun: async ({ threadId, dispatch, accessMode, threadAccess, authorized }) => {
+        starts.push(dispatch.id);
+        const result = remoteThreadAccess(thread, accessMode, {
+          origin: dispatch.origin, followUp: true, requestedAccessMode: dispatch.accessMode, threadAccess,
+        });
+        if (result.error) return { ok: false, error: result.error };
+        if (dispatch.id === 'race') worker.configure({ settings: { ...settings, accessMode: 'workspace-write' }, projects });
+        const claimed = await claimRemoteThreadStart(authorized, () => {
+          if (result.save) {
+            thread.accessMode = result.mode;
+            writes.push(result.mode);
+          }
+        });
+        if (!claimed) return { ok: false, error: 'Policy changed' };
+        return { ok: true, threadId, modelId: 'codex:test', reasoningEffort: 'high', accessMode: result.mode };
+      },
+    } });
+    worker.configure({ settings, projects });
+    worker.accountChanged(true);
+    for (const [id, expected] of [['omit', 'read-only'], ['workspace', 'workspace-write'], ['raise', 'full-access'],
+      ['same', 'full-access'], ['lower', 'read-only']]) {
+      await waitUntil(() => reports(id).length, id);
+      assert.equal(reports(id)[0].status, 'running', JSON.stringify(reports(id)));
+      assert.equal(reports(id)[0].codeThreadId, thread.id);
+      assert.equal(reports(id)[0].effective.accessMode, expected);
+      assert.equal(thread.agentSessionIds.codex, 'session');
+      await worker.settle({ dispatchId: id, threadId: thread.id, outcome: 'finished', summary: 'Done' });
+    }
+    await waitUntil(() => reports('denied').length, 'policy denial');
+    assert.equal(reports('race')[0].status, 'failed');
+    assert.equal(reports('denied')[0].status, 'failed');
+    assert.match(reports('denied')[0].error, /allows at most workspace-write/);
+    assert.equal(reports('denied')[0].effective, undefined);
+    assert.ok(!starts.includes('denied'));
+    assert.deepEqual(writes, ['workspace-write', 'full-access', 'read-only']);
   });
 
   await test('follow-up project: the thread must be here and its project allowlisted', () => {

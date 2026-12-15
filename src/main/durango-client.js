@@ -438,6 +438,7 @@ const normalizeDispatch = (dispatch) => {
   return {
     id: dispatch.id,
     origin: dispatch.origin === 'api' ? 'api' : 'chat',
+    ...(dispatch.ownerAccessChange === true && dispatch.origin === 'chat' ? { ownerAccessChange: true } : {}),
     prompt: str(dispatch.prompt),
     project: { id: optional(project.id), name: optional(project.name), repoId: optional(project.repoId) },
     modelId: optional(dispatch.modelId),
@@ -599,9 +600,10 @@ export const createDurangoClient = ({
   const chatUrls = createChatUrlMemory();
   // Advertised by GET /api/v1/bots (`pendingAttachments: true`): null until known.
   let pendingBotAttachmentsSupported = null;
-  const request = async (method, apiPath, { query, body, form, timeout = timeoutMs, signal, headers: extraHeaders, account } = {}) => {
+  const request = async (method, apiPath, { query, body, form, timeout = timeoutMs, signal, headers: extraHeaders, account, pinAccount = false } = {}) => {
     const session = await readSession();
     if (!session?.token) throw notSignedIn();
+    if (pinAccount) account = accountKeyOf(session);
     // Pinned to an account: checked again once the key is in hand (and after
     // a refresh), so a switch midway never sends this to the other account.
     const checkAccount = async () => {
@@ -655,6 +657,8 @@ export const createDurangoClient = ({
           { status: response.status, apiCode: errorCodeFrom(data) }
         );
       }
+      // A long poll can finish after the desktop has switched accounts.
+      if (pinAccount && data?.dispatch) await checkAccount();
       return data ?? {};
     }
   };
@@ -734,7 +738,8 @@ export const createDurangoClient = ({
     async claimDispatch({ machineId, waitMs = DISPATCH_CLAIM_WAIT_MS, signal, settingsOnly } = {}) {
       const wait = clampInt(waitMs, 0, DISPATCH_CLAIM_WAIT_MS, DISPATCH_CLAIM_WAIT_MS);
       const data = await request('POST', '/code/dispatches/claim', {
-        body: { machineId, waitMs: wait, supportsPersistence: true, ...(settingsOnly ? { settingsOnly: true } : {}) },
+        pinAccount: true,
+        body: { machineId, waitMs: wait, supportsPersistence: true, supportsThreadAccessChange: true, ...(settingsOnly ? { settingsOnly: true } : {}) },
         timeout: wait + (DISPATCH_CLAIM_TIMEOUT_MS - DISPATCH_CLAIM_WAIT_MS),
         signal,
       });

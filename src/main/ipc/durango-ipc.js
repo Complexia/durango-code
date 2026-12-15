@@ -265,7 +265,7 @@ export function registerDurangoIpc({
       };
     },
     listModels: listDispatchModels,
-    startRun: ({ dispatch, project, threadId, prompt, accessMode, modelId, reasoningEffort }) =>
+    startRun: ({ dispatch, project, threadId, prompt, accessMode, modelId, reasoningEffort, threadAccess, authorized }) =>
       requestDispatchRendererCommand({
         kind: 'runTurn',
         ...(typeof dispatch.persistent === 'boolean' ? { persistent: dispatch.persistent } : {}),
@@ -289,8 +289,9 @@ export function registerDurangoIpc({
           followUp: Boolean(threadId),
           sourceUrl: dispatchSourceUrl(dispatch),
           requestedAccessMode: dispatch.accessMode,
+          ...(threadAccess ? { threadAccess } : {}),
         },
-      }),
+      }, undefined, authorized),
     setPersistence: (threadId, persistent, applyNow, callerAccessMode, liveDispatchId, authorized) =>
       requestDispatchRendererCommand({ kind: 'setDispatchPersistence', threadId, persistent, applyNow, callerAccessMode, liveDispatchId }, 30_000, authorized),
     stopRun: (threadId, stopDispatchId) =>

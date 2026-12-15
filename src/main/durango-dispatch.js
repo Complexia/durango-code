@@ -39,7 +39,7 @@ export const DISPATCH_ACCESS_MODES = ['read-only', 'workspace-write', 'full-acce
 // tool (project-notes-tool.js), so Durango pastes none into bot-started threads.
 // 'access-modes': understands canonical access modes ('read-only',
 // 'workspace-write', 'full-access') in addition to legacy 'ask' / 'auto-edit'.
-export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode'];
+export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change'];
 /** Most models a machine lists to Durango (OpenCode alone can have hundreds). */
 export const MAX_REGISTERED_MODELS = 1000;
 /**
@@ -769,10 +769,34 @@ export const createDispatchWorker = ({
           resolvedModel = model.model;
         }
       }
+      const ceiling = settings.accessMode;
       const accessMode =
         followUpThread && !dispatch.accessMode
-          ? capThreadAccessMode(followUpThread.accessMode, settings.accessMode)
-          : clampDispatchAccessMode(dispatch.accessMode, settings.accessMode);
+          ? capThreadAccessMode(followUpThread.accessMode, ceiling)
+          : clampDispatchAccessMode(dispatch.accessMode, ceiling);
+      // Only the authenticated Chat queue can grant a writable change.
+      // Never treat a clamp, a legacy default or an omitted mode as a grant.
+      const ownerAccessChange = dispatch.ownerAccessChange === true;
+      if (ownerAccessChange) {
+        if (!chatChoice || !followUpThread || !resolved.project ||
+            !['workspace-write', 'full-access'].includes(dispatch.accessMode)) {
+          await fail(entry, 'Invalid Chat access change. Check the thread and its local project.');
+          return;
+        }
+        if (accessMode !== dispatch.accessMode) {
+          await fail(entry, `Access change denied. Requested ${dispatch.accessMode}, but this machine allows at most ${ceiling}. Nothing ran.`);
+          return;
+        }
+      }
+      const authorized = followUpThread ? () => {
+        if (!current() || settings.accessMode !== ceiling) return false;
+        const live = resolveFollowUpProject(dispatch, followUpThread.projectId, projects, settings.allowedProjectIds);
+        return live.ok && (!ownerAccessChange || Boolean(live.project));
+      } : undefined;
+      if (authorized && (!(await isSignedIn()) || !authorized())) {
+        await fail(entry, 'The account or machine policy changed before this follow-up could start.');
+        return;
+      }
       let result;
       try {
         result = await startRun({
@@ -781,6 +805,10 @@ export const createDispatchWorker = ({
           threadId: followUpThreadId,
           prompt: buildDispatchPrompt(dispatch),
           accessMode,
+          authorized,
+          ...(chatChoice && followUpThread ? {
+            threadAccess: { ceiling, projectId: followUpThread.projectId, ownerAccessChange },
+          } : {}),
           // A follow-up keeps its thread's model unless the caller named one.
           modelId,
           reasoningEffort: dispatch.persistent ? 'persistent' : chatChoice
@@ -791,7 +819,9 @@ export const createDispatchWorker = ({
         result = { ok: false, error: error?.message ?? String(error) };
       }
       if (!result?.ok || !result.threadId) {
-        await fail(entry, result?.error || 'The agent could not start.');
+        await fail(entry, authorized && !authorized()
+          ? 'The account or machine policy changed before this follow-up could start.'
+          : result?.error || 'The agent could not start.');
         return;
       }
       // A bot's follow-up to a thread waiting on a "Needs you" request went

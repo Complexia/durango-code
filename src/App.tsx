@@ -221,6 +221,7 @@ import {
   remoteAgentSettingsPatch,
   remoteControlIsAuthenticated,
   remoteModelEfforts,
+  remoteThreadAccess,
   remoteThreadRunError,
   remoteThreadRuntime,
   reportedSubagentSettingsPatch,
@@ -936,6 +937,7 @@ const App: React.FC = () => {
         fromAgent?: boolean,
         botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
         turnOptions?: {
+          followUpAccess?: RemoteCommandRequest['command']['accessMode'];
           codexCompact?: boolean;
           codexPlan?: boolean;
           queuedMessageId?: string;
@@ -5388,6 +5390,7 @@ const App: React.FC = () => {
       // reports delivered in the continuation run's work log without adding a
       // user message bubble to the main chat transcript).
       turnOptions?: {
+        followUpAccess?: RemoteCommandRequest['command']['accessMode'];
         codexCompact?: boolean;
         codexPlan?: boolean;
         queuedMessageId?: string;
@@ -5803,12 +5806,12 @@ const App: React.FC = () => {
         prompt: agentPrompt,
         ...(antigravitySystemPromptAppend ? { systemPromptAppend: antigravitySystemPromptAppend } : {}),
         modelId: model.id,
-        accessMode:
+        accessMode: turnOptions?.followUpAccess ?? (
           model.providerId === 'antigravity'
             ? (thread.accessMode ?? 'full-access')
             : thread.accessMode === 'auto'
               ? 'workspace-write'
-              : (thread.accessMode ?? 'full-access'),
+              : (thread.accessMode ?? 'full-access')),
         resumeSessionId: thread.agentSessionIds?.[providerId],
         ...(providerId === 'codex' && thread.codexForkPoint?.sessionId === thread.agentSessionIds?.codex
           ? { codexLastTurnId: thread.codexForkPoint?.turnId } : {}),
@@ -5978,6 +5981,7 @@ const App: React.FC = () => {
       fromAgent?: boolean,
       botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
       turnOptions?: {
+        followUpAccess?: RemoteCommandRequest['command']['accessMode'];
         codexCompact?: boolean;
         codexPlan?: boolean;
         queuedMessageId?: string;
@@ -9738,6 +9742,8 @@ const App: React.FC = () => {
         let createdThread = false;
         let turnModelId: string | undefined;
         let applyClaimedSettings: (() => void) | undefined;
+        let followUpAccess: typeof requestedAccessMode;
+        let saveAccessOnStart: (() => void) | undefined;
         if (command.threadId) {
           const thread = state.threads.find((candidate) => candidate.id === command.threadId);
           if (!thread) return { ok: false, error: 'Thread not found on this machine.' };
@@ -9802,25 +9808,23 @@ const App: React.FC = () => {
           ) {
             patch.modelId = command.modelId;
           }
-          if (requestedAccessMode && requestedAccessMode !== thread.accessMode) {
-            const accessRank: Record<string, number> = {
-              'read-only': 0,
-              'workspace-write': 1,
-              auto: 1,
-              'full-access': 2,
-            };
-            const currentMode =
-              typeof thread.accessMode === 'string' && thread.accessMode.trim() ? thread.accessMode.trim() : '';
-            const currentRank = currentMode ? (currentMode in accessRank ? accessRank[currentMode] : 0) : 2;
-            const requestedRank = requestedAccessMode in accessRank ? accessRank[requestedAccessMode] : 2;
-            if (requestedRank > currentRank) {
-              return {
-                ok: false,
-                threadId: thread.id,
-                error: 'Cannot escalate access mode on an existing thread remotely.',
+          if (command.durangoDispatch?.threadAccess && (thread.subagent || !requestedAccessMode)) {
+            return { ok: false, threadId: thread.id, error: 'This thread cannot accept the requested access mode.' };
+          }
+          if (requestedAccessMode) {
+            const access = remoteThreadAccess(thread, requestedAccessMode, command.durangoDispatch);
+            if ('error' in access) return { ok: false, threadId: thread.id, error: access.error };
+            if (command.durangoDispatch?.threadAccess) {
+              followUpAccess = access.mode;
+              // The driver receives the selection directly. A failed launch must
+              // not leave the picker elevated or overwrite a newer local choice.
+              if (access.save) saveAccessOnStart = () => {
+                const latest = findThread(useOrionStore.getState().threads, thread.id);
+                if (latest && latest.projectId === thread.projectId && latest.accessMode === thread.accessMode) {
+                  updateThread(thread.id, { accessMode: access.mode });
+                }
               };
-            }
-            patch.accessMode = requestedAccessMode;
+            } else if (access.save) patch.accessMode = access.mode;
           }
           // Apply provider-specific agent settings against the model that will
           // actually run (pending model switch, else the thread's current one).
@@ -9836,11 +9840,20 @@ const App: React.FC = () => {
               claudeContextWindow: requestedClaudeContextWindow,
             }) as Partial<Thread>
           );
-          if (Object.keys(patch).length > 0) {
+          if (Object.keys(patch).length > 0 || followUpAccess) {
             // Renderer preparation (including linked-task refresh below) may
             // outlive the remote command. Commit controller-requested thread
             // settings only after main atomically claims the command.
-            applyClaimedSettings = () => updateThread(thread.id, patch);
+            applyClaimedSettings = () => {
+              if (followUpAccess) {
+                const latest = useOrionStore.getState().threads.find((item) => item.id === thread.id);
+                if (!latest || latest.remote || latest.subagent || latest.projectId !== thread.projectId ||
+                    latest.accessMode !== thread.accessMode) {
+                  throw new Error('The thread or its access changed before launch. Check its settings and try again.');
+                }
+              }
+              if (Object.keys(patch).length) updateThread(thread.id, patch);
+            };
           }
           threadId = thread.id;
         } else {
@@ -9926,7 +9939,9 @@ const App: React.FC = () => {
         // Parse on the authoritative host so existing web clients gain the fix
         // as soon as Desktop is updated. Claude's own `/review` remains an
         // ordinary Claude slash command and deliberately falls through.
-        const reviewCommand = parseCodexReviewCommand(promptText);
+        // Chat follow-ups carry a provenance header and always use the
+        // normal turn path, which checks startup before saving access.
+        const reviewCommand = followUpAccess ? null : parseCodexReviewCommand(promptText);
         const turnModel = findAgentModel(
           agentModelsRef.current,
           turnModelId ?? thread?.modelId ?? defaultAgentModelId
@@ -10013,14 +10028,18 @@ const App: React.FC = () => {
             : 0;
         if (dispatch && !createdThread) {
           const accessLabel =
-            accessModeOptions.find((option) => option.value === (requestedAccessMode ?? thread!.accessMode))?.label ??
+            accessModeOptions.find((option) => option.value === (followUpAccess ?? requestedAccessMode ?? thread!.accessMode))?.label ??
             'Read only';
-          addMessageToThread(threadId, {
-            role: 'system',
-            content:
-              `Follow-up sent remotely from ${dispatchSource}${dispatch.sourceUrl ? ` (${dispatch.sourceUrl})` : ''}. ` +
-              `Access: ${accessLabel}. Review the changes before you ship them.`,
-          });
+          const applySettings = applyClaimedSettings;
+          applyClaimedSettings = () => {
+            applySettings?.();
+            addMessageToThread(threadId, {
+              role: 'system',
+              content:
+                `Follow-up sent remotely from ${dispatchSource}${dispatch.sourceUrl ? ` (${dispatch.sourceUrl})` : ''}. ` +
+                `Access: ${accessLabel}. Review the changes before you ship them.`,
+            });
+          };
         } else if (dispatch) {
           // A bot's thread is titled after its task (threads from older versions start with a project-notes block).
           const firstLine =
@@ -10125,6 +10144,7 @@ const App: React.FC = () => {
               remoteBotTurnTrigger,
               {
                 shouldCancel: isRemoteTurnCancelled,
+                followUpAccess,
                 ...(typeof command.hopDepth === 'number' ||
                 (Array.isArray(command.remoteOriginChain) && command.remoteOriginChain.length > 0) ||
                 command.fromAgent === true
@@ -10162,11 +10182,12 @@ const App: React.FC = () => {
         if (!result.ok && createdThread) {
           useOrionStore.getState().deleteThread(threadId);
         }
-        if (result.ok && dispatch && result.settings?.modelId.startsWith('codex:')) {
-          // The driver's current model catalog may differ from the picker's.
+        if (result.ok && dispatch && (followUpAccess || result.settings?.modelId.startsWith('codex:'))) {
           const startup = await result.startup;
-          if (!startup.ok) return { ok: false, threadId, error: startup.error || 'Codex could not start.' };
-          result.settings.reasoningEffort = startup.codexReasoningEffort;
+          if (!startup.ok) return { ok: false, threadId, error: startup.error || 'The agent could not start.' };
+          saveAccessOnStart?.();
+          // The driver's current model catalog may differ from the picker's.
+          if (result.settings?.modelId.startsWith('codex:')) result.settings.reasoningEffort = startup.codexReasoningEffort;
         }
         if (result.ok && dispatch) {
           // From here the settle watcher reports the outcome to Durango Chat.
@@ -10192,7 +10213,7 @@ const App: React.FC = () => {
               ...(dispatch ? { threadTitle: startedThread?.title } : {}),
               ...(startedThread?.modelId ? { modelId: startedThread.modelId } : {}),
               ...(startedEffort ? { reasoningEffort: startedEffort } : {}),
-              ...(startedThread?.accessMode ? { accessMode: startedThread.accessMode } : {}),
+              ...(!followUpAccess && startedThread?.accessMode ? { accessMode: startedThread.accessMode } : {}),
               ...(dispatch ? result.settings : {}),
             }
           : { ok: false, ...(createdThread ? {} : { threadId }), error: result.error };

@@ -10,6 +10,41 @@ export const remoteThreadRunError = (modelId: string) =>
     ? 'Claude Code CLI terminal threads cannot be run through Remote Control because their output is only available in the host terminal.'
     : null;
 
+type RemoteCommand = import('../types').RemoteCommandRequest['command'];
+type TurnAccess = NonNullable<RemoteCommand['accessMode']>;
+const accessRank = (mode: string | undefined) =>
+  mode === 'full-access' ? 2 : mode === 'workspace-write' || mode === 'auto' ? 1 : 0;
+
+// Paired controllers, API keys and bots cannot raise thread permissions.
+// Only main supplies threadAccess, after checking a claimed Chat dispatch.
+export function remoteThreadAccess(
+  thread: { projectId: string; accessMode?: string },
+  selected: TurnAccess,
+  dispatch?: RemoteCommand['durangoDispatch']
+): { mode: TurnAccess; save: boolean } | { error: string } {
+  const policy = dispatch?.threadAccess;
+  const current = thread.accessMode?.trim() || 'full-access';
+  if (policy) {
+    if (dispatch.origin !== 'chat' || !dispatch.followUp || dispatch.botId || dispatch.botName ||
+        policy.projectId !== thread.projectId || accessRank(selected) > accessRank(policy.ceiling)) {
+      return { error: 'Access denied by the local project or machine policy.' };
+    }
+    if (dispatch.requestedAccessMode === null) {
+      // The live picker may have changed since main read the saved thread.
+      // Apply any ceiling to this turn alone, leaving the picker untouched.
+      const rank = Math.min(accessRank(thread.accessMode), accessRank(policy.ceiling));
+      return { mode: rank === 2 ? 'full-access' : rank === 1 ? 'workspace-write' : 'read-only', save: false };
+    }
+    if (policy.ownerAccessChange && dispatch.requestedAccessMode === selected) {
+      return { mode: selected, save: current !== selected };
+    }
+  }
+  if (accessRank(selected) > accessRank(current)) {
+    return { error: 'Raising thread access requires an explicit owner request from Durango Chat and an updated desktop.' };
+  }
+  return { mode: selected, save: thread.accessMode !== selected };
+}
+
 const GROK_REASONING = new Set(['low', 'medium', 'high']);
 const GROK_XHIGH_REASONING = new Set([...GROK_REASONING, 'xhigh']);
 // Extra High is advertised by Grok 4.6 and newer; older Grok models reject it.
