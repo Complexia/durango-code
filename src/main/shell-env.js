@@ -468,7 +468,7 @@ const envValue = (env, name) => {
 
 const isExecutableFile = async (filePath, platform = process.platform) => {
   try {
-    await fs.access(filePath, platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK);
+    if (platform !== 'win32') await fs.access(filePath, fsConstants.X_OK);
     const stats = await fs.stat(filePath);
     return stats.isFile();
   } catch {
@@ -476,32 +476,16 @@ const isExecutableFile = async (filePath, platform = process.platform) => {
   }
 };
 
-const windowsPathExtensions = (env) =>
-  String(envValue(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD')
+// npm installs an extensionless POSIX shim next to the Windows .cmd file.
+// Check only PATHEXT, once per extension in search order. Windows normally
+// looks up filenames case-insensitively, so .exe and .EXE are the same probe.
+const windowsSuffixes = (command, env) => {
+  const extensions = String(envValue(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD')
     .split(';')
-    .map((ext) => ext.trim())
+    .map((ext) => ext.trim().toLowerCase())
     .filter(Boolean);
-
-// On Windows, global npm/pnpm/yarn/bun installs place an extensionless POSIX
-// shell shim alongside `<cmd>.cmd`. Only files with a PATHEXT extension are
-// runnable directly on Windows, matching where.exe / device-toolchain.js.
-const windowsCandidates = (basePath, env) => {
-  const extensions = windowsPathExtensions(env);
-  const lower = basePath.toLowerCase();
-  const hasKnownExt = extensions.some((ext) => lower.endsWith(ext.toLowerCase()));
-  if (hasKnownExt) return [basePath];
-  const candidates = [];
-  const seen = new Set();
-  for (const ext of extensions) {
-    for (const variant of [ext.toLowerCase(), ext]) {
-      const candidate = `${basePath}${variant}`;
-      if (!seen.has(candidate)) {
-        seen.add(candidate);
-        candidates.push(candidate);
-      }
-    }
-  }
-  return candidates;
+  const lower = command.toLowerCase();
+  return extensions.some((ext) => lower.endsWith(ext)) ? [''] : [...new Set(extensions)];
 };
 
 /**
@@ -523,10 +507,11 @@ export const findExecutableInPath = async (
   const pathMod = isWin ? path.win32 : path.posix;
   const hasSeparator = trimmed.includes('/') || (isWin && trimmed.includes('\\'));
 
+  const suffixes = isWin ? windowsSuffixes(trimmed, env) : [''];
   if (hasSeparator) {
     if (!pathMod.isAbsolute(trimmed)) return null;
-    const candidates = isWin ? windowsCandidates(trimmed, env) : [trimmed];
-    for (const candidate of candidates) {
+    for (const suffix of suffixes) {
+      const candidate = trimmed + suffix;
       if (await checkExecutable(candidate, platform)) return candidate;
     }
     return null;
@@ -541,8 +526,10 @@ export const findExecutableInPath = async (
   const seen = new Set();
   for (const rawDir of String(rawPath).split(delimiter)) {
     const dir = isWin ? rawDir.trim().replace(/^"(.*)"$/, '$1') : rawDir;
-    if (!dir || !pathMod.isAbsolute(dir) || seen.has(dir)) continue;
-    seen.add(dir);
+    if (!dir || !pathMod.isAbsolute(dir)) continue;
+    const key = isWin ? pathMod.join(dir, trimmed).toLowerCase() : dir;
+    if (seen.has(key)) continue;
+    seen.add(key);
     dirs.push(dir);
   }
 
@@ -563,8 +550,8 @@ export const findExecutableInPath = async (
   for (let index = 0; index < dirs.length; index += 1) {
     const dir = dirs[index];
     const base = pathMod.join(dir, trimmed);
-    const candidates = isWin ? windowsCandidates(base, env) : [base];
-    for (const candidate of candidates) {
+    for (const suffix of suffixes) {
+      const candidate = base + suffix;
       if (!(await checkExecutable(candidate, platform))) continue;
       if (miseWrapperFallback) {
         if (isMisePathDir(dir)) return candidate;

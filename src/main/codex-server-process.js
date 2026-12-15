@@ -33,7 +33,7 @@ const groupAlive = () => {
 const signalGroup = (signal) => {
   if (!child.pid) return;
   if (process.platform === 'win32') {
-    const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     killer.on('error', () => { try { child.kill(signal); } catch {} });
     return;
   }
@@ -78,5 +78,6 @@ export const spawnCodexServerProcess = (command, args, { cwd, env = process.env,
     // An owner process-group kill must leave the supervisor alive long
     // enough to observe IPC EOF and reap the separate Codex process group.
     detached: process.platform !== 'win32',
+    windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
   });

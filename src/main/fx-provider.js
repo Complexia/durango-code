@@ -3,6 +3,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { execFileAsync, commandPathCache, resolveCommandPath, runShellCommand } from './shell-env.js';
+import { runProviderCommand } from './provider-cli.js';
 
 // ---------------------------------------------------------------------------
 // fx (Vercel Labs' coding agent harness) model routing. One fx model id is a
@@ -76,8 +77,8 @@ const fxEnv = (extra = {}) => ({
 // reports auth "missing" when no credential source resolves.
 const fxGatewayLoginAvailable = async () => {
   try {
-    const { stdout } = await runShellCommand(
-      `${FX_COMMAND} status --json </dev/null`,
+    const { stdout } = await runProviderCommand(
+      [FX_COMMAND, 'status', '--json'],
       10000,
       fxEnv({ FX_PROVIDER: 'gateway' })
     );

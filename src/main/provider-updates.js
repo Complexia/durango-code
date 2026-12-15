@@ -6,17 +6,15 @@ import { spawn } from 'node:child_process';
 import {
   execFileAsync,
   guardShellCommandForMise,
-  loginShell,
   resolveCommandPath,
   resyncShellPath,
-  runShellCommand,
   sanitizeEnvForMiseWrappers,
   shellInvocationForCommand,
-  shellQuote,
   spawnInShell,
   terminateProcessGroup,
   trackActiveProbeChild,
 } from './shell-env.js';
+import { providerCommandSpec, runProviderCommand } from './provider-cli.js';
 import { readFxConnections } from './fx-provider.js';
 import {
   authenticateAntigravityOverAcp,
@@ -76,7 +74,7 @@ export const providerUpdaterConfigs = [
     // with EEXIST against the script-managed binary. When the self-updater
     // fails or leaves the version unchanged, reinstall from the official
     // script instead of npm.
-    fallbackInstallCommand: 'curl -fsSL https://x.ai/cli/install.sh | bash',
+    fallbackInstallCommand: process.platform === 'win32' ? null : 'curl -fsSL https://x.ai/cli/install.sh | bash',
     verifyAfterUpdate: true,
     authCommands: [['login', '--oauth']],
     statusCommand: ['models'],
@@ -195,9 +193,18 @@ const appendProviderUpdateOutput = (current, chunk) => {
 export const isProviderUpdateCancelled = (error) =>
   error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.cancelled === true;
 
-export const runStreamingShellCommand = (command, options = {}) =>
-  new Promise((resolve, reject) => {
-    const { signal, onOutput, env } = options;
+export const runStreamingShellCommand = async (command, options = {}) => {
+  const { signal, onOutput } = options;
+  const env = sanitizeEnvForMiseWrappers({
+    ...process.env,
+    FORCE_COLOR: '0',
+    NO_COLOR: '1',
+    ...options.env,
+  });
+  const spec = Array.isArray(command)
+    ? await providerCommandSpec(command, env)
+    : shellInvocationForCommand(guardShellCommandForMise(command));
+  return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const error = new Error('Provider update cancelled.');
       error.name = 'AbortError';
@@ -207,15 +214,9 @@ export const runStreamingShellCommand = (command, options = {}) =>
       return;
     }
 
-    const spec = shellInvocationForCommand(guardShellCommandForMise(command));
     const child = spawn(spec.command, spec.args, {
+      env,
       ...spec.options,
-      env: sanitizeEnvForMiseWrappers({
-        ...process.env,
-        FORCE_COLOR: '0',
-        NO_COLOR: '1',
-        ...(env || {}),
-      }),
       stdio: ['ignore', 'pipe', 'pipe'],
       // A separate process group lets Abort terminate installer children such
       // as curl/npm as well as the login shell that launched them.
@@ -225,7 +226,6 @@ export const runStreamingShellCommand = (command, options = {}) =>
     let stderr = '';
     let settled = false;
     let cancelled = false;
-    let forceKillTimer = null;
     let unregisterProbe = () => {};
 
     const emitOutput = (stream, buffer) => {
@@ -237,31 +237,17 @@ export const runStreamingShellCommand = (command, options = {}) =>
       } catch {}
     };
 
-    const killProcessGroup = (signalName) => {
-      if (!child.pid) return;
-      try {
-        if (process.platform === 'win32') child.kill(signalName);
-        else process.kill(-child.pid, signalName);
-      } catch {
-        try {
-          child.kill(signalName);
-        } catch {}
-      }
-    };
-
     const abort = () => {
       if (settled || cancelled) return;
       cancelled = true;
-      killProcessGroup('SIGTERM');
-      forceKillTimer = setTimeout(() => killProcessGroup('SIGKILL'), 2000);
-      forceKillTimer.unref?.();
+      // Terminate the installer as well as its shell (taskkill /T on Windows).
+      void terminateProcessGroup(child, { forceKillDelayMs: 2000 });
     };
 
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
       unregisterProbe();
-      if (forceKillTimer) clearTimeout(forceKillTimer);
       signal?.removeEventListener('abort', abort);
       if (error) reject(error);
       else resolve(result);
@@ -280,8 +266,7 @@ export const runStreamingShellCommand = (command, options = {}) =>
     child.stdout?.on('data', (buffer) => emitOutput('stdout', buffer));
     child.stderr?.on('data', (buffer) => emitOutput('stderr', buffer));
     child.once('spawn', () => {
-      if (cancelled) killProcessGroup('SIGTERM');
-      else if (signal?.aborted) abort();
+      if (signal?.aborted) abort();
     });
     child.on('error', (error) => {
       error.stdout = stdout;
@@ -316,6 +301,7 @@ export const runStreamingShellCommand = (command, options = {}) =>
     });
     signal?.addEventListener('abort', abort, { once: true });
   });
+};
 
 // A config's versionPattern narrows what counts as the version in CLI and
 // remote output. Muse needs it: `muse --version` prints both the bare semver
@@ -326,8 +312,8 @@ export const extractVersion = (text, versionPattern) =>
 
 export const readCliVersion = async (command, versionPattern, env) => {
   try {
-    const { stdout, stderr } = await runShellCommand(
-      `${shellQuote(command)} --version`,
+    const { stdout, stderr } = await runProviderCommand(
+      [command, '--version'],
       8000,
       env
     );
@@ -361,13 +347,13 @@ export const codexPlatformPackageSpec = (
 };
 
 export const readCodexLatestVersion = async ({
-  run = runShellCommand,
+  run = runProviderCommand,
   platform = process.platform,
   arch = process.arch,
 } = {}) => {
   try {
     const { stdout } = await run(
-      `npm view ${shellQuote('@openai/codex@latest')} version optionalDependencies --json`,
+      ['npm', 'view', '@openai/codex@latest', 'version', 'optionalDependencies', '--json'],
       20000
     );
     const parsed = parseJsonFromOutput(stdout);
@@ -376,7 +362,7 @@ export const readCodexLatestVersion = async ({
     const platformSpec = codexPlatformPackageSpec(parsed?.optionalDependencies, platform, arch);
     if (!platformSpec) return version;
     const { stdout: platformStdout } = await run(
-      `npm view ${shellQuote(platformSpec)} version`,
+      ['npm', 'view', platformSpec, 'version'],
       20000
     );
     return parseVersion(platformStdout) ? version : null;
@@ -387,7 +373,7 @@ export const readCodexLatestVersion = async ({
 
 export const readNpmLatestVersion = async (packageName) => {
   try {
-    const { stdout } = await runShellCommand(`npm view ${shellQuote(packageName)} version`, 20000);
+    const { stdout } = await runProviderCommand(['npm', 'view', packageName, 'version'], 20000);
     return parseVersion(stdout);
   } catch {
     return null;
@@ -469,7 +455,7 @@ const MISE_TOOLS_CACHE_MS = 10_000;
 let miseToolsCache = null;
 const readMiseTools = () => {
   if (miseToolsCache && Date.now() - miseToolsCache.at < MISE_TOOLS_CACHE_MS) return miseToolsCache.promise;
-  const promise = runShellCommand('mise ls --installed --json', 20000)
+  const promise = runProviderCommand(['mise', 'ls', '--installed', '--json'], 20000)
     .then(({ stdout }) => JSON.parse(stdout))
     .catch(() => null);
   miseToolsCache = { at: Date.now(), promise };
@@ -484,7 +470,7 @@ export const resolveMiseTool = async (commandPath, command) => {
   let binPath = commandPath;
   try {
     // A shim resolves to mise itself; `mise which` names the real binary.
-    const { stdout } = await runShellCommand(`mise which ${shellQuote(command)}`, 15000);
+    const { stdout } = await runProviderCommand(['mise', 'which', command], 15000);
     binPath = stdout.trim().split(/\r?\n/).pop()?.trim() || commandPath;
   } catch {}
   let resolvedBinPath = binPath;
@@ -498,17 +484,18 @@ export const resolveMiseTool = async (commandPath, command) => {
 // mise holds back releases younger than its cooldown (minimum_release_age).
 // An update the user asked for wants the current release, as Omarchy's own
 // `omarchy update` does, and the check must agree with what the upgrade gets.
-const MISE_UPDATE_ENV = 'MISE_MINIMUM_RELEASE_AGE=0';
+const MISE_UPDATE_ENV = { MISE_MINIMUM_RELEASE_AGE: '0' };
 
-export const miseUpgradeCommand = (tool) => `${MISE_UPDATE_ENV} mise upgrade ${shellQuote(tool)}`;
+export const miseUpgradeCommand = (tool) => ['mise', 'upgrade', tool];
 
 // The version `mise upgrade <tool>` installs, which is the one to compare
 // against: npm or a CLI's own channel can be ahead of mise's backend.
 export const readMiseLatestVersion = async (tool, versionPattern) => {
   try {
-    const { stdout } = await runShellCommand(
-      `${MISE_UPDATE_ENV} mise latest ${shellQuote(tool)}`,
-      20000
+    const { stdout } = await runProviderCommand(
+      ['mise', 'latest', tool],
+      20000,
+      MISE_UPDATE_ENV
     );
     return extractVersion(stdout, versionPattern);
   } catch {
@@ -862,7 +849,7 @@ export const getProviderAuthStatus = async (config) => {
             timeout: 15000,
             env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
           })
-        : await runShellCommand([config.command, ...config.statusCommand].map(shellQuote).join(' '), 15000);
+        : await runProviderCommand([config.command, ...config.statusCommand], 15000);
     return parseProviderAuthStatusOutput(config, { stdout, stderr });
   } catch (error) {
     return parseProviderAuthStatusOutput(config, {
@@ -1030,8 +1017,8 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null) => 
 
   if (config.checkCommand) {
     try {
-      const command = [config.command, ...config.checkCommand].map(shellQuote).join(' ');
-      const { stdout, stderr } = await runShellCommand(command, 30000);
+      const command = [config.command, ...config.checkCommand];
+      const { stdout, stderr } = await runProviderCommand(command, 30000);
       const payload = `${stdout}\n${stderr}`.trim();
       const jsonLine = payload
         .split(/\r?\n/)
@@ -1201,7 +1188,7 @@ export const resolveProviderUpdateCommand = async (config) => {
 
   for (const args of config.updateCommands) {
     try {
-      await runShellCommand([config.command, ...args, '--help'].map(shellQuote).join(' '), 8000);
+      await runProviderCommand([config.command, ...args, '--help'], 8000);
       return args;
     } catch (error) {
       const output = getProcessErrorMessage(error);
@@ -1247,10 +1234,10 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
     };
   }
 
-  const updateCommand =
-    managedUpdateCommand ?? [config.command, ...args].map(shellQuote).join(' ');
+  const updateCommand = managedUpdateCommand ?? [config.command, ...args];
+  const updateEnv = miseTool ? { ...config.updateEnv, ...MISE_UPDATE_ENV } : config.updateEnv;
   const runUpdateCommand = (command) =>
-    runStreamingShellCommand(command, { signal, onOutput, env: config.updateEnv });
+    runStreamingShellCommand(command, { signal, onOutput, env: updateEnv });
   const readInstalledVersion = () =>
     readCliVersion(config.command, config.versionPattern, config.versionEnv);
 
@@ -1268,6 +1255,18 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
     // Some self-updaters only print a source-specific install command when
     // stdin is not a TTY. Run that command explicitly so the background
     // update path performs the install instead of reporting a no-op success.
+    if (manualInstallCommand && process.platform === 'win32') {
+      // A printed installer snippet is not a Windows argv. Surface the CLI's
+      // instructions instead of interpreting its output in cmd.exe.
+      return {
+        id: config.id,
+        label: config.label,
+        command: config.command,
+        ok: false,
+        error: `${config.label} requires a manual update.`,
+        output: outputParts.join('\n'),
+      };
+    }
     if (manualInstallCommand) {
       onPhase?.('installing');
       const manualResult = await runUpdateCommand(manualInstallCommand);
@@ -1351,7 +1350,7 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
     const fallbackCommand = managedUpdateCommand
       ? null
       : config.fallbackInstallCommand ??
-        (config.packageName ? `npm install -g ${shellQuote(`${config.packageName}@latest`)}` : null);
+        (config.packageName ? ['npm', 'install', '-g', `${config.packageName}@latest`] : null);
     if (fallbackCommand) {
       try {
         onPhase?.('installing');
@@ -1977,15 +1976,16 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
 
   for (const args of config.authCommands ?? []) {
     try {
-      const child = spawnInShell([config.command, ...args], {
-        detached: true,
+      const spec = await providerCommandSpec([config.command, ...args], {
+        ...process.env,
+        FORCE_COLOR: '0',
+        NO_COLOR: '1',
+      });
+      const child = spawn(spec.command, spec.args, {
+        ...spec.options,
+        detached: process.platform !== 'win32',
         stdio: 'ignore',
-        env: {
-          ...process.env,
-          FORCE_COLOR: '0',
-          NO_COLOR: '1',
-        },
-      }, spawn);
+      });
       const completion = new Promise((resolve) => {
         child.once('error', (error) => {
           resolve({ ok: false, error: getProcessErrorMessage(error) });

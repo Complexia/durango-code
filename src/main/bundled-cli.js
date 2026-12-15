@@ -110,6 +110,7 @@ ELECTRON_RUN_AS_NODE=1 DURANGO_CODE_NO_UPDATE_CHECK=1 DURANGO_CODE_INVOKED_AS=${
 `;
 
 const windowsShim = (alias) => `@echo off
+setlocal DisableDelayedExpansion
 rem Written by Durango Code: runs the durango-code CLI bundled with the app.
 set ELECTRON_RUN_AS_NODE=1
 set DURANGO_CODE_NO_UPDATE_CHECK=1

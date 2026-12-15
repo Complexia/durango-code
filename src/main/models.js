@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { checkCommandAvailable, execFileAsync, resolveCommandPath, shellPathSyncPromise } from './shell-env.js';
+import { checkCommandAvailable, resolveCommandPath, shellPathSyncPromise } from './shell-env.js';
+import { execResolvedCli } from './provider-cli.js';
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
 import { probeAntigravityModelsOverAcp } from './antigravity-models-probe.js';
 import { codexAppServerManager } from './codex-app-server-manager.js';
@@ -889,7 +890,7 @@ export const listCursorAgentModels = async () => {
 
   for (const args of [['--list-models'], ['models']]) {
     try {
-      const { stdout, stderr } = await execFileAsync(binary, args, {
+      const { stdout, stderr } = await execResolvedCli(binary, args, {
         timeout: 15000,
         env: {
           ...process.env,
@@ -918,7 +919,7 @@ export const listKimiModels = async () => {
   const binary = await resolveCommandPath('kimi');
   if (!binary) return [];
   try {
-    const { stdout } = await execFileAsync(binary, ['provider', 'list', '--json'], {
+    const { stdout } = await execResolvedCli(binary, ['provider', 'list', '--json'], {
       timeout: 15000,
       env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
     });
@@ -1016,7 +1017,7 @@ export const listAntigravityModels = async ({
     typeof execModelsCli === 'function'
       ? () => execModelsCli(binary)
       : async () => {
-          const { stdout } = await execFileAsync(binary, ['models'], {
+          const { stdout } = await execResolvedCli(binary, ['models'], {
             timeout: 20000,
             env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
           });
@@ -1555,7 +1556,7 @@ export const listOpenCodeModels = async () => {
   if (!binary) return [];
   for (const args of [['models', '--verbose'], ['models']]) {
     try {
-      const { stdout } = await execFileAsync(binary, args, {
+      const { stdout } = await execResolvedCli(binary, args, {
         timeout: 20000,
         maxBuffer: 8 * 1024 * 1024,
         env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },

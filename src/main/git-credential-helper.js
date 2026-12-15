@@ -99,6 +99,7 @@ ELECTRON_RUN_AS_NODE=1 exec ${posixQuote(execPath)} ${posixQuote(scriptPath)} "$
 `;
 
 const windowsShim = ({ execPath, scriptPath }) => `@echo off
+setlocal DisableDelayedExpansion
 rem Written by Durango Code: git credential helper for Durango Source.
 set ELECTRON_RUN_AS_NODE=1
 "${execPath}" "${scriptPath}" %*
@@ -136,7 +137,7 @@ const gitConfigKey = (host) => `credential.https://${host}.helper`;
 
 const readGlobalHelpers = async (host, { env }) => {
   try {
-    const { stdout } = await execFileAsync('git', ['config', '--global', '--get-all', gitConfigKey(host)], { env });
+    const { stdout } = await execFileAsync('git', ['config', '--global', '--get-all', gitConfigKey(host)], { env, windowsHide: true });
     return stdout.split('\n').slice(0, -1);
   } catch (error) {
     if (error?.code === 1) return []; // not set
@@ -162,8 +163,8 @@ export const configureGlobalGitCredentialHelper = async ({
     const configured = current.filter(Boolean);
     if (configured.some((value) => durangoHelperPath(value) === null)) continue;
     if (configured.some((value) => existsSync(durangoHelperPath(value)))) continue;
-    await execFileAsync('git', ['config', '--global', '--replace-all', gitConfigKey(host), ''], { env });
-    await execFileAsync('git', ['config', '--global', '--add', gitConfigKey(host), command], { env });
+    await execFileAsync('git', ['config', '--global', '--replace-all', gitConfigKey(host), ''], { env, windowsHide: true });
+    await execFileAsync('git', ['config', '--global', '--add', gitConfigKey(host), command], { env, windowsHide: true });
     changed.push(host);
   }
   return changed;

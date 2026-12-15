@@ -332,7 +332,11 @@ export const gitStatusRank = {
   untracked: 6,
 };
 
-export const buildGitStatusMaps = (entries, gitRoot) => {
+export const buildGitStatusMaps = (entries, gitRoot, pathApi = path) => {
+  // Git for Windows prints C:/repo, while parseGitStatusOutput resolves
+  // entries with native separators. Compare like paths for folder badges.
+  const root = pathApi.resolve(gitRoot);
+  const prefix = root.endsWith(pathApi.sep) ? root : root + pathApi.sep;
   const directStatuses = new Map();
   const aggregateStatuses = new Map();
 
@@ -344,13 +348,13 @@ export const buildGitStatusMaps = (entries, gitRoot) => {
 
     directStatuses.set(entry.fullPath, status);
 
-    let ancestor = path.dirname(entry.fullPath);
-    while (ancestor.startsWith(gitRoot) && ancestor !== gitRoot) {
+    let ancestor = pathApi.dirname(entry.fullPath);
+    while (ancestor !== root && ancestor.startsWith(prefix)) {
       const existing = aggregateStatuses.get(ancestor);
       if (!existing || gitStatusRank[entry.kind] < gitStatusRank[existing.kind]) {
         aggregateStatuses.set(ancestor, status);
       }
-      ancestor = path.dirname(ancestor);
+      ancestor = pathApi.dirname(ancestor);
     }
   }
 

@@ -116,7 +116,7 @@ assert.equal(
       arch: 'arm64',
       run: async (command) => {
         if (command.includes('optionalDependencies')) return { stdout: incompleteMeta };
-        assert.match(command, /@openai\/codex@0\.177\.4-darwin-arm64/);
+        assert.deepEqual(command, ['npm', 'view', '@openai/codex@0.177.4-darwin-arm64', 'version']);
         return { stdout: '0.177.4-darwin-arm64\n' };
       },
     }),
@@ -176,7 +176,7 @@ try {
     null,
     'a native install keeps `claude update`'
   );
-  assert.match(miseUpgradeCommand('codex'), /mise upgrade 'codex'$/, 'a mise install updates through mise');
+  assert.deepEqual(miseUpgradeCommand('codex'), ['mise', 'upgrade', 'codex'], 'a mise install updates through mise');
 
   // `mise ls --json` names the tool that owns the binary, including backend
   // ids whose command differs from the tool name.

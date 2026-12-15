@@ -14,7 +14,8 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileAsync, resolveCommandPath } from './shell-env.js';
+import { resolveCommandPath } from './shell-env.js';
+import { execResolvedCli } from './provider-cli.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const GROK_CLI_TIMEOUT_MS = 20_000;
@@ -34,7 +35,7 @@ const ANTIGRAVITY_NEAR_LIMIT_PERCENT = 80;
 
 const execCommand = async (command, args, timeoutMs = 8000) => {
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, {
+    const { stdout, stderr } = await execResolvedCli(command, args, {
       timeout: timeoutMs,
       maxBuffer: 1 << 20,
     });
