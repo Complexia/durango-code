@@ -12,6 +12,7 @@
   "globals": {
     "MAIN_WINDOW_VITE_DEV_SERVER_URL": "readonly",
     "MAIN_WINDOW_VITE_NAME": "readonly",
+    "__DURANGO_WINDOWS_PUBLISHER__": "readonly",
     "__DURANGO_RELEASE_NOTES__": "readonly",
     "NodeJS": "readonly",
     "React": "readonly",

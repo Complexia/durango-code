@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { relaunchWithPinnedNode, verifyReleaseRuntime } from './check-release-runtime.mjs';
 import { assertReleaseSourceCommitted, pushReleaseTag, watchCiRelease } from './release-git.mjs';
+import windowsSigning from './windows-signing.cjs';
 import { collectReleaseNotes } from './release-notes.mjs';
 import {
   buildLegacyMacManifest,
@@ -60,7 +61,11 @@ const isMacRelease = platform === 'darwin';
 const macSigningIdentity = process.env.ORION_MAC_SIGN_IDENTITY
   ?? 'Developer ID Application: R&R Unicorns, LLC (KV46DBU287)';
 const macNotaryProfile = process.env.ORION_MAC_NOTARY_PROFILE ?? 'orion-notary';
-const macSignedRelease = isMacRelease;
+const isWindowsRelease = platform === 'win32';
+if (isWindowsRelease) {
+  windowsSigning.windowsPublisher();
+  process.env.DURANGO_SIGN_WINDOWS = '1';
+}
 // A release started on a Mac also builds Windows and Linux: pushing the
 // version tag starts the GitHub Actions workflow, which runs this script
 // with --ci on each platform.
@@ -149,6 +154,12 @@ if (isMacRelease) {
 
 const releaseArtifacts = selectPlatformArtifacts(osName, artifactPaths);
 
+if (isWindowsRelease) {
+  if (releaseArtifacts.size !== 1) throw new Error('Expected only a Windows installer');
+  windowsSigning.checkWindowsExecutable(releaseArtifacts.get('exe'));
+}
+const signed = isMacRelease || isWindowsRelease;
+
 const client = new S3Client({
   region: 'auto',
   endpoint: config.endpoint,
@@ -182,9 +193,9 @@ for (const [format, artifactPath] of releaseArtifacts) {
       format,
       sha256,
       sha512,
-      signed: macSignedRelease ? 'true' : 'false',
-      notarized: macSignedRelease ? 'true' : 'false',
-      unsigned: macSignedRelease ? 'false' : 'true',
+      signed: signed ? 'true' : 'false',
+      notarized: isMacRelease ? 'true' : 'false',
+      unsigned: signed ? 'false' : 'true',
     },
   };
 
@@ -212,15 +223,15 @@ for (const [format, artifactPath] of releaseArtifacts) {
     sha256,
     sha512,
     contentType,
-    signed: macSignedRelease,
-    notarized: macSignedRelease,
-    unsigned: !macSignedRelease,
+    signed,
+    notarized: isMacRelease,
+    unsigned: !signed,
   });
 
   console.log(`Uploaded ${key}`);
 }
 
-const manifest = buildPlatformManifest({ version, osName, arch, releasedAt, artifacts, signed: macSignedRelease, releaseNotes });
+const manifest = buildPlatformManifest({ version, osName, arch, releasedAt, artifacts, signed, releaseNotes });
 
 await uploadJson(client, config.bucket, platformManifestKey({ version, osName, arch }), manifest, 'public, max-age=31536000, immutable');
 if (publishLatest) {

@@ -83,8 +83,9 @@ const windows = buildPlatformManifest({
   arch: 'x64',
   releasedAt: '2026-10-24T00:00:00.000Z',
   artifacts: [artifact('windows', 'x64', 'exe')],
-  signed: false,
+  signed: true,
 });
+assert.equal(windows.signed, true);
 assert.equal(windows.platform, 'windows');
 assert.equal(windows.channel, 'stable');
 assert.equal(windows.download, 'exe');

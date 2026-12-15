@@ -9,6 +9,8 @@ const {
   shouldCopyNodePtyEntry,
 } = require('./scripts/packaging-prune.cjs');
 
+const { checkWindowsExecutable } = require('./scripts/windows-signing.cjs');
+const signWindows = process.env.DURANGO_SIGN_WINDOWS === '1';
 const macSigningIdentity = process.env.ORION_MAC_SIGN_IDENTITY
   || 'Developer ID Application: R&R Unicorns, LLC (KV46DBU287)';
 const macEntitlements = path.join(__dirname, 'build', 'entitlements.mac.plist');
@@ -81,6 +83,11 @@ module.exports = {
       buildSnapshotHelper();
     },
     postPackage: async (_forgeConfig, { outputPaths, platform }) => {
+      // The NSIS maker passes a prepackaged directory to electron-builder.
+      // Sign the final, fuse-edited app before the maker copies it.
+      if (platform === 'win32' && signWindows) {
+        for (const dir of outputPaths) checkWindowsExecutable(path.join(dir, 'Durango Code.exe'), true);
+      }
       if (platform !== 'linux') return;
       const { installLinuxCliLauncher } = await import('./scripts/linux-cli-launcher.mjs');
       for (const outputPath of outputPaths) installLinuxCliLauncher(outputPath);
@@ -164,7 +171,15 @@ module.exports = {
           // electron-builder publishes to GitHub Releases on its own when it
           // runs in CI for a tag; scripts/deploy.mjs uploads to R2 instead.
           publish: null,
-          win: { icon: path.join(__dirname, 'assets', 'icon.ico') },
+          win: {
+            icon: path.join(__dirname, 'assets', 'icon.ico'),
+            // NSIS invokes this for the uninstaller and setup executable
+            // before embedding them or computing the update blockmap.
+            ...(signWindows ? {
+              signingHashAlgorithms: ['sha256'],
+              sign: ({ path: file }) => checkWindowsExecutable(file, true),
+            } : {}),
+          },
           nsis: {
             // Per-user install under %LOCALAPPDATA%: no UAC prompt, and
             // updates install silently.
