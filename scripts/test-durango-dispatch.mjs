@@ -294,6 +294,32 @@ try {
   const claimsSoFar = () => server.requests.filter((request) => request.path === '/api/v1/code/dispatches/claim');
   const reports = (id = 'disp_1') => server.requests.filter((request) => request.path === `/api/v1/code/dispatches/${id}`).map((request) => request.body);
 
+  for (const [ceiling, requested, threadAccess, expected] of [
+    ['full-access', 'full-access', null, 'full-access'],
+    ['workspace-write', 'full-access', null, 'workspace-write'],
+    ['read-only', 'full-access', null, 'read-only'],
+    ['full-access', 'read-only', null, 'read-only'],
+    ['full-access', null, 'read-only', 'read-only'],
+    ['workspace-write', null, 'full-access', 'workspace-write'],
+  ]) {
+    await test(`Chat dispatch starts with ${expected} (request ${requested}, thread ${threadAccess}, ceiling ${ceiling})`, async () => {
+      const threadId = threadAccess ? 'existing' : null;
+      const dispatch = dispatchWire({ origin: 'chat', threadId, accessMode: requested, prompt: 'Investigate signup' });
+      server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+      server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch } }));
+      server.always('POST', '/api/v1/code/dispatches/disp_1', () => ({ json: { ok: true } }));
+      const { worker, calls } = makeWorker({
+        deps: { getThread: async () => ({ projectId: 'p1', accessMode: threadAccess }) },
+      });
+      worker.configure({ settings: { enabled: true, accessMode: ceiling, maxRunning: 1 }, projects });
+      worker.accountChanged(true);
+      await waitUntil(() => reports().length, 'dispatch report');
+      assert.equal(reports()[0].status, 'running');
+      assert.equal(calls.starts[0].threadId, threadId);
+      assert.equal(calls.starts[0].accessMode, expected);
+    });
+  }
+
   await test('claim loop: registers, long-polls, null results keep polling, dispatch starts a run and reports running', async () => {
     let claims = 0;
     server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
