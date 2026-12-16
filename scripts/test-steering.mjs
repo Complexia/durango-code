@@ -217,6 +217,7 @@ const codexChild = {
     },
   },
 };
+const codexActivity = [];
 let codexRunEnded = 0;
 let codexActionsAccepted = 0;
 codexDriver = createCodexAppServerDriver({
@@ -229,7 +230,7 @@ codexDriver = createCodexAppServerDriver({
   resumeSessionId: null,
   accessMode: 'full-access',
   callbacks: {
-    onActivity: () => {},
+    onActivity: event => codexActivity.push(event),
     onActionAccepted: () => {
       codexActionsAccepted += 1;
     },
@@ -265,7 +266,20 @@ assert.deepEqual(codexTurnStart?.params, {
 });
 
 codexSteerableRunDrivers.set('codex-run', codexDriver);
-const codexSteer = steerCodexAppServerRun('codex-run', 'change direction', [], { clientUserMessageId: 'client-1' });
+assert.equal(codexDriver.dispatchTurnId(), 'codex-turn');
+assert.equal(codexRequests.find(m => m.method === 'thread/start').params.config['features.instant_interrupt'], false);
+assert.equal(await codexDriver.steer('stale', [], { expectedTurnId: 'previous' }), false);
+assert.equal(pendingCodexResponses.size, 0);
+const toolStep = (completed) => codexDriver.handleMessage({
+  jsonrpc: '2.0',
+  method: completed ? 'item/completed' : 'item/started',
+  params: { threadId: 'codex-thread', turnId: 'codex-turn', item: {
+    id: 'delayed-tool', type: 'dynamicToolCall', tool: 'lookup',
+    ...(completed ? { status: 'completed', output: 'late tool output' } : { status: 'inProgress' }),
+  } },
+});
+toolStep(false);
+const codexSteer = steerCodexAppServerRun('codex-run', 'change direction', [], { clientUserMessageId: 'client-1', expectedTurnId: 'codex-turn' });
 await Promise.resolve();
 const codexSteerRequest = [...pendingCodexResponses.values()][0];
 assert.deepEqual(codexSteerRequest?.params, {
@@ -280,6 +294,10 @@ codexDriver.handleMessage({
   result: { turnId: 'codex-turn' },
 });
 assert.equal(await codexSteer, true, 'Codex must acknowledge a steer accepted by the active turn');
+toolStep(true);
+assert.equal(codexRunEnded, 0);
+assert.equal(codexRequests.some(request => request.method === 'turn/interrupt'), false);
+assert.ok(codexActivity.some(event => event.output?.includes('late tool output')), 'tool results after the ACK remain visible');
 
 // A corrupt image attachment in a live steer fails pre-flight asynchronously
 // without sending turn/steer over JSON-RPC or disturbing the active turn.
@@ -341,6 +359,7 @@ codexDriver.handleMessage({
   id: racingRequest.id,
   result: { turnId: 'codex-turn' },
 });
+assert.equal(codexDriver.dispatchTurnId(), null);
 assert.equal(await racingSteer, true, 'A confirmed steer must not be queued again when completion overtakes its ACK');
 assert.equal(codexRunEnded, 1, 'An ordinary Codex turn must end after turn/completed');
 await codexDriver.dispose();

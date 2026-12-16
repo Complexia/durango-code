@@ -11,6 +11,7 @@ import path from 'node:path';
 
 import { claimRemoteThreadStart, remoteAgentSettingsPatch, remoteThreadAccess } from '../src/app/remote-control-policy.ts';
 import { codexReasoningEffortForModel } from '../src/main/models.js';
+import { createDispatchRendererCommandRequester } from '../src/main/headless-dispatch.js';
 import { DurangoError, createDurangoClient } from '../src/main/durango-client.js';
 import {
   DISPATCH_SUMMARY_MAX_CHARS,
@@ -860,6 +861,82 @@ try {
     assert.equal(dispatchEffort('HIGH', MODELS[0]), 'high');
     assert.equal(dispatchEffort('HIGH', null), 'high');
     assert.equal(dispatchEffort('', MODELS[0]), null);
+  });
+
+  await test('renderer reserves once, preserves the run id and cannot inject after an expired claim', async () => {
+    let payload;
+    const bridge = createDispatchRendererCommandRequester({
+      dispatchRemoteCommand: request => { payload = request; return 1; },
+    });
+    const launch = bridge.request({ kind: 'runTurn' });
+    bridge.resolve({ commandId: payload.commandId, ok: true, runId: 'run' });
+    assert.equal((await launch).runId, 'run');
+    const command = { kind: 'steerTurn', dispatchSteer: { runId: 'run', turnId: 'turn' } };
+    let release;
+    const grant = new Promise(resolve => { release = resolve; });
+    const pending = bridge.request(command, 20, () => grant);
+    const authorizing = bridge.claim(payload);
+    assert.equal((await bridge.claim(payload)).ok, false);
+    await new Promise(resolve => setTimeout(resolve, 35));
+    assert.equal((await pending).deliveryUnconfirmed, true);
+    release(true);
+    assert.equal((await authorizing).ok, false);
+    const second = bridge.request(command, 2000, async () => true);
+    assert.equal((await bridge.claim(payload)).ok, true);
+    bridge.resolve({ commandId: payload.commandId, ok: false, deliveryUnconfirmed: true });
+    assert.equal((await second).deliveryUnconfirmed, true);
+  });
+
+  await test('busy Chat dispatch steers the original run only, with a distinct receipt and no second launch', async () => {
+    const requests = [];
+    const receipts = [];
+    let started = false;
+    let nativeTurn = 'turn';
+    const queue = ['one', 'uncertain', 'stale'];
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true, settingsOnlyClaims: true } }));
+    server.always('POST', '/api/v1/code/dispatches/disp_1', () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async (_req, body) => {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      if (!started) {
+        started = true;
+        return { json: { dispatch: dispatchWire() } };
+      }
+      if (!reports().length || !queue.length || receipts.length < 3 - queue.length) return { json: { dispatch: null } };
+      assert.equal(body.settingsOnly, true);
+      const id = queue.shift();
+      if (id === 'stale') nativeTurn = 'next-turn';
+      return { json: { dispatch: dispatchWire({ threadId: 'thread', prompt: '',
+        steer: { id, message: 'Check mobile', target: 'run/turn' } }) } };
+    });
+    server.always('POST', '/api/v1/code/dispatches/disp_1/steer', (_req, body) => {
+      if (body.action !== 'authorize') receipts.push([body.requestId, body.action]);
+      return { json: { ok: true } };
+    });
+    const { worker, calls } = makeWorker({
+      startResult: { ok: true, runId: 'run', threadId: 'thread', projectId: 'p1', modelId: 'codex:astra', reasoningEffort: 'high', accessMode: 'read-only' },
+      deps: {
+        getDispatchTurn: () => nativeTurn,
+        steerRun: async (command, authorize) => {
+          assert.equal(await authorize(), true);
+          requests.push(command);
+          return command.clientUserMessageId === 'one' ? { ok: true } : { ok: false, deliveryUnconfirmed: true };
+        },
+      },
+    });
+    worker.configure({ settings: { enabled: true, maxRunning: 1, allowedProjectIds: ['p1'] }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => receipts.length === 3, 'steer receipts');
+    assert.equal(reports()[0].steerTarget, 'run/turn');
+    assert.deepEqual(receipts, [['one', 'accepted'], ['uncertain', 'unconfirmed'], ['stale', 'rejected']]);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].kind, 'steerTurn');
+    assert.equal(requests[0].liveDispatchId, 'disp_1');
+    assert.deepEqual(requests[0].dispatchSteer, { runId: 'run', turnId: 'turn', projectId: 'p1' });
+    assert.equal(calls.starts.length, 1);
+    assert.equal(calls.stops.length, 0);
+    assert.equal(worker.getState().running.length, 1);
+    worker.stop();
+    await worker.idle();
   });
 
   await test('a settings request cannot outlive sign-out during thread lookup', async () => {

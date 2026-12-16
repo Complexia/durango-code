@@ -9041,6 +9041,7 @@ const App: React.FC = () => {
     cancelled: () => boolean,
     {
       queueFallback = true,
+      dispatchSteer,
       clientUserMessageId = crypto.randomUUID() as string,
       originalQueue,
       beforeInject,
@@ -9052,6 +9053,7 @@ const App: React.FC = () => {
        * which stays in that machine's queue).
        */
       queueFallback?: boolean;
+      dispatchSteer?: { runId: string; turnId: string };
       clientUserMessageId?: string;
       originalQueue?: Thread;
       /** Last gate before the message goes into the turn (a remote command's claim). */
@@ -9079,6 +9081,7 @@ const App: React.FC = () => {
       return 'queued';
     };
     const target = steerTargetForThread(threadId);
+    if (dispatchSteer && target?.runId !== dispatchSteer.runId) return 'unsteered';
     if (!target) {
       return queueForTurnEnd();
     }
@@ -9196,7 +9199,7 @@ const App: React.FC = () => {
           target.runId,
           prepared.agentPrompt,
           prepared.turnAttachments,
-          { clientUserMessageId, rawText: promptText }
+          { clientUserMessageId, rawText: promptText, expectedTurnId: dispatchSteer?.turnId }
         )) ?? false;
     } catch {
       // IPC can fail after the host wrote the message to the provider.
@@ -10182,9 +10185,11 @@ const App: React.FC = () => {
         if (!result.ok && createdThread) {
           useOrionStore.getState().deleteThread(threadId);
         }
+        let dispatchRunId: string | undefined;
         if (result.ok && dispatch && (followUpAccess || result.settings?.modelId.startsWith('codex:'))) {
           const startup = await result.startup;
           if (!startup.ok) return { ok: false, threadId, error: startup.error || 'The agent could not start.' };
+          dispatchRunId = startup.runId;
           saveAccessOnStart?.();
           // The driver's current model catalog may differ from the picker's.
           if (result.settings?.modelId.startsWith('codex:')) result.settings.reasoningEffort = startup.codexReasoningEffort;
@@ -10210,7 +10215,7 @@ const App: React.FC = () => {
           ? {
               ok: true,
               threadId,
-              ...(dispatch ? { threadTitle: startedThread?.title } : {}),
+              ...(dispatch ? { threadTitle: startedThread?.title, runId: dispatchRunId, projectId: startedThread?.projectId } : {}),
               ...(startedThread?.modelId ? { modelId: startedThread.modelId } : {}),
               ...(startedEffort ? { reasoningEffort: startedEffort } : {}),
               ...(!followUpAccess && startedThread?.accessMode ? { accessMode: startedThread.accessMode } : {}),
@@ -10348,7 +10353,17 @@ const App: React.FC = () => {
             };
           }
         }
-        if (!steerTargetForThread(threadId)) {
+        const isCurrent = () => {
+          const binding = command.dispatchSteer;
+          if (!binding) return !command.liveDispatchId;
+          const live = useOrionStore.getState();
+          const thread = findThread(live.threads, threadId);
+          return !!command.liveDispatchId && (thread?.projectId ?? null) === binding.projectId &&
+            activeRunsByThreadRef.current[threadId] === binding.runId &&
+            isActiveDispatch(thread, live.transcripts[threadId]?.messages ?? [], command.liveDispatchId,
+              runOutputMessages.current.get(binding.runId)?.messageId);
+        };
+        if (!isCurrent() || !steerTargetForThread(threadId)) {
           return { ok: false, threadId, error: 'That turn cannot be steered.' };
         }
         // Reserved now, before any await, so a Stop from here on cancels it.
@@ -10359,9 +10374,10 @@ const App: React.FC = () => {
         const outcome = await steeringCoordinatorRef.current.enqueue(threadId, (cancelled: () => boolean) =>
           performSteerWithContent(threadId, promptText, attachments, cancelled, {
             queueFallback: false,
+            dispatchSteer: command.dispatchSteer,
             clientUserMessageId: command.clientUserMessageId,
             beforeInject: async () => {
-              claimed = await claimRemoteSideEffect(canPrepare, () => claimStart(threadId));
+              claimed = isCurrent() && await claimRemoteSideEffect(canPrepare, () => claimStart(threadId)) && isCurrent();
               if (claimed) {
                 const steerHopDepth =
                   typeof command.hopDepth === 'number' && command.hopDepth >= 1
@@ -10888,6 +10904,8 @@ const App: React.FC = () => {
       void (async () => {
         let outcome: {
           ok: boolean;
+          runId?: string;
+          deliveryUnconfirmed?: boolean;
           threadId?: string;
           threadTitle?: string;
           projectId?: string;
@@ -10920,7 +10938,11 @@ const App: React.FC = () => {
           if (deliveredSteer && !persisted.ok) toast.error(persisted.error);
           else outcome = persisted;
         } catch (error) {
-          outcome = { ok: false, error: error instanceof Error ? error.message : String(error) };
+          outcome = {
+            ok: false,
+            ...(request.command.dispatchSteer && claimPromise ? { deliveryUnconfirmed: true } : {}),
+            error: error instanceof Error ? error.message : String(error),
+          };
         }
         void window.orion?.reportRemoteCommandResult?.({ commandId: request.commandId, ...outcome });
       })();

@@ -74,6 +74,10 @@ export const codexAppServerConfig = (model, input) => {
     ...codexPersonalizationConfig(options),
     ...codexModelConfig(model, options),
   };
+  // Accept steering immediately but let the current sampling/tool step drain
+  // before reading it. Instant preemption can finish a turn while the shell
+  // is still running, at which point normal transport cleanup kills it.
+  config['features.instant_interrupt'] = false;
   if (options.codexStepSwitching === true && !input.aside) config['features.step_model_switching'] = true;
   if (options.networkAccess) config['sandbox_workspace_write.network_access'] = true;
   if (options.webSearch) config['tools.web_search'] = true;
@@ -485,6 +489,7 @@ export const createCodexAppServerDriver = ({
   let goalStatus = null;
   let turnActive = false;
   let activeTurnId = null;
+  let firstTurnId = null;
   let lastCompletedTurnId = null;
   let pendingTurnStart = null;
   let continuationTimer = null;
@@ -849,6 +854,7 @@ export const createCodexAppServerDriver = ({
     if (typeof turnId === 'string' && turnId !== lastCompletedTurnId && !activeTurnId) {
       turnActive = true;
       activeTurnId = turnId;
+      firstTurnId ??= turnId;
     }
     return { ok: true };
   };
@@ -1598,7 +1604,12 @@ export const createCodexAppServerDriver = ({
   // Codex app-server accepts same-turn steering natively. The active turn id
   // is an ownership precondition, so a racing completion cannot redirect a
   // newer turn or silently turn this into an ordinary follow-up.
+  // A remote dispatch may address only its original native turn. A recovery
+  // or goal continuation can reuse a run ID but cannot inherit this grant.
+  const dispatchTurnId = () => !ended && !review && !manualCompact && !contextRecoveryActive &&
+    turnActive && activeTurnId === firstTurnId ? activeTurnId : null;
   const steer = async (text, attachments, options = {}) => {
+    if (options.expectedTurnId !== undefined && options.expectedTurnId !== dispatchTurnId()) return false;
     if (ended || review || manualCompact || contextRecoveryActive ||
         !threadId || !activeTurnId || typeof text !== 'string' || !text) return false;
     const expectedTurnId = activeTurnId;
@@ -1830,6 +1841,7 @@ export const createCodexAppServerDriver = ({
         wakeQueueHandoff?.();
         turnActive = true;
         activeTurnId = typeof params.turn?.id === 'string' ? params.turn.id : null;
+        firstTurnId ??= activeTurnId;
         clearContinuationTimer();
         if (textSeen) pendingTextBreak = true;
         return;
@@ -1947,7 +1959,7 @@ export const createCodexAppServerDriver = ({
     return { ok: true };
   };
 
-  return { start, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
+  return { start, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, dispatchTurnId, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
 };
 
 // Non-goal Codex app-server turns addressable by the renderer run id.

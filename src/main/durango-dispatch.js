@@ -407,6 +407,8 @@ export const createDispatchWorker = ({
   platform = process.platform,
   isSignedIn,
   startRun,
+  getDispatchTurn = () => null,
+  steerRun,
   setPersistence,
   listModels = async () => [],
   /**
@@ -540,6 +542,7 @@ export const createDispatchWorker = ({
   };
 
   const release = (entry) => {
+    clearInterval(entry.awaitTurn);
     if (entry.heartbeat) clearInterval(entry.heartbeat);
     entry.heartbeat = null;
     if (running.get(entry.dispatch.id) === entry) running.delete(entry.dispatch.id);
@@ -579,6 +582,14 @@ export const createDispatchWorker = ({
 
   const beatInterval = (entry) => entry.dispatch.sourceChat ? Math.min(heartbeatMs, 10_000) : heartbeatMs;
 
+  const reportRunning = entry => {
+    if (entry.runId && !entry.turnId) entry.turnId = getDispatchTurn(entry.runId);
+    return queueReport(entry, {
+      status: 'running', codeThreadId: entry.threadId, effective: entry.effective,
+      ...(entry.turnId ? { steerTarget: `${entry.runId}/${entry.turnId}` } : {}),
+    });
+  };
+
   const watchRun = (entry) => {
     if (!signedIn || entry.heartbeat) return;
     entry.heartbeat = setInterval(() => {
@@ -587,7 +598,7 @@ export const createDispatchWorker = ({
         void cancelFromChat(entry, 'stop');
         return;
       }
-      void queueReport(entry, { status: 'running', codeThreadId: entry.threadId, effective: entry.effective }).then((beat) => {
+      void reportRunning(entry).then((beat) => {
         if (beat === 'conflict' || beat === 'stop') void cancelFromChat(entry, beat);
       });
     }, beatInterval(entry));
@@ -845,6 +856,12 @@ export const createDispatchWorker = ({
       }
       entry.threadId = result.threadId;
       entry.effective = dispatchSettings(result);
+      if (dispatch.sourceChat && !dispatch.bot && !dispatch.botId && dispatch.origin === 'chat' &&
+          result.runId && entry.effective?.modelId.startsWith('codex:')) {
+        entry.runId = result.runId;
+        entry.projectId = result.projectId ?? null;
+        entry.turnId = getDispatchTurn(entry.runId);
+      }
       publish();
       // The renderer may already have reported a very quick finish; that
       // report is queued behind nothing, so do not send `running` after it.
@@ -852,11 +869,26 @@ export const createDispatchWorker = ({
       const outcome = await queueReport(entry, {
         status: 'running',
         codeThreadId: result.threadId,
+        ...(entry.turnId ? { steerTarget: `${entry.runId}/${entry.turnId}` } : {}),
         ...(entry.effective ? { effective: entry.effective } : {}),
         ...(result.threadTitle ? { codeThreadTitle: String(result.threadTitle).slice(0, 200) } : {}),
       });
       if (entry.settled) return;
       watchRun(entry);
+      // Renderer startup precedes Codex's turn/started. Publish the binding
+      // once available without a network poll or waiting a full heartbeat.
+      if (entry.runId && !entry.turnId) {
+        let ticks = 0;
+        entry.awaitTurn = setInterval(() => {
+          if (++ticks >= 40 || entry.turnId || entry.settled) clearInterval(entry.awaitTurn);
+          if (entry.settled || entry.stopping || entry.turnId || !shouldRun() || !getDispatchTurn(entry.runId)) return;
+          clearInterval(entry.awaitTurn);
+          void reportRunning(entry).then(beat => {
+            if (beat === 'stop' || beat === 'conflict') void cancelFromChat(entry, beat);
+          });
+        }, 250);
+        entry.awaitTurn.unref?.();
+      }
       if (outcome === 'conflict' || outcome === 'stop') {
         await cancelFromChat(entry, outcome);
         return;
@@ -866,6 +898,47 @@ export const createDispatchWorker = ({
       } catch {}
     } catch (error) {
       if (!entry.settled) await fail(entry, error?.message ?? String(error));
+    }
+  };
+
+  // A steer uses the original slot and never enters the launch state machine.
+  const deliverSteer = async (dispatch, current) => {
+    const { id, steer, threadId } = dispatch;
+    const entry = running.get(id);
+    const machineId = await machineIdForReports();
+    const receipt = action => client.steerReceipt(id, { machineId, requestId: steer.id, target: steer.target, action });
+    const ceiling = settings.accessMode;
+    const eligible = () => current() && entry && running.get(id) === entry &&
+      !entry.settled && !entry.stopPending && !entry.stopping && !entry.interrupted &&
+      entry.threadId === threadId && entry.turnId && getDispatchTurn(entry.runId) === entry.turnId &&
+      steer.target === `${entry.runId}/${entry.turnId}` && settings.accessMode === ceiling &&
+      DISPATCH_ACCESS_MODES.includes(entry.effective?.accessMode) &&
+      clampDispatchAccessMode(entry.effective.accessMode, ceiling) === entry.effective.accessMode &&
+      resolveFollowUpProject(dispatch, entry.projectId, projects, settings.allowedProjectIds).ok;
+    let authorized = false;
+    let action = 'rejected';
+    try {
+      if (eligible() && machineId && steer.message?.trim() && steer.id) {
+        const result = await steerRun({
+          kind: 'steerTurn', threadId, liveDispatchId: id, callerAccessMode: ceiling,
+          dispatchSteer: { runId: entry.runId, turnId: entry.turnId, projectId: entry.projectId },
+          clientUserMessageId: steer.id, prompt: steer.message,
+          source: { machineId: 'durango-chat', machineName: 'Durango Chat' },
+        }, async () => {
+          if (!eligible() || !(await isSignedIn()) || !eligible()) return false;
+          authorized = await receipt('authorize');
+          return authorized && eligible();
+        });
+        if (result?.ok && authorized) action = 'accepted';
+        else if (result?.deliveryUnconfirmed) action = 'unconfirmed';
+      }
+    } catch {
+      if (authorized) action = 'unconfirmed';
+    }
+    // Only the receipt is retryable. A second native write could send twice.
+    for (const delay of [0, 500, 1500]) {
+      if (delay) await sleep(delay);
+      try { await receipt(action); return; } catch {}
     }
   };
 
@@ -941,6 +1014,10 @@ export const createDispatchWorker = ({
       }
       const dispatch = claimed?.dispatch;
       if (!dispatch) continue;
+      if (dispatch.steer) {
+        if (current()) void deliverSteer(dispatch, current).catch(error => log('steer receipt failed', error?.message));
+        continue;
+      }
       if (!current() || running.has(dispatch.id) || cancelled.has(dispatch.id)) continue;
       if (busy && !dispatch.settingsOnly) continue;
       // Serialize settings writes so two toggles cannot arrive out of order.

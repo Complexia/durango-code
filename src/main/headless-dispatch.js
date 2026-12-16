@@ -54,11 +54,13 @@ export const createDispatchRendererCommandRequester = ({
     new Promise((resolve) => {
       const commandId = `${DISPATCH_COMMAND_PREFIX}${randomId()}`;
       const timer = setTimeout(
-        () => settle(commandId, { ok: false, error: 'Durango Code did not start the agent in time.' }),
+        () => settle(commandId, { ok: false,
+          ...(command.dispatchSteer && pendingCommands.get(commandId)?.claimed ? { deliveryUnconfirmed: true } : {}),
+          error: 'Durango Code did not start the agent in time.' }),
         timeoutMs
       );
       timer.unref?.();
-      pendingCommands.set(commandId, { resolve, timer, claimed: false, authorized });
+      pendingCommands.set(commandId, { resolve, timer, claimed: false, authorized, steer: Boolean(command.dispatchSteer) });
 
       const sendNow = () =>
         dispatchRemoteCommand({ commandId, expiresAt: now() + timeoutMs, command });
@@ -88,7 +90,13 @@ export const createDispatchRendererCommandRequester = ({
 
   const claim = ({ commandId } = {}) => {
     const pending = pendingCommands.get(commandId);
-    if (!pending || pending.claimed || !pending.authorized()) return { ok: false };
+    if (!pending || pending.claimed) return { ok: false };
+    if (pending.steer) {
+      pending.claimed = true;
+      return Promise.resolve(pending.authorized()).then(ok =>
+        ({ ok: ok === true && pendingCommands.get(commandId) === pending }));
+    }
+    if (!pending.authorized()) return { ok: false };
     pending.claimed = true;
     clearTimeout(pending.timer);
     pending.timer = setTimeout(
@@ -102,6 +110,8 @@ export const createDispatchRendererCommandRequester = ({
   const resolve = (payload) => ({
     ok: settle(payload?.commandId, {
       ok: payload?.ok === true,
+      ...(payload?.deliveryUnconfirmed === true ? { deliveryUnconfirmed: true } : {}),
+      ...(typeof payload?.runId === 'string' ? { runId: payload.runId } : {}),
       threadId: typeof payload?.threadId === 'string' ? payload.threadId : undefined,
       threadTitle: typeof payload?.threadTitle === 'string' ? payload.threadTitle : undefined,
       projectId: typeof payload?.projectId === 'string' ? payload.projectId : undefined,

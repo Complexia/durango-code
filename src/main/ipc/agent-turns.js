@@ -2294,11 +2294,12 @@ export function registerAgentTurnIpc({
       // A steered turn may continue in a new transcript message.
       forgetAgentRunOutputMessage(runId);
       const codexResult = await steerCodexAppServerRun(runId, text, attachments, {
+        expectedTurnId: options?.expectedTurnId,
         ...(typeof options?.clientUserMessageId === 'string' && options.clientUserMessageId.length <= 128
           ? { clientUserMessageId: options.clientUserMessageId } : {}),
         ...(typeof options?.rawText === 'string' ? { rawText: options.rawText } : {}),
       });
-      if (codexResult) return codexResult;
+      if (codexResult || options?.expectedTurnId !== undefined) return codexResult;
       if (await steerFxRun(runId, text, attachments)) return true;
       if (await steerAntigravityRun(runId, text, attachments)) return true;
       return await steerClaudeSdkRun(runId, text, attachments);

@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { getCloudRepoLink } from '../../cloud-sync.js';
 import { withClaudeEnv } from '../claude-env.js';
 import { createClaudeInputQueue, loadClaudeSdk, loadZod, resolveClaudeBinary } from '../claude-driver.js';
+import { codexSteerableRunDrivers } from '../codex-driver.js';
 import { spawnCodexServerProcess } from '../codex-server-process.js';
 import { registerBotToolsBridge, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
 import { DurangoError, accountKeyOf } from '../durango-client.js';
@@ -292,6 +293,8 @@ export function registerDurangoIpc({
           ...(threadAccess ? { threadAccess } : {}),
         },
       }, undefined, authorized),
+    getDispatchTurn: runId => codexSteerableRunDrivers.get(runId)?.dispatchTurnId(),
+    steerRun: (command, authorized) => requestDispatchRendererCommand(command, 25_000, authorized),
     setPersistence: (threadId, persistent, applyNow, callerAccessMode, liveDispatchId, authorized) =>
       requestDispatchRendererCommand({ kind: 'setDispatchPersistence', threadId, persistent, applyNow, callerAccessMode, liveDispatchId }, 30_000, authorized),
     stopRun: (threadId, stopDispatchId) =>

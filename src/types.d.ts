@@ -1297,6 +1297,7 @@ export type RemoteCommandRequest = {
     persistent?: boolean;
     applyNow?: boolean;
     liveDispatchId?: string;
+    dispatchSteer?: { runId: string; turnId: string; projectId: string | null };
     /** stopTurn: stop only the run of this Durango dispatch, not a later turn. */
     stopDispatchId?: string;
     projectId?: string;
@@ -3119,7 +3120,7 @@ type OrionCodexBrowserIntegrationStatus = {
         runId: string,
         text: string,
         attachments?: Array<{ path: string; mimeType?: string }>,
-        options?: { clientUserMessageId?: string; rawText?: string }
+        options?: { clientUserMessageId?: string; rawText?: string; expectedTurnId?: string }
       ) => Promise<boolean | { ok: false; validationError: true; error: string } | { ok: false; deliveryUnconfirmed: true }>;
       getClaudeQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
       answerClaudeQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;
@@ -3945,6 +3946,7 @@ type OrionCodexBrowserIntegrationStatus = {
       remoteRendererReady: () => Promise<{ ok: boolean }>;
       remoteClaimCommand: (input: { commandId: string; threadId?: string }) => Promise<{ ok: boolean }>;
       reportRemoteCommandResult: (payload: {
+        runId?: string;
         deliveryUnconfirmed?: boolean;
         commandId: string;
         ok: boolean;

@@ -437,6 +437,7 @@ const normalizeDispatch = (dispatch) => {
   const source = dispatch.sourceChat && typeof dispatch.sourceChat === 'object' ? dispatch.sourceChat : null;
   return {
     id: dispatch.id,
+    ...(dispatch.steer ? { steer: dispatch.steer } : {}),
     origin: dispatch.origin === 'api' ? 'api' : 'chat',
     ...(dispatch.ownerAccessChange === true && dispatch.origin === 'chat' ? { ownerAccessChange: true } : {}),
     prompt: str(dispatch.prompt),
@@ -744,6 +745,12 @@ export const createDurangoClient = ({
         signal,
       });
       return { dispatch: normalizeDispatch(data.dispatch) };
+    },
+    async steerReceipt(dispatchId, body) {
+      const data = await request('POST', `/code/dispatches/${encodeURIComponent(dispatchId)}/steer`, {
+        body, pinAccount: true, timeout: 5000,
+      });
+      return data.ok === true;
     },
     /** `{ status, codeThreadId?, summary?, error?, machineId? }`; 409 = cancelled from chat or already settled. */
     async reportDispatch(dispatchId, report) {
