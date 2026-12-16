@@ -342,13 +342,22 @@ export const dispatchSourceLabel = (dispatch) => {
 /** The page the run was started from (the chat). */
 export const dispatchSourceUrl = (dispatch) => dispatch?.sourceChat?.url ?? null;
 
-/** The turn's prompt: a provenance header, then what the user asked. */
+// Bot tasks also arrive with origin 'chat'. Keep their attribution even
+// when the task links back to a conversation.
+export const dispatchOrigin = (dispatch) => {
+  if ((typeof dispatch?.bot === 'string' && dispatch.bot.trim()) ||
+      (typeof dispatch?.botId === 'string' && dispatch.botId.trim())) return 'bot';
+  return dispatch?.origin === 'api' ? 'api' : 'chat';
+};
+
+/** A person's Chat message is the user turn. Its link belongs in the separate thread notice. */
 export const buildDispatchPrompt = (dispatch) => {
+  const prompt = String(dispatch?.prompt ?? '');
+  if (dispatch?.sourceChat?.threadId && dispatchOrigin(dispatch) === 'chat') return prompt;
   const label = dispatchSourceLabel(dispatch);
   const url = dispatchSourceUrl(dispatch);
   const verb = dispatch?.threadId ? 'Sent from' : 'Started from';
   const header = url ? `[${verb} ${label}: ${url}]` : `[${verb} ${label}]`;
-  const prompt = String(dispatch?.prompt ?? '');
   return `${header}\n\n${dispatch?.origin === 'chat' ? prompt : prompt.trim()}`;
 };
 

@@ -117,8 +117,10 @@ durango-code change amend --description-file /tmp/fix-sidebar-dots.md   # rewrit
     review before `change create`, or pass `--no-auto-land` during the
     review/fix pass and let the change land once the fixes are applied — don't
     leave reviewed changes parked open unless the user asked.
-  - Sensitive changes wait for a passed `review` check (or user approval), and
-    one-way-door changes always stay open for explicit user approval.
+  - Sensitive changes need a passed non-author `review` check or user approval.
+    An independent agent using the author's account cannot record `change review`.
+    Follow any explicit standing owner approval in the project's instructions
+    within its stated limits. One-way doors always require explicit user approval.
   - When `auto_land` is `"off"` (or unset), opening the change ends the task —
     don't run `durango-code land` unless the user asks.
 - Write the description like a pull request's, in Markdown: what changes and

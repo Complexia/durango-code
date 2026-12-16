@@ -11,7 +11,7 @@ import { createClaudeInputQueue, loadClaudeSdk, loadZod, resolveClaudeBinary } f
 import { spawnCodexServerProcess } from '../codex-server-process.js';
 import { registerBotToolsBridge, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
 import { DurangoError, accountKeyOf } from '../durango-client.js';
-import { createDispatchWorker, dispatchSourceLabel, dispatchSourceUrl, isProjectAllowed, normalizeDispatchSettings } from '../durango-dispatch.js';
+import { createDispatchWorker, dispatchOrigin, dispatchSourceLabel, dispatchSourceUrl, isProjectAllowed, normalizeDispatchSettings } from '../durango-dispatch.js';
 import { BOT_MCP_SERVER, createBotReplyWorker, createBotSessionStore, createClaudeLaneRunner, createClaudeOneShot, createWarmClaudeProcesses, normalizeBotSettings } from '../bot-replies.js';
 import { createBotAttachmentManager } from '../bot-attachments.js';
 import { BOT_ALL_PROVIDERS, availableLocalBotProviders, grokOrMuseBotEffort, harnessModelFor, isBotProviderAllowed, localBotModelIds } from '../bot-harness-models.js';
@@ -277,12 +277,7 @@ export function registerDurangoIpc({
         source: { machineId: 'durango-chat', machineName: dispatchSourceLabel(dispatch) },
         durangoDispatch: {
           id: dispatch.id,
-          origin:
-            (typeof dispatch.bot === 'string' && dispatch.bot.trim()) || (typeof dispatch.botId === 'string' && dispatch.botId.trim())
-              ? 'bot'
-              : dispatch.origin === 'api'
-                ? 'api'
-                : 'chat',
+          origin: dispatchOrigin(dispatch),
           ...(dispatch.botId ? { botId: dispatch.botId } : {}),
           ...(typeof dispatch.bot === 'string' && dispatch.bot.trim() ? { botName: dispatch.bot.trim().slice(0, 80) } : {}),
           sourceLabel: dispatchSourceLabel(dispatch),

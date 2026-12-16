@@ -5543,7 +5543,6 @@ const App: React.FC = () => {
       }
       const turnAttachments = [...attachments];
       const userContent = promptText || (attachments.length > 0 ? 'Attached file' : '');
-      // A dispatch already has its provenance header and the original brief.
       let agentPrompt = attachments.length ? buildPromptWithAttachments(promptText, attachments) : promptText;
       // Claude and Antigravity expand slash commands (/goal, /compact, …) only
       // at the very start of the prompt, so added context goes after them.
@@ -9945,9 +9944,9 @@ const App: React.FC = () => {
         // Parse on the authoritative host so existing web clients gain the fix
         // as soon as Desktop is updated. Claude's own `/review` remains an
         // ordinary Claude slash command and deliberately falls through.
-        // Chat follow-ups carry a provenance header and always use the
-        // normal turn path, which checks startup before saving access.
-        const reviewCommand = followUpAccess ? null : parseCodexReviewCommand(promptText);
+        // Dispatches need the normal turn's startup, access and settlement
+        // tracking even when the brief itself begins with /review.
+        const reviewCommand = command.durangoDispatch ? null : parseCodexReviewCommand(promptText);
         const turnModel = findAgentModel(
           agentModelsRef.current,
           turnModelId ?? thread?.modelId ?? defaultAgentModelId
@@ -9987,30 +9986,15 @@ const App: React.FC = () => {
             };
           }
           const reviewBotTrigger =
-            command.durangoDispatch?.origin === 'bot'
-              ? null
-              : command.botTurnTrigger ??
-                (command.fromAgent === true
-                  ? {
-                      trigger: 'external' as const,
-                      surface: command.source?.machineName?.trim()
-                        ? `another agent on ${command.source.machineName.trim()}`
-                        : 'another agent',
-                    }
-                  : command.durangoDispatch?.origin === 'api'
-                    ? {
-                        trigger: 'external' as const,
-                        surface: command.durangoDispatch.sourceLabel?.trim() || 'a connected app (API)',
-                      }
-                    : command.durangoDispatch?.origin === 'chat'
-                      ? {
-                          trigger: 'person' as const,
-                          surface: command.durangoDispatch.sourceLabel?.trim() || 'Durango Chat',
-                        }
-                      : {
-                          trigger: 'person' as const,
-                          surface: command.source?.machineName?.trim() || 'remote',
-                        });
+            command.botTurnTrigger ??
+            (command.fromAgent === true
+              ? {
+                  trigger: 'external' as const,
+                  surface: command.source?.machineName?.trim()
+                    ? `another agent on ${command.source.machineName.trim()}`
+                    : 'another agent',
+                }
+              : { trigger: 'person' as const, surface: command.source?.machineName?.trim() || 'remote' });
           const result = await startReviewForThread(threadId, promptText, reviewCommand.review, reviewBotTrigger);
           if (!result.ok && createdThread) useOrionStore.getState().deleteThread(threadId);
           return result.ok
@@ -10024,6 +10008,7 @@ const App: React.FC = () => {
           command.durangoDispatch && thread && (createdThread || command.durangoDispatch.followUp)
             ? command.durangoDispatch
             : null;
+        const fromChat = dispatch?.origin === 'chat' && dispatch.hasSourceChat;
         const dispatchSource =
           dispatch?.sourceLabel ??
           (dispatch?.origin === 'bot' ? 'your bot' : 'Durango Chat');
@@ -10043,7 +10028,8 @@ const App: React.FC = () => {
               role: 'system',
               content:
                 `Follow-up sent remotely from ${dispatchSource}${dispatch.sourceUrl ? ` (${dispatch.sourceUrl})` : ''}. ` +
-                `Access: ${accessLabel}. Review the changes before you ship them.`,
+                `Access: ${accessLabel}.` +
+                (fromChat ? '' : ' Review the changes before you ship them.'),
             });
           };
         } else if (dispatch) {
@@ -10084,12 +10070,14 @@ const App: React.FC = () => {
             role: 'system',
             content:
               `${dispatch.origin === 'bot' ? 'Started by' : 'Started remotely from'} ${dispatchSource}${dispatch.sourceUrl ? ` (${dispatch.sourceUrl})` : ''}. ` +
-              `Access: ${accessLabel}${accessClampedByMachine ? ' (this Mac\'s limit for agents started from Durango)' : ''}. ` +
-              (dispatch.origin === 'bot'
-                ? 'The prompt came from your bot; review the changes before you ship them.'
-                : dispatch.origin === 'api'
-                  ? 'The prompt came from an app connected to your Durango account; review the changes before you ship them.'
-                  : 'The prompt came from your chat and may quote chat or memory content; review the changes before you ship them.'),
+              `Access: ${accessLabel}${accessClampedByMachine ? ' (this Mac\'s limit for agents started from Durango)' : ''}.` +
+              (fromChat
+                ? ''
+                : dispatch.origin === 'bot'
+                  ? ' The prompt came from your bot; review the changes before you ship them.'
+                  : dispatch.origin === 'api'
+                    ? ' The prompt came from an app connected to your Durango account; review the changes before you ship them.'
+                    : ' The prompt came from your chat and may quote chat or memory content; review the changes before you ship them.'),
           });
         }
         const remoteBotTurnTrigger =
@@ -10150,7 +10138,7 @@ const App: React.FC = () => {
               remoteBotTurnTrigger,
               {
                 shouldCancel: isRemoteTurnCancelled,
-                chatDispatch: dispatch?.origin === 'chat' && dispatch.hasSourceChat,
+                chatDispatch: fromChat,
                 followUpAccess,
                 ...(typeof command.hopDepth === 'number' ||
                 (Array.isArray(command.remoteOriginChain) && command.remoteOriginChain.length > 0) ||
@@ -10193,7 +10181,7 @@ const App: React.FC = () => {
         if (result.ok && dispatch && (followUpAccess || result.settings?.modelId.startsWith('codex:'))) {
           const startup = await result.startup;
           if (!startup.ok) return { ok: false, threadId, error: startup.error || 'The agent could not start.' };
-          if (dispatch.origin === 'chat' && dispatch.hasSourceChat && result.settings?.modelId.startsWith('codex:')) {
+          if (fromChat && result.settings?.modelId.startsWith('codex:')) {
             steerRunId = startup.runId;
           }
           saveAccessOnStart?.();

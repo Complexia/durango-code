@@ -222,7 +222,18 @@ try {
     assert.equal(normalizeDispatchSettings({ maxRunning: 0 }).maxRunning, null);
   });
 
-  await test('dispatch prompt carries the Durango Chat provenance header', () => {
+  await test('Chat starts and follow-ups pass the user brief verbatim, with provenance kept out of the prompt', () => {
+    const sourceChat = { threadId: 'chat', url: 'https://durango.sh/c/abc' };
+    const prompt = '  Follow these steps:\n\n    preserve indentation\n';
+    const chat = { origin: 'chat', sourceChat, prompt };
+    assert.equal(buildDispatchPrompt(chat), prompt);
+    assert.equal(buildDispatchPrompt({ ...chat, threadId: 't1' }), prompt);
+    assert.equal(buildDispatchPrompt({ ...chat, bot: 'Scout' }), '[Started from your bot Scout: https://durango.sh/c/abc]\n\n' + prompt);
+    assert.equal(buildDispatchPrompt({ ...chat, botId: 'b1' }), '[Started from your bot: https://durango.sh/c/abc]\n\n' + prompt);
+    assert.equal(buildDispatchPrompt({ ...chat, origin: 'api' }), '[Started from the Durango API: https://durango.sh/c/abc]\n\n' + prompt.trim());
+  });
+
+  await test('dispatches without a conversation keep their provenance header', () => {
     assert.equal(
       buildDispatchPrompt({ prompt: ' fix it ', sourceChat: { url: 'https://durango.sh/c/abc' } }),
       '[Started from Durango Chat: https://durango.sh/c/abc]\n\nfix it'
@@ -405,7 +416,8 @@ try {
     assert.equal(calls.starts[0].project.id, 'p1', 'matched by repoId');
     assert.equal(calls.starts[0].accessMode, 'workspace-write', 'auto-edit within a workspace-write ceiling');
     assert.equal(calls.starts[0].modelId, 'claude:claude-fable-5-1', 'falls back to the configured default model');
-    assert.match(calls.starts[0].prompt, /^\[Started from Durango Chat: https:\/\/durango\.sh\/c\/chat1\]\n\nFix the signup bug$/);
+    assert.equal(calls.starts[0].prompt, 'Fix the signup bug');
+    assert.equal(calls.starts[0].dispatch.sourceChat.url, 'https://durango.sh/c/chat1');
     assert.deepEqual(reports()[0], { status: 'running', codeThreadId: 'thread-1', codeThreadTitle: 'Fix signup', machineId: 'device-uuid-1' });
     assert.equal(calls.notifications.length, 1);
     assert.equal(calls.notifications[0].project.name, 'futuremail');
