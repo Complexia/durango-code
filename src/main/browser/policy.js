@@ -14,10 +14,12 @@ export const USER_OWNER = 'user';
 export const HUMAN_INPUT_GRACE_MS = 750;
 // Agent tabs nobody has used for this long close by themselves, for when an
 // agent forgets browser_close or its run dies while the thread still looks
-// busy (a finished thread's tabs already close; see closeThreadTabs). Tabs
-// the person opened, is driving, is looking at, or that hold a download
-// question stay.
+// busy. Tabs the person opened, is driving, is looking at, or that hold a
+// download question stay.
 export const AGENT_TAB_IDLE_CLOSE_MS = 15 * 60_000;
+// Minimum continuous idle + unviewed period before an agent tab may auto-close
+// (both after its thread finishes and after the user stops viewing an idle tab).
+export const AGENT_TAB_UNVIEWED_CLOSE_MS = 2 * 60_000;
 
 const isInside = (child, parent) => {
   const relative = path.relative(parent, child);
@@ -195,6 +197,87 @@ export const checkTabLimits = (tabs, ownerKey) => {
     return { ok: false, reason: `You already have ${MAX_TABS_PER_OWNER} tabs open. Reuse one or close one with browser_close.` };
   }
   return { ok: true };
+};
+
+/**
+ * Decides whether an agent-opened built-in browser tab may auto-close right now
+ * or when it should next be checked.
+ *
+ * Invariants:
+ * - Tabs owned, opened, or controlled by the user never auto-close.
+ * - A tab the user is actively viewing (`tab.visible`) never auto-closes.
+ * - A tab with active work (downloads, wake holds, busy/queued agent actions,
+ *   active human input, or an active corner preview) never auto-closes.
+ * - Before auto-closing, a tab must be idle and not looked at for at least
+ *   `unviewedCloseMs` (default 2 minutes); an unfinished thread's tab also
+ *   waits `idleCloseMs` (default 15 minutes) since its last use.
+ *
+ * Returns:
+ * - `{ action: 'exempt' }` — do not run a timer until tab state changes
+ * - `{ action: 'defer', delayMs }` — re-evaluate after `delayMs`
+ * - `{ action: 'close', closedAfterMs }` — safe to auto-close now
+ */
+export const getTabAutoCloseDecision = (
+  tab,
+  {
+    now = Date.now(),
+    idleCloseMs = AGENT_TAB_IDLE_CLOSE_MS,
+    unviewedCloseMs = Math.min(idleCloseMs, AGENT_TAB_UNVIEWED_CLOSE_MS),
+    previewSeenMs = 10_000,
+  } = {}
+) => {
+  if (
+    !tab ||
+    tab.ownerKey === USER_OWNER ||
+    tab.openedBy === 'user' ||
+    tab.controller === 'user' ||
+    tab.visible
+  ) {
+    return { action: 'exempt' };
+  }
+
+  const finishedAt = Number(tab.finishedAt) || 0;
+  const isFinished = finishedAt > 0;
+  const baseWindowMs = isFinished ? unviewedCloseMs : idleCloseMs;
+  const lastUsedAt = Number(tab.lastUsedAt) || 0;
+  const lastViewedAt = Number(tab.lastViewedAt) || 0;
+  const previewedAt = Number(tab.previewedAt) || 0;
+  const humanInputUntil = Number(tab.humanInputUntil) || 0;
+  const activeDownloadCount =
+    typeof tab.activeDownloads?.size === 'number'
+      ? tab.activeDownloads.size
+      : Number(tab.activeDownloads) || 0;
+
+  const idleDeadline = isFinished
+    ? Math.max(lastUsedAt, finishedAt) + unviewedCloseMs
+    : lastUsedAt + idleCloseMs;
+  const lastSeenAt = Math.max(lastViewedAt, previewedAt);
+  const unviewedDeadline = lastSeenAt > 0 ? lastSeenAt + unviewedCloseMs : 0;
+  const previewDeadline = previewedAt > 0 ? previewedAt + previewSeenMs : 0;
+  const closeAt = Math.max(idleDeadline, unviewedDeadline, previewDeadline);
+
+  const busy =
+    Boolean(tab.pendingDownload) ||
+    activeDownloadCount > 0 ||
+    (Number(tab.awakeUses) || 0) > 0 ||
+    (Number(tab.agentBusy) || 0) > 0 ||
+    (Number(tab.queuedMutatingCount) || 0) > 0 ||
+    humanInputUntil > now;
+
+  if (busy) {
+    const busyDeadline = Math.max(closeAt, now + baseWindowMs, humanInputUntil);
+    return { action: 'defer', delayMs: Math.max(1, busyDeadline - now) };
+  }
+
+  if (previewedAt > 0 && now - previewedAt < previewSeenMs) {
+    return { action: 'defer', delayMs: Math.max(1, closeAt - now) };
+  }
+
+  if (now < closeAt) {
+    return { action: 'defer', delayMs: Math.max(1, closeAt - now) };
+  }
+
+  return { action: 'close', closedAfterMs: baseWindowMs };
 };
 
 // ---- Refs ------------------------------------------------------------------

@@ -52,6 +52,7 @@
     "test:durango-tools": "node scripts/run-electron-test.mjs scripts/test-durango-tools.mjs",
     "test:mcp-bridge-compact": "node scripts/run-electron-test.mjs scripts/test-mcp-bridge-compact.mjs",
     "test:builtin-browser": "node scripts/run-electron-test.mjs scripts/test-builtin-browser.mjs",
+    "test:browser-tab-auto-close": "node --no-warnings scripts/test-browser-tab-auto-close.mjs",
     "test:browser-wave-a": "node --no-warnings scripts/test-browser-wave-a.mjs",
     "test:browser-api": "node --no-warnings scripts/test-browser-api.mjs",
     "test:browser-turbo-ghost": "node --no-warnings scripts/test-browser-turbo-ghost.mjs",

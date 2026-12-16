@@ -26,12 +26,14 @@ import {
 import { parseClipboardBindingPayload } from './clipboard-capture.js';
 import {
   AGENT_TAB_IDLE_CLOSE_MS,
+  AGENT_TAB_UNVIEWED_CLOSE_MS,
   HUMAN_INPUT_GRACE_MS,
   USER_OWNER,
   checkBrowserUrl,
   checkTabAccess,
   checkTabLimits,
   createRefState,
+  getTabAutoCloseDecision,
   invalidateRefs,
   normalizeBrowserUrl,
   ownerKeyFor,
@@ -107,6 +109,7 @@ export const createBrowserManager = ({
   emit,
   awakeIdleMs = TAB_AWAKE_IDLE_MS,
   idleCloseMs = AGENT_TAB_IDLE_CLOSE_MS,
+  unviewedCloseMs = Math.min(idleCloseMs, AGENT_TAB_UNVIEWED_CLOSE_MS),
   previewSeenMs = PREVIEW_SEEN_MS,
   warmPoolSize = WARM_POOL_DEFAULT_SIZE,
   warmPoolIdleMs = WARM_POOL_IDLE_MS,
@@ -127,12 +130,12 @@ export const createBrowserManager = ({
   const activeGhostControllers = new Set();
   // Agent tabs closed for sitting unused, so a later call naming one says why.
   const MAX_IDLE_CLOSED_TAB_IDS = 500;
-  const idleClosedTabIds = new Set();
-  const rememberIdleClosedTab = (id) => {
-    idleClosedTabIds.delete(id);
-    idleClosedTabIds.add(id);
-    while (idleClosedTabIds.size > MAX_IDLE_CLOSED_TAB_IDS) {
-      idleClosedTabIds.delete(idleClosedTabIds.values().next().value);
+  const idleClosedTabs = new Map(); // id -> closedAfterMs
+  const rememberIdleClosedTab = (id, closedAfterMs = idleCloseMs) => {
+    idleClosedTabs.delete(id);
+    idleClosedTabs.set(id, closedAfterMs);
+    while (idleClosedTabs.size > MAX_IDLE_CLOSED_TAB_IDS) {
+      idleClosedTabs.delete(idleClosedTabs.keys().next().value);
     }
   };
   const lastTabByOwner = new Map(); // ownerKey -> tab id
@@ -226,8 +229,14 @@ export const createBrowserManager = ({
       }
       if (tab.visible === show) continue;
       tab.visible = show;
-      if (show) resumeTab(tab);
-      else if (!tab.awakeUses) scheduleSleep(tab);
+      tab.lastViewedAt = Date.now();
+      if (show) {
+        resumeTab(tab);
+        clearIdleCloseTimer(tab);
+      } else {
+        if (!tab.awakeUses) scheduleSleep(tab);
+        scheduleIdleClose(tab);
+      }
       tab.view.setVisible(show);
     }
   };
@@ -281,6 +290,8 @@ export const createBrowserManager = ({
       }
       if (owner) {
         owner.lastDownload = { path: savePath, state: downloadState };
+        owner.lastUsedAt = Date.now();
+        scheduleIdleClose(owner);
         scheduleState();
       }
     },
@@ -293,7 +304,14 @@ export const createBrowserManager = ({
 
   const markHumanInput = (tab) => {
     if (tab.agentBusy > 0) return; // our own synthetic input
-    tab.humanInputUntil = Date.now() + HUMAN_INPUT_GRACE_MS;
+    const now = Date.now();
+    tab.humanInputUntil = now + HUMAN_INPUT_GRACE_MS;
+    tab.lastUsedAt = now;
+    if (tab.visible) {
+      tab.lastViewedAt = now;
+    } else if (tabs.has(tab.id)) {
+      scheduleIdleClose(tab);
+    }
   };
 
   // ---- Pre-warmed tab pool ------------------------------------------------------
@@ -509,6 +527,11 @@ export const createBrowserManager = ({
       idleCloseTimer: null,
       // Last corner-preview capture: the person can see the tab there.
       previewedAt: 0,
+      // Last time the tab was actively viewed (entered or left the live view,
+      // or rendered in the corner preview).
+      lastViewedAt: 0,
+      // Timestamp when the owning thread finished (0 while active or resumed).
+      finishedAt: 0,
       // Downloads still transferring (DownloadItems).
       activeDownloads: new Set(),
       humanInputUntil: 0,
@@ -1144,29 +1167,41 @@ export const createBrowserManager = ({
     return release;
   };
 
-  const idleCloseExempt = (tab) =>
-    tab.ownerKey === USER_OWNER ||
-    tab.openedBy === 'user' ||
-    tab.controller === 'user' ||
-    tab.visible ||
-    Date.now() - tab.previewedAt < previewSeenMs ||
-    Boolean(tab.pendingDownload) ||
-    tab.activeDownloads.size > 0 ||
-    tab.awakeUses > 0;
+  const clearIdleCloseTimer = (tab) => {
+    if (tab.idleCloseTimer) {
+      clearTimeout(tab.idleCloseTimer);
+      tab.idleCloseTimer = null;
+    }
+  };
 
   const scheduleIdleClose = (tab) => {
-    if (tab.idleCloseTimer) clearTimeout(tab.idleCloseTimer);
+    clearIdleCloseTimer(tab);
+    if (!tabs.has(tab.id)) return;
+    const decision = getTabAutoCloseDecision(tab, {
+      now: Date.now(),
+      idleCloseMs,
+      unviewedCloseMs,
+      previewSeenMs,
+    });
+    if (decision.action === 'exempt') return;
+    const delayMs = decision.action === 'defer' ? decision.delayMs : 0;
     tab.idleCloseTimer = setTimeout(() => {
       tab.idleCloseTimer = null;
       if (!tabs.has(tab.id)) return;
-      // Looked at, driven or waiting on the person: check again a period later.
-      if (idleCloseExempt(tab)) {
-        scheduleIdleClose(tab);
+      const current = getTabAutoCloseDecision(tab, {
+        now: Date.now(),
+        idleCloseMs,
+        unviewedCloseMs,
+        previewSeenMs,
+      });
+      if (current.action === 'exempt') return;
+      if (current.action === 'close') {
+        rememberIdleClosedTab(tab.id, current.closedAfterMs);
+        closeTab(tab);
         return;
       }
-      rememberIdleClosedTab(tab.id);
-      closeTab(tab);
-    }, idleCloseMs);
+      scheduleIdleClose(tab);
+    }, delayMs);
   };
 
   const waitForTurboNavigation = async (tab, url, { timeoutMs, signal } = {}) => {
@@ -1323,6 +1358,8 @@ export const createBrowserManager = ({
       await fs.rm(pending.holdPath, { force: true }).catch(() => {});
       tab.lastDownload = { path: pending.finalPath, state: pending.accepted ? pending.finished : 'cancelled' };
     }
+    tab.lastUsedAt = Date.now();
+    if (tabs.has(tab.id)) scheduleIdleClose(tab);
     scheduleState();
   };
 
@@ -1376,9 +1413,10 @@ export const createBrowserManager = ({
       const tab = findTab(tabArg);
       if (!tab) {
         const id = String(tabArg).trim();
-        if (idleClosedTabIds.has(id) || idleClosedTabIds.has(`t${id}`)) {
+        const closedAfterMs = idleClosedTabs.get(id) ?? idleClosedTabs.get(`t${id}`);
+        if (closedAfterMs !== undefined) {
           throw new Error(
-            `Tab ${tabArg} was closed after ${Math.round(idleCloseMs / 60_000)} minutes without use. Open the page again with browser_open.`
+            `Tab ${tabArg} was closed after ${Math.round(closedAfterMs / 60_000)} minutes without use. Open the page again with browser_open.`
           );
         }
         throw new Error(`There is no tab ${tabArg}. browser_status lists the tabs you can use.`);
@@ -1404,6 +1442,7 @@ export const createBrowserManager = ({
 
   const touch = (tab, caller) => {
     tab.lastUsedAt = Date.now();
+    if (caller) tab.finishedAt = 0;
     if (tab.ownerKey === ownerKeyFor(caller)) lastTabByOwner.set(tab.ownerKey, tab.id);
   };
 
@@ -1467,7 +1506,10 @@ export const createBrowserManager = ({
           return await fn(tab);
         } finally {
           release();
-          if (tabs.has(tab.id)) scheduleIdleClose(tab);
+          if (tabs.has(tab.id)) {
+            tab.lastUsedAt = Date.now();
+            scheduleIdleClose(tab);
+          }
         }
       } finally {
         if (mutating) tab.queuedMutatingCount = Math.max(0, (tab.queuedMutatingCount || 0) - 1);
@@ -2197,6 +2239,8 @@ export const createBrowserManager = ({
 
   const giveControlToUser = (tab) => {
     tab.controller = 'user';
+    tab.finishedAt = 0;
+    clearIdleCloseTimer(tab);
     void stopCompositorStream(tab).catch(() => {});
     if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
     void setFocusEmulation(tab, false);
@@ -2311,7 +2355,10 @@ export const createBrowserManager = ({
       if (!tab || tab.crashed) return { ok: false };
       // The preview is on screen, so the tab it shows stays awake while it
       // refreshes (every few seconds); it sleeps again once the preview goes.
-      tab.previewedAt = Date.now();
+      const now = Date.now();
+      tab.previewedAt = now;
+      tab.lastViewedAt = now;
+      scheduleIdleClose(tab);
       // Coalesce concurrent thumbnail polls so a slow hidden-view capture
       // cannot pile up awakeUses holds on the tab.
       if (tab.thumbnailInFlight) return tab.thumbnailInFlight;
@@ -2366,6 +2413,7 @@ export const createBrowserManager = ({
           return { ok: false };
         } finally {
           release();
+          if (tabs.has(tab.id)) scheduleIdleClose(tab);
         }
       })().finally(() => {
         if (tab.thumbnailInFlight === run) tab.thumbnailInFlight = null;
@@ -2389,6 +2437,10 @@ export const createBrowserManager = ({
       const tab = findTab(tabId);
       if (!tab || tab.ownerKey === USER_OWNER) return { ok: false };
       tab.controller = 'agent';
+      const now = Date.now();
+      tab.lastUsedAt = now;
+      if (tab.visible) tab.lastViewedAt = now;
+      scheduleIdleClose(tab);
       scheduleState();
       return { ok: true };
     },
@@ -2452,15 +2504,22 @@ export const createBrowserManager = ({
         return { ok: false, error: error?.message ?? String(error) };
       }
     },
-    // `finished`: the thread stopped working, so the pages its agents left
-    // open (dev servers, games, animations) stop costing CPU and GPU. Tabs the
-    // person opened ("Let agent use") or is driving stay; deleting the thread
-    // (no `finished`) closes those too.
+    // `finished`: the thread stopped working, so its idle, unviewed agent tabs
+    // auto-close after `unviewedCloseMs` (2 minutes) instead of costing CPU and
+    // GPU indefinitely — never while the user is actively viewing them. Tabs
+    // the person opened ("Let agent use") or is driving stay; deleting the
+    // thread (no `finished`) closes all of its tabs immediately.
     closeThreadTabs: ({ threadId, finished = false }) => {
+      const now = Date.now();
       for (const tab of [...tabs.values()]) {
         if (tab.threadId !== threadId || tab.ownerKey === USER_OWNER) continue;
-        if (finished && (tab.openedBy === 'user' || tab.controller === 'user')) continue;
-        closeTab(tab);
+        if (!finished) {
+          closeTab(tab);
+          continue;
+        }
+        if (tab.openedBy === 'user' || tab.controller === 'user') continue;
+        if (!tab.finishedAt) tab.finishedAt = now;
+        scheduleIdleClose(tab);
       }
       return { ok: true };
     },

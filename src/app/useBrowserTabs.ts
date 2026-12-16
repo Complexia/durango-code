@@ -62,10 +62,10 @@ export const useThreadParents = (threads: Thread[]) => {
 export const FINISHED_THREAD_TAB_GRACE_MS = 15_000;
 
 /**
- * Closes a thread's built-in browser tabs once it stops working. Agents rarely
- * call browser_close, and a page left open (a dev server, a WebGL game) keeps
- * rendering in the background for as long as the app runs. Tabs the person
- * opened or is driving stay (see closeThreadTabs in main).
+ * Marks a thread's built-in browser tabs as finished once the thread stops
+ * working so idle, unviewed agent tabs close after 2 minutes instead of
+ * rendering in the background indefinitely. Tabs the user is actively viewing,
+ * opened, or is driving never auto-close (see closeThreadTabs in main).
  */
 export const useCloseTabsOfFinishedThreads = (threads: Thread[]) => {
   const statusRef = useRef(new Map<string, Thread['status']>());

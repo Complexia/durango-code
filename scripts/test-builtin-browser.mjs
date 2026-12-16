@@ -1983,20 +1983,106 @@ try {
       }
     }
 
-    // A finished thread's tabs close, except ones the person opened or is driving.
+    // A finished thread's tabs do not close while actively viewed, and hidden
+    // agent tabs only close after being idle and unviewed for unviewedCloseMs
+    // (2 minutes by default). Viewing a tab during the grace window defers
+    // closing until a full unviewedCloseMs elapses after hiding.
     {
-      await run('browser_open', { url: `${origin}/two`, new_tab: true });
-      const agentTabs = [...manager.tabs.values()].filter((tab) => tab.threadId === 'thread-a' && tab.openedBy === 'agent');
-      assert.ok(agentTabs.length >= 2, 'thread-a has agent tabs to close');
-      const driven = agentTabs[0];
-      manager.userActions.takeControl({ tabId: driven.id });
-      for (const tab of agentTabs.slice(1)) manager.userActions.releaseControl({ tabId: tab.id });
-      manager.userActions.closeThreadTabs({ threadId: 'thread-a', finished: true });
-      const left = [...manager.tabs.values()].filter((tab) => tab.threadId === 'thread-a').map((tab) => tab.id).sort();
-      assert.deepEqual(left, [driven.id, userTab.tabId].sort(), 'only the adopted tab and the driven tab stay');
+      const finishManager = createBrowserManager({
+        getWindow: () => window,
+        emit: () => {},
+        awakeIdleMs: 400,
+        idleCloseMs: 10_000,
+        unviewedCloseMs: 1_200,
+        previewSeenMs: 400,
+      });
+      const finishCaller = { threadId: 'thread-finish', projectPath: projectDir, accessMode: 'full-access' };
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      try {
+        const { tab: hiddenTab } = await finishManager.openTabForAgent(finishCaller, { url: `${origin}/two` });
+        const { tab: viewedTab } = await finishManager.openTabForAgent(finishCaller, { url: `${origin}/two` });
+        const { tab: drivenTab } = await finishManager.openTabForAgent(finishCaller, { url: `${origin}/two` });
+        const { tab: resumedTab } = await finishManager.openTabForAgent(finishCaller, { url: `${origin}/two` });
+        const adoptedUserTab = await finishManager.userActions.create({ url: `${origin}/two`, threadId: 'thread-finish' });
+        finishManager.userActions.adopt({ tabId: adoptedUserTab.tabId, threadId: 'thread-finish', projectPath: projectDir });
+        finishManager.userActions.takeControl({ tabId: drivenTab.id });
+
+        // User is actively viewing viewedTab when the thread finishes.
+        finishManager.userActions.setBounds({ x: 0, y: 0, width: 400, height: 300 });
+        finishManager.userActions.setVisible(true);
+        finishManager.userActions.select({ tabId: viewedTab.id });
+        assert.equal(viewedTab.visible, true, 'viewedTab is visible before turn finish');
+
+        finishManager.userActions.closeThreadTabs({ threadId: 'thread-finish', finished: true });
+
+        // Nothing closes immediately on turn finish.
+        assert.ok(finishManager.tabs.has(hiddenTab.id), 'hidden tab does not close immediately on turn finish');
+        assert.ok(finishManager.tabs.has(viewedTab.id), 'visible tab stays open on turn finish');
+        assert.ok(finishManager.tabs.has(drivenTab.id), 'driven tab stays open on turn finish');
+        assert.ok(finishManager.tabs.has(adoptedUserTab.tabId), 'adopted user tab stays open on turn finish');
+
+        // Midway through the grace window: hiddenTab is still open, and agent
+        // resumes work on resumedTab.
+        await sleep(500);
+        assert.ok(finishManager.tabs.has(hiddenTab.id), 'hidden tab stays open during the unviewed window');
+        await finishManager.runOnTab(resumedTab, finishCaller, () => Promise.resolve(), { mutating: false });
+        assert.equal(resumedTab.finishedAt, 0, 'subsequent agent use clears finishedAt');
+
+        // Wait past the initial unviewedCloseMs: hiddenTab closes, while
+        // viewedTab (still visible), drivenTab, adoptedUserTab, and resumedTab stay.
+        await sleep(1_000);
+        assert.equal(finishManager.tabs.has(hiddenTab.id), false, 'hidden tab closes after unviewedCloseMs');
+        assert.ok(finishManager.tabs.has(viewedTab.id), 'actively viewed tab never closes even past unviewedCloseMs');
+        assert.ok(finishManager.tabs.has(drivenTab.id), 'driven tab stays open past unviewedCloseMs');
+        assert.ok(finishManager.tabs.has(adoptedUserTab.tabId), 'adopted user tab stays open past unviewedCloseMs');
+        assert.ok(finishManager.tabs.has(resumedTab.id), 'resumed tab stays open past unviewedCloseMs');
+
+        // Also test viewing a hidden finished tab during its grace window, then hiding it.
+        const peekCaller = { threadId: 'thread-finish-peek', projectPath: projectDir, accessMode: 'full-access' };
+        const { tab: peekLater } = await finishManager.openTabForAgent(peekCaller, { url: `${origin}/two` });
+        finishManager.userActions.closeThreadTabs({ threadId: 'thread-finish-peek', finished: true });
+        await sleep(600);
+        assert.ok(finishManager.tabs.has(peekLater.id), 'peekLater stays open before window elapses');
+        // Switch the live view to peekLater (this also hides viewedTab!).
+        finishManager.userActions.select({ tabId: peekLater.id });
+        assert.equal(peekLater.visible, true, 'peekLater becomes visible when selected');
+        assert.equal(viewedTab.visible, false, 'viewedTab hides when another tab is selected');
+        // Wait past peekLater's original deadline while peekLater is visible:
+        // peekLater must stay open; viewedTab (just hidden) must wait a full
+        // unviewedCloseMs after hiding before closing.
+        await sleep(800);
+        assert.ok(finishManager.tabs.has(peekLater.id), 'tab viewed during window does not close while visible');
+        assert.ok(finishManager.tabs.has(viewedTab.id), 'formerly viewed tab waits a full window after hiding');
+        // Wait a bit more for viewedTab to pass its post-hide unviewedCloseMs.
+        await sleep(700);
+        assert.equal(finishManager.tabs.has(viewedTab.id), false, 'formerly viewed tab closes after full window post-hide');
+        assert.ok(finishManager.tabs.has(peekLater.id), 'peekLater still open while visible');
+        // Hide peekLater and confirm it waits a full unviewedCloseMs after hiding before closing.
+        finishManager.userActions.setVisible(false);
+        assert.equal(peekLater.visible, false, 'peekLater hides when panel closes');
+        await sleep(600);
+        assert.ok(finishManager.tabs.has(peekLater.id), 'peekLater stays open during post-hide window');
+        await sleep(900);
+        assert.equal(finishManager.tabs.has(peekLater.id), false, 'peekLater closes after full post-hide window');
+
+        // Explicit thread deletion (finished: false) still closes all thread tabs immediately,
+        // including visible, driven, and adopted tabs.
+        assert.ok(finishManager.tabs.has(resumedTab.id), 'resumedTab stayed open on its active thread');
+        finishManager.userActions.setVisible(true);
+        finishManager.userActions.select({ tabId: resumedTab.id });
+        assert.equal(resumedTab.visible, true, 'resumedTab is visible before thread deletion');
+        finishManager.userActions.closeThreadTabs({ threadId: 'thread-finish', finished: false });
+        assert.equal(
+          [...finishManager.tabs.values()].filter((tab) => tab.threadId === 'thread-finish').length,
+          0,
+          'thread deletion closes all thread tabs immediately'
+        );
+      } finally {
+        finishManager.closeAll();
+      }
     }
 
-    // Closing a thread's tabs.
+    // Closing a thread's tabs (deletion closes immediately).
     manager.userActions.closeThreadTabs({ threadId: 'thread-a' });
     assert.equal([...manager.tabs.values()].filter((tab) => tab.threadId === 'thread-a').length, 0);
     assert.match((await run('browser_close', {})).text, /no browser tab yet/);
