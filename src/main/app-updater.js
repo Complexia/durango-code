@@ -150,14 +150,23 @@ export const initializeAppUpdaterOnce = async () => {
   // ships in Resources, and electron-updater insists on reading one when
   // downloading (it holds the cache-dir config). Write an equivalent file to
   // user data and point the updater at it.
+  // Pin the verified publisher in the built main process. Never source
+  // this from the update feed or the user's runtime environment.
+  const publisher = typeof __DURANGO_WINDOWS_PUBLISHER__ === 'string'
+    ? __DURANGO_WINDOWS_PUBLISHER__ : null;
   try {
     const updateConfigPath = path.join(app.getPath('userData'), 'app-update.yml');
     await fs.writeFile(
       updateConfigPath,
-      ['provider: generic', `url: ${getAppUpdateFeedUrl()}`, 'updaterCacheDirName: orion-updater', ''].join('\n')
+      JSON.stringify({
+        provider: 'generic', url: getAppUpdateFeedUrl(), updaterCacheDirName: 'orion-updater',
+        ...(publisher ? { publisherName: [publisher] } : {}),
+      })
     );
     autoUpdater.updateConfigPath = updateConfigPath;
-  } catch {
+  } catch (error) {
+    // Without publisherName electron-updater skips Authenticode verification.
+    if (publisher) throw error;
     // Checking still works via setFeedURL below; download will surface errors.
   }
 

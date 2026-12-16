@@ -28,6 +28,9 @@ const main = async () => {
   Object.defineProperty(app, 'isPackaged', { value: true, configurable: true });
   assert.equal(app.isPackaged, true, 'the test needs the app to look packaged');
 
+  // Simulate the Vite constant in a signed build, including punctuation in a legal name.
+  const publisher = 'CN="Example & Co, LLC", O="Example & Co, LLC", C=US';
+  globalThis.__DURANGO_WINDOWS_PUBLISHER__ = publisher;
   const updater = await import('../src/main/app-updater.js');
 
   try {
@@ -43,6 +46,18 @@ const main = async () => {
     await updater.checkForAppUpdate({ force: true, background: true });
     assert.equal(updater.appUpdateState.status, 'idle');
     assert.equal(updater.appUpdateRetryAttempt, 1, 'a pending retry should not be rescheduled by another failure');
+
+    // Exercise electron-updater's actual config parser and NSIS verifier handoff
+    // on every test host. Only the native Windows signature check is stubbed.
+    const { default: updaterPackage } = await import('electron-updater');
+    const nsis = new updaterPackage.NsisUpdater();
+    nsis.updateConfigPath = path.join(app.getPath('userData'), 'app-update.yml');
+    nsis.verifyUpdateCodeSignature = async (names, file) => {
+      assert.deepEqual(names, [publisher]);
+      assert.equal(file, 'setup.exe');
+      return 'wrong publisher';
+    };
+    assert.equal(await nsis.verifySignature('setup.exe'), 'wrong publisher');
 
     // --- A known available update is kept on screen through a failed re-check. ---
     updater.publishAppUpdateState({ status: 'available', availableVersion: '9.9.9', error: null, progress: null });

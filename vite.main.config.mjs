@@ -1,10 +1,14 @@
 import { defineConfig } from 'vite';
+import windowsSigning from './scripts/windows-signing.cjs';
 
 // https://vitejs.dev/config
 export default defineConfig({
   // The release notes scripts/deploy.mjs collected for this build (a JSON
   // array of strings), shown in "What's new". Empty in development.
   define: {
+    __DURANGO_WINDOWS_PUBLISHER__: JSON.stringify(
+      process.env.DURANGO_SIGN_WINDOWS === '1' ? windowsSigning.windowsPublisher() : null,
+    ),
     __DURANGO_RELEASE_NOTES__: JSON.stringify(process.env.DURANGO_RELEASE_NOTES ?? '[]'),
   },
   build: {

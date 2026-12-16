@@ -159,6 +159,7 @@
     "test:codex-questions": "bun scripts/test-codex-questions.ts",
     "test:approval-card": "bun scripts/test-approval-card.ts",
     "test:grok-access-mode": "electron scripts/test-grok-access-mode.mjs",
+    "test:windows-signing": "node scripts/test-windows-signing.mjs",
     "test:windows-client": "node --no-warnings scripts/test-windows-client.mjs",
     "test:provider-updates": "node --no-warnings scripts/test-provider-updates.mjs",
     "test:shell-env-and-focus": "node --no-warnings --experimental-strip-types scripts/test-shell-env-and-focus.mjs",
