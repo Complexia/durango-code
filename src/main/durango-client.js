@@ -658,7 +658,7 @@ export const createDurangoClient = ({
         );
       }
       // A long poll can finish after the desktop has switched accounts.
-      if (pinAccount && data?.dispatch) await checkAccount();
+      if (pinAccount && (data?.dispatch || data?.steer || data?.ok)) await checkAccount();
       return data ?? {};
     }
   };
@@ -749,8 +749,14 @@ export const createDurangoClient = ({
     async reportDispatch(dispatchId, report) {
       const id = str(dispatchId).trim();
       if (!id) throw new DurangoError('api', 'A dispatch id is required.');
-      await request('POST', `/code/dispatches/${encodeURIComponent(id)}`, { body: report });
-      return { ok: true };
+      const data = await request('POST', `/code/dispatches/${encodeURIComponent(id)}`, { body: report, pinAccount: !!report.steerRunId });
+      return { ok: true, ...(data?.steer ? { steer: data.steer } : {}) };
+    },
+    async dispatchSteer(dispatchId, body) {
+      const data = await request('POST', `/code/dispatches/${encodeURIComponent(dispatchId)}/steer`, {
+        body, pinAccount: true,
+      });
+      return data?.ok === true;
     },
     /**
      * The dispatched thread (a bot's machine task) still runs but needs the

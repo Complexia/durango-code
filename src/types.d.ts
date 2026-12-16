@@ -1342,6 +1342,8 @@ export type RemoteCommandRequest = {
       id: string;
       /** Started from a chat, a bot, or through the API (Durango MCP). */
       origin?: 'chat' | 'api' | 'bot';
+      /** Notes and tasks can share the chat origin but lack a source conversation. */
+      hasSourceChat?: boolean;
       /** When `origin === 'bot'`, the starter bot's id (stable across renames). */
       botId?: string | null;
       /** When `origin === 'bot'`, the starter bot's display name. */
@@ -2999,6 +3001,7 @@ type OrionCodexBrowserIntegrationStatus = {
         runId?: string;
         clientUserMessageId?: string;
         codexQueued?: boolean;
+        codexChatDispatch?: boolean;
         threadId: string;
         /** The transcript message the run writes to (forwarded to remote controllers). */
         outputMessageId?: string;
@@ -3119,7 +3122,7 @@ type OrionCodexBrowserIntegrationStatus = {
         runId: string,
         text: string,
         attachments?: Array<{ path: string; mimeType?: string }>,
-        options?: { clientUserMessageId?: string; rawText?: string }
+        options?: { clientUserMessageId?: string; rawText?: string; sameTurnOnly?: boolean }
       ) => Promise<boolean | { ok: false; validationError: true; error: string } | { ok: false; deliveryUnconfirmed: true }>;
       getClaudeQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
       answerClaudeQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;

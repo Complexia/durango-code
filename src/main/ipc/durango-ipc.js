@@ -288,10 +288,13 @@ export function registerDurangoIpc({
           sourceLabel: dispatchSourceLabel(dispatch),
           followUp: Boolean(threadId),
           sourceUrl: dispatchSourceUrl(dispatch),
+          hasSourceChat: Boolean(dispatch.sourceChat?.threadId),
           requestedAccessMode: dispatch.accessMode,
           ...(threadAccess ? { threadAccess } : {}),
         },
       }, undefined, authorized),
+    steerRun: (command, authorized, commit) =>
+      requestDispatchRendererCommand(command, 30_000, authorized, commit),
     setPersistence: (threadId, persistent, applyNow, callerAccessMode, liveDispatchId, authorized) =>
       requestDispatchRendererCommand({ kind: 'setDispatchPersistence', threadId, persistent, applyNow, callerAccessMode, liveDispatchId }, 30_000, authorized),
     stopRun: (threadId, stopDispatchId) =>

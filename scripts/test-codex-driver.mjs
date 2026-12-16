@@ -103,7 +103,7 @@ driver = createCodexAppServerDriver({
   child,
   cwd: '/tmp/project',
   model,
-  input: { prompt: 'continue the long-running thread' },
+  input: { prompt: 'continue the long-running thread', codexChatDispatch: true },
   goal: undefined,
   review: undefined,
   resumeSessionId: 'native-thread',
@@ -139,6 +139,8 @@ assert.equal(
   model.slug,
   'codexAppServerConfig must override $CODEX_HOME/config.toml model'
 );
+assert.equal(requests[1].params.config['features.instant_interrupt'], false, 'a Chat steer must preserve active tools');
+assert.equal(codexAppServerConfig(model, {})['features.instant_interrupt'], undefined, 'local turns keep their preferences');
 assert.equal(
   requests[2].params.model,
   model.slug,

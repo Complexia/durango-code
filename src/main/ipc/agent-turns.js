@@ -2298,7 +2298,7 @@ export function registerAgentTurnIpc({
           ? { clientUserMessageId: options.clientUserMessageId } : {}),
         ...(typeof options?.rawText === 'string' ? { rawText: options.rawText } : {}),
       });
-      if (codexResult) return codexResult;
+      if (codexResult || options?.sameTurnOnly) return codexResult || false;
       if (await steerFxRun(runId, text, attachments)) return true;
       if (await steerAntigravityRun(runId, text, attachments)) return true;
       return await steerClaudeSdkRun(runId, text, attachments);

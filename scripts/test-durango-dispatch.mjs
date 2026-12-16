@@ -11,6 +11,7 @@ import path from 'node:path';
 
 import { claimRemoteThreadStart, remoteAgentSettingsPatch, remoteThreadAccess } from '../src/app/remote-control-policy.ts';
 import { codexReasoningEffortForModel } from '../src/main/models.js';
+import { createDispatchRendererCommandRequester } from '../src/main/headless-dispatch.js';
 import { DurangoError, createDurangoClient } from '../src/main/durango-client.js';
 import {
   DISPATCH_SUMMARY_MAX_CHARS,
@@ -173,7 +174,7 @@ try {
         { id: 'p1', name: 'futuremail', repoId: 'repo_fm' },
         { id: 'p2', name: 'Billing', repoId: null },
       ],
-      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change'],
+      capabilities: ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change', 'live-steer'],
       models: [],
     });
     assert.equal(buildMachinePayload({ machineId: 'd', name: '', platform: 'darwin', projects }).projects.length, 3, 'null allowlist = all projects');
@@ -320,6 +321,65 @@ try {
     });
   }
 
+  for (const scenario of ['delivered', 'unconfirmed', 'denied', 'revoked', 'failed']) {
+    await test(`Chat steer at the run limit: ${scenario}, no new turn, settings change or interrupt`, async () => {
+      const actions = [];
+      const injected = [];
+      const commands = [];
+      const settings = { enabled: true, accessMode: 'workspace-write', maxRunning: 1 };
+      const offer = { steerId: 'receipt', runId: 'run', threadId: 'test', message: 'Consult another model.' };
+      const path = '/api/v1/code/dispatches/disp_1';
+      let offered = false;
+      server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+      server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire() } }));
+      server.always('POST', path, (_req, body) => {
+        if (!body.steerRunId || actions.length) return { json: { ok: true } };
+        if (!offered) {
+          offered = true;
+          return { json: { ok: true, steer: { ...offer, runId: 'replacement' } } };
+        }
+        return { json: { ok: true, steer: offer } };
+      });
+      server.always('POST', path + '/steer', (_req, body) => {
+        actions.push(body.action);
+        if (scenario === 'revoked' && body.action === 'claim') {
+          worker.configure({ settings: { ...settings, accessMode: 'read-only' }, projects });
+        }
+        if (body.action === 'delivered' && actions.length === 2) return { status: 503, json: {} };
+        return { json: { ok: scenario !== 'denied' } };
+      });
+      const bridge = createDispatchRendererCommandRequester({
+        dispatchRemoteCommand({ command, commandId }) {
+          commands.push(command);
+          void (async () => {
+            const { ok } = await bridge.claim({ commandId });
+            if (ok) injected.push(command.prompt);
+            bridge.resolve({ commandId, threadId: command.threadId, ok: ok && scenario === 'delivered',
+              deliveryUnconfirmed: ok && scenario === 'unconfirmed' });
+          })();
+          return 1;
+        },
+      });
+      const { worker, calls } = makeWorker({
+        heartbeatMs: 10,
+        startResult: { ok: true, threadId: 'test', steerRunId: 'run', modelId: 'codex:test',
+          accessMode: 'workspace-write', reasoningEffort: 'high' },
+        deps: { steerRun: (command, authorized, commit) => bridge.request(command, 500, authorized, commit) },
+      });
+      worker.configure({ settings, projects });
+      worker.accountChanged(true);
+      await waitUntil(() => actions.length >= (scenario === 'delivered' ? 3 : 2), 'steer receipt');
+      assert.deepEqual(commands, [{ kind: 'steerTurn', threadId: 'test', runId: 'run', projectId: 'p1',
+        liveDispatchId: 'disp_1', prompt: offer.message, clientUserMessageId: 'receipt', callerAccessMode: 'workspace-write' }]);
+      assert.deepEqual(actions, scenario === 'delivered' ? ['claim', 'delivered', 'delivered']
+        : ['claim', scenario === 'denied' ? 'rejected' : scenario === 'revoked' ? 'failed' : scenario]);
+      assert.deepEqual(injected, ['revoked', 'denied'].includes(scenario) ? [] : [offer.message]);
+      assert.equal(calls.starts.length, 1);
+      assert.equal(calls.stops.length, 0);
+      assert.equal(worker.getState().running.length, 1);
+    });
+  }
+
   await test('claim loop: registers, long-polls, null results keep polling, dispatch starts a run and reports running', async () => {
     let claims = 0;
     server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
@@ -458,11 +518,11 @@ try {
     assert.ok(canCheckoutDispatch({ origin: 'api', project: { repoId: 'repo_new' } }, null, true), 'API runs clone with this machine sign-in');
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change', 'live-steer', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
     );
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], allowedProjectIds: ['p1'], sourceCheckout: true }).capabilities,
-      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change'],
+      ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change', 'live-steer'],
       "'project-notes': Durango pastes no notes into threads started here"
     );
 

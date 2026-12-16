@@ -74,6 +74,9 @@ export const codexAppServerConfig = (model, input) => {
     ...codexPersonalizationConfig(options),
     ...codexModelConfig(model, options),
   };
+  // Codex can interrupt a running tool on native turn/steer. Chat directions
+  // must leave it running. Keep this override local to Chat-started runs.
+  if (input.codexChatDispatch) config['features.instant_interrupt'] = false;
   if (options.codexStepSwitching === true && !input.aside) config['features.step_model_switching'] = true;
   if (options.networkAccess) config['sandbox_workspace_write.network_access'] = true;
   if (options.webSearch) config['tools.web_search'] = true;

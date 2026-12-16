@@ -50,7 +50,7 @@ export const createDispatchRendererCommandRequester = ({
     return ensuringPromise;
   };
 
-  const request = (command, timeoutMs = startTimeoutMs, authorized = () => true) =>
+  const request = (command, timeoutMs = startTimeoutMs, authorized = () => true, commitSteer = null) =>
     new Promise((resolve) => {
       const commandId = `${DISPATCH_COMMAND_PREFIX}${randomId()}`;
       const timer = setTimeout(
@@ -58,7 +58,7 @@ export const createDispatchRendererCommandRequester = ({
         timeoutMs
       );
       timer.unref?.();
-      pendingCommands.set(commandId, { resolve, timer, claimed: false, authorized });
+      pendingCommands.set(commandId, { resolve, timer, claimed: false, authorized, commitSteer });
 
       const sendNow = () =>
         dispatchRemoteCommand({ commandId, expiresAt: now() + timeoutMs, command });
@@ -92,16 +92,27 @@ export const createDispatchRendererCommandRequester = ({
     pending.claimed = true;
     clearTimeout(pending.timer);
     pending.timer = setTimeout(
-      () => settle(commandId, { ok: false, error: 'Durango Code did not confirm the agent start in time.' }),
+      () => settle(commandId, pending.commitSteer
+        ? { ok: false, deliveryUnconfirmed: true, error: 'Steer delivery timed out.' }
+        : { ok: false, error: 'Durango Code did not confirm the agent start in time.' }),
       completionTimeoutMs
     );
     pending.timer.unref?.();
+    if (pending.commitSteer) {
+      // Reserve locally before awaiting the server. A lost reply never
+      // authorizes injection, even if a duplicate claim comes in.
+      return pending.commitSteer().then(ok => ({
+        ok: ok && pendingCommands.get(commandId) === pending && pending.authorized(),
+      }), () => ({ ok: false }));
+    }
     return { ok: true };
   };
 
   const resolve = (payload) => ({
     ok: settle(payload?.commandId, {
       ok: payload?.ok === true,
+      ...(payload?.deliveryUnconfirmed === true ? { deliveryUnconfirmed: true } : {}),
+      ...(typeof payload?.steerRunId === 'string' ? { steerRunId: payload.steerRunId } : {}),
       threadId: typeof payload?.threadId === 'string' ? payload.threadId : undefined,
       threadTitle: typeof payload?.threadTitle === 'string' ? payload.threadTitle : undefined,
       projectId: typeof payload?.projectId === 'string' ? payload.projectId : undefined,

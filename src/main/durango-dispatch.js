@@ -39,7 +39,7 @@ export const DISPATCH_ACCESS_MODES = ['read-only', 'workspace-write', 'full-acce
 // tool (project-notes-tool.js), so Durango pastes none into bot-started threads.
 // 'access-modes': understands canonical access modes ('read-only',
 // 'workspace-write', 'full-access') in addition to legacy 'ask' / 'auto-edit'.
-export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change'];
+export const DISPATCH_CAPABILITIES = ['thread-follow-up', 'model-choice', 'project-notes', 'access-modes', 'dispatch-stop', 'persistent-mode', 'thread-access-change', 'live-steer'];
 /** Most models a machine lists to Durango (OpenCode alone can have hundreds). */
 export const MAX_REGISTERED_MODELS = 1000;
 /**
@@ -407,6 +407,7 @@ export const createDispatchWorker = ({
   platform = process.platform,
   isSignedIn,
   startRun,
+  steerRun,
   setPersistence,
   listModels = async () => [],
   /**
@@ -510,11 +511,12 @@ export const createDispatchWorker = ({
   const machineIdForReports = async () => (await getMachineId().catch(() => null)) ?? undefined;
 
   /** One report; resolves to 'ok' | 'stop' (acknowledge once interrupted) | 'conflict' (cancelled/settled elsewhere) | 'failed' | 'retry' (Durango unreachable or 5xx through every retry). */
-  const sendReport = async (dispatchId, body, { retries = [] } = {}) => {
+  const sendReport = async (dispatchId, body, { retries = [], onSteer } = {}) => {
     const machineId = await machineIdForReports();
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await client.reportDispatch(dispatchId, { ...body, ...(machineId ? { machineId } : {}) });
+        const response = await client.reportDispatch(dispatchId, { ...body, ...(machineId ? { machineId } : {}) });
+        if (machineId && response?.steer) onSteer?.(response.steer, machineId);
         return 'ok';
       } catch (error) {
         if (error instanceof DurangoError && error.status === 409) return error.apiCode === 'stop_requested' ? 'stop' : 'conflict';
@@ -579,6 +581,62 @@ export const createDispatchWorker = ({
 
   const beatInterval = (entry) => entry.dispatch.sourceChat ? Math.min(heartbeatMs, 10_000) : heartbeatMs;
 
+  // Heartbeats merely offer an instruction. Claim exactly once, at the
+  // renderer's last gate before injection. Only the receipt is retryable.
+  const handleSteer = async (entry, offer, machineId) => {
+    if (entry.steering || !entry.steerRunId || offer.runId !== entry.steerRunId || offer.threadId !== entry.threadId ||
+        typeof offer.steerId !== 'string' || !offer.steerId || typeof offer.message !== 'string' || !offer.message.trim()) return;
+    entry.steering = true;
+    const { steerId, threadId, runId } = offer;
+    const { id } = entry.dispatch;
+    const ceiling = settings.accessMode;
+    const projectId = entry.project?.id;
+    const access = entry.effective?.accessMode;
+    const revision = generation;
+    const authorized = () => revision === generation && shouldRun() && !entry.settled && !entry.stopping &&
+      !entry.stopPending && !entry.interrupted && running.get(id) === entry &&
+      settings.accessMode === ceiling && DISPATCH_ACCESS_MODES.includes(access) &&
+      capThreadAccessMode(access, ceiling) === access && !!projectId &&
+      projects.some(project => project.id === projectId && project.path === entry.project.path) &&
+      isProjectAllowed(projectId, settings.allowedProjectIds);
+    const send = (action, error) => client.dispatchSteer(id, {
+      machineId, steerId, threadId, runId, action,
+      ...(error ? { error: truncateText(error, DISPATCH_ERROR_MAX_CHARS) } : {}),
+    });
+    let claimed = false;
+    const commit = async () => {
+      if (!(await isSignedIn()) || !authorized()) return false;
+      claimed = await send('claim');
+      return claimed && authorized();
+    };
+    try {
+      let result = { ok: false, error: 'The run, account or machine permissions changed before steering.' };
+      if (authorized() && await isSignedIn() && authorized()) {
+        try {
+          result = await steerRun({
+            kind: 'steerTurn', threadId, runId, projectId, liveDispatchId: id,
+            prompt: offer.message, clientUserMessageId: steerId, callerAccessMode: ceiling,
+          }, authorized, commit);
+        } catch {
+          result = { ok: false, deliveryUnconfirmed: true, error: 'The desktop could not confirm delivery.' };
+        }
+      }
+      const action = !claimed ? 'rejected' : result?.deliveryUnconfirmed ? 'unconfirmed'
+        : result?.ok && result.threadId === threadId ? 'delivered' : 'failed';
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await send(action, result?.error);
+          break;
+        } catch (error) {
+          if (attempt >= reportRetryDelaysMs.length || !signedIn) throw error;
+          await sleep(reportRetryDelaysMs[attempt]);
+        }
+      }
+    } finally {
+      entry.steering = false;
+    }
+  };
+
   const watchRun = (entry) => {
     if (!signedIn || entry.heartbeat) return;
     entry.heartbeat = setInterval(() => {
@@ -587,7 +645,14 @@ export const createDispatchWorker = ({
         void cancelFromChat(entry, 'stop');
         return;
       }
-      void queueReport(entry, { status: 'running', codeThreadId: entry.threadId, effective: entry.effective }).then((beat) => {
+      void queueReport(entry, {
+        status: 'running', codeThreadId: entry.threadId, effective: entry.effective,
+        ...(entry.steerRunId && shouldRun() ? { steerRunId: entry.steerRunId } : {}),
+      }, {
+        onSteer: (offer, machineId) => {
+          void handleSteer(entry, offer, machineId).catch(error => log('steer receipt failed', error?.message));
+        },
+      }).then((beat) => {
         if (beat === 'conflict' || beat === 'stop') void cancelFromChat(entry, beat);
       });
     }, beatInterval(entry));
@@ -845,6 +910,12 @@ export const createDispatchWorker = ({
       }
       entry.threadId = result.threadId;
       entry.effective = dispatchSettings(result);
+      // Only native same-turn acceptance can be confirmed. Other providers
+      // may interrupt, open a continuation or acknowledge before absorption.
+      if (dispatch.sourceChat && !dispatch.bot && dispatch.origin === 'chat' &&
+          entry.effective?.modelId.startsWith('codex:') && result.steerRunId && steerRun) {
+        entry.steerRunId = result.steerRunId;
+      }
       publish();
       // The renderer may already have reported a very quick finish; that
       // report is queued behind nothing, so do not send `running` after it.
@@ -853,6 +924,7 @@ export const createDispatchWorker = ({
         status: 'running',
         codeThreadId: result.threadId,
         ...(entry.effective ? { effective: entry.effective } : {}),
+        ...(entry.steerRunId ? { steerRunId: entry.steerRunId } : {}),
         ...(result.threadTitle ? { codeThreadTitle: String(result.threadTitle).slice(0, 200) } : {}),
       });
       if (entry.settled) return;

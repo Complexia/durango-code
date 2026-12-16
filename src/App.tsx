@@ -938,6 +938,7 @@ const App: React.FC = () => {
         botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
         turnOptions?: {
           followUpAccess?: RemoteCommandRequest['command']['accessMode'];
+          chatDispatch?: boolean;
           codexCompact?: boolean;
           codexPlan?: boolean;
           queuedMessageId?: string;
@@ -5391,6 +5392,7 @@ const App: React.FC = () => {
       // user message bubble to the main chat transcript).
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
+        chatDispatch?: boolean;
         codexCompact?: boolean;
         codexPlan?: boolean;
         queuedMessageId?: string;
@@ -5839,6 +5841,7 @@ const App: React.FC = () => {
               codexUserText: !omitUserMessage && /(^\s*\/|\$|\[@)/.test(promptText) ? promptText : '',
               ...(!omitUserMessage ? { clientUserMessageId } : {}),
               ...(turnOptions?.queuedMessageId ? { codexQueued: true } : {}),
+              ...(turnOptions?.chatDispatch ? { codexChatDispatch: true } : {}),
               codexReasoningEffort: getEffectiveCodexReasoningEffort(model, thread.codexReasoningEffort),
               codexServiceTier: thread.codexServiceTier ?? defaultCodexServiceTier,
             }
@@ -5982,6 +5985,7 @@ const App: React.FC = () => {
       botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
+        chatDispatch?: boolean;
         codexCompact?: boolean;
         codexPlan?: boolean;
         queuedMessageId?: string;
@@ -9041,6 +9045,7 @@ const App: React.FC = () => {
     cancelled: () => boolean,
     {
       queueFallback = true,
+      sameTurnOnly,
       clientUserMessageId = crypto.randomUUID() as string,
       originalQueue,
       beforeInject,
@@ -9052,6 +9057,7 @@ const App: React.FC = () => {
        * which stays in that machine's queue).
        */
       queueFallback?: boolean;
+      sameTurnOnly?: boolean;
       clientUserMessageId?: string;
       originalQueue?: Thread;
       /** Last gate before the message goes into the turn (a remote command's claim). */
@@ -9196,7 +9202,7 @@ const App: React.FC = () => {
           target.runId,
           prepared.agentPrompt,
           prepared.turnAttachments,
-          { clientUserMessageId, rawText: promptText }
+          { clientUserMessageId, rawText: promptText, sameTurnOnly }
         )) ?? false;
     } catch {
       // IPC can fail after the host wrote the message to the provider.
@@ -10144,6 +10150,7 @@ const App: React.FC = () => {
               remoteBotTurnTrigger,
               {
                 shouldCancel: isRemoteTurnCancelled,
+                chatDispatch: dispatch?.origin === 'chat' && dispatch.hasSourceChat,
                 followUpAccess,
                 ...(typeof command.hopDepth === 'number' ||
                 (Array.isArray(command.remoteOriginChain) && command.remoteOriginChain.length > 0) ||
@@ -10182,9 +10189,13 @@ const App: React.FC = () => {
         if (!result.ok && createdThread) {
           useOrionStore.getState().deleteThread(threadId);
         }
+        let steerRunId: string | undefined;
         if (result.ok && dispatch && (followUpAccess || result.settings?.modelId.startsWith('codex:'))) {
           const startup = await result.startup;
           if (!startup.ok) return { ok: false, threadId, error: startup.error || 'The agent could not start.' };
+          if (dispatch.origin === 'chat' && dispatch.hasSourceChat && result.settings?.modelId.startsWith('codex:')) {
+            steerRunId = startup.runId;
+          }
           saveAccessOnStart?.();
           // The driver's current model catalog may differ from the picker's.
           if (result.settings?.modelId.startsWith('codex:')) result.settings.reasoningEffort = startup.codexReasoningEffort;
@@ -10211,6 +10222,7 @@ const App: React.FC = () => {
               ok: true,
               threadId,
               ...(dispatch ? { threadTitle: startedThread?.title } : {}),
+              ...(steerRunId ? { steerRunId } : {}),
               ...(startedThread?.modelId ? { modelId: startedThread.modelId } : {}),
               ...(startedEffort ? { reasoningEffort: startedEffort } : {}),
               ...(!followUpAccess && startedThread?.accessMode ? { accessMode: startedThread.accessMode } : {}),
@@ -10317,7 +10329,7 @@ const App: React.FC = () => {
         // controller keeps the message until it is in the turn: anything that
         // can't go in is handed back, never queued here.
         const threadId = command.threadId ?? '';
-        const promptText = (command.prompt ?? '').trim();
+        const promptText = command.liveDispatchId ? command.prompt ?? '' : (command.prompt ?? '').trim();
         const attachments = command.attachments ?? [];
         if (!promptText && attachments.length === 0) return { ok: false, error: 'Empty prompt.' };
         const targetThread = state.threads.find((candidate) => candidate.id === threadId);
@@ -10348,7 +10360,20 @@ const App: React.FC = () => {
             };
           }
         }
-        if (!steerTargetForThread(threadId)) {
+        // A Chat dispatch is bound to the driver run that started it. A
+        // thread can still carry its stamp during a later manual turn.
+        const matchesDispatch = () => {
+          if (!command.liveDispatchId) return true;
+          const current = useOrionStore.getState();
+          const thread = current.threads.find(candidate => candidate.id === threadId);
+          const run = steerTargetForThread(threadId);
+          return !!thread && !thread.remote && !thread.subagent && thread.projectId === command.projectId &&
+            thread.accessMode === targetThread.accessMode && !!command.callerAccessMode &&
+            !!run && run.runId === command.runId && run.agentModel.providerId === 'codex' &&
+            isActiveDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.liveDispatchId,
+              runOutputMessages.current.get(run.runId)?.messageId);
+        };
+        if (!steerTargetForThread(threadId) || !matchesDispatch()) {
           return { ok: false, threadId, error: 'That turn cannot be steered.' };
         }
         // Reserved now, before any await, so a Stop from here on cancels it.
@@ -10359,9 +10384,10 @@ const App: React.FC = () => {
         const outcome = await steeringCoordinatorRef.current.enqueue(threadId, (cancelled: () => boolean) =>
           performSteerWithContent(threadId, promptText, attachments, cancelled, {
             queueFallback: false,
+            sameTurnOnly: !!command.liveDispatchId,
             clientUserMessageId: command.clientUserMessageId,
             beforeInject: async () => {
-              claimed = await claimRemoteSideEffect(canPrepare, () => claimStart(threadId));
+              claimed = matchesDispatch() && await claimRemoteSideEffect(canPrepare, () => claimStart(threadId)) && matchesDispatch();
               if (claimed) {
                 const steerHopDepth =
                   typeof command.hopDepth === 'number' && command.hopDepth >= 1
@@ -10888,6 +10914,7 @@ const App: React.FC = () => {
       void (async () => {
         let outcome: {
           ok: boolean;
+          deliveryUnconfirmed?: boolean;
           threadId?: string;
           threadTitle?: string;
           projectId?: string;
@@ -10920,7 +10947,8 @@ const App: React.FC = () => {
           if (deliveredSteer && !persisted.ok) toast.error(persisted.error);
           else outcome = persisted;
         } catch (error) {
-          outcome = { ok: false, error: error instanceof Error ? error.message : String(error) };
+          outcome = { ok: false, error: error instanceof Error ? error.message : String(error),
+            ...(request.command.kind === 'steerTurn' && claimPromise ? { deliveryUnconfirmed: true } : {}) };
         }
         void window.orion?.reportRemoteCommandResult?.({ commandId: request.commandId, ...outcome });
       })();
