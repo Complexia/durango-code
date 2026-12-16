@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-import { claimRemoteThreadStart, remoteAgentSettingsPatch, remoteThreadAccess } from '../src/app/remote-control-policy.ts';
+import { canSteerWithAccess, claimRemoteThreadStart, remoteAgentSettingsPatch, remoteThreadAccess } from '../src/app/remote-control-policy.ts';
 import { codexReasoningEffortForModel } from '../src/main/models.js';
 import { createDispatchRendererCommandRequester } from '../src/main/headless-dispatch.js';
 import { DurangoError, createDurangoClient } from '../src/main/durango-client.js';
@@ -887,6 +887,21 @@ try {
     assert.equal((await second).deliveryUnconfirmed, true);
   });
 
+  await test('dispatch steering checks the restricted run while paired steering checks the saved picker', () => {
+    const thread = { projectId: 'p1', accessMode: 'full-access' };
+    for (const ceiling of ['read-only', 'workspace-write']) {
+      const access = remoteThreadAccess(thread, ceiling, {
+        origin: 'chat', followUp: true, requestedAccessMode: null, threadAccess: { projectId: 'p1', ceiling },
+      });
+      assert.deepEqual(access, { mode: ceiling, save: false });
+      assert.equal(canSteerWithAccess(ceiling, thread.accessMode, { accessMode: access.mode }), true);
+      assert.equal(canSteerWithAccess(ceiling, thread.accessMode), false, 'paired controller cannot bypass saved access');
+      assert.equal(canSteerWithAccess(ceiling, 'read-only', { accessMode: 'full-access' }), false);
+      assert.equal(canSteerWithAccess(ceiling, thread.accessMode, null), false);
+      assert.equal(canSteerWithAccess(ceiling, thread.accessMode, {}), false);
+    }
+  });
+
   await test('busy Chat dispatch steers the original run only, with a distinct receipt and no second launch', async () => {
     const requests = [];
     const receipts = [];
@@ -897,6 +912,7 @@ try {
     server.always('POST', '/api/v1/code/dispatches/disp_1', () => ({ json: { ok: true } }));
     server.always('POST', '/api/v1/code/dispatches/claim', async (_req, body) => {
       await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(body.supportsSteering, true);
       if (!started) {
         started = true;
         return { json: { dispatch: dispatchWire() } };
@@ -1161,6 +1177,42 @@ try {
     const ack = { status: 'cancelled', machineId: 'device-uuid-1', codeThreadId: 'thread-1' };
     assert.deepEqual(reports('scope').filter((r) => r.status !== 'running'), [ack, ack]);
   });
+
+  for (const nativeOutcome of ['completed', 'interrupted']) {
+    await test(`Codex Stop requires a matching terminal receipt and preserves ${nativeOutcome}`, async () => {
+      const id = 'codex_stop_' + nativeOutcome;
+      server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+      server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire({ id }) } }));
+      server.always('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: null } }));
+      server.always('POST', '/api/v1/code/dispatches/' + id, (_req, body) => body.status === 'running'
+        ? { status: 409, json: durangoErrorBody('Stop this dispatch.', 'stop_requested') }
+        : { json: { ok: true } });
+      const receipt = { outcome: 'unconfirmed' };
+      let attempts = 0;
+      const { worker } = makeWorker({
+        heartbeatMs: 15,
+        startResult: { ok: true, runId: 'run', threadId: 'thread', projectId: 'p1', modelId: 'codex:astra', accessMode: 'read-only' },
+        deps: {
+          getDispatchTurn: () => 'turn',
+          getDispatchStop: runId => runId === 'run' ? receipt : null,
+          stopRun: async () => { ++attempts; return { ok: true }; },
+        },
+      });
+      worker.configure({ settings: { enabled: true, maxRunning: 1 }, projects });
+      worker.accountChanged(true);
+      await waitUntil(() => attempts >= 2, 'native confirmation still pending');
+      assert.ok(reports(id).every(r => r.status === 'running'));
+      receipt.outcome = nativeOutcome;
+      if (nativeOutcome === 'completed') {
+        await worker.settle({ dispatchId: id, threadId: 'thread', outcome: 'finished', summary: 'Done' });
+      }
+      await waitUntil(() => worker.getState().running.length === 0, 'terminal outcome reported');
+      assert.deepEqual(reports(id).filter(r => r.status !== 'running').map(r => r.status),
+        [nativeOutcome === 'completed' ? 'finished' : 'cancelled']);
+      worker.stop();
+      await worker.idle();
+    });
+  }
 
   await test('chat stop during clone aborts checkout and acknowledges without starting the agent', async () => {
     server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));

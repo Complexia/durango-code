@@ -740,7 +740,7 @@ export const createDurangoClient = ({
       const wait = clampInt(waitMs, 0, DISPATCH_CLAIM_WAIT_MS, DISPATCH_CLAIM_WAIT_MS);
       const data = await request('POST', '/code/dispatches/claim', {
         pinAccount: true,
-        body: { machineId, waitMs: wait, supportsPersistence: true, supportsThreadAccessChange: true, ...(settingsOnly ? { settingsOnly: true } : {}) },
+        body: { machineId, waitMs: wait, supportsPersistence: true, supportsSteering: true, supportsThreadAccessChange: true, ...(settingsOnly ? { settingsOnly: true } : {}) },
         timeout: wait + (DISPATCH_CLAIM_TIMEOUT_MS - DISPATCH_CLAIM_WAIT_MS),
         signal,
       });

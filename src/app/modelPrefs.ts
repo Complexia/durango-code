@@ -13,6 +13,8 @@ export type ActiveRunTracking = {
   modelId?: string | null;
   /** Thread model id at dispatch. */
   dispatchModelId?: string | null;
+  /** Access submitted to the driver for this run, independent of the saved picker. */
+  accessMode?: string;
   /** Captured steering capability at dispatch. */
   steerSupported?: boolean;
   /** True only for Codex /goal runs started by startGoalRunForThread. */

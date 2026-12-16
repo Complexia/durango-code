@@ -408,6 +408,7 @@ export const createDispatchWorker = ({
   isSignedIn,
   startRun,
   getDispatchTurn = () => null,
+  getDispatchStop = () => null,
   steerRun,
   setPersistence,
   listModels = async () => [],
@@ -559,8 +560,14 @@ export const createDispatchWorker = ({
     entry.stopPending = outcome === 'stop';
     try {
       if (entry.threadId && !entry.interrupted) {
-        const result = await stopRun(entry.threadId, entry.dispatch.id);
-        if (entry.settled || (!result?.ok && entry.stopPending)) return;
+        if (entry.stopRunId && entry.stopPending) entry.nativeStop ??= getDispatchStop(entry.stopRunId);
+        if (entry.nativeStop?.outcome === 'completed') return;
+        if (entry.nativeStop?.outcome !== 'interrupted') {
+          const result = await stopRun(entry.threadId, entry.dispatch.id);
+          if (entry.settled || (!result?.ok && entry.stopPending)) return;
+        }
+        // A renderer acknowledgement alone cannot establish native interruption.
+        if (entry.stopRunId && entry.stopPending && entry.nativeStop?.outcome !== 'interrupted') return;
       }
       entry.interrupted = true;
       if (entry.stopPending) {
@@ -857,8 +864,13 @@ export const createDispatchWorker = ({
       entry.threadId = result.threadId;
       entry.effective = dispatchSettings(result);
       if (dispatch.sourceChat && !dispatch.bot && !dispatch.botId && dispatch.origin === 'chat' &&
-          result.runId && entry.effective?.modelId.startsWith('codex:')) {
-        entry.runId = result.runId;
+          result.runId && result.modelId?.startsWith('codex:')) {
+        // Stop still needs native proof if launch settings were incomplete.
+        entry.stopRunId = result.runId;
+        entry.nativeStop = getDispatchStop(result.runId);
+      }
+      if (entry.stopRunId && entry.effective) {
+        entry.runId = entry.stopRunId;
         entry.projectId = result.projectId ?? null;
         entry.turnId = getDispatchTurn(entry.runId);
       }

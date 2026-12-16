@@ -294,6 +294,7 @@ export function registerDurangoIpc({
         },
       }, undefined, authorized),
     getDispatchTurn: runId => codexSteerableRunDrivers.get(runId)?.dispatchTurnId(),
+    getDispatchStop: runId => codexSteerableRunDrivers.get(runId)?.dispatchStop,
     steerRun: (command, authorized) => requestDispatchRendererCommand(command, 25_000, authorized),
     setPersistence: (threadId, persistent, applyNow, callerAccessMode, liveDispatchId, authorized) =>
       requestDispatchRendererCommand({ kind: 'setDispatchPersistence', threadId, persistent, applyNow, callerAccessMode, liveDispatchId }, 30_000, authorized),

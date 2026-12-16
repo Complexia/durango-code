@@ -1216,6 +1216,7 @@ export function registerAgentTurnIpc({
             exitCode: finalExitCode,
             changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
             ...(runStats ? { stats: runStats } : {}),
+            ...(acpDriver?.dispatchStop?.outcome === 'interrupted' ? { codexInterrupted: true } : {}),
             ...(codexCheckpoint && !wasStopped && finalExitCode === 0 ? { codexCheckpoint } : {}),
             ...(finalExitCode === 0
               ? {}
@@ -2417,6 +2418,12 @@ export function registerAgentTurnIpc({
 
   ipcMain.handle('agent:stopTurn', async (_event, runId, options) => {
     codexSuggestions.cancel(activeAgentRuns.get(runId)?.threadId, runId);
+    if (options?.requireCodexInterrupt) {
+      // Never tear down a live shared connection on an uncertain interrupt.
+      // The driver's ordinary finalization owns cleanup for either terminal event.
+      const driver = codexSteerableRunDrivers.get(runId);
+      return (await driver?.interruptForDispatch()) === 'interrupted';
+    }
     if (await interruptClaudeSdkRun(runId, options)) return true;
     const run = activeAgentRuns.get(runId);
     if (!run) {

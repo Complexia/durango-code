@@ -490,6 +490,10 @@ export const createCodexAppServerDriver = ({
   let turnActive = false;
   let activeTurnId = null;
   let firstTurnId = null;
+  // The worker can retain this small receipt after driver teardown, including
+  // when a late terminal notification overtakes an IPC timeout.
+  const dispatchStop = { outcome: 'unconfirmed' };
+  let pendingInterrupt = null;
   let lastCompletedTurnId = null;
   let pendingTurnStart = null;
   let continuationTimer = null;
@@ -1072,6 +1076,15 @@ export const createCodexAppServerDriver = ({
   };
 
   const handleTurnCompleted = (params) => {
+    if (!goal && activeTurnId && params.turn?.id && params.turn.id !== activeTurnId) return;
+    if (!ended && activeTurnId && params.turn?.id === activeTurnId && params.threadId === threadId) {
+      if (params.turn.status === 'interrupted' && dispatchStop.turnId === activeTurnId) {
+        dispatchStop.outcome = 'interrupted';
+      } else if (params.turn.status === 'completed') {
+        dispatchStop.outcome = 'completed';
+      }
+      pendingInterrupt?.resolve(dispatchStop.outcome);
+    }
     progress.finish();
     childBrowserTurns.clear();
     // A goal can continue on the same connection with a different turn.
@@ -1106,6 +1119,7 @@ export const createCodexAppServerDriver = ({
         });
         return;
       }
+      dispatchStop.outcome = 'completed';
       finishFailedTurn(turn, error);
       return;
     }
@@ -1518,6 +1532,31 @@ export const createCodexAppServerDriver = ({
         1000
       );
     } catch {}
+  };
+
+  // Dispatch Stop keeps the stream alive. RPC success only acknowledges
+  // the request. The native terminal event decides what actually happened.
+  const interruptForDispatch = () => {
+    if (pendingInterrupt) return pendingInterrupt.promise;
+    if (ended || !turnActive || !activeTurnId || !threadId || contextRecoveryActive) {
+      return Promise.resolve(dispatchStop.outcome);
+    }
+    const turnId = activeTurnId;
+    dispatchStop.turnId = turnId;
+    dispatchStop.outcome = 'unconfirmed';
+    let resolve;
+    const terminal = new Promise(done => { resolve = done; });
+    const timer = setTimeout(() => resolve('unconfirmed'), 2000);
+    timer.unref?.();
+    const promise = terminal.finally(() => {
+      clearTimeout(timer);
+      pendingInterrupt = null;
+    });
+    pendingInterrupt = { resolve, promise };
+    void requestWithTimeout('turn/interrupt', { threadId, turnId }, 1000).then(reply => {
+      if (reply.error) resolve(dispatchStop.outcome);
+    });
+    return promise;
   };
 
   const dispose = () => {
@@ -1959,7 +1998,7 @@ export const createCodexAppServerDriver = ({
     return { ok: true };
   };
 
-  return { start, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, dispatchTurnId, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
+  return { start, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, dispatchTurnId, steer, dispatchStop, interruptForDispatch, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
 };
 
 // Non-goal Codex app-server turns addressable by the renderer run id.

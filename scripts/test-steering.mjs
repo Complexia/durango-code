@@ -373,7 +373,7 @@ codexSteerableRunDrivers.clear();
 // A stopped run's turn outlives its connection on the shared app-server, and
 // app-server folds the next turn/start into that busy turn: the response
 // carries the existing turn id and no turn/started notification follows.
-const createFoldedTurnDriver = ({ answerTurnStart = true, answerThreadRead = true } = {}) => {
+const createFoldedTurnDriver = ({ answerTurnStart = true, answerThreadRead = true, interrupt = 'ack' } = {}) => {
   const requests = [];
   const deferred = new Map();
   let driver;
@@ -383,6 +383,10 @@ const createFoldedTurnDriver = ({ answerTurnStart = true, answerThreadRead = tru
         const message = JSON.parse(line);
         if (message.id === undefined) return;
         requests.push(message);
+        if (message.method === 'turn/interrupt' && interrupt !== 'ack') {
+          if (interrupt === 'reject') queueMicrotask(() => driver.handleMessage({ id: message.id, error: { message: 'Rejected' } }));
+          return;
+        }
         const result =
           message.method === 'thread/resume'
             ? { thread: { id: 'busy-thread' } }
@@ -424,6 +428,42 @@ const createFoldedTurnDriver = ({ answerTurnStart = true, answerThreadRead = tru
   });
   return { driver, requests, deferred };
 };
+
+// Chat Stop never treats an RPC acknowledgement or a closed transport as
+// proof that the specific native turn was interrupted.
+const complete = (driver, status, id = 'busy-turn') =>
+  driver.handleMessage({ method: 'turn/completed', params: { threadId: 'busy-thread', turn: { id, status } } });
+for (const interrupt of ['reject', 'timeout', 'ack']) {
+  const { driver } = createFoldedTurnDriver({ interrupt });
+  await driver.start();
+  assert.equal(await driver.steer('continue this turn'), true);
+  assert.equal(await driver.interruptForDispatch(), 'unconfirmed');
+  assert.equal(driver.dispatchTurnId(), 'busy-turn', 'an uncertain Stop must keep the stream attached');
+  complete(driver, 'interrupted', 'other');
+  assert.equal(driver.dispatchStop.outcome, 'unconfirmed');
+  complete(driver, 'interrupted');
+  assert.equal(driver.dispatchStop.outcome, 'interrupted', 'late native confirmation survives the timeout');
+  await driver.dispose();
+}
+{
+  const { driver, requests } = createFoldedTurnDriver();
+  await driver.start();
+  complete(driver, 'completed');
+  assert.equal(await driver.interruptForDispatch(), 'completed', 'completion before renderer finalization wins');
+  assert.ok(!requests.some(request => request.method === 'turn/interrupt'));
+  await driver.dispose();
+}
+for (const status of ['completed', 'interrupted']) {
+  const { driver, requests } = createFoldedTurnDriver();
+  await driver.start();
+  const stop = driver.interruptForDispatch();
+  assert.equal(driver.interruptForDispatch(), stop);
+  complete(driver, status);
+  assert.equal(await stop, status);
+  assert.equal(requests.filter(request => request.method === 'turn/interrupt').length, 1);
+  await driver.dispose();
+}
+assert.equal(await codexDriver.interruptForDispatch(), 'completed', 'a natural completion wins the finalization gap');
 
 const folded = createFoldedTurnDriver();
 await folded.driver.start();

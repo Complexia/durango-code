@@ -3136,7 +3136,7 @@ type OrionCodexBrowserIntegrationStatus = {
       stopAgentTurn: (
         runId: string,
         /** terminateBackground: also dispose the thread's persistent claude session (kills background subagents). */
-        options?: { terminateBackground?: boolean }
+        options?: { terminateBackground?: boolean; requireCodexInterrupt?: boolean }
       ) => Promise<boolean>;
       /** Provider slash commands (Claude built-ins + skills/plugins, or Antigravity advertised commands + skills) known for a thread/project. */
       listSlashCommands: (input: {
@@ -3227,6 +3227,7 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
         type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title' | 'codexStats' | 'codexPlan';
         codexCheckpoint?: { sessionId: string; turnId: string };
+        codexInterrupted?: boolean;
         planRevision?: { streamed: string; text: string };
         /** prompt-suggestion events only: the agent's predicted next user prompt for this thread. */
         suggestion?: string;

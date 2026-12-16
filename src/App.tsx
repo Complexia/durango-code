@@ -213,6 +213,7 @@ import { goalStatusLabels, goalSummaryLine, goalUsageSummary } from './app/activ
 import { ActivityStreamBuffer, MessageChunkBuffer, type ActivityInput } from './app/activityBuffer';
 import {
   activeThreadReasoningEffort,
+  canSteerWithAccess,
   claimRemoteSideEffect,
   claimRemoteThreadStart,
   mergeSynchronouslyTrackedRuns,
@@ -4627,6 +4628,17 @@ const App: React.FC = () => {
         preserveRunImages(tracked.threadId, tracked.messageId);
       }
 
+      // A native interruption can arrive after the Stop IPC timed out.
+      if (event.codexInterrupted) {
+        updateThreadMessage(tracked.threadId, tracked.messageId, {
+          status: 'stopped', statusText: 'Codex confirmed interruption.', completedAt: new Date().toISOString(),
+        });
+        updateThread(tracked.threadId, { status: 'idle' });
+        runOutputMessages.current.delete(event.runId);
+        clearActiveRun(event.runId);
+        return;
+      }
+
       if (event.type === 'done') {
         // Agents/workflows can re-invoke Claude and keep the thread working.
         // Shell-only work follows Claude Code's monitor semantics: the turn is
@@ -5890,6 +5902,7 @@ const App: React.FC = () => {
           ? { remoteOriginChain: effectiveRemoteOriginChain }
           : {}),
       };
+      runMeta.accessMode = turnInput.accessMode;
       const startup = window.orion.runAgentTurn(turnInput)
         .catch((error): { ok: false; error: string } => ({
           ok: false,
@@ -9356,6 +9369,23 @@ const App: React.FC = () => {
     if (inflightStop) return requireInterrupt ? false : inflightStop;
     const runStop = (async (): Promise<boolean> => {
       if (!window.orion?.stopAgentTurn) return false;
+      // Keep the live transcript and queue intact while Codex decides the
+      // race. A natural completion must reach the ordinary outcome reporter.
+      let interruptedRun: string | undefined;
+      const before = useOrionStore.getState();
+      const owner = findThread(before.threads, rootThreadId);
+      if (requireInterrupt || owner?.durangoDispatch) {
+        const rootRun = mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(rootThreadId);
+        if (requireInterrupt && !rootRun) return false;
+        const tracked = rootRun ? runOutputMessages.current.get(rootRun) : undefined;
+        if (rootRun && tracked?.modelId?.startsWith('codex:') && (requireInterrupt ||
+            isActiveDispatch(owner, before.transcripts[rootThreadId]?.messages ?? [], owner?.durangoDispatch?.id ?? '', tracked.messageId))) {
+          if (!await window.orion.stopAgentTurn(rootRun, { requireCodexInterrupt: true })) return false;
+          if (runOutputMessages.current.get(rootRun) !== tracked ||
+              mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(rootThreadId) !== rootRun) return false;
+          interruptedRun = rootRun;
+        }
+      }
       const state = useOrionStore.getState();
       const rootThread = state.threads.find((thread) => thread.id === rootThreadId);
       if (!rootThread) return false;
@@ -9481,7 +9511,9 @@ const App: React.FC = () => {
 
       // Each Orion child is its own provider runtime, so terminate every active
       // run and dispose every descendant before unblocking the parent's tool.
-      const interrupts = await Promise.allSettled(runsToStop.map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
+      const interrupts = await Promise.allSettled(runsToStop
+        .filter(({ runId }) => runId !== interruptedRun)
+        .map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
       await Promise.allSettled(
         stoppedThreads
           .filter((candidate) => candidate.id !== rootThread.id)
@@ -10287,7 +10319,7 @@ const App: React.FC = () => {
             return { ok: false, error: 'That dispatch is no longer the running turn.' };
           }
         }
-        if (thread && remoteThreadRuntime(thread.modelId) === 'terminal') {
+        if (!command.stopDispatchId && thread && remoteThreadRuntime(thread.modelId) === 'terminal') {
           if (thread.status !== 'running') {
             return { ok: false, error: 'No running turn on that thread.' };
           }
@@ -10329,29 +10361,11 @@ const App: React.FC = () => {
         if (!targetThread) {
           return { ok: false, error: 'Thread not found on this machine.' };
         }
-        if (command.callerAccessMode) {
-          const modeRank: Record<string, number> = {
-            'read-only': 0,
-            'workspace-write': 1,
-            auto: 1,
-            'full-access': 2,
-          };
-          const targetEffectiveMode =
-            typeof targetThread.accessMode === 'string' && targetThread.accessMode.trim()
-              ? targetThread.accessMode.trim()
-              : 'full-access';
-          const targetRank = targetEffectiveMode in modeRank ? modeRank[targetEffectiveMode] : 2;
-          const callerRank =
-            typeof command.callerAccessMode === 'string' && command.callerAccessMode in modeRank
-              ? modeRank[command.callerAccessMode]
-              : 0;
-          if (targetRank > callerRank) {
-            return {
-              ok: false,
-              threadId,
-              error: 'Cannot steer a thread with higher access permissions than the caller.',
-            };
-          }
+        const dispatchRun = command.dispatchSteer
+          ? activeRunMetaRef.current.get(command.dispatchSteer.runId) ?? null
+          : undefined;
+        if (!canSteerWithAccess(command.callerAccessMode, targetThread.accessMode, dispatchRun)) {
+          return { ok: false, threadId, error: 'Cannot steer a thread with higher access permissions than the caller.' };
         }
         const isCurrent = () => {
           const binding = command.dispatchSteer;

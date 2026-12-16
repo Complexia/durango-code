@@ -15,6 +15,25 @@ type TurnAccess = NonNullable<RemoteCommand['accessMode']>;
 const accessRank = (mode: string | undefined) =>
   mode === 'full-access' ? 2 : mode === 'workspace-write' || mode === 'auto' ? 1 : 0;
 
+// Chat can restrict a single turn without changing the saved picker.
+// Paired controllers still have to clear the thread's own access level.
+export function canSteerWithAccess(
+  caller: RemoteCommand['callerAccessMode'],
+  saved: string | undefined,
+  dispatchRun?: { accessMode?: string } | null,
+): boolean {
+  if (dispatchRun !== undefined) {
+    const effective = dispatchRun?.accessMode;
+    return !!caller && ['read-only', 'workspace-write', 'full-access'].includes(caller) &&
+      !!effective && ['read-only', 'workspace-write', 'full-access'].includes(effective) &&
+      accessRank(effective) <= accessRank(caller);
+  }
+  if (!caller) return true;
+  const mode = saved?.trim();
+  const rank = mode === 'read-only' || mode === 'auto' || mode === 'workspace-write' ? accessRank(mode) : 2;
+  return rank <= accessRank(caller);
+}
+
 // Paired controllers, API keys and bots cannot raise thread permissions.
 // Only main supplies threadAccess, after checking a claimed Chat dispatch.
 export function remoteThreadAccess(
