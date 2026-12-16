@@ -3537,6 +3537,8 @@ type OrionCodexBrowserIntegrationStatus = {
       onDurangoDeployWatcherState: (cb: (state: DurangoDeployWatcherState) => void) => () => void;
       durangoDispatchSettled: (input: {
         dispatchId: string;
+        /** Native interruption and renderer tree cleanup completed for this run. */
+        interruptedRunId?: string;
         threadId: string;
         /** The thread's Durango workspace: a bot task's report names the change it holds. */
         workspacePath?: string;

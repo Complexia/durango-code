@@ -1052,7 +1052,7 @@ export type OpenFileRemote = {
   machineId: string;
   machineName: string;
   hostPath: string;
-  /** Local cached copy for binary previews (PDF/video) fetched from the host. */
+  /** Local cached copy for binary previews (image/PDF/video) fetched from the host. */
   localPreviewPath?: string;
 };
 

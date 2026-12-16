@@ -1195,7 +1195,10 @@ try {
         deps: {
           getDispatchTurn: () => 'turn',
           getDispatchStop: runId => runId === 'run' ? receipt : null,
-          stopRun: async () => { ++attempts; return { ok: true }; },
+          stopRun: async (threadId, dispatchId, runId) => {
+            assert.deepEqual([threadId, dispatchId, runId], ['thread', id, 'run']);
+            return { ok: ++attempts === 1 }; // Neither a renderer-only reply nor a timeout confirms Stop.
+          },
         },
       });
       worker.configure({ settings: { enabled: true, maxRunning: 1 }, projects });
@@ -1205,6 +1208,17 @@ try {
       receipt.outcome = nativeOutcome;
       if (nativeOutcome === 'completed') {
         await worker.settle({ dispatchId: id, threadId: 'thread', outcome: 'finished', summary: 'Done' });
+      } else {
+        // The native receipt beat the renderer's queue and descendant cleanup.
+        const beats = reports(id).length;
+        await waitUntil(() => reports(id).length >= beats + 2, 'heartbeats during renderer cleanup');
+        assert.ok(reports(id).every(r => r.status === 'running'), 'native receipt alone must not confirm Stop');
+        assert.equal(worker.getState().running.length, 1);
+        const settled = { dispatchId: id, threadId: 'thread', outcome: 'cancelled' };
+        assert.equal((await worker.settle(settled)).retry, true);
+        assert.equal((await worker.settle({ ...settled, interruptedRunId: 'stale' })).retry, true);
+        assert.equal((await worker.settle({ ...settled, interruptedRunId: 'run', threadId: 'other' })).retry, true);
+        await worker.settle({ ...settled, interruptedRunId: 'run' });
       }
       await waitUntil(() => worker.getState().running.length === 0, 'terminal outcome reported');
       assert.deepEqual(reports(id).filter(r => r.status !== 'running').map(r => r.status),
@@ -1681,7 +1695,7 @@ try {
     assert.equal(durangoDispatchHasNewRuns(reportedWaiting, 1), true, 'a reported wait can end without a new run');
   });
   // A small store and clock for the reporter (App.tsx mounts it on the real store).
-  const reporterWorld = ({ settle }) => {
+  const reporterWorld = ({ settle, cleanedDispatchRuns }) => {
     let state = { threads: [], transcripts: {} };
     const listeners = new Set();
     let clock = 0;
@@ -1698,6 +1712,7 @@ try {
       getState: () => state,
       subscribe: (listener) => (listeners.add(listener), () => listeners.delete(listener)),
       ensureTranscript: async () => null,
+      cleanedDispatchRuns,
       settle: (input) => {
         sent.push(input);
         return settle(input);
@@ -1728,6 +1743,30 @@ try {
   const card = (status) => ({
     id: 'card', role: 'system', kind: 'claude-background-intervention', content: '', ts: 'x',
     claudeBackgroundIntervention: { runId: 'r', tasks: ['watch'], status },
+  });
+
+  await test('reporter: late Stop carries the cleaned run across retries only after the root is released', async () => {
+    const cleanedDispatchRuns = new Map();
+    const answers = [{ retry: true }, { ok: true }];
+    const world = reporterWorld({ cleanedDispatchRuns, settle: async () => answers.shift() });
+    const root = world.thread('root', {
+      status: 'running', durangoDispatch: { id: 'dispatch', sourceUrl: null, startedAt: 'x' },
+      summary: { agentRunCount: 2 },
+    });
+    const messages = [agentRun({ status: 'done' }), agentRun({ status: 'stopped', continuation: true })];
+    world.set({ transcripts: { root: { messages } } });
+    world.putThread(root);
+    assert.equal(world.sent.length, 0, 'descendants are still shutting down');
+    cleanedDispatchRuns.set('dispatch', 'original-run');
+    world.putThread({ ...root, status: 'idle' });
+    await world.tick(0);
+    assert.equal(cleanedDispatchRuns.get('dispatch'), 'original-run');
+    await world.tick(60_000);
+    assert.deepEqual(world.sent.map(r => [r.outcome, r.interruptedRunId]), [
+      ['cancelled', 'original-run'], ['cancelled', 'original-run'],
+    ]);
+    assert.equal(cleanedDispatchRuns.size, 0);
+    world.stop();
   });
 
   await test('reporter: a turn that settles while the previous report is in flight is still reported', async () => {

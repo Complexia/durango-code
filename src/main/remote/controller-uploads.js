@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { isRasterImageFilePath } from '../../app/codeFiles.ts';
 import { mediaPreviewExtensions, sanitizeAttachmentName } from '../media.js';
 import { sleep } from '../lib/async.js';
 import {
@@ -726,7 +727,7 @@ export const fetchRemoteAttachment = async ({ machineId, path: hostPath } = {}) 
 /**
  * Fetch a linked file on demand from a paired host (resolving relative paths
  * against that host's thread workspace/project/artifact directories). Text
- * files return UTF-8 content directly; binary preview files (PDF/video, or
+ * files return UTF-8 content directly; binary preview files (image/PDF/video, or
  * any media file when `media: true`) are written to the local remote
  * attachment cache so the Code tab and inline markdown previews can load them.
  */
@@ -783,7 +784,8 @@ export const fetchRemoteLinkedFile = async ({
     if (mediaOnly && !mediaPreviewExtensions.has(path.extname(resolvedPath).toLowerCase())) {
       return { ok: false, error: 'That file is not a previewable media file.' };
     }
-    const preview = mediaOnly || first.preview === true;
+    // Older hosts send images as text. Cache the original bytes before UTF-8 decoding.
+    const preview = mediaOnly || first.preview === true || isRasterImageFilePath(resolvedPath);
     const size = first.size;
     const maxBytes = preview ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES;
     if (size > maxBytes) {

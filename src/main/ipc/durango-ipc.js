@@ -298,9 +298,9 @@ export function registerDurangoIpc({
     steerRun: (command, authorized) => requestDispatchRendererCommand(command, 25_000, authorized),
     setPersistence: (threadId, persistent, applyNow, callerAccessMode, liveDispatchId, authorized) =>
       requestDispatchRendererCommand({ kind: 'setDispatchPersistence', threadId, persistent, applyNow, callerAccessMode, liveDispatchId }, 30_000, authorized),
-    stopRun: (threadId, stopDispatchId) =>
+    stopRun: (threadId, stopDispatchId, runId) =>
       requestDispatchRendererCommand(
-        { kind: 'stopTurn', threadId, stopDispatchId, source: { machineId: 'durango-chat', machineName: 'Durango Chat' } },
+        { kind: 'stopTurn', threadId, stopDispatchId, runId, source: { machineId: 'durango-chat', machineName: 'Durango Chat' } },
         30_000
       ),
     notify: notifyDispatchStarted,
@@ -1157,6 +1157,7 @@ export function registerDurangoIpc({
           seq: dispatchSeq(input),
         })
       : dispatchWorker.settle({
+      interruptedRunId: typeof input?.interruptedRunId === 'string' ? input.interruptedRunId : undefined,
       dispatchId: typeof input?.dispatchId === 'string' ? input.dispatchId : '',
       threadId: typeof input?.threadId === 'string' ? input.threadId : undefined,
       outcome: input?.outcome === 'cancelled' ? 'cancelled' : input?.outcome === 'finished' ? 'finished' : 'failed',

@@ -1033,6 +1033,7 @@ const App: React.FC = () => {
   // In-flight host stopThreadTree promises per root thread: coalesces
   // concurrent Stop commands arriving while process shutdown is still running.
   const stoppingThreadTreesRef = useRef(new Map<string, Promise<boolean>>());
+  const cleanedDispatchRuns = useRef(new Map<string, string>());
   // A steer reserves its thread synchronously, before linked-task refreshes or
   // transcript saves yield. This preserves submission order and prevents two
   // steers from consuming the same uninjected Board context.
@@ -4628,14 +4629,12 @@ const App: React.FC = () => {
         preserveRunImages(tracked.threadId, tracked.messageId);
       }
 
-      // A native interruption can arrive after the Stop IPC timed out.
+      // A late native interruption still owes the same queue and child cleanup.
       if (event.codexInterrupted) {
-        updateThreadMessage(tracked.threadId, tracked.messageId, {
-          status: 'stopped', statusText: 'Codex confirmed interruption.', completedAt: new Date().toISOString(),
-        });
-        updateThread(tracked.threadId, { status: 'idle' });
-        runOutputMessages.current.delete(event.runId);
-        clearActiveRun(event.runId);
+        if (event.threadId === tracked.threadId) {
+          void activeRunMetaRef.current.get(event.runId)?.onInterrupted?.()
+            .catch(error => console.error('Could not finish interrupted dispatch cleanup', error));
+        }
         return;
       }
 
@@ -9358,12 +9357,14 @@ const App: React.FC = () => {
     spawnStoppedText,
     restoreRootQueueToComposer = false,
     requireInterrupt = false,
+    confirmedRunId,
   }: {
     rootThreadId: string;
     stoppedText: string;
     spawnStoppedText: string;
     restoreRootQueueToComposer?: boolean;
     requireInterrupt?: boolean;
+    confirmedRunId?: string;
   }): Promise<boolean> => {
     const inflightStop = stoppingThreadTreesRef.current.get(rootThreadId);
     if (inflightStop) return requireInterrupt ? false : inflightStop;
@@ -9374,18 +9375,34 @@ const App: React.FC = () => {
       let interruptedRun: string | undefined;
       const before = useOrionStore.getState();
       const owner = findThread(before.threads, rootThreadId);
-      if (requireInterrupt || owner?.durangoDispatch) {
+      if (confirmedRunId || requireInterrupt || owner?.durangoDispatch) {
         const rootRun = mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(rootThreadId);
-        if (requireInterrupt && !rootRun) return false;
+        if ((requireInterrupt && !rootRun) || (confirmedRunId && rootRun !== confirmedRunId)) return false;
         const tracked = rootRun ? runOutputMessages.current.get(rootRun) : undefined;
+        const runMeta = rootRun ? activeRunMetaRef.current.get(rootRun) : undefined;
         if (rootRun && tracked?.modelId?.startsWith('codex:') && (requireInterrupt ||
             isActiveDispatch(owner, before.transcripts[rootThreadId]?.messages ?? [], owner?.durangoDispatch?.id ?? '', tracked.messageId))) {
-          if (!await window.orion.stopAgentTurn(rootRun, { requireCodexInterrupt: true })) return false;
-          if (runOutputMessages.current.get(rootRun) !== tracked ||
+          if (!runMeta || runMeta.threadId !== rootThreadId) return false;
+          if (!confirmedRunId) {
+            // A steer can replace the output bubble while Stop is pending.
+            // Bind the continuation to the run, independent of its message.
+            runMeta.onInterrupted = async () => {
+              const stopping = stoppingThreadTreesRef.current.get(rootThreadId);
+              if (stopping) await stopping.catch(() => false);
+              if (activeRunMetaRef.current.get(rootRun) !== runMeta) return;
+              await stopThreadTree({
+                rootThreadId, stoppedText, spawnStoppedText, restoreRootQueueToComposer,
+                requireInterrupt, confirmedRunId: rootRun,
+              });
+            };
+            if (!await window.orion.stopAgentTurn(rootRun, { requireCodexInterrupt: true })) return false;
+          }
+          if (activeRunMetaRef.current.get(rootRun) !== runMeta ||
               mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(rootThreadId) !== rootRun) return false;
           interruptedRun = rootRun;
         }
       }
+      if (confirmedRunId && interruptedRun !== confirmedRunId) return false;
       const state = useOrionStore.getState();
       const rootThread = state.threads.find((thread) => thread.id === rootThreadId);
       if (!rootThread) return false;
@@ -9475,7 +9492,9 @@ const App: React.FC = () => {
       const pendingSpawnIds: string[] = [];
 
       for (const stoppedThread of stoppedThreads) {
-        if (stoppedThread.status === 'running') updateThread(stoppedThread.id, { status: 'idle' });
+        if (stoppedThread.status === 'running' && !(interruptedRun && stoppedThread.id === rootThread.id)) {
+          updateThread(stoppedThread.id, { status: 'idle' });
+        }
         if (stoppedThread.id !== rootThread.id && (stoppedThread.queuedMessages?.length ?? 0) > 0) {
           updateThread(stoppedThread.id, { queuedMessages: [], queuePaused: undefined });
         }
@@ -9490,9 +9509,7 @@ const App: React.FC = () => {
         }
       }
 
-      // Untrack and mark every run in the subtree stopped BEFORE the IPC calls:
-      // interrupted result events can otherwise race in and mark them Finished.
-      for (const { threadId: runThreadId, runId } of runsToStop) {
+      const markStopped = (runThreadId: string, runId: string) => {
         const tracked = runOutputMessages.current.get(runId);
         runOutputMessages.current.delete(runId);
         clearActiveRun(runId);
@@ -9506,6 +9523,11 @@ const App: React.FC = () => {
         } else {
           markUntrackedRunStopped(runThreadId, stoppedText);
         }
+      };
+      // Detach children before their IPCs can emit completion. Hold the
+      // interrupted root until its descendants have shut down.
+      for (const { threadId: runThreadId, runId } of runsToStop) {
+        if (runId !== interruptedRun) markStopped(runThreadId, runId);
       }
       flushChunkBuffers();
 
@@ -9527,7 +9549,16 @@ const App: React.FC = () => {
           result: spawnStoppedText,
         });
       }
-      return !requireInterrupt || interrupts.every((result) => result.status === 'fulfilled' && result.value);
+      const stopped = !requireInterrupt || interrupts.every((result) => result.status === 'fulfilled' && result.value);
+      if (interruptedRun) {
+        if (mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(rootThreadId) !== interruptedRun ||
+            !runOutputMessages.current.has(interruptedRun)) return false;
+        const dispatchId = rootThread.durangoDispatch?.id;
+        if (stopped && dispatchId) cleanedDispatchRuns.current.set(dispatchId, interruptedRun);
+        markStopped(rootThreadId, interruptedRun);
+        updateThread(rootThreadId, { status: 'idle' });
+      }
+      return stopped;
     })();
     stoppingThreadTreesRef.current.set(rootThreadId, runStop);
     try {
@@ -10315,7 +10346,8 @@ const App: React.FC = () => {
         if (command.stopDispatchId) {
           const runId = mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).get(threadId);
           const messageId = runId && runOutputMessages.current.get(runId)?.messageId;
-          if (!isActiveDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.stopDispatchId, messageId)) {
+          if ((command.runId && command.runId !== runId) ||
+              !isActiveDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.stopDispatchId, messageId)) {
             return { ok: false, error: 'That dispatch is no longer the running turn.' };
           }
         }
@@ -10986,6 +11018,7 @@ const App: React.FC = () => {
       subscribe: (listener) => useOrionStore.subscribe(listener),
       ensureTranscript: (threadId) => ensureThreadTranscript(threadId),
       settle: (input) => settle(input),
+      cleanedDispatchRuns: cleanedDispatchRuns.current,
       markReported: (threadId, dispatchId, reported) => {
         const current = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.durangoDispatch;
         if (current?.id === dispatchId) updateThread(threadId, { durangoDispatch: { ...current, ...reported } });

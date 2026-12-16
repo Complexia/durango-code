@@ -3,15 +3,23 @@ import path from 'node:path';
 export const imageExtensionsByMimeType = {
   'image/apng': '.apng',
   'image/avif': '.avif',
+  'image/bmp': '.bmp',
   'image/gif': '.gif',
+  'image/x-icon': '.ico',
   'image/jpeg': '.jpg',
   'image/png': '.png',
   'image/svg+xml': '.svg',
   'image/webp': '.webp',
 };
-export const imageMimeTypeByExtension = Object.fromEntries(
-  Object.entries(imageExtensionsByMimeType).map(([mimeType, ext]) => [ext, mimeType])
-);
+export const imageMimeTypeByExtension = {
+  ...Object.fromEntries(Object.entries(imageExtensionsByMimeType).map(([mimeType, ext]) => [ext, mimeType])),
+  '.cur': 'image/x-icon',
+  '.jfif': 'image/jpeg',
+  '.jpe': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.pjp': 'image/jpeg',
+  '.pjpeg': 'image/jpeg',
+};
 
 export const videoMimeTypeByExtension = {
   '.avi': 'video/x-msvideo',
@@ -27,7 +35,6 @@ export const videoMimeTypeByExtension = {
 // images/videos in markdown and PDFs in Code), beyond saved attachments.
 export const mediaMimeTypeByExtension = {
   ...imageMimeTypeByExtension,
-  '.jpeg': 'image/jpeg',
   ...videoMimeTypeByExtension,
   '.pdf': 'application/pdf',
 };
@@ -47,7 +54,7 @@ export const extensionFromMediaInput = (name, mimeType) => {
   if (fromMime) return fromMime;
 
   const ext = path.extname(String(name || '')).toLowerCase();
-  if (/^\.(apng|avif|gif|jpe?g|png|svg|webp|mp4|webm|mov|m4v|ogv|mkv|avi)$/.test(ext)) return ext;
+  if (imageMimeTypeByExtension[ext] || videoMimeTypeByExtension[ext]) return ext;
   return normalizedMimeType.startsWith('video/') ? '.mp4' : '.png';
 };
 
@@ -59,7 +66,7 @@ export const ensureMediaExtension = (name, mimeType) => {
   }
 
   const ext = path.extname(normalizedName).toLowerCase();
-  if (/^\.(apng|avif|gif|jpe?g|png|svg|webp|mp4|webm|mov|m4v|ogv|mkv|avi)$/.test(ext)) {
+  if (imageMimeTypeByExtension[ext] || videoMimeTypeByExtension[ext]) {
     return normalizedName;
   }
   return `${normalizedName}${extensionFromMediaInput(normalizedName, normalizedMimeType)}`;

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronRight, FileText, Folder } from 'lucide-react';
+import { ChevronRight, FileText, Folder, ImageIcon } from 'lucide-react';
 import { toast } from 'sonner';
+import { isRasterImageFilePath } from './codeFiles';
 import { invalidateWorkspaceFilesCache } from './workspaceFiles';
 
 // Simple recursive file tree component
@@ -37,6 +38,7 @@ export const getFileIconMeta = (name: string, isDirectory: boolean) => {
   const lowerName = name.toLowerCase();
   const ext = lowerName.split('.').pop() || '';
 
+  if (ext === 'svg' || isRasterImageFilePath(name)) return { kind: 'image', label: '' };
   if (lowerName === '.gitignore' || lowerName === '.gitattributes') {
     return { kind: 'git', label: 'G' };
   }
@@ -262,6 +264,8 @@ export const FileTreeNode: React.FC<{
         <span className={`file-tree-icon ${item.isDirectory ? 'folder' : iconMeta.kind}`}>
           {item.isDirectory ? (
             <Folder size={15} />
+          ) : iconMeta.kind === 'image' ? (
+            <ImageIcon size={14} />
           ) : iconMeta.label ? (
             <span>{iconMeta.label}</span>
           ) : (

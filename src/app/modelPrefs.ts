@@ -15,6 +15,8 @@ export type ActiveRunTracking = {
   dispatchModelId?: string | null;
   /** Access submitted to the driver for this run, independent of the saved picker. */
   accessMode?: string;
+  /** Resume this run's Stop cleanup if the native terminal event arrives late. */
+  onInterrupted?: () => Promise<void>;
   /** Captured steering capability at dispatch. */
   steerSupported?: boolean;
   /** True only for Codex /goal runs started by startGoalRunForThread. */

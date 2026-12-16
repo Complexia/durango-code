@@ -392,7 +392,7 @@ const isAbort = (error) =>
  *     this machine's agent models (cached; cheap enough to call before every claim)
  *     threadId set = a follow-up in that thread (project may be null)
  * - getThread(threadId): Promise<{ projectId: string|null, accessMode?: string }|undefined>   undefined = no such thread here
- * - stopRun(threadId, dispatchId): Promise<{ok: boolean}>     cancelled from Durango Chat
+ * - stopRun(threadId, dispatchId, runId): Promise<{ok: boolean}>     cancelled from Durango Chat
  * - notify({ dispatch, project, threadId }): void
  * - isOnline(): boolean
  * - canStart(): boolean            a renderer can take commands (a window is open)
@@ -561,11 +561,13 @@ export const createDispatchWorker = ({
     try {
       if (entry.threadId && !entry.interrupted) {
         if (entry.stopRunId && entry.stopPending) entry.nativeStop ??= getDispatchStop(entry.stopRunId);
-        if (entry.nativeStop?.outcome === 'completed') return;
-        if (entry.nativeStop?.outcome !== 'interrupted') {
-          const result = await stopRun(entry.threadId, entry.dispatch.id);
-          if (entry.settled || (!result?.ok && entry.stopPending)) return;
-        }
+        // After a timeout, the renderer finishes the tree on the terminal
+        // event and sends its run ID with settlement. A native receipt alone
+        // says nothing about queued messages or child runtimes.
+        if (entry.stopPending && (entry.nativeStop?.outcome === 'completed' ||
+            entry.nativeStop?.outcome === 'interrupted')) return;
+        const result = await stopRun(entry.threadId, entry.dispatch.id, entry.stopRunId);
+        if (entry.settled || (!result?.ok && entry.stopPending)) return;
         // A renderer acknowledgement alone cannot establish native interruption.
         if (entry.stopRunId && entry.stopPending && entry.nativeStop?.outcome !== 'interrupted') return;
       }
@@ -1139,7 +1141,7 @@ export const createDispatchWorker = ({
      * number, grows). `{ retry: true }`: not delivered (offline); try again later.
      * `waiting`: the turn ended but the thread still waits on these.
      */
-    async settle({ dispatchId, threadId, outcome, summary, error, waiting, seq }) {
+    async settle({ dispatchId, threadId, outcome, summary, error, waiting, seq, interruptedRunId }) {
       if (!dispatchId || cancelled.has(dispatchId)) return { ok: true, skipped: true };
       const entry = running.get(dispatchId) ?? {
         dispatch: { id: dispatchId, project: {} },
@@ -1148,9 +1150,15 @@ export const createDispatchWorker = ({
         settled: false,
         reports: Promise.resolve('ok'),
       };
-      // The renderer marks messages stopped before native Stop finishes.
-      // Only the command result can acknowledge a stop in flight.
-      if (outcome === 'cancelled' && entry.stopPending) return { ok: false, retry: true };
+      if (outcome === 'cancelled' && entry.stopPending) {
+        // A generic stopped transcript can precede shutdown. Accept only the
+        // matching renderer cleanup and the driver's own native interruption.
+        if (!interruptedRunId || interruptedRunId !== entry.stopRunId || threadId !== entry.threadId ||
+            entry.nativeStop?.outcome !== 'interrupted') return { ok: false, retry: true };
+        entry.interrupted = true;
+        await cancelFromChat(entry, 'stop');
+        return entry.settled ? { ok: true } : { ok: false, retry: true };
+      }
       if (entry.settled && running.get(dispatchId) !== entry) return { ok: true, skipped: true };
       entry.settled = true;
       release(entry);

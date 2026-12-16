@@ -541,6 +541,7 @@ type ReporterState = {
 };
 
 export type DispatchSettledInput = {
+  interruptedRunId?: string;
   dispatchId: string;
   threadId: string;
   workspacePath?: string;
@@ -574,6 +575,8 @@ export type DurangoDispatchReporterDeps = {
   subscribe: (listener: (state: ReporterState, previous: ReporterState) => void) => () => void;
   /** Loads a thread's transcript into the state. */
   ensureTranscript: (threadId: string) => Promise<unknown>;
+  /** Completed Stop cleanup by dispatch. Retain the run identity across report retries. */
+  cleanedDispatchRuns?: Map<string, string>;
   /** Main's durango:dispatchSettled: `{ retry: true }` (or a throw) = not delivered, try again later. */
   settle: (input: DispatchSettledInput) => Promise<unknown> | unknown;
   /** Persists `durangoDispatch.reportedAt / reportedSeq` (only if the thread still has that dispatch). */
@@ -607,6 +610,7 @@ export const startDurangoDispatchReporter = ({
   subscribe,
   ensureTranscript,
   settle,
+  cleanedDispatchRuns,
   markReported,
   settleBotTurn,
   markBotTurnReported,
@@ -713,8 +717,10 @@ export const startDurangoDispatchReporter = ({
                 const { waitEnded: _waitEnded, ...report } = outcome as typeof outcome & { waitEnded?: boolean };
                 let settled: unknown;
                 try {
+                  const interruptedRunId = report.outcome === 'cancelled' ? cleanedDispatchRuns?.get(dispatch.id) : undefined;
                   settled = settle({
                     dispatchId: dispatch.id,
+                    ...(interruptedRunId ? { interruptedRunId } : {}),
                     threadId: thread.id,
                     ...(/^(bottask|localbot):/.test(dispatch.id) && thread.durangoWorkspace?.path ? { workspacePath: thread.durangoWorkspace.path } : {}),
                     ...report,
@@ -731,6 +737,7 @@ export const startDurangoDispatchReporter = ({
                     inFlight.delete(dispatch.id);
                     if (stopped) return;
                     if (delivered) {
+                      cleanedDispatchRuns?.delete(dispatch.id);
                       markReported(thread.id, dispatch.id, reported);
                       checkSoon(0);
                       return;

@@ -2,6 +2,7 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { isPreviewFilePath } from '../../app/codeFiles.ts';
 import { linkedFileCandidates } from '../linked-navigation.js';
 import { mediaPreviewExtensions } from '../media.js';
 import {
@@ -14,9 +15,6 @@ import {
 const MAX_LINKED_HREF_CHARS = 4096;
 const MAX_LINKED_BASE_DIRS = 16;
 const SAFE_SESSION_SEGMENT = /^[A-Za-z0-9._-]+$/;
-
-const isPreviewLinkedFilePath = (filePath) =>
-  Boolean(filePath && /\.(pdf|mp4|webm|mov|m4v|ogv|mkv|avi)$/i.test(filePath));
 
 const isMediaLinkedFilePath = (filePath) =>
   Boolean(filePath && mediaPreviewExtensions.has(path.extname(filePath).toLowerCase()));
@@ -370,7 +368,7 @@ export const handleLinkedFileRead = async (message) => {
         continue;
       }
 
-      const preview = isPreviewLinkedFilePath(canonicalCandidate);
+      const preview = isPreviewFilePath(canonicalCandidate);
       const maxBytes =
         preview || mediaOnly ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES;
       if (stats.size > maxBytes) {
