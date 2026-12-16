@@ -222,6 +222,16 @@ try {
   const sneakyLinkPath = path.join(workspaceDir, 'sneaky.png');
   await fs.symlink(secretPath, sneakyLinkPath);
 
+  // Code links preserve image bytes without requiring the inline media flag.
+  assert.equal((await handleLinkedFileRead({ href: pngPath })).preview, true);
+  const pngFile = await fetchRemoteLinkedFile({ machineId: 'machine-code', href: pngPath });
+  assert.equal(pngFile.preview, true);
+  assert.equal(pngFile.content, '');
+  assert.deepEqual(await fs.readFile(pngFile.localPreviewPath), pngBytes);
+  const svgFile = await fetchRemoteLinkedFile({ machineId: 'machine-omarchy', href: svgPath });
+  assert.equal(svgFile.preview, false);
+  assert.equal(svgFile.content, await fs.readFile(svgPath, 'utf-8'));
+
   // 8a. Host enforces media-only extensions and realpath symlink safety when media: true
   const mediaPngRes = await handleLinkedFileRead({
     href: 'sidebar%20shot.png',
@@ -260,13 +270,20 @@ try {
       if (simulateOffline) throw new Error('Machine is offline.');
       if (simulateLegacyHost) {
         const { media: _ignored, ...legacyMsg } = message;
-        return await handleLinkedFileRead(legacyMsg);
+        return { ...(await handleLinkedFileRead(legacyMsg)), preview: false };
       }
       return await handleLinkedFileRead(message);
     },
   });
 
   rpcCount = 0;
+  const legacyJpegPath = path.join(workspaceDir, 'play.JPG');
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  await fs.writeFile(legacyJpegPath, jpegBytes);
+  const legacyJpeg = await fetchRemoteLinkedFile({ machineId: 'machine-omarchy', href: legacyJpegPath });
+  assert.equal(legacyJpeg.content, '');
+  assert.deepEqual(await fs.readFile(legacyJpeg.localPreviewPath), jpegBytes);
+
   const legacyPng = await fetchRemoteLinkedFile({
     machineId: 'machine-omarchy',
     href: pngPath,

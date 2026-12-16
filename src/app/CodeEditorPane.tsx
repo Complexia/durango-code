@@ -3,8 +3,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Code2, Eye, FileText, Monitor, RefreshCw } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useOrionStore } from '../store';
-import { codeFilePreviewSrc, isPdfFilePath, isVideoFilePath, textPreviewFormat } from './codeFiles';
+import { codeFilePreviewSrc, isPdfFilePath, isRasterImageFilePath, isVideoFilePath, textPreviewFormat } from './codeFiles';
 import { buildHtmlPreviewDocument, VISUAL_SANDBOX } from './visualDocument';
+import { useImageLightbox } from './imageLightbox';
 import { getLanguageFromPath } from './language';
 import { MarkdownBaseDirContext, MarkdownContent, MarkdownRemoteContext } from './markdown';
 import { openRemoteLinkedFileInCode } from './remoteLinkedFiles';
@@ -17,6 +18,28 @@ export const MonacoEditor = React.lazy(() => import('../MonacoEditor'));
 export type CodeEditorPaneProps = {
   /** Guarded close handler invoked by ⌘W / Ctrl+W; falls back to direct closeFile. */
   onRequestCloseFile?: (path: string) => void;
+};
+
+const ImagePreview = ({ src, name }: { src: string; name: string }) => {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div className="flex h-full items-center justify-center bg-black/20 p-6" role="region" aria-label="Image preview">
+      {failed ? (
+        <div className="text-sm text-[var(--text-muted)]" role="alert">
+          This image could not be loaded. The file may be missing or damaged.
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="flex h-full w-full cursor-zoom-in items-center justify-center"
+          aria-label={`Enlarge ${name}`}
+          onClick={() => useImageLightbox.getState().open([{ src, alt: name }], 0)}
+        >
+          <img className="max-h-full max-w-full object-contain" src={src} alt={name} onError={() => setFailed(true)} />
+        </button>
+      )}
+    </div>
+  );
 };
 
 const VideoPreview = ({ src, name }: { src: string; name: string }) => {
@@ -104,11 +127,13 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
   const currentLanguage = activeFilePath ? getLanguageFromPath(activeFilePath) : 'plaintext';
   const format = textPreviewFormat(activeFilePath);
   const isPdfFile = isPdfFilePath(activeFilePath);
+  const isRasterImage = isRasterImageFilePath(activeFilePath);
   const isVideoFile = isVideoFilePath(activeFilePath);
   const isRemoteFile = Boolean(activeFile?.remote);
   // Running inline HTML scripts requires choosing Preview, even for remote files.
+  const previewByDefault = format === 'SVG' || (isRemoteFile && format === 'Markdown');
   const textView = activeFilePath
-    ? (textViews[activeFilePath] ?? (isRemoteFile && format === 'Markdown' ? 'preview' : 'code'))
+    ? (textViews[activeFilePath] ?? (previewByDefault ? 'preview' : 'code'))
     : 'code';
   const activeBuffer =
     activeFilePath && activeFile
@@ -131,7 +156,7 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
     [activeFile?.remote?.machineId, activeFile?.remote?.machineName]
   );
   const previewFilePath = activeFile?.remote?.localPreviewPath ?? activeFilePath;
-  const previewSrc = previewFilePath && (isPdfFile || isVideoFile)
+  const previewSrc = previewFilePath && (isPdfFile || isVideoFile || isRasterImage)
     ? codeFilePreviewSrc(previewFilePath, activeFile?.diskRevision ?? 0)
     : '';
 
@@ -202,6 +227,12 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
                 </div>
                 <pre className="m-0 flex-1 overflow-auto p-4 font-mono text-xs">{activeBuffer}</pre>
               </div>
+            ) : isRasterImage || (format === 'SVG' && textView === 'preview') ? (
+              <ImagePreview
+                key={`${activeFilePath}:${activeFile.diskRevision ?? 0}`}
+                src={isRasterImage ? previewSrc : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(activeBuffer ?? '')}`}
+                name={activeFilePath.split(/[\\/]/).pop() ?? 'Image preview'}
+              />
             ) : isVideoFile ? (
               <VideoPreview
                 key={previewSrc}

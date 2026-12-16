@@ -3,6 +3,9 @@ export const MAX_WATCHED_EDITOR_FILES = 250;
 export const isPdfFilePath = (filePath: string | null | undefined) =>
   Boolean(filePath && /\.pdf$/i.test(filePath));
 
+export const isRasterImageFilePath = (filePath: string | null | undefined) =>
+  Boolean(filePath && /\.(apng|avif|bmp|cur|gif|ico|jfif|jpe?g|jpe|pjp|pjpeg|png|webp)$/i.test(filePath));
+
 export const isVideoFilePath = (filePath: string | null | undefined) =>
   Boolean(filePath && /\.(mp4|webm|mov|m4v|ogv|mkv|avi)$/i.test(filePath));
 
@@ -10,11 +13,12 @@ export const isVideoFilePath = (filePath: string | null | undefined) =>
 export function textPreviewFormat(filePath: string | null | undefined) {
   if (filePath && /\.html?$/i.test(filePath)) return 'HTML';
   if (filePath && /\.md$/i.test(filePath)) return 'Markdown';
+  if (filePath && /\.svg$/i.test(filePath)) return 'SVG';
   return null;
 }
 
 export const isPreviewFilePath = (filePath: string | null | undefined) =>
-  isPdfFilePath(filePath) || isVideoFilePath(filePath);
+  isPdfFilePath(filePath) || isVideoFilePath(filePath) || isRasterImageFilePath(filePath);
 
 // Explorer paths are literal filesystem paths, not encoded Markdown URLs.
 export const codeFilePreviewSrc = (filePath: string, revision = 0) =>

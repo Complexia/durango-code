@@ -20,6 +20,7 @@ import {
   codeFilePreviewSrc,
   isPdfFilePath,
   isPreviewFilePath,
+  isRasterImageFilePath,
   isVideoFilePath,
   textPreviewFormat,
 } from '../src/app/codeFiles';
@@ -27,6 +28,7 @@ import { stepLightboxIndex, useImageLightbox } from '../src/app/imageLightbox';
 import {
   ensureMediaExtension,
   getMimeTypeForMediaPath,
+  imageMimeTypeByExtension,
   mediaPreviewExtensions,
   videoMimeTypeByExtension,
 } from '../src/main/media.js';
@@ -76,6 +78,17 @@ assert.equal(isPdfFilePath('/tmp/report.pdf.txt'), false);
 assert.equal(isPdfFilePath(null), false);
 assert.equal(getMimeTypeForMediaPath('/tmp/report.pdf'), 'application/pdf');
 assert.equal(mediaPreviewExtensions.has('.pdf'), true);
+for (const [extension, mime] of Object.entries(imageMimeTypeByExtension)) {
+  const filePath = `remote://machine/docs/photo${extension.toUpperCase()}`;
+  assert.equal(getMimeTypeForMediaPath(filePath), mime);
+  assert.equal(mediaPreviewExtensions.has(extension), true);
+  assert.equal(isRasterImageFilePath(filePath), extension !== '.svg', filePath);
+  assert.equal(isPreviewFilePath(filePath), extension !== '.svg', filePath);
+}
+for (const filePath of [null, undefined, '', '/tmp/icon.png.ts', '/tmp/icon.png/source', '/tmp/photo.jpg?query']) {
+  assert.equal(isRasterImageFilePath(filePath), false);
+}
+assert.equal(textPreviewFormat('/tmp/icon.SVG'), 'SVG', 'SVG keeps its editable source');
 for (const extension of Object.keys(videoMimeTypeByExtension)) {
   assert.equal(isVideoFilePath(`/tmp/Recording${extension.toUpperCase()}`), true);
   assert.equal(isPreviewFilePath(`/tmp/Recording${extension}`), true);
