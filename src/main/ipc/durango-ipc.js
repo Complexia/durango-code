@@ -11,6 +11,7 @@ import { createClaudeInputQueue, loadClaudeSdk, loadZod, resolveClaudeBinary } f
 import { spawnCodexServerProcess } from '../codex-server-process.js';
 import { registerBotToolsBridge, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
 import { DurangoError, accountKeyOf } from '../durango-client.js';
+import { activeAgentRuns } from '../run-registry.js';
 import { createDispatchWorker, dispatchOrigin, dispatchSourceLabel, dispatchSourceUrl, isProjectAllowed, normalizeDispatchSettings } from '../durango-dispatch.js';
 import { BOT_MCP_SERVER, createBotReplyWorker, createBotSessionStore, createClaudeLaneRunner, createClaudeOneShot, createWarmClaudeProcesses, normalizeBotSettings } from '../bot-replies.js';
 import { createBotAttachmentManager } from '../bot-attachments.js';
@@ -80,6 +81,7 @@ export function registerDurangoIpc({
   } = createDispatchRendererCommandRequester({
     dispatchRemoteCommand,
     ensureRenderer: ensureRemoteCommandRenderer,
+    readDispatchThread: readThreadById,
   });
 
   let dispatchMachineName = null;
@@ -249,6 +251,7 @@ export function registerDurangoIpc({
     getMachineName: () => getDispatchMachineName(),
     platform: process.platform,
     isSignedIn: isDispatchSignedIn,
+    activeThreadIds: () => Array.from(activeAgentRuns.values(), run => run.threadId),
     isOnline: () => net.isOnline(),
     canStart: () =>
       Boolean(
@@ -277,6 +280,7 @@ export function registerDurangoIpc({
         source: { machineId: 'durango-chat', machineName: dispatchSourceLabel(dispatch) },
         durangoDispatch: {
           id: dispatch.id,
+          ...(dispatch.claimAttempt ? { claimAttempt: dispatch.claimAttempt } : {}),
           origin: dispatchOrigin(dispatch),
           ...(dispatch.botId ? { botId: dispatch.botId } : {}),
           ...(typeof dispatch.bot === 'string' && dispatch.bot.trim() ? { botName: dispatch.bot.trim().slice(0, 80) } : {}),
@@ -1151,6 +1155,7 @@ export function registerDurangoIpc({
           seq: dispatchSeq(input),
         })
       : dispatchWorker.settle({
+      claimAttempt: input?.claimAttempt,
       dispatchId: typeof input?.dispatchId === 'string' ? input.dispatchId : '',
       threadId: typeof input?.threadId === 'string' ? input.threadId : undefined,
       outcome: input?.outcome === 'cancelled' ? 'cancelled' : input?.outcome === 'finished' ? 'finished' : 'failed',

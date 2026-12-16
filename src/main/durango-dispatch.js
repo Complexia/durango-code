@@ -430,6 +430,7 @@ export const createDispatchWorker = ({
   notify = () => {},
   isOnline = () => true,
   canStart = () => true,
+  activeThreadIds = () => [],
   onStateChange = () => {},
   extraCapabilities = async () => [],
   sleep = abortableSleep,
@@ -474,11 +475,25 @@ export const createDispatchWorker = ({
     for (const resolve of waiters) resolve();
   };
   const atLimit = () => settings.maxRunning !== null && running.size >= settings.maxRunning;
+  const listener = () => ({
+    maxRunning: settings.maxRunning,
+    inFlight: running.size,
+    ready: canStart(),
+    threadIds: [...new Set([...activeThreadIds(), ...Array.from(running.values(), entry => entry.threadId)].filter(Boolean))].slice(0, 200),
+  });
   const waitForSlot = (signal) =>
     new Promise((resolve) => {
       if (signal?.aborted || !atLimit()) return resolve();
-      slotWaiters.push(resolve);
-      signal?.addEventListener('abort', resolve, { once: true });
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        slotWaiters = slotWaiters.filter(waiter => waiter !== done);
+        resolve();
+      };
+      const timer = setTimeout(done, 30_000);
+      timer.unref?.();
+      slotWaiters.push(done);
+      signal.addEventListener('abort', done, { once: true });
     });
 
   const registrationSignature = async () => {
@@ -503,7 +518,7 @@ export const createDispatchWorker = ({
       const next = await registrationSignature();
       if (!next) throw new Error('Durango Code could not create a device id for this Mac.');
       if (!force && next.signature === registeredSignature) return next.payload;
-      const registration = await client.registerMachine(next.payload);
+      const registration = await client.registerMachine({ ...next.payload, listener: listener() });
       settingsOnlyClaims = registration?.settingsOnlyClaims === true;
       registeredSignature = next.signature;
       return next.payload;
@@ -520,12 +535,13 @@ export const createDispatchWorker = ({
   const machineIdForReports = async () => (await getMachineId().catch(() => null)) ?? undefined;
 
   /** One report; resolves to 'ok' | 'stop' (acknowledge once interrupted) | 'conflict' (cancelled/settled elsewhere) | 'failed' | 'retry' (Durango unreachable or 5xx through every retry). */
-  const sendReport = async (dispatchId, body, { retries = [], onSteer } = {}) => {
+  const sendReport = async (dispatchId, body, { retries = [], onSteer, account } = {}) => {
     const machineId = await machineIdForReports();
     for (let attempt = 0; ; attempt += 1) {
       try {
-        const response = await client.reportDispatch(dispatchId, { ...body, ...(machineId ? { machineId } : {}) });
-        if (machineId && response?.steer) onSteer?.(response.steer, machineId);
+        const result = await client.reportDispatch(dispatchId, { ...body, ...(machineId ? { machineId } : {}) }, account);
+        if (body.status === 'authorize' && result?.ok !== true) return 'failed';
+        if (machineId && result?.steer) onSteer?.(result.steer, machineId);
         return 'ok';
       } catch (error) {
         if (error instanceof DurangoError && error.status === 409) return error.apiCode === 'stop_requested' ? 'stop' : 'conflict';
@@ -545,7 +561,8 @@ export const createDispatchWorker = ({
 
   // Reports for one dispatch go out in order (running before finished).
   const queueReport = (entry, body, options) => {
-    const next = entry.reports.then(() => sendReport(entry.dispatch.id, body, options));
+    const { claimAttempt } = entry.dispatch;
+    const next = entry.reports.then(() => sendReport(entry.dispatch.id, claimAttempt ? { ...body, claimAttempt } : body, { ...options, account: entry.account }));
     entry.reports = next.catch(() => 'failed');
     return next;
   };
@@ -553,7 +570,12 @@ export const createDispatchWorker = ({
   const release = (entry) => {
     if (entry.heartbeat) clearInterval(entry.heartbeat);
     entry.heartbeat = null;
-    if (running.get(entry.dispatch.id) === entry) running.delete(entry.dispatch.id);
+    entry.forgetDelivery?.();
+    if (running.get(entry.dispatch.id) === entry) {
+      running.delete(entry.dispatch.id);
+      const next = entry.replacement;
+      if (next?.current() && !atLimit()) void handleDispatch(next.dispatch, next.current, next.account);
+    }
     wakeSlotWaiters();
     publish();
   };
@@ -608,19 +630,20 @@ export const createDispatchWorker = ({
       capThreadAccessMode(access, ceiling) === access && !!projectId &&
       projects.some(project => project.id === projectId && project.path === entry.project.path) &&
       isProjectAllowed(projectId, settings.allowedProjectIds);
+    const sameAccount = async () => (await isSignedIn()) && (!entry.account || await client.currentAccount() === entry.account);
     const send = (action, error) => client.dispatchSteer(id, {
       machineId, steerId, threadId, runId, action,
       ...(error ? { error: truncateText(error, DISPATCH_ERROR_MAX_CHARS) } : {}),
-    });
+    }, entry.account);
     let claimed = false;
     const commit = async () => {
-      if (!(await isSignedIn()) || !authorized()) return false;
+      if (!(await sameAccount()) || !authorized()) return false;
       claimed = await send('claim');
       return claimed && authorized();
     };
     try {
       let result = { ok: false, error: 'The run, account or machine permissions changed before steering.' };
-      if (authorized() && await isSignedIn() && authorized()) {
+      if (authorized() && await sameAccount() && authorized()) {
         try {
           result = await steerRun({
             kind: 'steerTurn', threadId, runId, projectId, liveDispatchId: id,
@@ -680,23 +703,24 @@ export const createDispatchWorker = ({
 
   /**
    * Clones the dispatch's Source repository and adds it as a project. The
-   * clone can outlast the claim lease (a monorepo), so `running` (without a
-   * thread yet) is reported as the heartbeat meanwhile. → a resolution like
+   * clone can outlast the lease. Renew with prepare until authorization
+   * (legacy servers use running). Returns a resolution like
    * resolveDispatchProject's, or null when the run was cancelled from Durango.
    */
   const checkoutForDispatch = async (entry) => {
     const { dispatch } = entry;
     const wanted = dispatch.project ?? {};
     const abort = new AbortController();
+    entry.abortCheckout = () => abort.abort();
     let cancelledFromChat = null;
     const beat = async () => {
       if (abort.signal.aborted) return;
       // Turned off, paused or signed out meanwhile: stop cloning.
-      if (!shouldRun()) {
+      if (!entry.current()) {
         abort.abort();
         return;
       }
-      const outcome = await queueReport(entry, { status: 'running' });
+      const outcome = await queueReport(entry, { status: dispatch.claimAttempt ? 'prepare' : 'running' });
       if ((outcome === 'conflict' || outcome === 'stop') && !abort.signal.aborted) {
         cancelledFromChat = outcome;
         abort.abort();
@@ -707,29 +731,34 @@ export const createDispatchWorker = ({
     timer.unref?.();
     try {
       const project = await checkoutProject({ repoId: wanted.repoId, name: wanted.name || null, signal: abort.signal });
-      if (cancelledFromChat) return null;
+      if (cancelledFromChat || entry.replacement) return null;
       if (!project?.id) return { ok: false, error: `Durango Code could not add the ${wanted.name || 'Source'} checkout as a project.` };
       // The project is on this machine from now on: advertise it like any other.
       if (!projects.some((candidate) => candidate.id === project.id)) projects = [...projects, project];
       void register().catch(() => {});
       return { ok: true, project };
     } catch (error) {
-      if (cancelledFromChat) return null;
+      if (cancelledFromChat || entry.replacement) return null;
       const reason = truncateText(error?.message ?? String(error), DISPATCH_ERROR_MAX_CHARS - 120);
       return { ok: false, error: `Could not check out ${wanted.name || wanted.repoId} from Durango Source: ${reason}` };
     } finally {
       clearInterval(timer);
       abort.abort();
-      if (cancelledFromChat) {
+      if (entry.replacement || (cancelledFromChat === 'conflict' && dispatch.claimAttempt)) {
+        // This attempt lost the lease before authorization. Do not mark
+        // the dispatch id cancelled: the very next claim may be for it.
+        entry.settled = true;
+        release(entry);
+      } else if (cancelledFromChat) {
         watchRun(entry);
         await cancelFromChat(entry, cancelledFromChat);
       }
     }
   };
 
-  const handleDispatch = async (dispatch, current) => {
+  const handleDispatch = async (dispatch, current, account) => {
     const entry = {
-      dispatch,
+      dispatch, current, account,
       project: null,
       threadId: null,
       heartbeat: null,
@@ -737,10 +766,12 @@ export const createDispatchWorker = ({
       reports: Promise.resolve('ok'),
       startedAt: Date.now(),
     };
-    running.set(dispatch.id, entry);
+    const sameAccount = async () => (await isSignedIn()) && (!account || await client.currentAccount() === account);
+    const valid = async () => await sameAccount() && current() && !entry.replacement && !entry.settled;
+    if (!dispatch.settingsOnly) running.set(dispatch.id, entry);
     publish();
     try {
-      if (!(await isSignedIn())) {
+      if (!(await valid())) {
         // Signed out between claim and start: never run. The lease expires
         // and Durango offers the dispatch again.
         entry.settled = true;
@@ -766,13 +797,14 @@ export const createDispatchWorker = ({
           )
         : resolveDispatchProject(dispatch, projects, settings.allowedProjectIds);
       if (!resolved.ok && canCheckoutDispatch(dispatch, settings.allowedProjectIds, Boolean(checkoutProject))) {
+        if (!(await valid())) return release(entry);
         resolved = await checkoutForDispatch(entry);
         if (resolved === null) return;
         // The clone can take minutes: dispatch may have been turned off, an
         // allowlist set, or the account signed out meanwhile. Start nothing then.
         if (
           resolved.ok &&
-          (!shouldRun() || !(await isSignedIn()) || !canCheckoutDispatch(dispatch, settings.allowedProjectIds, true))
+          (!(await valid()) || !canCheckoutDispatch(dispatch, settings.allowedProjectIds, true))
         ) {
           await fail(entry, 'Durango dispatch was turned off or restricted on this machine while the repository was being cloned. Nothing ran.');
           return;
@@ -788,12 +820,12 @@ export const createDispatchWorker = ({
         const ceiling = settings.accessMode;
         const authorized = () => current() && settings.accessMode === ceiling &&
           resolveFollowUpProject(dispatch, followUpThread?.projectId ?? null, projects, settings.allowedProjectIds).ok;
-        if (!authorized()) {
+        if (!(await valid()) || !authorized()) {
           entry.settled = true;
           release(entry);
           return;
         }
-        const result = await setPersistence(followUpThreadId, dispatch.persistent, dispatch.applyNow, ceiling, dispatch.liveDispatchId, authorized);
+        const result = await setPersistence(followUpThreadId, dispatch.persistent, dispatch.applyNow, ceiling, dispatch.liveDispatchId, async () => await valid() && authorized());
         if (!result?.ok || !result.modelId || !result.reasoningEffort) {
           await fail(entry, result?.error || 'Durango Code could not verify the thread setting.');
           return;
@@ -862,13 +894,25 @@ export const createDispatchWorker = ({
           return;
         }
       }
-      const authorized = followUpThread ? () => {
+      const authorized = () => {
         if (!current() || settings.accessMode !== ceiling) return false;
+        if (!followUpThread) return isProjectAllowed(resolved.project.id, settings.allowedProjectIds);
         const live = resolveFollowUpProject(dispatch, followUpThread.projectId, projects, settings.allowedProjectIds);
         return live.ok && (!ownerAccessChange || Boolean(live.project));
-      } : undefined;
-      if (authorized && (!(await isSignedIn()) || !authorized())) {
-        await fail(entry, 'The account or machine policy changed before this follow-up could start.');
+      };
+      // A claim can be cancelled or replaced during preparation, including
+      // on this same machine. Never send a turn on an ambiguous response.
+      if (!(await valid())) return release(entry);
+      if (dispatch.claimAttempt) {
+        const authorization = await queueReport(entry, { status: 'authorize' });
+        if (authorization !== 'ok') {
+          if (authorization === 'conflict') release(entry);
+          else await fail(entry, 'Could not confirm dispatch authorization. Check the connection to Durango Code. No turn started.');
+          return;
+        }
+      }
+      if (!(await valid()) || !authorized()) {
+        await fail(entry, 'The account or machine policy changed before this run could start.');
         return;
       }
       let result;
@@ -879,7 +923,7 @@ export const createDispatchWorker = ({
           threadId: followUpThreadId,
           prompt: buildDispatchPrompt(dispatch),
           accessMode,
-          authorized,
+          authorized: async () => await valid() && authorized(),
           ...(chatChoice && followUpThread ? {
             threadAccess: { ceiling, projectId: followUpThread.projectId, ownerAccessChange },
           } : {}),
@@ -892,9 +936,15 @@ export const createDispatchWorker = ({
       } catch (error) {
         result = { ok: false, error: error?.message ?? String(error) };
       }
+      if (result?.deliveryUnconfirmed) {
+        if (entry.settled) return result.forget?.();
+        entry.forgetDelivery = result.forget;
+        result = await result.completion;
+      }
+      if (entry.settled) return;
       if (!result?.ok || !result.threadId) {
-        await fail(entry, authorized && !authorized()
-          ? 'The account or machine policy changed before this follow-up could start.'
+        await fail(entry, !authorized()
+          ? 'The account or machine policy changed before this run could start.'
           : result?.error || 'The agent could not start.');
         return;
       }
@@ -982,6 +1032,15 @@ export const createDispatchWorker = ({
       }
       // No window to create the thread in (macOS keeps running without
       // one): leave dispatches queued on Durango instead of failing them.
+      // A machine waiting on a real local limit still has a live listener.
+      if (!canStart() || (atLimit() && !settingsOnlyClaims)) {
+        try {
+          await register({ force: true });
+        } catch (error) {
+          await backoff(error);
+          continue;
+        }
+      }
       if (!canStart()) {
         setStatus('no_window', null);
         await sleep(WINDOW_RECHECK_MS, signal);
@@ -998,9 +1057,13 @@ export const createDispatchWorker = ({
       if (!current()) break;
       setStatus(busy ? 'busy' : 'listening', null);
       let claimed;
+      let account;
       try {
         const machineId = await getMachineId();
-        claimed = await client.claimDispatch({ machineId, signal, ...(busy ? { settingsOnly: true, waitMs: 2500 } : {}) });
+        account = await client.currentAccount?.();
+        if (!current()) break;
+        if (client.currentAccount && !account) throw new DurangoError('not_signed_in', 'Sign in to Durango.');
+        claimed = await client.claimDispatch({ machineId, signal, account, listener: listener(), ...(busy ? { settingsOnly: true, waitMs: 2500 } : {}) });
         failures = 0;
         reRegistered = false;
       } catch (error) {
@@ -1022,11 +1085,22 @@ export const createDispatchWorker = ({
       }
       const dispatch = claimed?.dispatch;
       if (!dispatch) continue;
-      if (!current() || running.has(dispatch.id) || cancelled.has(dispatch.id)) continue;
-      if (busy && !dispatch.settingsOnly) continue;
+      if (!current() || cancelled.has(dispatch.id)) continue;
+      const previous = running.get(dispatch.id);
+      if (previous) {
+        // A stale checkout can still be unwinding when its replacement arrives.
+        // Keep only the newest lease and hand it the slot synchronously on release.
+        const lastAttempt = previous.replacement?.dispatch.claimAttempt ?? previous.dispatch.claimAttempt;
+        if (lastAttempt && dispatch.claimAttempt > lastAttempt && !previous.threadId) {
+          previous.replacement = { dispatch, current, account };
+          previous.abortCheckout?.();
+        }
+        continue;
+      }
+      if ((busy || atLimit()) && !dispatch.settingsOnly) continue;
       // Serialize settings writes so two toggles cannot arrive out of order.
-      if (dispatch.settingsOnly) await handleDispatch(dispatch, current);
-      else void handleDispatch(dispatch, current);
+      if (dispatch.settingsOnly) await handleDispatch(dispatch, current, account);
+      else void handleDispatch(dispatch, current, account);
     }
   };
 
@@ -1131,15 +1205,20 @@ export const createDispatchWorker = ({
      * number, grows). `{ retry: true }`: not delivered (offline); try again later.
      * `waiting`: the turn ended but the thread still waits on these.
      */
-    async settle({ dispatchId, threadId, outcome, summary, error, waiting, seq }) {
+    async settle({ dispatchId, claimAttempt, threadId, outcome, summary, error, waiting, seq }) {
       if (!dispatchId || cancelled.has(dispatchId)) return { ok: true, skipped: true };
       const entry = running.get(dispatchId) ?? {
-        dispatch: { id: dispatchId, project: {} },
+        dispatch: { id: dispatchId, claimAttempt, project: {} },
         threadId: threadId ?? null,
         heartbeat: null,
         settled: false,
         reports: Promise.resolve('ok'),
       };
+      // A delayed renderer report must never inherit a replacement claim's
+      // attempt or free its local slot, even on the same machine.
+      if (claimAttempt !== entry.dispatch.claimAttempt || (entry.threadId && threadId && entry.threadId !== threadId)) {
+        return { ok: true, skipped: true };
+      }
       // The renderer marks messages stopped before native Stop finishes.
       // Only the command result can acknowledge a stop in flight.
       if (outcome === 'cancelled' && entry.stopPending) return { ok: false, retry: true };

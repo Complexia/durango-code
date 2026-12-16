@@ -10243,6 +10243,7 @@ const App: React.FC = () => {
           updateThread(threadId, {
             durangoDispatch: {
               id: dispatch.id,
+              ...(dispatch.claimAttempt ? { claimAttempt: dispatch.claimAttempt } : {}),
               sourceUrl: dispatch.sourceUrl,
               startedAt: new Date().toISOString(),
               ...(dispatchRunOffset ? { runOffset: dispatchRunOffset } : {}),
@@ -11004,7 +11005,8 @@ const App: React.FC = () => {
           const deliveredSteer = request.command.kind === 'steerTurn' && outcome.ok;
           const persisted = await persistSuccessfulRemoteCommand(outcome, flushOrionThreadsSave);
           // A failed save must not convert an accepted steer to a rejection.
-          if (deliveredSteer && !persisted.ok) toast.error(persisted.error);
+          const deliveredDispatch = request.command.kind === 'runTurn' && request.command.durangoDispatch && outcome.ok;
+          if ((deliveredSteer || deliveredDispatch) && !persisted.ok) toast.error(persisted.error);
           else outcome = persisted;
         } catch (error) {
           outcome = { ok: false, error: error instanceof Error ? error.message : String(error),

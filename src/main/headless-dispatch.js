@@ -18,6 +18,7 @@ export const DEFAULT_ENSURE_RENDERER_TIMEOUT_MS = 20_000;
 export const createDispatchRendererCommandRequester = ({
   dispatchRemoteCommand,
   ensureRenderer = null,
+  readDispatchThread = null,
   startTimeoutMs = DISPATCH_START_TIMEOUT_MS,
   completionTimeoutMs = DISPATCH_COMPLETION_TIMEOUT_MS,
   ensureTimeoutMs = DEFAULT_ENSURE_RENDERER_TIMEOUT_MS,
@@ -50,7 +51,7 @@ export const createDispatchRendererCommandRequester = ({
     return ensuringPromise;
   };
 
-  const request = (command, timeoutMs = startTimeoutMs, authorized = () => true, commitSteer = null) =>
+  const request = (command, timeoutMs = startTimeoutMs, authorized, commitSteer = null) =>
     new Promise((resolve) => {
       const commandId = `${DISPATCH_COMMAND_PREFIX}${randomId()}`;
       const timer = setTimeout(
@@ -58,7 +59,10 @@ export const createDispatchRendererCommandRequester = ({
         timeoutMs
       );
       timer.unref?.();
-      pendingCommands.set(commandId, { resolve, timer, claimed: false, authorized, commitSteer });
+      pendingCommands.set(commandId, {
+        resolve, timer, claimed: false, authorized: authorized ?? (() => true), commitSteer,
+        dispatch: command.kind === 'runTurn' && authorized ? command.durangoDispatch : null,
+      });
 
       const sendNow = () =>
         dispatchRemoteCommand({ commandId, expiresAt: now() + timeoutMs, command });
@@ -86,23 +90,53 @@ export const createDispatchRendererCommandRequester = ({
   const isCommand = (commandId) =>
     typeof commandId === 'string' && commandId.startsWith(DISPATCH_COMMAND_PREFIX);
 
-  const claim = ({ commandId } = {}) => {
+  // The renderer stamps a dispatch only after successful startup. If its
+  // reply was lost, reconcile against that exact persisted run, never just
+  // the thread (which may now be running a different turn).
+  const reconcile = async (commandId, pending, threadId) => {
+    if (!readDispatchThread || !threadId) return;
+    const thread = await readDispatchThread(threadId).catch(() => null);
+    if (pendingCommands.get(commandId) !== pending) return;
+    const stamp = thread?.durangoDispatch;
+    if (stamp?.id === pending.dispatch.id && stamp.claimAttempt === pending.dispatch.claimAttempt &&
+        stamp.runMessageId && !stamp.reportedAt && thread.status === 'running') {
+      const run = thread.messages?.findLast(message => message.role === 'agent' && message.kind === 'agent-run');
+      if (run?.id === stamp.runMessageId && run.status === 'running') {
+        settle(commandId, { ok: true, threadId });
+        return;
+      }
+    }
+    pending.timer = setTimeout(() => void reconcile(commandId, pending, threadId), 10_000);
+    pending.timer.unref?.();
+  };
+
+  const claim = async ({ commandId, threadId } = {}) => {
     const pending = pendingCommands.get(commandId);
-    if (!pending || pending.claimed || !pending.authorized()) return { ok: false };
+    if (!pending || pending.claimed || !(await pending.authorized())) return { ok: false };
+    // Account validation may yield to another renderer or the start timeout.
+    if (pendingCommands.get(commandId) !== pending || pending.claimed) return { ok: false };
     pending.claimed = true;
     clearTimeout(pending.timer);
-    pending.timer = setTimeout(
-      () => settle(commandId, pending.commitSteer
-        ? { ok: false, deliveryUnconfirmed: true, error: 'Steer delivery timed out.' }
-        : { ok: false, error: 'Durango Code did not confirm the agent start in time.' }),
-      completionTimeoutMs
-    );
+    pending.timer = setTimeout(() => {
+      if (pending.commitSteer) {
+        settle(commandId, { ok: false, deliveryUnconfirmed: true, error: 'Steer delivery timed out.' });
+        return;
+      }
+      const timeout = { ok: false, error: 'Durango Code did not confirm the agent start in time.' };
+      if (!pending.dispatch) return settle(commandId, timeout);
+      // Preserve this exact command until the renderer replies or its persisted
+      // dispatch settles first. A timeout alone says nothing about execution.
+      const notify = pending.resolve;
+      const completion = new Promise(resolve => { pending.resolve = resolve; });
+      notify({ ...timeout, deliveryUnconfirmed: true, completion, forget: () => settle(commandId, timeout) });
+      void reconcile(commandId, pending, threadId);
+    }, completionTimeoutMs);
     pending.timer.unref?.();
     if (pending.commitSteer) {
       // Reserve locally before awaiting the server. A lost reply never
       // authorizes injection, even if a duplicate claim comes in.
-      return pending.commitSteer().then(ok => ({
-        ok: ok && pendingCommands.get(commandId) === pending && pending.authorized(),
+      return pending.commitSteer().then(async ok => ({
+        ok: ok && pendingCommands.get(commandId) === pending && Boolean(await pending.authorized()),
       }), () => ({ ok: false }));
     }
     return { ok: true };

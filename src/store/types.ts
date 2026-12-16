@@ -933,6 +933,7 @@ export type Thread = {
    */
   durangoDispatch?: {
     id: string;
+    claimAttempt?: number;
     sourceUrl: string | null;
     startedAt: string;
     /** Follow-up: agent runs the thread had before this one (absent = its first run). */

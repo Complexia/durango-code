@@ -541,6 +541,7 @@ type ReporterState = {
 };
 
 export type DispatchSettledInput = {
+  claimAttempt?: number;
   dispatchId: string;
   threadId: string;
   workspacePath?: string;
@@ -715,6 +716,7 @@ export const startDurangoDispatchReporter = ({
                 try {
                   settled = settle({
                     dispatchId: dispatch.id,
+                    ...(dispatch.claimAttempt ? { claimAttempt: dispatch.claimAttempt } : {}),
                     threadId: thread.id,
                     ...(/^(bottask|localbot):/.test(dispatch.id) && thread.durangoWorkspace?.path ? { workspacePath: thread.durangoWorkspace.path } : {}),
                     ...report,

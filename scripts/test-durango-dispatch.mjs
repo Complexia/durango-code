@@ -410,7 +410,10 @@ try {
     // The server logs the report before answering; the notification follows the answer.
     await waitUntil(() => calls.notifications.length === 1, 'running report + notification');
     const registration = server.requests.find((request) => request.path === '/api/v1/code/machines');
-    assert.deepEqual(registration.body, buildMachinePayload({ machineId: 'device-uuid-1', name: 'Test Mac', platform: 'darwin', projects }));
+    assert.deepEqual(registration.body, {
+      ...buildMachinePayload({ machineId: 'device-uuid-1', name: 'Test Mac', platform: 'darwin', projects }),
+      listener: { inFlight: 0, maxRunning: 1, ready: true, threadIds: [] },
+    });
     assert.equal(registration.auth, 'Bearer dgo_test');
     assert.equal(calls.starts.length, 1);
     assert.equal(calls.starts[0].project.id, 'p1', 'matched by repoId');
@@ -427,6 +430,9 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(claimsSoFar().length, claimsWhileBusy, 'at the concurrency limit the loop stops claiming');
     assert.equal(worker.getState().status, 'busy');
+    const capacity = server.requests.filter(request => request.path === '/api/v1/code/machines').at(-1).body.listener;
+    assert.equal(capacity.inFlight, 1);
+    assert.equal(capacity.maxRunning, 1);
 
     // The renderer reports the outcome; the summary is capped by trimming only the middle.
     const long = 'OPENING SUMMARY: ' + 'x'.repeat(5_000) + ' CLOSING RESULT';
@@ -471,6 +477,190 @@ try {
     assert.equal(worker.getState().running.length, 3);
     assert.equal(worker.getState().maxRunning, null);
     assert.notEqual(worker.getState().status, 'busy');
+    worker.stop();
+    await worker.idle();
+  });
+
+  await test('a slow authorized Chat start never blocks another launch on the same project', async () => {
+    let resolveStart;
+    const slow = new Promise(resolve => { resolveStart = resolve; });
+    let claims = 0;
+    const starts = [];
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async (_req, body) => {
+      assert.equal(body.fenced, true);
+      assert.ok(body.listener.threadIds.includes('native-run'));
+      claims += 1;
+      if (claims <= 3) return { json: { dispatch: dispatchWire({ id: 'parallel' + claims, claimAttempt: 1 }) } };
+      await new Promise(resolve => setTimeout(resolve, 5));
+      return { json: { dispatch: null } };
+    });
+    for (const n of [1, 2, 3]) server.always('POST', '/api/v1/code/dispatches/parallel' + n, () => ({ json: { ok: true } }));
+    const { worker } = makeWorker({ deps: {
+      activeThreadIds: () => ['native-run'],
+      startRun: async ({ dispatch }) => {
+        assert.equal(reports(dispatch.id)[0].status, 'authorize');
+        assert.equal(reports(dispatch.id)[0].claimAttempt, 1);
+        starts.push(dispatch.id);
+        return dispatch.id === 'parallel2' ? slow : { ok: true, threadId: dispatch.id };
+      },
+    } });
+    worker.configure({ settings: { enabled: true }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => starts.length === 3 && reports('parallel3').length === 2, 'third run while second is starting');
+    assert.equal(worker.getState().running.length, 3);
+    resolveStart({ ok: true, threadId: 'parallel2' });
+    await waitUntil(() => reports('parallel2').length === 2, 'running report');
+    for (const claimAttempt of [undefined, 2]) {
+      const stale = await worker.settle({ dispatchId: 'parallel2', claimAttempt, threadId: 'parallel2', outcome: 'failed' });
+      assert.equal(stale.skipped, true);
+      assert.equal(worker.getState().running.length, 3);
+    }
+    await worker.settle({ dispatchId: 'parallel2', claimAttempt: 1, threadId: 'parallel2', outcome: 'finished' });
+    assert.deepEqual(reports('parallel2').map(r => r.status), ['authorize', 'running', 'finished']);
+    assert.ok(reports('parallel2').every(r => r.claimAttempt === 1));
+    worker.stop();
+    await worker.idle();
+  });
+
+  await test('invalid HTTP 200 authorization responses never reach the renderer', async () => {
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    const replies = [{ body: 'not JSON' }, { json: {} }, { json: { ok: false } }, { json: { ok: 'true' } }];
+    let i = 0;
+    server.always('POST', '/api/v1/code/dispatches/claim', async () => {
+      await nextTick();
+      return { json: { dispatch: i < replies.length ? dispatchWire({ id: 'bad' + i++, claimAttempt: 1 }) : null } };
+    });
+    replies.forEach((reply, n) => server.always('POST', '/api/v1/code/dispatches/bad' + n,
+      (_req, body) => body.status === 'authorize' ? reply : { json: { ok: true } }));
+    const { worker, calls } = makeWorker();
+    worker.configure({ settings: { enabled: true, maxRunning: 1 }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => reports('bad3').length === 2, 'invalid authorizations rejected');
+    assert.equal(calls.starts.length, 0);
+  });
+
+  for (const phase of ['generation', 'account', 'renderer']) {
+    await test('a pending launch cannot cross an account switch at ' + phase, async () => {
+      const original = session.value;
+      const other = { token: 'new-session', user: { id: 'other' } };
+      const accepted = [];
+      let starts = 0;
+      server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+      server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire({ claimAttempt: 1 }) } }));
+      server.always('POST', '/api/v1/code/dispatches/claim', async () => { await nextTick(); return { json: { dispatch: null } }; });
+      const { worker } = makeWorker({ deps: {
+        startRun: async ({ authorized }) => {
+          starts++;
+          assert.equal(phase, 'renderer');
+          session.value = other;
+          accepted.push(await authorized());
+          return { ok: false };
+        },
+      } });
+      server.always('POST', '/api/v1/code/dispatches/disp_1', (_req, body) => {
+        if (body.status === 'authorize') {
+          if (phase === 'generation') {
+            worker.accountChanged(false);
+            worker.accountChanged(true);
+          } else if (phase === 'account') session.value = other;
+        }
+        return { json: { ok: true } };
+      });
+      try {
+        worker.configure({ settings: { enabled: true, maxRunning: 1 }, projects });
+        worker.accountChanged(true);
+        await waitUntil(() => reports().length && !worker.getState().running.length, 'obsolete launch released');
+        assert.equal(starts, Number(phase === 'renderer'));
+        assert.deepEqual(accepted, phase === 'renderer' ? [false] : []);
+        assert.ok(!reports().some(r => r.status === 'running'));
+      } finally {
+        worker.stop();
+        session.value = original;
+      }
+    });
+  }
+
+  await test('late renderer acceptance restores heartbeat and scoped Stop before releasing capacity', async () => {
+    const stops = [];
+    let commandId;
+    let timedOut = false;
+    const requester = createDispatchRendererCommandRequester({
+      dispatchRemoteCommand: payload => { commandId = payload.commandId; return 1; },
+      completionTimeoutMs: 10,
+    });
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire({ claimAttempt: 2 }) } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async () => { await nextTick(); return { json: { dispatch: null } }; });
+    let beats = 0;
+    server.always('POST', '/api/v1/code/dispatches/disp_1', (_req, body) =>
+      body.status === 'running' && ++beats > 1
+        ? { status: 409, json: durangoErrorBody('Stop now', 'stop_requested') } : { json: { ok: true } });
+    const { worker } = makeWorker({ heartbeatMs: 15, deps: {
+      startRun: async ({ dispatch, authorized }) => {
+        const result = requester.request({ kind: 'runTurn', durangoDispatch: dispatch }, 1000, authorized);
+        assert.equal((await requester.claim({ commandId })).ok, true);
+        const delivery = await result;
+        timedOut = delivery.deliveryUnconfirmed;
+        return delivery;
+      },
+      stopRun: async (...args) => { stops.push(args); return { ok: true }; },
+    } });
+    worker.configure({ settings: { enabled: true, maxRunning: 1 }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => timedOut, 'command completion timed out');
+    assert.equal(worker.getState().running.length, 1);
+    assert.equal(claimsSoFar().length, 1);
+    assert.equal(requester.resolve({ commandId: 'wrong', ok: true, threadId: 'other' }).ok, false);
+    assert.equal(requester.resolve({ commandId, ok: true, threadId: 'late' }).ok, true);
+    await waitUntil(() => claimsSoFar().length > 1, 'next claim after confirmed stop');
+    assert.deepEqual(stops, [['late', 'disp_1']]);
+    assert.deepEqual(reports().map(r => [r.status, r.claimAttempt, r.codeThreadId]), [
+      ['authorize', 2, undefined], ['running', 2, 'late'], ['running', 2, 'late'], ['cancelled', 2, 'late'],
+    ]);
+  });
+
+  await test('timeout reconciliation accepts only the persisted run of this attempt', async () => {
+    const dispatch = { id: 'd', claimAttempt: 3 };
+    for (const [attempt, messageId, recover] of [[2, 'live', false], [3, 'old', false], [3, 'live', true]]) {
+      let commandId;
+      const requester = createDispatchRendererCommandRequester({
+        dispatchRemoteCommand: payload => { commandId = payload.commandId; return 1; },
+        completionTimeoutMs: 5,
+        readDispatchThread: async id => ({
+          id, status: 'running', durangoDispatch: { id: 'd', claimAttempt: attempt, runMessageId: messageId },
+          messages: [{ id: 'live', role: 'agent', kind: 'agent-run', status: 'running' }],
+        }),
+      });
+      const result = requester.request({ kind: 'runTurn', durangoDispatch: dispatch }, 500, () => true);
+      assert.equal((await requester.claim({ commandId, threadId: 't' })).ok, true);
+      const pending = await result;
+      await nextTick();
+      if (!recover) pending.forget();
+      const outcome = await pending.completion;
+      assert.equal(outcome.ok, recover);
+      if (recover) assert.equal(outcome.threadId, 't');
+    }
+  });
+
+  await test('a stale claim or ambiguous authorization response cannot reach the renderer', async () => {
+    let claims = 0;
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async () => {
+      if (++claims <= 2) return { json: { dispatch: dispatchWire({ id: 'stale' + claims, claimAttempt: 5 }) } };
+      await new Promise(resolve => setTimeout(resolve, 5));
+      return { json: { dispatch: null } };
+    });
+    server.always('POST', '/api/v1/code/dispatches/stale1', () => ({ status: 409, json: durangoErrorBody('Cancelled.', 'stale_claim') }));
+    server.always('POST', '/api/v1/code/dispatches/stale2', (_req, body) => body.status === 'authorize'
+      ? { status: 503, json: durangoErrorBody('Unavailable.', 'dispatch_unavailable') } : { json: { ok: true } });
+    const { worker, calls } = makeWorker();
+    worker.configure({ settings: { enabled: true }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => claims > 2 && reports('stale2').length === 2 && !worker.getState().running.length, 'both releases');
+    assert.equal(calls.starts.length, 0);
+    assert.deepEqual(reports('stale1').map(r => r.status), ['authorize']);
+    assert.deepEqual(reports('stale2').map(r => r.status), ['authorize', 'failed']);
     worker.stop();
     await worker.idle();
   });
@@ -578,6 +768,67 @@ try {
     );
     worker.stop();
     await worker.idle();
+  });
+
+  await test('an expired checkout can be picked up again here without launching the old attempt', async () => {
+    let claims = 0;
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async () => {
+      if (++claims <= 2) return { json: { dispatch: dispatchWire({
+        id: 'recover', claimAttempt: claims, project: { name: 'new', repoId: 'new' },
+      }) } };
+      await nextTick();
+      return { json: { dispatch: null } };
+    });
+    server.always('POST', '/api/v1/code/dispatches/recover', (_req, body) => body.claimAttempt === 1
+      ? { status: 409, json: durangoErrorBody('Replaced.', 'stale_claim') }
+      : { json: { ok: true } });
+    let checkouts = 0;
+    const { worker, calls } = makeWorker({ deps: {
+      checkoutProject: async ({ signal }) => {
+        if (++checkouts === 1) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        return { id: 'new', name: 'new', repoId: 'new' };
+      },
+    } });
+    worker.configure({ settings: { enabled: true, maxRunning: 1 }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => reports('recover').at(-1)?.status === 'running', 'new attempt to start');
+    assert.deepEqual(calls.starts.map(start => start.dispatch.claimAttempt), [2]);
+    assert.deepEqual(reports('recover').map(body => [body.claimAttempt, body.status]),
+      [[1, 'prepare'], [2, 'prepare'], [2, 'authorize'], [2, 'running']]);
+    worker.stop();
+    await worker.idle();
+  });
+
+  await test('a replacement arriving during checkout cleanup takes over without waiting for another lease', async () => {
+    let claim = 0;
+    let checkoutStarted = false;
+    let unwound = false;
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', async () => {
+      if (claim === 1) await waitUntil(() => checkoutStarted, 'preparing attempt one');
+      if (claim >= 2) { await nextTick(); return { json: { dispatch: null } }; }
+      return { json: { dispatch: dispatchWire({ claimAttempt: ++claim, project: { name: 'new', repoId: 'new' } }) } };
+    });
+    server.always('POST', '/api/v1/code/dispatches/disp_1', () => ({ json: { ok: true } }));
+    const { worker, calls } = makeWorker({ deps: {
+      checkoutProject: async ({ signal }) => {
+        if (!checkoutStarted) {
+          checkoutStarted = true;
+          await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+          await nextTick();
+          unwound = true;
+          throw new Error('aborted');
+        }
+        assert.equal(unwound, true);
+        return { id: 'new', name: 'new', repoId: 'new' };
+      },
+    } });
+    worker.configure({ settings: { enabled: true, maxRunning: 2 }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => reports().at(-1)?.status === 'running', 'replacement launch');
+    assert.deepEqual(calls.starts.map(s => s.dispatch.claimAttempt), [2]);
+    assert.equal(reports().filter(r => r.status === 'authorize').length, 1);
   });
 
   await test('source checkout: an allowlist set while cloning means nothing runs', async () => {
@@ -977,7 +1228,12 @@ try {
         await new Promise(resolve => setTimeout(resolve, 5));
         return { json: { dispatch: null } };
       }
-      if (queue[0]?.id === 'toggle') assert.equal(body.settingsOnly, true);
+      if (queue[0]?.id === 'toggle') {
+        assert.equal(body.settingsOnly, true);
+        assert.equal(body.listener.inFlight, 1);
+        assert.equal(body.listener.maxRunning, 1);
+        assert.equal(body.fenced, true);
+      }
       await new Promise(resolve => setTimeout(resolve, 5));
       return { json: { dispatch: queue.length ? dispatchWire(queue.shift()) : null } };
     });
@@ -993,7 +1249,7 @@ try {
         return { ...result, accessMode };
       },
       setPersistence: async (id, persistent, applyNow, ceiling, liveDispatchId, authorized) => {
-        assert.equal(authorized(), true);
+        assert.equal(await authorized(), true);
         if (applyNow) assert.equal(liveDispatchId, 'off');
         toggles.push([id, persistent, ceiling]);
         return { ...select(persistent), appliedToTurn: applyNow };
@@ -1186,6 +1442,8 @@ try {
     const { worker } = makeWorker();
     const result = await worker.settle({ dispatchId: 'disp_old', threadId: 't9', outcome: 'failed', error: 'Durango Code quit before the agent finished.' });
     assert.equal(result.ok, true);
+    await worker.settle({ dispatchId: 'disp_old', claimAttempt: 3, threadId: 't9', outcome: 'finished' });
+    assert.equal(reports('disp_old')[1].claimAttempt, 3);
     assert.deepEqual(reports('disp_old')[0], { status: 'failed', codeThreadId: 't9', error: 'Durango Code quit before the agent finished.', machineId: 'device-uuid-1' });
   });
 

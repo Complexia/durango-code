@@ -1353,6 +1353,7 @@ export type RemoteCommandRequest = {
      */
     durangoDispatch?: {
       id: string;
+      claimAttempt?: number;
       /** Started from a chat, a bot, or through the API (Durango MCP). */
       origin?: 'chat' | 'api' | 'bot';
       /** Notes and tasks can share the chat origin but lack a source conversation. */
@@ -3551,6 +3552,7 @@ type OrionCodexBrowserIntegrationStatus = {
       onDurangoDeployWatcherState: (cb: (state: DurangoDeployWatcherState) => void) => () => void;
       durangoDispatchSettled: (input: {
         dispatchId: string;
+        claimAttempt?: number;
         threadId: string;
         /** The thread's Durango workspace: a bot task's report names the change it holds. */
         workspacePath?: string;

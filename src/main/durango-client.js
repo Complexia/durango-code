@@ -437,6 +437,7 @@ const normalizeDispatch = (dispatch) => {
   const source = dispatch.sourceChat && typeof dispatch.sourceChat === 'object' ? dispatch.sourceChat : null;
   return {
     id: dispatch.id,
+    ...(Number.isSafeInteger(dispatch.claimAttempt) && dispatch.claimAttempt > 0 ? { claimAttempt: dispatch.claimAttempt } : {}),
     origin: dispatch.origin === 'api' ? 'api' : 'chat',
     ...(dispatch.ownerAccessChange === true && dispatch.origin === 'chat' ? { ownerAccessChange: true } : {}),
     prompt: str(dispatch.prompt),
@@ -603,7 +604,7 @@ export const createDurangoClient = ({
   const request = async (method, apiPath, { query, body, form, timeout = timeoutMs, signal, headers: extraHeaders, account, pinAccount = false } = {}) => {
     const session = await readSession();
     if (!session?.token) throw notSignedIn();
-    if (pinAccount) account = accountKeyOf(session);
+    if (pinAccount) account ??= accountKeyOf(session);
     // Pinned to an account: checked again once the key is in hand (and after
     // a refresh), so a switch midway never sends this to the other account.
     const checkAccount = async () => {
@@ -716,10 +717,11 @@ export const createDurangoClient = ({
     /** Durango origin for links (chats, notes); never mints a key. */
     baseUrl,
     // --- Dispatch: agents started from Durango Chat (contracts §7) -----------
-    async registerMachine({ machineId, name, platform, projects, capabilities, models, modelsTruncated }) {
+    async registerMachine({ machineId, name, platform, projects, capabilities, models, modelsTruncated, listener }) {
       const result = await request('POST', '/code/machines', {
         body: {
           machineId,
+          ...(listener ? { listener } : {}),
           name,
           platform,
           projects: (projects ?? []).map((project) => ({
@@ -735,26 +737,32 @@ export const createDurangoClient = ({
       return { ok: true, ...(result?.settingsOnlyClaims === true ? { settingsOnlyClaims: true } : {}) };
     },
     /** Long-poll for the next dispatch for this machine; `{ dispatch: null }` when none arrived. */
-    async claimDispatch({ machineId, waitMs = DISPATCH_CLAIM_WAIT_MS, signal, settingsOnly } = {}) {
+    currentAccount: async () => accountKeyOf(await readSession()),
+    async claimDispatch({ machineId, waitMs = DISPATCH_CLAIM_WAIT_MS, signal, listener, settingsOnly, account } = {}) {
       const wait = clampInt(waitMs, 0, DISPATCH_CLAIM_WAIT_MS, DISPATCH_CLAIM_WAIT_MS);
       const data = await request('POST', '/code/dispatches/claim', {
-        pinAccount: true,
-        body: { machineId, waitMs: wait, supportsPersistence: true, supportsThreadAccessChange: true, ...(settingsOnly ? { settingsOnly: true } : {}) },
+        pinAccount: true, account,
+        body: { machineId, waitMs: wait, fenced: true, ...(listener ? { listener } : {}), supportsPersistence: true, supportsThreadAccessChange: true, ...(settingsOnly ? { settingsOnly: true } : {}) },
         timeout: wait + (DISPATCH_CLAIM_TIMEOUT_MS - DISPATCH_CLAIM_WAIT_MS),
         signal,
       });
       return { dispatch: normalizeDispatch(data.dispatch) };
     },
     /** `{ status, codeThreadId?, summary?, error?, machineId? }`; 409 = cancelled from chat or already settled. */
-    async reportDispatch(dispatchId, report) {
+    async reportDispatch(dispatchId, report, account) {
       const id = str(dispatchId).trim();
       if (!id) throw new DurangoError('api', 'A dispatch id is required.');
-      const data = await request('POST', `/code/dispatches/${encodeURIComponent(id)}`, { body: report, pinAccount: !!report.steerRunId });
+      const data = await request('POST', `/code/dispatches/${encodeURIComponent(id)}`, {
+        body: report, account, pinAccount: !!report.steerRunId,
+      });
+      if (report.status === 'authorize' && data?.ok !== true) {
+        throw new DurangoError('api', 'Durango did not confirm launch authorization.');
+      }
       return { ok: true, ...(data?.steer ? { steer: data.steer } : {}) };
     },
-    async dispatchSteer(dispatchId, body) {
+    async dispatchSteer(dispatchId, body, account) {
       const data = await request('POST', `/code/dispatches/${encodeURIComponent(dispatchId)}/steer`, {
-        body, pinAccount: true,
+        body, account, pinAccount: true,
       });
       return data?.ok === true;
     },
