@@ -351,7 +351,7 @@ export function registerAgentTurnIpc({
       return { ok: false, error: appShutdownError() };
     }
     const runId = input?.runId || crypto.randomUUID();
-    codexSuggestions.cancel(input?.threadId);
+    if (!input?.aside) codexSuggestions.cancel(input?.threadId);
     // Synchronous, before the first await: IPC handlers start in arrival
     // order, so a stop/steer sent after this runTurn is guaranteed to see the
     // entry (or the fully registered run).
@@ -362,7 +362,7 @@ export function registerAgentTurnIpc({
       abortController: startupController,
     });
     // Paired controllers stream the run's events into their copy of this message.
-    noteAgentRunOutputMessage(runId, input?.outputMessageId, input?.threadId);
+    noteAgentRunOutputMessage(runId, input?.outputMessageId, input?.threadId, input?.aside);
     const initialActivities = sanitizeInitialActivities(input?.initialActivities);
     if (initialActivities.length > 0 && typeof input?.threadId === 'string' && input.threadId) {
       registerRunInitialActivities(runId, input.threadId, initialActivities);
@@ -2227,6 +2227,7 @@ export function registerAgentTurnIpc({
       return { ok: false, error: error?.message ?? String(error) };
     } finally {
       if (!turnStarted) {
+        forgetAgentRunOutputMessage(runId);
         if (!startupController.signal.aborted && !isAppShutdownRequested()) {
           flushRunInitialActivities(event.sender, runId);
         } else {

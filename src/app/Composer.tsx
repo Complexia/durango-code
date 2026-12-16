@@ -763,6 +763,7 @@ export const Composer = React.memo(function Composer({
   // "/review" draft goes straight to the preset popover so a single click
   // dispatches the review instead of first re-completing the command.
   const reviewDraft = chatInput.trimStart();
+  const btwDraft = !isTerminalThread && /^\/btw(\s|$)/i.test(reviewDraft);
   const codexReviewPresetsActive =
     providerId === 'codex' &&
     !isTerminalThread &&
@@ -1119,7 +1120,7 @@ export const Composer = React.memo(function Composer({
     if (e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
     promptHistoryIndexRef.current = null;
-    if ((e.metaKey || e.ctrlKey) !== steerByDefault && isSending && steerReady) {
+    if (!btwDraft && (e.metaKey || e.ctrlKey) !== steerByDefault && isSending && steerReady) {
       onSteer();
       return;
     }
@@ -1298,13 +1299,13 @@ export const Composer = React.memo(function Composer({
           </span>
         </div>
       )}
-      {!slashMenuOpen && !isTerminalThread && /^\/btw(\s|$)/i.test(reviewDraft) && (
+      {!slashMenuOpen && btwDraft && (
         <div className="composer-btw-hint">
           <Sparkles size={12} />
           <span>
             {btwAvailable
               ? `Aside question — answered by a read-only fork of this thread’s ${providerId === 'antigravity' ? 'Antigravity' : providerId === 'codex' ? 'Codex' : 'Claude'} session. It won’t interrupt the agent or join the thread.`
-              : '/btw requires a local Codex, Claude or Antigravity thread.'}
+              : '/btw requires a Codex, Claude or Antigravity thread.'}
           </span>
         </div>
       )}
@@ -1616,12 +1617,12 @@ export const Composer = React.memo(function Composer({
                   type="button"
                   className="send-button"
                   onClick={() => onSend()}
-                  title={`Queue — sends when the current run finishes (${queueShortcutHint})`}
-                  aria-label="Queue message"
+                  title={btwDraft ? 'Ask a side question' : `Queue — sends when the current run finishes (${queueShortcutHint})`}
+                  aria-label={btwDraft ? 'Ask a side question' : 'Queue message'}
                 >
-                  <ListPlus size={15} />
+                  {btwDraft ? <Sparkles size={15} /> : <ListPlus size={15} />}
                 </button>
-                {steerSupported && (
+                {!btwDraft && steerSupported && (
                   <button
                     type="button"
                     className="send-button steer"
@@ -1654,7 +1655,7 @@ export const Composer = React.memo(function Composer({
             type="button"
             className="send-button"
             onClick={() => onSend()}
-            disabled={starting || !hasDraftContent || !modelAvailable}
+            disabled={starting || !hasDraftContent || (!modelAvailable && !(btwDraft && remoteMachineId))}
             title={starting ? 'Starting the agent…' : 'Send'}
             aria-label={starting ? 'Starting agent' : 'Send message'}
           >

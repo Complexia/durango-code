@@ -140,7 +140,7 @@ export const ORION_SLASH_COMMANDS: OrionSlashCommand[] = [
     argumentHint,
     appliesTo: ({ providerId, isTerminal, remote, persistentAvailable, fastAvailable }) =>
       providerId === 'codex' && !isTerminal &&
-      (!remote || ['reasoning', 'fast', 'pin', 'archive', 'usage'].includes(name)) &&
+      (!remote || ['btw', 'reasoning', 'fast', 'pin', 'archive', 'usage'].includes(name)) &&
       (name !== 'persistent' || persistentAvailable !== false) &&
       (name !== 'fast' || fastAvailable !== false),
   })),
@@ -160,7 +160,7 @@ export const ORION_SLASH_COMMANDS: OrionSlashCommand[] = [
     name: 'btw',
     description: 'Ask a side question without interrupting or polluting the agent',
     argumentHint: '<question>',
-    appliesTo: ({ claudeBacked, isTerminal }) => claudeBacked && !isTerminal,
+    appliesTo: ({ claudeBacked, providerId, isTerminal }) => (claudeBacked || providerId === 'antigravity') && !isTerminal,
   },
   {
     name: 'clear',

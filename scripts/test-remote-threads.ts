@@ -64,6 +64,14 @@ assert.equal(
   true
 );
 assert.equal(remoteTranscriptChanged(undefined, { messages: [] }), false);
+const aside = { id: 'q1', question: 'Progress?', answer: '', status: 'running' as const, createdAt: '2026-11-09T00:00:01Z' };
+const withAsides = { messages: [], btwExchanges: [aside, { ...aside, id: 'q2' }] };
+assert.equal(remoteTranscriptChanged(withAsides, withAsides), false);
+for (const update of [{ answer: 'Partial' }, { status: 'done' as const }, { status: 'error' as const }]) {
+  assert.equal(remoteTranscriptChanged(withAsides, {
+    messages: [], btwExchanges: [{ ...aside, ...update }, withAsides.btwExchanges[1]],
+  }), true, 'a non-final aside can change without a foreground message');
+}
 console.log('ok  the mirror is replaced only when the other machine’s transcript moved');
 
 const now = 1_000_000;

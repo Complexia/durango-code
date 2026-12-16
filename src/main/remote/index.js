@@ -110,6 +110,7 @@ export {
   listRemoteSkills,
   pairWithRemoteHost,
   pushSkillToRemote,
+  remoteBtw,
   remoteUserAction,
   removeRemoteMachine,
   retryRemoteTurn,

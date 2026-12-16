@@ -425,6 +425,7 @@ const orionApi: OrionBridgeApi = {
   remoteFetchThread: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.fetchThread, input),
   remoteRunTurn: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.runTurn, input),
   remoteStopTurn: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.stopTurn, input),
+  remoteBtw: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.btw, input),
   remoteRetryTurn: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.retryTurn, input),
   remoteSteerTurn: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.steerTurn, input),
   remoteResolveProject: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.resolveProject, input),

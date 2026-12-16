@@ -1419,6 +1419,9 @@ export const evictTranscripts = (recentBytes = RECENT_TRANSCRIPT_BYTES) => {
     if (dirtyTranscripts.has(id) || threadsInFlight?.transcriptIds.has(id)) continue;
     const shell = findThread(state.threads, id);
     if (!shell || shell.status === 'running') continue;
+    // A host can be answering a controller's /btw on an idle, unopened
+    // thread. Keep the exchange loaded until its fork finishes.
+    if (!shell.remote && state.transcripts[id].btwExchanges?.some((exchange) => exchange.status === 'running')) continue;
     evicted.push(id);
   }
   if (evicted.length === 0) return;

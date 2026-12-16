@@ -18,7 +18,7 @@ import {
   decodeHandoverBundle,
   encodeHandoverBundle,
 } from '../thread-handover-git.js';
-import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote, handoverPreflightRemote, handoverExportFromRemote, handoverImportToRemote, handoverFinalizeRemote } from '../remote-control.js';
+import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, remoteBtw, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote, handoverPreflightRemote, handoverExportFromRemote, handoverImportToRemote, handoverFinalizeRemote } from '../remote-control.js';
 import { remoteThreadSpawner } from '../machine-tools.js';
 
 export function registerRemoteIpc({
@@ -232,6 +232,7 @@ export function registerRemoteIpc({
   ipcMain.handle('remote:fetchThread', afterRemoteControlInit((_event, input) => fetchRemoteThread(input)));
   ipcMain.handle('remote:runTurn', afterRemoteControlInit((_event, input) => runRemoteTurn(input)));
   ipcMain.handle('remote:stopTurn', afterRemoteControlInit((_event, input) => stopRemoteTurn(input)));
+  ipcMain.handle('remote:btw', afterRemoteControlInit((_event, input) => remoteBtw(input)));
   ipcMain.handle('remote:retryTurn', afterRemoteControlInit((_event, input) => retryRemoteTurn(input)));
   ipcMain.handle('remote:steerTurn', afterRemoteControlInit((_event, input) => steerRemoteTurn(input)));
   ipcMain.handle('remote:resolveProject', afterRemoteControlInit((_event, input) => resolveRemoteProject(input)));

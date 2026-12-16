@@ -2182,6 +2182,33 @@ export const stopRemoteTurn = async ({ machineId, threadId } = {}) => {
   }
 };
 
+// Always use a distinct request. An older host must never interpret /btw as a turn.
+export const remoteBtw = async ({
+  machineId, threadId, action, exchangeId, question, modelId, reasoningEffort, codexServiceTier, claudeContextWindow,
+} = {}) => {
+  try {
+    const response = await clientRequest(
+      String(machineId ?? ''),
+      {
+        t: 'btw',
+        threadId,
+        action,
+        ...(action === 'dismiss'
+          ? { exchangeId }
+          : { question, modelId, reasoningEffort, codexServiceTier, claudeContextWindow }),
+      },
+      REQUEST_TIMEOUT_MS + CLIENT_RESPONSE_GRACE_MS,
+      { extendOnClaim: true }
+    );
+    if (!response.ok) {
+      return { ok: false, error: unsupportedMessage(response, 'handle /btw') ?? response.error ?? 'Remote /btw failed.' };
+    }
+    return { ok: true };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
 export const retryRemoteTurn = async ({ machineId, threadId, messageId, mode } = {}) => {
   const validMode = mode === 'retry' ? 'retry' : mode === 'continue' ? 'continue' : null;
   if (!validMode || !threadId || !messageId) {

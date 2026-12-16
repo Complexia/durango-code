@@ -1223,6 +1223,17 @@ export type HandoverThreadPayload = {
   durangoWorkspaceName?: string | null;
 };
 
+export type RemoteBtwAction =
+  | {
+      action: 'ask';
+      question: string;
+      modelId?: string;
+      reasoningEffort?: string;
+      codexServiceTier?: 'default' | 'priority';
+      claudeContextWindow?: '200k' | '1m';
+    }
+  | { action: 'dismiss'; exchangeId: string };
+
 // A paired controller asked this (host) machine to run or stop a turn; the
 // renderer executes it exactly like a local user action and reports back via
 // reportRemoteCommandResult.
@@ -1239,6 +1250,7 @@ export type RemoteCommandRequest = {
     kind:
       | 'runTurn'
       | 'stopTurn'
+      | 'btw'
       | 'retryTurn'
       | 'steerTurn'
       | 'addProject'
@@ -1264,6 +1276,7 @@ export type RemoteCommandRequest = {
     durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
     durangoWorkspaces?: import('./store').ThreadDurangoWorkspace[];
     warnings?: string[];
+    btw?: RemoteBtwAction;
     /** retryTurn: failed agent-run message id and recovery mode on the host. */
     messageId?: string;
     mode?: 'continue' | 'retry';
@@ -3927,6 +3940,8 @@ type OrionCodexBrowserIntegrationStatus = {
         machineId: string;
         threadId: string;
       }) => Promise<{ ok: boolean; error?: string }>;
+      remoteBtw: (input: { machineId: string; threadId: string } & RemoteBtwAction) =>
+        Promise<{ ok: boolean; error?: string }>;
       remoteRetryTurn: (input: {
         machineId: string;
         threadId: string;

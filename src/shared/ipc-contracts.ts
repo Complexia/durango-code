@@ -356,6 +356,7 @@ export const IPC_CHANNELS = {
     fetchThread: 'remote:fetchThread',
     runTurn: 'remote:runTurn',
     stopTurn: 'remote:stopTurn',
+    btw: 'remote:btw',
     retryTurn: 'remote:retryTurn',
     steerTurn: 'remote:steerTurn',
     resolveProject: 'remote:resolveProject',

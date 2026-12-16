@@ -115,7 +115,15 @@ const restrictedNames = buildSlashCommandCandidates({
 assert.ok(!restrictedNames.includes('fast') && !restrictedNames.includes('persistent'));
 const remoteNames = buildSlashCommandCandidates({ ...codexContext, remote: true }, codexSkills).map(({ command }) => command.name);
 assert.ok(remoteNames.includes('reasoning'));
-for (const name of ['plan', 'compact', 'side', 'btw', 'terminals', 'memories', 'worktree', 'search']) assert.ok(!remoteNames.includes(name));
+for (const providerId of ['codex', 'claude', 'antigravity']) {
+  const candidates = buildSlashCommandCandidates(
+    { providerId, isTerminal: false, remote: true, claudeBacked: providerId === 'claude' },
+    [{ name: 'btw', description: 'conflicting skill', argumentHint: '' }]
+  );
+  assert.deepEqual(candidates.filter(({ command }) => command.name === 'btw').map(({ source }) => source),
+    ['orion'], 'remote ' + providerId + ' exposes one native /btw');
+}
+for (const name of ['plan', 'compact', 'side', 'terminals', 'memories', 'worktree', 'search']) assert.ok(!remoteNames.includes(name));
 assert.deepEqual(parseCodexThreadAction('terminals', ''), { action: 'terminals' });
 assert.deepEqual(parseCodexThreadAction('terminals', 'stop 12'), { action: 'terminate', processId: '12' });
 assert.deepEqual(parseCodexThreadAction('terminals', 'clean'), { action: 'clean' });

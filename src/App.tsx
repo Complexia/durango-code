@@ -99,6 +99,7 @@ import {
 } from './subagent-reports.js';
 import type {
   OrionMcpEntry,
+  RemoteBtwAction,
   RemoteCommandRequest,
   RemoteControlState,
   RemoteMachineEntry,
@@ -6673,18 +6674,33 @@ const App: React.FC = () => {
   // the main session, transcript, thread status, and queued-message dispatch
   // untouched. Works mid-run: the fork reads whatever the session holds so far.
   const askBtwQuestion = useCallback(
-    (threadId: string, question: string): { ok: boolean; error?: string } => {
+    (
+      threadId: string,
+      question: string,
+      requested?: Extract<RemoteBtwAction, { action: 'ask' }>
+    ): { ok: boolean; error?: string } => {
       const state = useOrionStore.getState();
-      const thread = state.threads.find((t) => t.id === threadId);
-      if (!thread) return { ok: false, error: 'Thread no longer exists' };
+      const thread = findThread(state.threads, threadId);
+      if (!thread || thread.remote || thread.subagent || thread.modelId === claudeCodeCliModelId) {
+        return { ok: false, error: 'This thread cannot answer /btw on this machine.' };
+      }
       const project = findProjectById(state, thread.projectId);
       if (!project) return { ok: false, error: 'Select a project for this thread first' };
       if (workspaceSetupThreadIdsRef.current.has(thread.id) || workspaceRemovalThreadIdsRef.current.has(thread.id)) {
         return { ok: false, error: 'This thread’s Durango workspace is not available' };
       }
       const workingDir = threadWorkingDir(thread, project);
-      const model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
-      if (!model) return { ok: false, error: 'Select an agent model first' };
+      const model = requested?.modelId
+        ? agentModels.find((candidate) => candidate.id === requested.modelId)
+        : findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
+      if (!model || model.id === claudeCodeCliModelId) {
+        return { ok: false, error: 'The selected model is unavailable for /btw on this machine.' };
+      }
+      // Picker edits on a mirror apply to the fork alone. Validate against
+      // the host catalog and leave the real thread and its active run intact.
+      const settings = requested
+        ? { ...thread, ...(remoteAgentSettingsPatch(thread, model, requested) as Partial<Thread>) }
+        : thread;
       if (model.providerId !== 'claude' && model.providerId !== 'antigravity' && model.providerId !== 'codex') {
         return {
           ok: false,
@@ -6750,7 +6766,7 @@ const App: React.FC = () => {
 
       const antigravityReasoningEffort =
         btwProviderId === 'antigravity'
-          ? getEffectiveAntigravityReasoningEffort(model, legacyAntigravityEffortForThread(thread, model))
+          ? getEffectiveAntigravityReasoningEffort(model, legacyAntigravityEffortForThread(settings, model))
           : undefined;
 
       void window.orion
@@ -6774,16 +6790,16 @@ const App: React.FC = () => {
             ? {
                 // A quick aside should not inherit opt-in long-running mode.
                 codexReasoningEffort: getEffectiveCodexReasoningEffort(model,
-                  thread.codexReasoningEffort === 'persistent' ? undefined : thread.codexReasoningEffort),
-                codexServiceTier: thread.codexServiceTier ?? defaultCodexServiceTier,
+                  settings.codexReasoningEffort === 'persistent' ? undefined : settings.codexReasoningEffort),
+                codexServiceTier: settings.codexServiceTier ?? defaultCodexServiceTier,
               }
             : {}),
           ...(btwProviderId === 'claude'
             ? {
-                claudeReasoningEffort: getEffectiveClaudeReasoningEffort(model, thread.claudeReasoningEffort),
+                claudeReasoningEffort: getEffectiveClaudeReasoningEffort(model, settings.claudeReasoningEffort),
                 claudeContextWindow: getEffectiveClaudeContextWindow(
                   model,
-                  thread.claudeContextWindow ?? defaultClaudeContextWindow
+                  settings.claudeContextWindow ?? defaultClaudeContextWindow
                 ),
               }
             : {}),
@@ -6822,7 +6838,7 @@ const App: React.FC = () => {
 
       return { ok: true };
     },
-    [agentModels, normalizedProviderSettings, addBtwExchange, flushChunkBuffers, updateBtwExchange]
+    [agentModels, normalizedProviderSettings, addBtwExchange, flushChunkBuffers, pinThreadToBottom, updateBtwExchange]
   );
 
   // `/goal` — codex goal runs. The whole pursuit (codex auto-continues turns
@@ -7183,9 +7199,29 @@ const App: React.FC = () => {
     [startReviewForThreadLoaded]
   );
 
+  const sendRemoteBtw = useCallback(async (thread: Thread, action: RemoteBtwAction) => {
+    const remote = thread.remote;
+    if (!remote?.threadId) return { ok: false, error: 'Start a turn on that machine before using /btw.' };
+    if (!window.orion?.remoteBtw) return { ok: false, error: 'Remote /btw is unavailable in this build.' };
+    try {
+      const result = await window.orion.remoteBtw({ machineId: remote.machineId, threadId: remote.threadId, ...action });
+      if (result.ok) remoteThreadSyncRef.current?.refreshSoon(thread.id, { immediate: true });
+      return result;
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'Remote /btw failed.' };
+    }
+  }, []);
+
   // Dismissing a still-running aside also kills its forked run.
   const dismissBtwExchange = useCallback(
     (threadId: string, exchangeId: string) => {
+      const thread = findThread(useOrionStore.getState().threads, threadId);
+      if (thread?.remote) {
+        void sendRemoteBtw(thread, { action: 'dismiss', exchangeId }).then((result) => {
+          if (!result.ok) toast.error(result.error);
+        });
+        return;
+      }
       for (const [runId, tracked] of btwRuns.current) {
         if (tracked.threadId === threadId && tracked.exchangeId === exchangeId) {
           btwRuns.current.delete(runId);
@@ -7194,7 +7230,7 @@ const App: React.FC = () => {
       }
       removeBtwExchange(threadId, exchangeId);
     },
-    [removeBtwExchange]
+    [removeBtwExchange, sendRemoteBtw]
   );
 
   // Queued follow-ups dispatch as soon as their thread has no run in flight —
@@ -8439,13 +8475,25 @@ const App: React.FC = () => {
     // mid-run queue branches so it is never queued as an ordinary prompt.
     const btwMatch = !isTerminalThread && (!codexCommand || codexCommand.name === 'btw') ? promptText.match(/^\/btw(?:\s+([\s\S]+))?$/i) : null;
     if (btwMatch) {
-      if (selectedThread.remote) {
-        toast.error('/btw requires a local Codex, Claude or Antigravity thread.');
-        return;
-      }
       const question = btwMatch[1]?.trim();
       if (!question) {
         toast.error('Ask something after /btw, e.g. “/btw why did you pick zustand?”');
+        return;
+      }
+      if (selectedThread.remote) {
+        const { modelId, reasoningEffort, codexServiceTier, claudeContextWindow } =
+          remoteTurnSettingsToSend(selectedThread, selectedAgentModel?.providerId);
+        composerDraft.setText('');
+        pinThreadToBottom(selectedThreadId);
+        const result = await sendRemoteBtw(selectedThread, {
+          action: 'ask', question, modelId, reasoningEffort,
+          ...(codexServiceTier === 'priority' || codexServiceTier === 'default' ? { codexServiceTier } : {}),
+          ...(claudeContextWindow === '200k' || claudeContextWindow === '1m' ? { claudeContextWindow } : {}),
+        });
+        if (!result.ok) {
+          restoreComposerDraft(selectedThreadId, draftText, []);
+          toast.error(result.error);
+        }
         return;
       }
       const result = askBtwQuestion(selectedThreadId, question);
@@ -10239,6 +10287,30 @@ const App: React.FC = () => {
           ...(before.workspacePath ? { workspacePath: before.workspacePath } : {}),
         });
         return { ok: true, projectId };
+      }
+      if (command.kind === 'btw') {
+        const { threadId, btw } = command;
+        if (!threadId || !btw || !findThread(state.threads, threadId)) {
+          return { ok: false, error: 'Thread not found on this machine.' };
+        }
+        // A controller can ask about a thread that isn't open on the host.
+        // Load it before checking the latest session and anchoring the aside.
+        const release = holdThreadTranscript(threadId);
+        try {
+          if (!(await loadThreadMessages(threadId))) return { ok: false, error: TRANSCRIPT_UNAVAILABLE_ERROR };
+          if (!(await claimRemoteSideEffect(canPrepare, claimStart))) {
+            return { ok: false, error: 'The /btw request expired or was cancelled.' };
+          }
+          const thread = findThread(useOrionStore.getState().threads, threadId);
+          if (!thread || thread.remote) return { ok: false, error: 'Thread no longer available on this machine.' };
+          if (btw.action === 'dismiss') {
+            dismissBtwExchange(threadId, btw.exchangeId);
+            return { ok: true, threadId };
+          }
+          return { ...askBtwQuestion(threadId, btw.question, btw), threadId };
+        } finally {
+          release();
+        }
       }
       if (command.kind === 'retryTurn') {
         const threadId = command.threadId ?? '';
@@ -12344,10 +12416,7 @@ const App: React.FC = () => {
     () => (gitState?.branches ?? []).filter((branch) => !branch.current).map((branch) => branch.name),
     [gitState?.branches]
   );
-  // Whether /btw can run on the current machine.
-  const btwAvailable =
-    !selectedThread?.remote &&
-    (selectedThreadCodex || selectedAgentModel?.providerId === 'claude' || selectedAgentModel?.providerId === 'antigravity');
+  const btwAvailable = selectedThreadCodex || selectedThreadClaudeBacked || selectedThreadAntigravity;
 
   const agentsThreadPanelVisible =
     !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');

@@ -254,7 +254,7 @@ if (
           }
           const claim = engine.claimRemoteCommand({ commandId, threadId: command.threadId });
           if (claim.ok) engine.resolveRemoteCommand({ commandId, ok: true, threadId: command.threadId });
-        } else if (command.kind === 'stopTurn' || command.kind === 'retryTurn' || command.kind === 'userAction') {
+        } else if (command.kind === 'btw' || command.kind === 'stopTurn' || command.kind === 'retryTurn' || command.kind === 'userAction') {
           const claim = engine.claimRemoteCommand({ commandId, threadId: command.threadId });
           if (claim.ok) engine.resolveRemoteCommand({ commandId, ok: true, threadId: command.threadId });
         }
@@ -1414,6 +1414,35 @@ if (
         (await rpc({ t: 'userAction', threadId: 't-unknown', actionId: 'ua1', op: 'reply', reply: 'go' })).ok,
         true
       );
+      // /btw runs alongside the tracked turn, with no controller-selected
+      // session, access mode or run id. Only an exchange can be dismissed.
+      const btw = { t: 'btw', threadId: 't-auto', action: 'ask', question: '  Progress?  ',
+        modelId: 'claude:sonnet', reasoningEffort: 'high', claudeContextWindow: '1m',
+        accessMode: 'full-access', resumeSessionId: 'wrong', runId: 'main', codexServiceTier: 'bad' };
+      const beforeBtw = dispatchedCommands.length;
+      for (const invalid of [{ question: ' ' }, { threadId: '' }, { action: 'dismiss' }, { action: 'stop' }]) {
+        assert.equal((await rpc({ ...btw, ...invalid })).ok, false);
+      }
+      assert.equal(dispatchedCommands.length, beforeBtw);
+      assert.equal((await rpc(btw)).ok, true);
+      const asked = dispatchedCommands.at(-1);
+      assert.equal(asked.kind, 'btw');
+      assert.equal(asked.threadId, 't-auto');
+      assert.deepEqual(asked.btw, { action: 'ask', question: 'Progress?', modelId: 'claude:sonnet',
+        reasoningEffort: 'high', claudeContextWindow: '1m', codexServiceTier: undefined });
+      assert.equal(asked.accessMode, undefined);
+      assert.equal(asked.runId, undefined);
+      assert.equal((await rpc({ t: 'follow', threadIds: ['t-auto'] })).ok, true);
+      engine.noteAgentRunOutputMessage('aside', undefined, 't-auto', true);
+      const beforeCompletion = flushRendererThreadsCount;
+      for (const type of ['started', 'session', 'chunk', 'done']) {
+        engine.forwardAgentEventToRemote({ runId: 'aside', threadId: 't-auto', type });
+      }
+      assert.equal(flushRendererThreadsCount, beforeCompletion + 1);
+      assert.equal((await rpc({ ...btw, action: 'dismiss', exchangeId: 'aside-id' })).ok, true);
+      assert.deepEqual(dispatchedCommands.at(-1).btw, { action: 'dismiss', exchangeId: 'aside-id' });
+      assert.ok(!receivedEvents.some((e) => e.payload?.runId === 'aside'), 'fork events must stay out of the turn stream');
+      // Revoking this controller below must still stop its foreground turn.
       stopTurnCalls.length = 0;
       rendererOpen = false;
       const rev2 = await engine.revokeRemoteDevice({ deviceId: 'track-turn-dev' });
@@ -2691,6 +2720,12 @@ if (
         send({ kind: 'stopCommandSeen', commandId, expiresAt, command });
         return 1;
       }
+      if (command.kind === 'btw') {
+        const claim = engine.claimRemoteCommand({ commandId });
+        engine.resolveRemoteCommand({ commandId, ok: claim.ok, threadId: command.threadId });
+        send({ kind: 'btwSeen', command });
+        return 1;
+      }
       if (command.kind === 'threadState') {
         engine.resolveRemoteCommand({ commandId, ok: true, threadId: command.threadId });
         send({ kind: 'threadStateSeen', command });
@@ -2905,6 +2940,9 @@ if (
       prompt: 'keep going',
     });
     results.stopTurn = await engine.stopRemoteTurn({ machineId: results.pair.machine?.id, threadId: 't1' });
+    results.btw = await engine.remoteBtw({
+      machineId: results.pair.machine?.id, threadId: 't1', action: 'ask', question: 'What changed?',
+    });
     results.threadState = await engine.setRemoteThreadState({
       machineId: results.pair.machine?.id,
       threadId: 't1',
@@ -4003,6 +4041,7 @@ if (
     establishedController = controller;
     const commandSeen = host.waitFor('commandSeen');
     const threadStateSeen = host.waitFor('threadStateSeen');
+    const btwSeen = host.waitFor('btwSeen');
     const { results } = await controller.waitFor('results', 30_000);
     await largeThreadMutated;
 
@@ -4045,6 +4084,10 @@ if (
         'streamed events are numbered from the start of the message, without other threads’ events'
       );
     }
+    assert.equal(results.btw.ok, true, `remote /btw failed: ${results.btw.error}`);
+    const asideCommand = (await btwSeen).command;
+    assert.equal(asideCommand.threadId, 't1');
+    assert.deepEqual(asideCommand.btw, { action: 'ask', question: 'What changed?' });
     assert.equal(results.continueTurn.ok, true);
     assert.equal(results.continueTurn.threadId, 't1');
     assert.equal(results.stopTurn.ok, true, `stopTurn failed: ${results.stopTurn.error}`);

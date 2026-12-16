@@ -63,7 +63,13 @@ export const remoteTranscriptChanged = (mirror: ThreadTranscript | undefined, ho
   const incoming = Array.isArray(host.messages) ? host.messages : [];
   if (mirrored.length !== incoming.length) return true;
   if (!sameMessage(mirrored.at(-1), incoming.at(-1)) || !sameMessage(mirrored.at(-2), incoming.at(-2))) return true;
-  return (mirror?.btwExchanges?.length ?? 0) !== (host.btwExchanges?.length ?? 0);
+  // Concurrent side questions finish independently, even on an idle thread.
+  const asides = mirror?.btwExchanges ?? [];
+  const incomingAsides = host.btwExchanges ?? [];
+  return asides.length !== incomingAsides.length || asides.some((aside, index) => {
+    const next = incomingAsides[index];
+    return aside.id !== next.id || aside.status !== next.status || aside.answer !== next.answer;
+  });
 };
 
 // What a mirror's shell says about where its thread is there (from a listing,

@@ -2441,6 +2441,43 @@ const handleHostRequest = async (session, message) => {
         respond(result);
         return;
       }
+      case 'btw': {
+        const { threadId, action, exchangeId } = message;
+        const question = typeof message.question === 'string' ? message.question.trim() : '';
+        const asking = action === 'ask' && question && question.length <= 200_000;
+        const dismissing = action === 'dismiss' && typeof exchangeId === 'string' && exchangeId && exchangeId.length <= 128;
+        if (typeof threadId !== 'string' || !threadId || threadId.length > 128 || (!asking && !dismissing)) {
+          respond({ ok: false, error: 'Invalid /btw request.' });
+          return;
+        }
+        // The host owns the session, access mode and run id. Dismissal can
+        // only address a side exchange on this thread, never the main turn.
+        const btw = dismissing
+          ? { action, exchangeId }
+          : {
+              action,
+              question,
+              modelId: typeof message.modelId === 'string' ? message.modelId : undefined,
+              reasoningEffort: sanitizeReasoningEffort(message.reasoningEffort),
+              codexServiceTier: sanitizeCodexServiceTier(message.codexServiceTier),
+              claudeContextWindow: sanitizeClaudeContextWindow(message.claudeContextWindow),
+            };
+        const result = await requestRendererCommand(
+          {
+            kind: 'btw',
+            threadId,
+            btw,
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        respond(result);
+        return;
+      }
       case 'retryTurn': {
         const threadId = String(message?.threadId ?? '').slice(0, 128);
         const messageId = String(message?.messageId ?? '').slice(0, 128);
@@ -2859,10 +2896,14 @@ export const forwardAgentEventToRemote = (event) => {
   const tracked = runId ? remoteState.runOutputs.get(runId) : undefined;
   const output = tracked && tracked.threadId === event?.threadId ? tracked : undefined;
   const ended = event?.type === 'done' || event?.type === 'error';
-  if (ended) {
-    if (runId) remoteState.runOutputs.delete(runId);
-    if (event?.threadId) untrackActiveThread(event.threadId);
+  if (ended && runId) remoteState.runOutputs.delete(runId);
+  // Asides travel in the saved transcript. Their events (including fork
+  // session ids and completion) do not describe the thread's foreground turn.
+  if (tracked?.aside) {
+    if (ended && remoteState.hostSessions.size) remoteState.deps?.flushRendererThreads?.();
+    return;
   }
+  if (ended && event?.threadId) untrackActiveThread(event.threadId);
   // Numbered whether or not a controller is connected, so a controller
   // that joins mid-run sees it did not get the message from its start.
   const streamed = event?.type === 'chunk' || event?.type === 'activity';
@@ -2961,13 +3002,13 @@ export const forwardAgentEventToRemote = (event) => {
 
 const MAX_TRACKED_RUN_OUTPUTS = 256;
 
-/** The renderer started run `runId` of thread `threadId` writing into message `messageId`. */
-export const noteAgentRunOutputMessage = (runId, messageId, threadId) => {
+/** Track the message a run writes to, or an aside with no foreground message. */
+export const noteAgentRunOutputMessage = (runId, messageId, threadId, aside = false) => {
   if (typeof runId !== 'string' || !runId || runId.length > 128) return;
-  if (typeof messageId !== 'string' || !messageId || messageId.length > 128) return;
+  if (!aside && (typeof messageId !== 'string' || !messageId || messageId.length > 128)) return;
   if (typeof threadId !== 'string' || !threadId) return;
   remoteState.runOutputs.delete(runId);
-  remoteState.runOutputs.set(runId, { messageId, threadId, seq: 0 });
+  remoteState.runOutputs.set(runId, aside ? { aside: true } : { messageId, threadId, seq: 0 });
   // Runs that never report an end (failed starts) must not pile up.
   while (remoteState.runOutputs.size > MAX_TRACKED_RUN_OUTPUTS) {
     remoteState.runOutputs.delete(remoteState.runOutputs.keys().next().value);
