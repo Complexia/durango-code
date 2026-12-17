@@ -201,6 +201,7 @@ listResponse = {
     headers: { Authorization: 'Bearer dgo_device' }, builtinDurango: true,
   });
   assert.match(durangoMcpHint(builtin), /generate_video/);
+  assert.match(durangoMcpHint(builtin), /studio_plan.*studio_frame.*studio_produce.*wait_for_campaign/);
   assert.equal(durangoMcpHint({ url: 'https://other.example/mcp' }), '');
   assert.deepEqual(await account.list(), { ok: true, signedIn: true, connectors: [] });
   assert.deepEqual(await account.forRun(), [], 'bot runs do not inherit the built-in');

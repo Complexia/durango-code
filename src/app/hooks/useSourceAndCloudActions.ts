@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { toast } from 'sonner';
+import { studioLaunchUrl } from '../studioLaunch';
 import {
   isNoProjectId,
   type FileAttachment,
@@ -276,7 +277,14 @@ export function useSourceAndCloudActions({
     if (!app || !cloudDeployWatchRef.current.has(projectPath)) return;
     if (app.status === 'deployed') {
       cloudDeployWatchRef.current.delete(projectPath);
+      const launchUrl = studioLaunchUrl(app);
       toast.success(`Live at ${cloudAppHost(app.url)}`, {
+        description: launchUrl ? createElement('button', {
+          type: 'button',
+          className: 'cursor-pointer text-left underline underline-offset-2',
+          title: 'Open a campaign brief in Creator Studio',
+          onClick: () => void window.orion?.openExternalUrl?.(launchUrl),
+        }, 'Launch this product') : undefined,
         action: {
           label: 'Open app',
           onClick: () => void window.orion?.openExternalUrl?.(app.url),

@@ -385,7 +385,7 @@ registerRoot(RemotionRoot);
 const STARTER_ROOT_TSX = `import React from 'react';
 import { Composition } from 'remotion';
 import canvasData from '../canvas.json';
-import { Cut } from './Cut';
+import { Cut, canvasDuration } from './Cut';
 
 const ASPECT_DIMENSIONS: Record<string, { width: number; height: number }> = {
   '16:9': { width: 1920, height: 1080 },
@@ -404,16 +404,7 @@ const dims = ASPECT_DIMENSIONS[aspect] ?? { width: 1920, height: 1080 };
 const rawFps = Number(project.fps ?? summary.fps ?? 30);
 const fps = Number.isFinite(rawFps) && rawFps > 0 ? Math.round(rawFps) : 30;
 
-const clips: Array<any> = Array.isArray(project.clips) ? project.clips : [];
-const shots: Array<any> = Array.isArray(project.shots) ? project.shots : [];
-const entries = clips.length > 0 ? clips : shots;
-
-const totalSeconds = entries.reduce((sum, item) => {
-  const duration = Number(item?.duration ?? item?.durationSec ?? 0);
-  return sum + (Number.isFinite(duration) && duration > 0 ? duration : 3);
-}, 0);
-
-const durationInFrames = Math.max(1, Math.round((totalSeconds > 0 ? totalSeconds : 5) * fps));
+const durationInFrames = canvasDuration(fps);
 
 export const RemotionRoot: React.FC = () => {
   return (
@@ -429,114 +420,93 @@ export const RemotionRoot: React.FC = () => {
 };
 `;
 
-const STARTER_CUT_TSX = `import React from 'react';
-import { AbsoluteFill, Audio, Img, OffthreadVideo, Sequence, staticFile, useVideoConfig } from 'remotion';
-import canvasData from '../canvas.json';
+const STARTER_CUT_TSX = `import { AbsoluteFill, Audio, Img, OffthreadVideo, Sequence, staticFile, useVideoConfig } from "remotion";
+import snapshot from "../canvas.json";
 
-type MediaEntry = {
-  itemId: string;
-  kind?: string;
-  name?: string;
-  staticFile?: string | null;
-  duration?: number;
+// This file stays editable on subsequent pulls. All media references come
+// from the pull manifest. A new canvas.json refreshes the cut and its timing.
+type Media = { itemId?: string; item_id?: string; static_file?: string; staticFile?: string; kind?: string; duration?: number };
+type Item = {
+  id: string; itemId?: string; shotId?: string; kind?: string; name?: string;
+  duration?: number; durationOnTimeline?: number; durationSec?: number;
+  trimStart?: number; trimEnd?: number; start?: number; volume?: number; muted?: boolean; fit?: "cover" | "contain";
+};
+type Title = { id: string; text: string; start: number; duration?: number; end?: number; fontSize?: number;
+  x?: number; y?: number; color?: string; bold?: boolean; background?: boolean };
+type Timeline = { logoShotId?: string; shots?: Item[]; clips?: Item[]; audioClips?: Item[];
+  texts?: Title[]; subtitles?: Title[]; subtitleStyle?: { color?: string; size?: number } };
+const { project = {}, media = [] } = snapshot as unknown as { project?: Timeline; media?: Media[] };
+const files = new Map(media.map(m => [m.itemId ?? m.item_id, m]));
+function lookup(item: Item) {
+  const file = files.get(item.shotId ?? item.itemId ?? item.id) ?? files.get(item.id);
+  const src = file?.staticFile ?? file?.static_file;
+  const kind = item.kind ?? file?.kind;
+  const trim = Math.max(0, item.trimStart ?? 0);
+  const length = kind !== "image" && item.trimEnd != null ? item.trimEnd - trim : item.durationOnTimeline;
+  const duration = length ?? item.duration ?? item.durationSec ?? file?.duration ?? 3;
+  return {
+    src: src ? staticFile(src) : null, kind, trim, duration: duration > 0 ? duration : 3,
+    volume: item.muted ? 0 : (item.volume ?? 1),
+  };
+}
+
+const entries = project.clips?.length ? project.clips :
+  (project.shots ?? []).filter(s => s.kind !== "audio" && s.id !== project.logoShotId);
+let cursor = 0;
+const reel = entries.map(item => {
+  const media = lookup(item);
+  const from = cursor;
+  cursor += media.duration;
+  return { item, ...media, from, end: cursor };
+});
+const audio = (project.audioClips ?? []).map(item => ({ ...lookup(item), id: item.id, from: item.start ?? 0 }));
+const titles = [
+  ...(project.texts ?? []),
+  ...(project.subtitles ?? []).map(t => ({ ...t, fontSize: project.subtitleStyle?.size ?? 44,
+    color: project.subtitleStyle?.color ?? "#ffffff", y: .89, background: true })),
+];
+const logo = project.logoShotId && lookup({ id: project.logoShotId }).src;
+const endOf = (t: Title) => t.end ?? t.start + (t.duration ?? 2);
+export const canvasDuration = (fps: number) => {
+  const seconds = Math.max(cursor, ...audio.map(t => t.from + t.duration), ...titles.map(endOf)) || 5;
+  return Math.max(1, Math.round(seconds * fps));
 };
 
-const mediaList: MediaEntry[] = Array.isArray((canvasData as any)?.media) ? (canvasData as any).media : [];
-const mediaByItemId = new Map<string, MediaEntry>(mediaList.map((item) => [item.itemId, item]));
-const project = (canvasData as any)?.project ?? {};
-const clips: Array<any> = Array.isArray(project.clips) ? project.clips : [];
-const shots: Array<any> = Array.isArray(project.shots) ? project.shots : [];
-const audioClips: Array<any> = Array.isArray(project.audioClips) ? project.audioClips : [];
-
-export const Cut: React.FC = () => {
-  const { fps } = useVideoConfig();
-  const entries = clips.length > 0 ? clips : shots;
-
-  let cursorFrame = 0;
-  const scheduled = entries.map((entry, index) => {
-    const itemId = String(entry?.itemId ?? entry?.shotId ?? entry?.id ?? '');
-    const media = mediaByItemId.get(itemId);
-    const seconds = Number(entry?.duration ?? entry?.durationSec ?? media?.duration ?? 3);
-    const durationInFrames = Math.max(1, Math.round((Number.isFinite(seconds) && seconds > 0 ? seconds : 3) * fps));
-    const from = cursorFrame;
-    cursorFrame += durationInFrames;
-    return {
-      key: String(entry?.id ?? \`entry-\${index}\`),
-      from,
-      durationInFrames,
-      media,
-      label: String(entry?.name ?? media?.name ?? itemId ?? \`Shot \${index + 1}\`),
-      trimStartSec: Number(entry?.trimStart ?? entry?.inSec ?? 0) || 0,
-    };
+export const CanvasCut = () => {
+  const { fps, width, height } = useVideoConfig();
+  const span = (from: number, end: number) => ({
+    from: Math.round(from * fps), durationInFrames: Math.max(1, Math.round(end * fps) - Math.round(from * fps)),
   });
-
-  return (
-    <AbsoluteFill style={{ backgroundColor: '#000000' }}>
-      {scheduled.length === 0 ? (
-        <AbsoluteFill
-          style={{
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#ffffff',
-            fontFamily: 'system-ui, sans-serif',
-            fontSize: 48,
-            fontWeight: 600,
-          }}
-        >
-          {String((canvasData as any)?.name ?? 'Creator Studio Movie')}
-        </AbsoluteFill>
-      ) : (
-        scheduled.map((item) => (
-          <Sequence key={item.key} from={item.from} durationInFrames={item.durationInFrames}>
-            <AbsoluteFill>
-              {item.media?.staticFile && item.media.kind === 'video' ? (
-                <OffthreadVideo
-                  src={staticFile(item.media.staticFile)}
-                  startFrom={Math.max(0, Math.round(item.trimStartSec * fps))}
-                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                />
-              ) : item.media?.staticFile && item.media.kind === 'image' ? (
-                <Img
-                  src={staticFile(item.media.staticFile)}
-                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                />
-              ) : (
-                <AbsoluteFill
-                  style={{
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    backgroundColor: '#111111',
-                    color: '#e5e7eb',
-                    fontFamily: 'system-ui, sans-serif',
-                    fontSize: 42,
-                  }}
-                >
-                  {item.label}
-                </AbsoluteFill>
-              )}
-            </AbsoluteFill>
-          </Sequence>
-        ))
-      )}
-
-      {audioClips.map((clip, index) => {
-        const itemId = String(clip?.itemId ?? clip?.id ?? '');
-        const media = mediaByItemId.get(itemId);
-        if (!media?.staticFile) return null;
-        const startSec = Number(clip?.start ?? clip?.startSec ?? 0) || 0;
-        const durationSec = Number(clip?.duration ?? clip?.durationSec ?? media.duration ?? 0);
-        const from = Math.max(0, Math.round(startSec * fps));
-        const durationInFrames =
-          Number.isFinite(durationSec) && durationSec > 0 ? Math.max(1, Math.round(durationSec * fps)) : undefined;
-        return (
-          <Sequence key={String(clip?.id ?? \`audio-\${index}\`)} from={from} durationInFrames={durationInFrames}>
-            <Audio src={staticFile(media.staticFile)} />
-          </Sequence>
-        );
-      })}
-    </AbsoluteFill>
-  );
+  const u = Math.min(width, height) / 1080;
+  return <AbsoluteFill style={{ backgroundColor: "#000", fontFamily: "system-ui, sans-serif" }}>
+    {reel.map(({ item, src, kind, from, end, trim, volume }) => {
+      const style = { width: "100%", height: "100%", objectFit: item.fit ?? "cover" as const };
+      return <Sequence key={item.id} {...span(from, end)}>
+        {!src ? <AbsoluteFill style={{color: "white", justifyContent: "center", alignItems: "center", fontSize: 40 * u}}>Missing media · {item.name}</AbsoluteFill>
+          : kind === "image" ? <Img src={src} style={style}/>
+          : <OffthreadVideo src={src} trimBefore={Math.round(trim * fps)} muted={volume === 0} volume={volume} style={style}/>}
+      </Sequence>;
+    })}
+    {audio.map(t => t.src && t.volume > 0 && <Sequence key={t.id} {...span(t.from,t.from + t.duration)}>
+      <Audio src={t.src} trimBefore={Math.round(t.trim * fps)} volume={t.volume}/>
+    </Sequence>)}
+    {logo && <Img src={logo} style={{position:"absolute", left:"15%", top:"13%", transform:"translate(-50%, -50%)",
+      width: width < height ? "18%" : "12%", maxHeight:"20%", objectFit:"contain"}}/>}
+    {titles.map(t => {
+      const color = t.color ?? "#ffffff";
+      const [r,g,b] = [1,3,5].map(i => parseInt(color.slice(i,i+2),16));
+      const ink = (r*299 + g*587 + b*114) / 1000 > 135 ? "#060607cb" : "#ffffffdf";
+      return <Sequence key={t.id} {...span(t.start, endOf(t))}>
+        <div style={{position:"absolute", left:100*(t.x ?? .5) + "%", top:100*(t.y ?? .5) + "%",
+          transform:"translate(-50%, -50%)", color, fontSize:(t.fontSize ?? 64) * u, fontWeight:t.bold === false ? 500 : 700,
+          textAlign:"center", width:"max-content", maxWidth:"86%", whiteSpace:"pre-wrap", overflowWrap:"anywhere",
+          padding:".25em .5em", borderRadius:".22em", backgroundColor:t.background ? ink : "transparent"}}>{t.text}</div>
+      </Sequence>;
+    })}
+  </AbsoluteFill>;
 };
+
+export const Cut = CanvasCut;
 `;
 
 const STARTER_GITIGNORE = `node_modules/

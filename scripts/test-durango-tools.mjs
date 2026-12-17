@@ -1692,6 +1692,11 @@ try {
 
       // User edits src/Cut.tsx; second pull preserves edits AND skips unchanged media.
       const cutPath = path.join(wsDir, 'src', 'Cut.tsx');
+      const starter = await fs.readFile(cutPath, 'utf8');
+      assert.match(starter, /durationOnTimeline/);
+      assert.match(starter, /project\.logoShotId/);
+      assert.match(starter, /project\.texts/);
+      assert.match(starter, /project\.audioClips/);
       await fs.writeFile(cutPath, '// custom user edit\n', 'utf8');
       const pulled2 = await runMovieTool('pull_movie_canvas', { canvasId: 'canvas_local_test_99', dir: wsDir }, { accessMode: 'full-access', clientOverride: fakeMovieClient });
       assert.equal(pulled2.ok, true);

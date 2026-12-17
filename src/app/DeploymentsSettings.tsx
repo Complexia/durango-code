@@ -1,9 +1,10 @@
 import React from 'react';
-import { ChevronDown, Play, RotateCcw, SquareArrowOutUpRight } from 'lucide-react';
+import { ChevronDown, Clapperboard, Play, RotateCcw, SquareArrowOutUpRight } from 'lucide-react';
 import type { DeploymentSettings } from '../store';
 import { agentProviders, type AgentModel, type AgentProvider, type AgentProviderId } from '../agentCatalog';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { isInsideModelInfoTooltip } from './modelInfoTooltip';
+import { studioLaunchUrl } from './studioLaunch';
 import { SelectMenu } from './SelectMenu';
 
 // Deploys themselves live in App (the navbar button owns the flow); this panel
@@ -70,6 +71,7 @@ const DeploymentsSettings = React.memo(function DeploymentsSettings({
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [pickerOpen]);
 
+  const launchUrl = studioLaunchUrl(cloudApp);
   const usingDefaultModel = !deploymentSettings.agentModelId;
   const modelLabel = resolvedDeploymentModel
     ? `${resolvedDeploymentModel.label}${usingDefaultModel ? ' (default)' : ''}`
@@ -190,6 +192,24 @@ const DeploymentsSettings = React.memo(function DeploymentsSettings({
           >
             <SquareArrowOutUpRight size={13} />
             Open app
+          </button>
+        </div>
+      )}
+      {launchUrl && (
+        <div className="setting-row">
+          <div className="setting-label">
+            <div className="setting-label-title">Creator Studio</div>
+            <div className="setting-label-desc">
+              Start a launch campaign from the live app URL. Review concepts and costs before generating.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="provider-auth-button"
+            onClick={() => void window.orion?.openExternalUrl?.(launchUrl)}
+          >
+            <Clapperboard size={13} />
+            Launch this product
           </button>
         </div>
       )}

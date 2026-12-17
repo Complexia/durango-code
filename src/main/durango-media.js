@@ -2,7 +2,7 @@
 // on a saved connector or expose it to an embedded MCP App.
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, openAsBlob } from 'node:fs';
-import { link, lstat, realpath, stat, unlink } from 'node:fs/promises';
+import { link, lstat, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { DEFAULT_PACKAGED_WEB_URL } from './web-origin.js';
@@ -31,6 +31,9 @@ function modelTools(tools) {
         ' Also accepts local paths inside the active project. File contents will be sent to Durango.' };
     }
     if (videoTools.has(tool.name)) properties.output_path = output;
+    if (tool.name === 'studio_frame') {
+      properties.output_path = { type: 'string', description: 'Optional new .jpg or .jpeg path in this project. Saves a full-size frame by default. Never overwrites.' };
+    }
     return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
   });
   if (list.some((t) => t.name === 'generate_video') && !list.some((t) => t.name === download.name)) list.push(download);
@@ -56,8 +59,9 @@ async function sourceFile(root, value, types, maxMb) {
   return { blob: await openAsBlob(file, { type }), name: path.basename(file) };
 }
 
-async function destination(root, target, id, index) {
+async function destination(root, target, id, index, jpeg = false) {
   if (typeof target !== 'string' || !target) throw new Error('Missing output_path.');
+  if (jpeg && !/\.jpe?g$/i.test(target)) throw new Error('Choose a .jpg or .jpeg path for a Studio frame.');
   const directory = /[\\/]$/.test(target);
   if (directory && id === undefined) {
     const parent = await projectPath(root, target);
@@ -65,7 +69,7 @@ async function destination(root, target, id, index) {
     return;
   }
   const file = directory ? path.join(target, id + '.mp4') : target;
-  if (!/\.mp4$/i.test(file)) throw new Error('Choose an .mp4 file or a directory ending in /.');
+  if (!jpeg && !/\.mp4$/i.test(file)) throw new Error('Choose an .mp4 file or a directory ending in /.');
   const parent = await projectPath(root, path.dirname(file));
   if (!(await stat(parent)).isDirectory()) throw new Error('Output directory must exist.');
   const name = index && !directory ? path.basename(file).replace(/\.mp4$/i, `-${index + 1}.mp4`) : path.basename(file);
@@ -130,6 +134,30 @@ export function createDurangoMedia(server, root) {
       return textResult(await response.json());
     }
     const input = { ...args };
+    if (tool === 'studio_frame' && input.output_path !== undefined) {
+      const dest = await destination(root, input.output_path, undefined, 0, true);
+      delete input.output_path;
+      input.size ??= 'full';
+      const result = await remote(input);
+      if (result.isError) return result;
+      const image = result.content?.find((item) => item.type === 'image' && item.mimeType === 'image/jpeg');
+      if (!image || typeof image.data !== 'string' || image.data.length > 16 * 1024 * 1024) throw new Error('Expected a Studio JPEG.');
+      const bytes = Buffer.from(image.data, 'base64');
+      if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) throw new Error('Invalid Studio JPEG.');
+      const part = path.join(path.dirname(dest), '.' + randomUUID() + '.part');
+      try {
+        await writeFile(part, bytes, { flag: 'wx', mode: 0o600, signal: controller.signal });
+        await link(part, dest);
+      } finally {
+        await unlink(part).catch(() => {});
+      }
+      const content = result.content.map((item) => {
+        if (item.type !== 'text') return item;
+        const details = JSON.parse(item.text);
+        return { ...item, text: JSON.stringify({ ...details, file: dest }) };
+      });
+      return { ...result, content };
+    }
     if (['generate_image', 'generate_video'].includes(tool) && Array.isArray(input.source_images)) {
       if (input.source_images.length > (tool === 'generate_video' ? 2 : 4)) throw new Error('Too many source images.');
       input.source_images = await Promise.all(input.source_images.map(async (value) => {

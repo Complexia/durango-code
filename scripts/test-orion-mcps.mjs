@@ -819,12 +819,15 @@ await server.connect(new StdioServerTransport());
     await fs.writeFile(path.join(testRoot, 'outside.png'), 'outside');
     const calls = [];
     const transfers = [];
-    const tools = ['generate_video', 'wait_for_job', 'upload_image', 'upload_video'].map((name) =>
+    const tools = ['generate_video', 'wait_for_job', 'upload_image', 'upload_video', 'studio_frame'].map((name) =>
       ({ name, inputSchema: { type: 'object', properties: { source_images: {}, source: {} } } }));
     const connect = async () => ({
       listTools: async () => ({ tools }),
       callTool: async (request) => {
         calls.push(request);
+        if (request.name === 'studio_frame') {
+          return { content: [{ type: 'text', text: '{"scene":1}' }, { type: 'image', mimeType: 'image/jpeg', data: '/9j/2Q==' }] };
+        }
         const job = request.name === 'generate_video' ? { id: 'job', status: 'running' }
           : { id: 'job', status: 'completed', data: [{ id: 'v1', url: 'https://example.invalid/' }, { id: 'v2' }] };
         return { content: [{ type: 'text', text: JSON.stringify(job) }] };
@@ -869,6 +872,18 @@ await server.connect(new StdioServerTransport());
       assert.equal(calls.length, 2);
       assert.equal(transfers.length, 2);
       assert.equal((await invoke('download_video', { video_id: 'v1' })).ok, true);
+      const frame = { campaign_id: 'launch', scene: 1, mode: 'poster', output_path: 'poster.jpg' };
+      assert.equal((await invoke('studio_frame', frame, { accessMode: 'read-only' })).ok, false);
+      assert.equal((await invoke('studio_frame', { ...frame, output_path: 'outside/escape.jpg' })).ok, false);
+      assert.equal((await invoke('studio_frame', { ...frame, output_path: 'poster.js' })).ok, false);
+      assert.equal(calls.length, 2);
+      const poster = await invoke('studio_frame', frame);
+      assert.equal(poster.ok, true, poster.text);
+      assert.deepEqual(calls.at(-1).arguments, { campaign_id: 'launch', scene: 1, mode: 'poster', size: 'full' });
+      assert.equal(JSON.parse(poster.text).file, await fs.realpath(path.join(root, 'poster.jpg')));
+      assert.equal((await fs.readFile(path.join(root, 'poster.jpg'))).toString('base64'), '/9j/2Q==');
+      assert.equal((await invoke('studio_frame', frame)).ok, false);
+      assert.equal(calls.length, 3);
       for (const [tool, source] of [['upload_image', 'frame.png'], ['upload_video', 'clip.mp4']]) {
         const upload = await invoke(tool, { source, folder_id: 'f1' });
         assert.equal(upload.ok, true, upload.text);

@@ -9,6 +9,10 @@ Durango Code exposes the signed-in user's Creator Studio Movie Editor canvases d
 
 Pull a canvas to get a self-contained local Remotion 4 workspace with all downloadable media in `public/media/`, edit with full local CPU/GPU speed and `ffmpeg`/`ffprobe`, verify visually, and publish finished renders straight back onto the live canvas.
 
+When starting from a Durango Ads campaign, use the Durango connector's `studio_campaigns` action `canvas` to get the exact editable copy after all shots are ready. Use the returned canvas URL for subsequent calls. Campaign MP4 export continues to use the saved storyboard.
+
+Fresh pulls use the timeline in `canvas.json` for trims, still durations, muted clips, music, voiceover, titles, captions and logo. Inspect any custom transitions in the local composition. To change the global logo on the canvas, apply `project.set` with `logoShotId` set to a ready board image ID or `null`. Respect local edits when updating an older starter.
+
 ## 1. Inspect and pull a canvas
 
 Start by discovering the target canvas and pulling it locally:
@@ -114,7 +118,7 @@ Never publish a render blind—always inspect frames visually and verify playbac
 
 ## 6. Publish back to Creator Studio Movie Editor
 
-Once `out/render.mp4` is rendered and verified, push it straight back onto the live canvas:
+Publish the verified `out/render.mp4` back to the user's canvas when they requested that upload.
 
 - **MCP tool**: call `publish_movie_render`:
   - `filePath`: path to the rendered video (`.mp4`, `.mov`, `.webm`, or `.mkv`).
