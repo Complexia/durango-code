@@ -47,3 +47,24 @@ export const discoverAppTools = (app, visible, query) => {
     ...(tools.length < matches.length ? { moreMatches: matches.slice(tools.length).map((tool) => tool.name) } : {}),
   };
 };
+
+// Providers that defer MCP tool descriptions (Codex, Antigravity) never see
+// `load_tools`'s description before calling it. Surface only this run's app
+// identifiers before browser instructions, without connecting any servers.
+export const appDiscoveryNote = (
+  names,
+  accessMode,
+  { loaderTool = 'mcp__orion__load_tools', serverName = '' } = {}
+) => {
+  if (!names?.length || accessMode === 'read-only' || accessMode === 'plan') return '';
+  const shown = [];
+  let remaining = 96;
+  for (const name of names) {
+    if (typeof name !== 'string' || name.length > remaining || !/^[a-z0-9_-]+$/i.test(name)) continue;
+    shown.push(name);
+    remaining -= name.length + 2;
+  }
+  const more = shown.length < names.length ? ' (load_tools({}) lists all)' : '';
+  const server = serverName ? ` on the ${serverName} MCP server` : '';
+  return `On-demand MCP apps [${shown.join(', ')}]${more}. For matching tasks try ${loaderTool}({apps:[app], query:"keywords"})${server} before browsing, even if the app's tools aren't listed. Use call_app_tool to run them.`;
+};

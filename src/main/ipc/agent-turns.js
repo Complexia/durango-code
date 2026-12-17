@@ -27,7 +27,7 @@ import { captureGitChangeSnapshot, summarizeChangedFiles } from '../git-utils.js
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from '../fx-driver.js';
 import { prepareFxLaunch } from '../fx-provider.js';
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from '../antigravity-child-work.js';
-import { ANTIGRAVITY_BACKGROUND_COMMAND_TIPS, antigravityExtraDirsFromArgs, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from '../antigravity-driver.js';
+import { antigravityExtraDirsFromArgs, antigravityRunDrivers, antigravityStatsFromPromptResult, buildAntigravitySystemPromptAppend, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from '../antigravity-driver.js';
 import { antigravitySessionManager } from '../antigravity-session-manager.js';
 import { getProtectedAntigravitySessionIds } from '../../antigravity-storage-helpers.js';
 import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations, removeAntigravitySessionFiles } from '../antigravity-session-files.js';
@@ -1694,9 +1694,11 @@ export function registerAgentTurnIpc({
                 attemptOptions.promptOverride !== undefined ? attemptOptions.promptOverride : input.prompt,
               systemPromptAppend: attemptOptions.suppressSystemPromptAppend
                 ? undefined
-                : [
-                    input.systemPromptAppend,
-                    (() => {
+                : buildAntigravitySystemPromptAppend({
+                    baseSystemPromptAppend: input.systemPromptAppend,
+                    onDemandAppNames: orionMcp?.onDemandAppNames,
+                    accessMode: input.accessMode || 'full-access',
+                    browserTips: (() => {
                       if (!orionMcp) return '';
                       const browserMode = browserModeFor(
                         model.providerId,
@@ -1708,15 +1710,11 @@ export function registerAgentTurnIpc({
                         ? builtinBrowserTips(signedInBrowserFor(browserMode))
                         : '';
                     })(),
-                    orionMcp && computerSettingsForRuntime().enabled
-                      ? computerToolTips(computerSettingsForRuntime())
-                      : '',
-                    input.accessMode !== 'read-only' && input.accessMode !== 'plan'
-                      ? ANTIGRAVITY_BACKGROUND_COMMAND_TIPS
-                      : '',
-                  ]
-                    .filter(Boolean)
-                    .join('\n\n') || undefined,
+                    computerTips:
+                      orionMcp && computerSettingsForRuntime().enabled
+                        ? computerToolTips(computerSettingsForRuntime())
+                        : '',
+                  }),
               attachments:
                 attemptOptions.attachmentsOverride !== undefined
                   ? attemptOptions.attachmentsOverride

@@ -10,10 +10,12 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { app } from 'electron';
 import {
+  ANTIGRAVITY_BACKGROUND_COMMAND_TIPS,
   antigravityExtraDirsFromArgs,
   antigravityRunDrivers,
   antigravityStatsFromPromptResult,
   antigravityToolLabel,
+  buildAntigravitySystemPromptAppend,
   cancelAntigravityRun,
   createAntigravityAcpDriver,
   isAntigravityVersionAtLeast,
@@ -5011,6 +5013,101 @@ await check('fake: call_mcp_tool unwrapping, background-command exclusion, stric
 
   prompt2.resolve({ stopReason: 'end_turn' });
   await tick(20);
+});
+
+await check('unit + fake: Antigravity systemPromptAppend injects on-demand MCP app discovery note before browser tips', async () => {
+  const baseInstructions = '[Orion general instructions]\nUse Bun.\n[/Orion general instructions]';
+  const browserTips = '# Built-in browser (Durango Code)\nUse browser_open for web pages.';
+  const computerTips = '# Native Desktop Control\nUse computer_state.';
+
+  // 1. Present when on-demand apps exist and access mode allows them; placed before browser tips.
+  const withApps = buildAntigravitySystemPromptAppend({
+    baseSystemPromptAppend: baseInstructions,
+    onDemandAppNames: ['durango-gmail', 'durango-notion'],
+    accessMode: 'full-access',
+    browserTips,
+    computerTips,
+  });
+  assert.match(
+    withApps,
+    /On-demand MCP apps \[durango-gmail, durango-notion\]\. For matching tasks try load_tools\(\{apps:\[app\], query:"keywords"\}\) on the orion MCP server before browsing, even if the app's tools aren't listed\. Use call_app_tool to run them\./
+  );
+  assert.doesNotMatch(withApps, /mcp__orion__load_tools/, 'Antigravity uses orion server + load_tools, not Codex double-underscore format');
+  assert.ok(withApps.indexOf(baseInstructions) < withApps.indexOf('On-demand MCP apps [durango-gmail, durango-notion]'));
+  assert.ok(withApps.indexOf('On-demand MCP apps [durango-gmail, durango-notion]') < withApps.indexOf(browserTips));
+  assert.ok(withApps.indexOf(browserTips) < withApps.indexOf(computerTips));
+  assert.ok(withApps.indexOf(computerTips) < withApps.indexOf(ANTIGRAVITY_BACKGROUND_COMMAND_TIPS));
+
+  // 2. Omitted when no on-demand apps are available.
+  for (const emptyApps of [[], null, undefined]) {
+    const withoutApps = buildAntigravitySystemPromptAppend({
+      baseSystemPromptAppend: baseInstructions,
+      onDemandAppNames: emptyApps,
+      accessMode: 'full-access',
+      browserTips,
+    });
+    assert.doesNotMatch(withoutApps, /On-demand MCP apps/);
+    assert.ok(withoutApps.includes(baseInstructions));
+    assert.ok(withoutApps.includes(browserTips));
+  }
+
+  // 3. Omitted in read-only and plan modes.
+  for (const restrictedMode of ['read-only', 'plan']) {
+    const restricted = buildAntigravitySystemPromptAppend({
+      baseSystemPromptAppend: baseInstructions,
+      onDemandAppNames: ['durango-gmail'],
+      accessMode: restrictedMode,
+      browserTips,
+    });
+    assert.doesNotMatch(restricted, /On-demand MCP apps|durango-gmail/);
+    assert.doesNotMatch(restricted, /# Background commands/);
+    assert.ok(restricted.includes(browserTips));
+  }
+
+  // 4. Filters untrusted names and bounds the list when many apps are connected.
+  const many = buildAntigravitySystemPromptAppend({
+    onDemandAppNames: ['untrusted\ntext', ...Array.from({ length: 100 }, (_, i) => `app-${i}`)],
+    accessMode: 'workspace-write',
+    browserTips,
+  });
+  const discoveryPrefix = many.slice(0, many.indexOf(browserTips));
+  assert.doesNotMatch(discoveryPrefix, /untrusted|app-99/);
+  assert.match(discoveryPrefix, /load_tools\(\{\}\) lists all/);
+  assert.ok(discoveryPrefix.length < 360);
+
+  // 5. Delivered natively via session/new _meta.antigravity.systemPrompt.append before browser tips.
+  const prompt = deferred();
+  const agent = fakeAgent({
+    promptText: 'check my unread emails',
+    systemPromptAppend: withApps,
+    respond: (method) => {
+      if (method === 'initialize') {
+        return {
+          agentInfo: { name: 'agy', version: '1.5.15' },
+          agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+        };
+      }
+      return baseRespond([prompt])(method);
+    },
+  });
+  void agent.driver.start();
+  await tick(20);
+  const newReq = agent.sent.find((m) => m.method === 'session/new');
+  const appended = newReq?.params?._meta?.antigravity?.systemPrompt?.append ?? '';
+  assert.equal(appended, withApps);
+  assert.ok(appended.indexOf('On-demand MCP apps [durango-gmail, durango-notion]') < appended.indexOf(browserTips));
+  prompt.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+
+  // 6. agent-turns.js wires buildAntigravitySystemPromptAppend with orionMcp?.onDemandAppNames.
+  const agentTurnsSrc = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src/main/ipc/agent-turns.js'),
+    'utf8'
+  );
+  assert.match(
+    agentTurnsSrc,
+    /buildAntigravitySystemPromptAppend\(\{[\s\S]*onDemandAppNames:\s*orionMcp\?\.onDemandAppNames,[\s\S]*browserTips:/
+  );
 });
 
 if (process.env.AGY_LIVE === '1') {

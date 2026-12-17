@@ -64,6 +64,7 @@ import {
   setCachedAntigravityPlanTier,
 } from './antigravity-models-probe.js';
 import { extractMcpAppFromAntigravityUpdate } from './mcp-apps.js';
+import { appDiscoveryNote } from './app-tool-discovery.js';
 import { antigravityReasoningEffortForModel, antigravityWireModelId } from './models.js';
 
 // ---------------------------------------------------------------------------
@@ -97,6 +98,28 @@ export const ANTIGRAVITY_BACKGROUND_COMMAND_TIPS =
   '# Background commands\n' +
   '- Set `NotificationTimeoutSeconds` on `run_command` calls expected to exit so a hung command notifies you instead of holding the turn open.\n' +
   '- Before finishing a turn (or on a check-in about a quiet background command), inspect running tasks with `manage_task` (`list` / `status`) and `kill` any hung or unneeded non-daemon commands (`IsDaemon: true` is only for intentional long-lived servers).';
+
+export const buildAntigravitySystemPromptAppend = ({
+  baseSystemPromptAppend = '',
+  onDemandAppNames = null,
+  accessMode = 'full-access',
+  browserTips = '',
+  computerTips = '',
+} = {}) =>
+  [
+    baseSystemPromptAppend,
+    appDiscoveryNote(onDemandAppNames, accessMode, {
+      loaderTool: 'load_tools',
+      serverName: 'orion',
+    }),
+    browserTips,
+    computerTips,
+    accessMode !== 'read-only' && accessMode !== 'plan'
+      ? ANTIGRAVITY_BACKGROUND_COMMAND_TIPS
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n') || undefined;
 
 const STALE_COMMAND_NUDGE_MULTIPLIERS = [1, 3, 6];
 
