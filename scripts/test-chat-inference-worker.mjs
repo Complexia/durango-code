@@ -1,0 +1,603 @@
+// Unit tests for "Durango Chat on this computer" (local subscription inference):
+// - durango-client.js chat-inference endpoints
+// - chat-inference-harnesses.js provider discovery, error mapping, prompt formatting,
+//   and isolated CLI harness options (Claude, Codex, Antigravity, Grok, Muse)
+// - chat-inference-worker.js opt-in gating, heartbeat, claim, throttled progress,
+//   cancellation via progress & heartbeat, quota cooldown, and proactive offline beacon.
+//
+// Run: node --no-warnings scripts/test-chat-inference-worker.mjs
+
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import { PassThrough } from 'node:stream';
+import { createDurangoClient } from '../src/main/durango-client.js';
+import {
+  classifyChatInferenceError,
+  discoverChatInferenceProviders,
+  formatIsolatedChatPrompt,
+  normalizeModelSlugForProvider,
+  runIsolatedChatTurn,
+} from '../src/main/chat-inference-harnesses.js';
+import { createChatInferenceWorker } from '../src/main/chat-inference-worker.js';
+
+const waitFor = async (predicate, timeoutMs = 2_000) => {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('Timed out waiting for condition');
+};
+
+const createFakeRpcChild = (handler) => {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    if (child.killed) return true;
+    child.killed = true;
+    setImmediate(() => {
+      child.emit('exit', 0);
+      child.emit('close', 0);
+    });
+    return true;
+  };
+  const send = (obj) => {
+    child.stdout.write(`${JSON.stringify(obj)}\n`);
+  };
+  let buf = '';
+  child.stdin.on('data', (chunk) => {
+    buf += chunk.toString();
+    let idx;
+    while ((idx = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      handler(msg, send, child);
+    }
+  });
+  return child;
+};
+
+// 1. Provider discovery & auth/quota/cooldown/ToS reporting
+{
+  const models = [
+    { id: 'codex:gpt-6.1-sol', slug: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', providerId: 'codex', efforts: ['low', 'high'], available: true },
+    { id: 'claude:claude-opus-5-5', slug: 'claude-opus-5-5', label: 'Claude Opus 5.5', providerId: 'claude', efforts: ['medium', 'high'], available: true },
+    { id: 'claude:claude-code-cli', slug: 'claude-code-cli', label: 'Claude Code CLI', providerId: 'claude', available: true },
+    { id: 'antigravity:gemini-4-neon', slug: 'gemini-4-neon', label: 'Gemini 4 Neon', providerId: 'antigravity', efforts: ['high'], available: true },
+    { id: 'grok:grok-4.6', slug: 'grok-4.6', label: 'Grok 4.6', providerId: 'grok', available: true },
+    { id: 'muse:muse-wonder-1.0', slug: 'muse-wonder-1.0', label: 'Muse Wonder', providerId: 'muse', available: true },
+  ];
+  const now = 1_700_000_000_000;
+  const providers = discoverChatInferenceProviders({
+    models,
+    allowedProviders: { codex: true, claude: true, antigravity: false, grok: true, muse: true },
+    quotaHealth: { codex: 'ok', claude: 'low', antigravity: 'ok', grok: 'ok', muse: 'ok' },
+    cooldowns: new Map([['grok', { until: now + 60_000, reason: '429 rate limit' }]]),
+    limits: {
+      codex: { at: now, live: true, value: { plan_type: 'pro', primary: { used_percent: 20 } } },
+      claude: { status: 'ok', plan: 'Max', windows: [{ usedPercent: 90 }] },
+      antigravity: { status: 'ok', windows: [] },
+      grok: { status: 'unavailable', detail: 'Grok uses an API key here (XAI_API_KEY)' },
+    },
+    authHints: { muse: { authMode: 'subscription' } },
+    now,
+    forHeartbeat: true,
+  });
+
+  const byId = Object.fromEntries(providers.map((p) => [p.id, p]));
+  assert.equal(byId.codex.available, true);
+  assert.equal(byId.codex.authMode, 'subscription');
+  assert.equal(byId.codex.planLabel, 'Pro');
+  assert.equal(byId.codex.tosMode, 'official_cli_local');
+  assert.equal(byId.codex.models.length, 1);
+  assert.deepEqual(byId.codex.models[0], { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', reasoningEfforts: ['low', 'high'] });
+
+  assert.equal(byId.claude.available, true);
+  assert.equal(byId.claude.authMode, 'subscription');
+  assert.equal(byId.claude.planLabel, 'Max');
+  assert.equal(byId.claude.quotaHealth, 'low');
+  // Pseudo-model claude-code-cli must be excluded.
+  assert.deepEqual(byId.claude.models.map((m) => m.id), ['claude-opus-5-5']);
+
+  // Disallowed provider is not available and does not advertise models on heartbeat.
+  assert.equal(byId.antigravity.available, false);
+  assert.deepEqual(byId.antigravity.models, []);
+
+  // Cooldown overrides availability and marks quotaHealth exhausted.
+  assert.equal(byId.grok.available, false);
+  assert.equal(byId.grok.authMode, 'api_key');
+  assert.equal(byId.grok.quotaHealth, 'exhausted');
+  assert.equal(byId.grok.cooldownUntil, now + 60_000);
+
+  assert.equal(byId.muse.available, true);
+  assert.equal(byId.muse.authMode, 'subscription');
+}
+
+// 2. Error classification & prompt/model normalization
+{
+  assert.equal(classifyChatInferenceError('HTTP 429 RESOURCE_EXHAUSTED').errorCode, 'machine_quota_exhausted');
+  assert.equal(classifyChatInferenceError('401 Unauthorized: not logged in').errorCode, 'machine_provider_disabled');
+  assert.equal(classifyChatInferenceError('spawn codex ENOENT').errorCode, 'machine_provider_disabled');
+  assert.equal(classifyChatInferenceError('turn timed out').errorCode, 'machine_timeout');
+  assert.equal(classifyChatInferenceError('unexpected crash').errorCode, 'machine_execution_failed');
+  assert.deepEqual(classifyChatInferenceError(null, { aborted: true }), {
+    ok: false,
+    cancelled: true,
+    errorCode: 'machine_stopped',
+    errorMessage: 'Turn was cancelled.',
+  });
+
+  assert.equal(normalizeModelSlugForProvider('claude', 'anthropic/claude-opus-5-5'), 'claude-opus-5-5');
+  assert.equal(normalizeModelSlugForProvider('codex', 'openai/gpt-6.1-sol'), 'gpt-6.1-sol');
+  assert.equal(normalizeModelSlugForProvider('muse', 'meta/muse-wonder'), 'muse-wonder-1.0');
+
+  const formatted = formatIsolatedChatPrompt(
+    [
+      { role: 'system', content: 'Be brief.' },
+      { role: 'user', content: 'Hi' },
+      { role: 'assistant', content: 'Hello!' },
+      { role: 'user', content: 'What is 2+2?' },
+    ],
+    { includeSystem: true }
+  );
+  assert.equal(formatted.systemPrompt, 'Be brief.');
+  assert.ok(formatted.prompt.includes('<system_instructions>\nBe brief.\n</system_instructions>'));
+  assert.ok(formatted.prompt.includes('User:\nHi'));
+  assert.ok(formatted.prompt.includes('Assistant:\nHello!'));
+  assert.ok(formatted.prompt.includes('What is 2+2?'));
+}
+
+// 3. Isolated Claude harness: verifies temp dir cleanup, zero tools/MCPs, streaming deltas
+{
+  let capturedOptions = null;
+  const progressEvents = [];
+  const result = await runIsolatedChatTurn({
+    provider: 'claude',
+    modelId: 'anthropic/claude-opus-5-5',
+    reasoningEffort: 'high',
+    messages: [
+      { role: 'system', content: 'Answer concisely.' },
+      { role: 'user', content: 'Say hi.' },
+    ],
+    onProgress: (p) => progressEvents.push({ ...p }),
+    loadClaudeSdk: async () => ({
+      query: ({ prompt, options }) => {
+        capturedOptions = { prompt, options };
+        assert.ok(fs.existsSync(options.cwd), 'temp cwd must exist during turn');
+        return {
+          close() {},
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking: 'Thinking...' } } };
+            yield { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'Hello ' } } };
+            yield { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'world!' } } };
+            yield {
+              type: 'result',
+              subtype: 'success',
+              is_error: false,
+              result: 'Hello world!',
+              usage: { input_tokens: 12, output_tokens: 5 },
+            };
+          },
+        };
+      },
+    }),
+    resolveClaudeBinary: async () => '/usr/local/bin/claude',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.text, 'Hello world!');
+  assert.equal(result.reasoning, 'Thinking...');
+  assert.deepEqual(result.usage, { inputTokens: 12, outputTokens: 5 });
+  assert.deepEqual(capturedOptions.options.tools, []);
+  assert.equal(capturedOptions.options.maxTurns, 1);
+  assert.equal(capturedOptions.options.persistSession, false);
+  assert.deepEqual(capturedOptions.options.settingSources, []);
+  assert.deepEqual(capturedOptions.options.mcpServers, {});
+  assert.equal(capturedOptions.options.includePartialMessages, true);
+  assert.equal(capturedOptions.options.model, 'claude-opus-5-5');
+  assert.equal(capturedOptions.options.effort, 'high');
+  assert.equal(fs.existsSync(capturedOptions.options.cwd), false, 'temp cwd must be deleted in finally');
+  const deny = await capturedOptions.options.canUseTool('Bash', { command: 'ls' });
+  assert.equal(deny.behavior, 'deny');
+  assert.ok(progressEvents.length >= 2);
+}
+
+// 4. Isolated Codex harness: verifies ephemeral, read-only, no web_search/mcp_servers, approval decline
+{
+  let threadStartParams = null;
+  let approvalDecision = null;
+  let spawnedCwd = null;
+  const result = await runIsolatedChatTurn({
+    provider: 'codex',
+    modelId: 'openai/gpt-6.1-sol',
+    reasoningEffort: 'medium',
+    messages: [{ role: 'user', content: 'Explain closures.' }],
+    spawnProcess: (argv, { cwd }) => {
+      assert.deepEqual(argv, ['codex', 'app-server']);
+      spawnedCwd = cwd;
+      return createFakeRpcChild((msg, send) => {
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+        } else if (msg.method === 'thread/start') {
+          threadStartParams = msg.params;
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_1' } } });
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_1' } } });
+          send({ jsonrpc: '2.0', id: 99, method: 'item/commandExecution/requestApproval', params: {} });
+          send({ jsonrpc: '2.0', method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thr_1', delta: 'Step 1' } });
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'thr_1', delta: 'Closures capture scope.' } });
+          send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: 'thr_1', tokenUsage: { last: { inputTokens: 20, outputTokens: 8 } } } });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed' } } });
+        } else if (msg.id === 99 && msg.result) {
+          approvalDecision = msg.result.decision;
+        }
+      });
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.text, 'Closures capture scope.');
+  assert.equal(result.reasoning, 'Step 1');
+  assert.deepEqual(result.usage, { inputTokens: 20, outputTokens: 8 });
+  assert.equal(threadStartParams.ephemeral, true);
+  assert.equal(threadStartParams.sandbox, 'read-only');
+  assert.equal(threadStartParams.approvalPolicy, 'never');
+  assert.deepEqual(threadStartParams.config.tools, { web_search: false });
+  assert.deepEqual(threadStartParams.config.mcp_servers, {});
+  assert.equal(threadStartParams.config['features.memories'], false);
+  assert.equal(threadStartParams.config['features.chronicle'], false);
+  assert.equal(approvalDecision, 'decline');
+  assert.equal(fs.existsSync(spawnedCwd), false, 'codex temp cwd must be deleted');
+}
+
+// 5. Isolated Antigravity ACP harness: plan mode, empty mcpServers, denies permissions
+{
+  let initParams = null;
+  let newParams = null;
+  let modeParams = null;
+  let permissionOutcome = null;
+  let spawnedCwd = null;
+  const result = await runIsolatedChatTurn({
+    provider: 'antigravity',
+    modelId: 'google/gemini-4-neon',
+    reasoningEffort: 'high',
+    messages: [{ role: 'user', content: 'Hello Gemini' }],
+    minAntigravityVersion: '0.0.0',
+    spawnProcess: (argv, { cwd }) => {
+      assert.deepEqual(argv, ['agy', 'acp', '--process-per-session']);
+      spawnedCwd = cwd;
+      return createFakeRpcChild((msg, send) => {
+        if (msg.method === 'initialize') {
+          initParams = msg.params;
+          send({ jsonrpc: '2.0', id: msg.id, result: { agentInfo: { version: '2.0.0' }, agentCapabilities: {} } });
+        } else if (msg.method === 'session/new') {
+          newParams = msg.params;
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_agy_1' } });
+        } else if (msg.method === 'session/set_mode') {
+          modeParams = msg.params;
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/set_model') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', id: 77, method: 'session/request_permission', params: { toolCall: { kind: 'read' } } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { text: 'Pondering' } } } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Hi from Gemini!' } } } });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 4 } } });
+        } else if (msg.id === 77 && msg.result) {
+          permissionOutcome = msg.result.outcome?.outcome;
+        }
+      });
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.text, 'Hi from Gemini!');
+  assert.equal(result.reasoning, 'Pondering');
+  assert.deepEqual(initParams.clientCapabilities, { fs: { readTextFile: false, writeTextFile: false } });
+  assert.deepEqual(newParams.mcpServers, []);
+  assert.equal(modeParams.modeId, 'plan');
+  assert.equal(permissionOutcome, 'cancelled');
+  assert.equal(fs.existsSync(spawnedCwd), false);
+}
+
+// 6. Isolated Grok & Muse harnesses
+{
+  let grokArgv = null;
+  let grokMode = null;
+  const grokRes = await runIsolatedChatTurn({
+    provider: 'grok',
+    modelId: 'x-ai/grok-4.6',
+    messages: [{ role: 'user', content: 'Ping' }],
+    spawnProcess: (argv) => {
+      grokArgv = argv;
+      return createFakeRpcChild((msg, send) => {
+        if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        else if (msg.method === 'session/new') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_grok' } });
+        else if (msg.method === 'session/set_mode') {
+          grokMode = msg.params.modeId;
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Pong' } } } });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+    },
+  });
+  assert.deepEqual(grokArgv, ['grok', 'agent', '-m', 'grok-4.6', 'stdio']);
+  assert.equal(grokMode, 'default');
+  assert.equal(grokRes.ok, true);
+  assert.equal(grokRes.text, 'Pong');
+
+  let museArgv = null;
+  let museEnv = null;
+  let museSettingsJson = null;
+  const museRes = await runIsolatedChatTurn({
+    provider: 'muse',
+    modelId: 'meta/muse-wonder',
+    messages: [{ role: 'user', content: 'Hello Muse' }],
+    spawnProcess: (argv, { env }) => {
+      museArgv = argv;
+      museEnv = env;
+      museSettingsJson = JSON.parse(fs.readFileSync(`${env.XDG_CONFIG_HOME}/muse/settings.json`, 'utf8'));
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.write(`${JSON.stringify({ payload_type: 'run.output.delta', payload: { text: 'Muse reply' } })}\n`);
+        child.stdout.write(`${JSON.stringify({ payload_type: 'run.terminal.completed', payload: { terminal: 'completed' } })}\n`);
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  assert.ok(museArgv.includes('--disable-approval'));
+  assert.ok(museArgv.includes('--disable-write'));
+  assert.ok(museArgv.includes('--disable-shell'));
+  assert.ok(museArgv.includes('muse-wonder-1.0'));
+  assert.deepEqual(museSettingsJson.mcp_servers, {});
+  assert.equal(fs.existsSync(museEnv.XDG_CONFIG_HOME), false, 'muse isolated XDG root must be cleaned up');
+  assert.equal(museRes.ok, true);
+  assert.equal(museRes.text, 'Muse reply');
+}
+
+// 7. Worker lifecycle: opt-in default, heartbeat, claim, monotonic progress, cancellation, offline beacon
+{
+  const heartbeats = [];
+  const progressCalls = [];
+  const finishCalls = [];
+  const offlineCalls = [];
+  const queuedJobs = [
+    {
+      jobId: 'job_1',
+      leaseId: 'lease_1',
+      provider: 'claude',
+      modelId: 'claude-opus-5-5',
+      promptPayload: JSON.stringify({
+        version: 1,
+        isolatedTextOnly: true,
+        messages: [{ role: 'user', content: 'Hello!' }],
+      }),
+      attempt: 1,
+    },
+  ];
+  let cancelledViaHeartbeat = [];
+
+  const mockClient = {
+    currentAccount: async () => 'user:u1',
+    sendChatInferenceHeartbeat: async (payload) => {
+      heartbeats.push(payload);
+      return { ok: true, now: Date.now(), cancelledJobIds: cancelledViaHeartbeat };
+    },
+    reportChatInferenceOffline: async (payload) => {
+      offlineCalls.push(payload);
+      return { ok: true };
+    },
+    claimChatInferenceJob: async ({ signal }) => {
+      if (queuedJobs.length > 0) return { job: queuedJobs.shift() };
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 200);
+        timer.unref?.();
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+      return { job: null };
+    },
+    reportChatInferenceProgress: async (payload) => {
+      progressCalls.push(payload);
+      return { ok: true, cancelled: payload.jobId === 'job_cancel_progress' };
+    },
+    finishChatInferenceJob: async (payload) => {
+      finishCalls.push(payload);
+      return { ok: true };
+    },
+  };
+
+  let activeAbortObserved = false;
+  const worker = createChatInferenceWorker({
+    client: mockClient,
+    getMachineId: async () => 'mach_test_1',
+    getMachineName: async () => 'Test Mac',
+    platform: 'darwin',
+    isSignedIn: async () => true,
+    listModels: async () => [
+      { id: 'claude:claude-opus-5-5', slug: 'claude-opus-5-5', label: 'Claude Opus 5.5', providerId: 'claude', available: true },
+    ],
+    heartbeatMs: 120,
+    claimWaitMs: 150,
+    progressThrottleMs: 15,
+    runTurn: async ({ messages, signal, onProgress }) => {
+      const content = messages[0]?.content ?? '';
+      if (content === 'cancel-me') {
+        onProgress({ text: 'Starting...' });
+        await new Promise((resolve) => {
+          signal.addEventListener('abort', () => {
+            activeAbortObserved = true;
+            resolve();
+          }, { once: true });
+        });
+        return { ok: false, cancelled: true, errorCode: 'machine_stopped', errorMessage: 'Cancelled' };
+      }
+      if (content === 'quota-hit') {
+        return { ok: false, errorCode: 'machine_quota_exhausted', errorMessage: '429 rate limit', isQuota: true };
+      }
+      onProgress({ text: 'Part 1', reasoning: 'Thought 1' });
+      await new Promise((r) => setTimeout(r, 30));
+      onProgress({ text: 'Part 1 + Part 2', reasoning: 'Thought 1' });
+      await new Promise((r) => setTimeout(r, 30));
+      return { ok: true, text: 'Part 1 + Part 2', reasoning: 'Thought 1', usage: { inputTokens: 10, outputTokens: 20 } };
+    },
+    log: () => {},
+  });
+
+  // Off by default even when signed in.
+  assert.equal(worker.getState().enabled, false);
+  assert.equal(worker.getState().status, 'off');
+  worker.accountChanged(true);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(heartbeats.length, 0, 'must not heartbeat when disabled');
+
+  // Opt in -> heartbeat + claim + monotonic progress + finish.
+  worker.configure({ enabled: true, allowedProviders: { codex: true, claude: true, antigravity: true, grok: true, muse: true } });
+  await waitFor(() => finishCalls.some((c) => c.jobId === 'job_1'));
+
+  assert.ok(heartbeats.length >= 1);
+  assert.equal(heartbeats[0].machineId, 'mach_test_1');
+  assert.equal(heartbeats[0].protocolVersion, 1);
+  assert.deepEqual(heartbeats[0].capabilities, ['isolated-text-only']);
+
+  const job1Progress = progressCalls.filter((p) => p.jobId === 'job_1');
+  assert.ok(job1Progress.length >= 1);
+  for (let i = 1; i < job1Progress.length; i += 1) {
+    assert.ok(job1Progress[i].seq > job1Progress[i - 1].seq, 'progress seq must be strictly monotonic');
+  }
+  const job1Finish = finishCalls.find((f) => f.jobId === 'job_1');
+  assert.equal(job1Finish.ok, true);
+  assert.equal(job1Finish.text, 'Part 1 + Part 2');
+  assert.deepEqual(job1Finish.usage, { inputTokens: 10, outputTokens: 20 });
+
+  // Cancellation via progress response.
+  queuedJobs.push({
+    jobId: 'job_cancel_progress',
+    leaseId: 'lease_2',
+    provider: 'claude',
+    modelId: 'claude-opus-5-5',
+    promptPayload: JSON.stringify({ version: 1, isolatedTextOnly: true, messages: [{ role: 'user', content: 'cancel-me' }] }),
+    attempt: 1,
+  });
+  await waitFor(() => finishCalls.some((c) => c.jobId === 'job_cancel_progress'));
+  assert.equal(activeAbortObserved, true);
+  assert.equal(finishCalls.find((f) => f.jobId === 'job_cancel_progress').cancelled, true);
+
+  // Cancellation via heartbeat cancelledJobIds.
+  activeAbortObserved = false;
+  queuedJobs.push({
+    jobId: 'job_cancel_hb',
+    leaseId: 'lease_3',
+    provider: 'claude',
+    modelId: 'claude-opus-5-5',
+    promptPayload: JSON.stringify({ version: 1, isolatedTextOnly: true, messages: [{ role: 'user', content: 'cancel-me' }] }),
+    attempt: 1,
+  });
+  await waitFor(() => worker.getState().activeJobs.some((j) => j.jobId === 'job_cancel_hb'));
+  cancelledViaHeartbeat = ['job_cancel_hb'];
+  await waitFor(() => finishCalls.some((c) => c.jobId === 'job_cancel_hb'));
+  cancelledViaHeartbeat = [];
+  assert.equal(activeAbortObserved, true);
+  assert.equal(finishCalls.find((f) => f.jobId === 'job_cancel_hb').cancelled, true);
+
+  // Quota exhaustion sets provider cooldown.
+  queuedJobs.push({
+    jobId: 'job_quota',
+    leaseId: 'lease_4',
+    provider: 'claude',
+    modelId: 'claude-opus-5-5',
+    promptPayload: JSON.stringify({ version: 1, isolatedTextOnly: true, messages: [{ role: 'user', content: 'quota-hit' }] }),
+    attempt: 1,
+  });
+  await waitFor(() => finishCalls.some((c) => c.jobId === 'job_quota'));
+  assert.equal(finishCalls.find((f) => f.jobId === 'job_quota').errorCode, 'machine_quota_exhausted');
+  await waitFor(() => worker.getState().providers.find((p) => p.id === 'claude')?.quotaHealth === 'exhausted');
+
+  // Disabling sends proactive offline beacon.
+  worker.configure({ enabled: false });
+  await waitFor(() => offlineCalls.length >= 1);
+  assert.equal(offlineCalls[0].machineId, 'mach_test_1');
+  assert.equal(worker.getState().status, 'off');
+  worker.stop();
+}
+
+// 8. durango-client.js chat-inference HTTP contract
+{
+  const requests = [];
+  const client = createDurangoClient({
+    credentials: {
+      get: async () => ({ key: 'dgo_test_key', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+      refresh: async () => ({ key: 'dgo_test_key', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+      peek: async () => ({ key: 'dgo_test_key', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+    },
+    readSession: async () => ({ token: 'sess_1', user: { id: 'u_1' } }),
+    fetchImpl: async (url, init) => {
+      requests.push({ url: String(url), method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+      const pathname = new URL(url).pathname;
+      if (pathname.endsWith('/heartbeat')) {
+        return new Response(JSON.stringify({ ok: true, now: 12345, cancelledJobIds: ['j_cancel'] }), { status: 200 });
+      }
+      if (pathname.endsWith('/claim')) {
+        return new Response(
+          JSON.stringify({
+            job: {
+              jobId: 'j_1',
+              leaseId: 'l_1',
+              provider: 'codex',
+              modelId: 'gpt-6.1-sol',
+              promptPayload: '{"version":1,"isolatedTextOnly":true,"messages":[]}',
+              attempt: 1,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (pathname.endsWith('/progress')) {
+        return new Response(JSON.stringify({ ok: true, cancelled: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  const hb = await client.sendChatInferenceHeartbeat({ machineId: 'm_1', name: 'My Mac', platform: 'darwin', providers: [] });
+  assert.deepEqual(hb, { ok: true, now: 12345, cancelledJobIds: ['j_cancel'] });
+
+  const claimed = await client.claimChatInferenceJob({ machineId: 'm_1', waitMs: 5000 });
+  assert.equal(claimed.job?.jobId, 'j_1');
+  assert.equal(claimed.job?.provider, 'codex');
+
+  const prog = await client.reportChatInferenceProgress({ jobId: 'j_1', machineId: 'm_1', leaseId: 'l_1', seq: 1, text: 'hi' });
+  assert.deepEqual(prog, { ok: true, cancelled: false });
+
+  const fin = await client.finishChatInferenceJob({ jobId: 'j_1', machineId: 'm_1', leaseId: 'l_1', ok: true, text: 'hi' });
+  assert.deepEqual(fin, { ok: true });
+
+  const off = await client.reportChatInferenceOffline({ machineId: 'm_1' });
+  assert.deepEqual(off, { ok: true });
+
+  assert.equal(requests.length, 5);
+  for (const req of requests) {
+    assert.equal(req.headers['x-durango-machine-id'], 'm_1');
+  }
+  assert.equal(new URL(requests[0].url).pathname, '/api/v1/code/chat-inference/heartbeat');
+  assert.equal(new URL(requests[1].url).pathname, '/api/v1/code/chat-inference/claim');
+  assert.equal(new URL(requests[2].url).pathname, '/api/v1/code/chat-inference/jobs/j_1/progress');
+  assert.equal(new URL(requests[3].url).pathname, '/api/v1/code/chat-inference/jobs/j_1/finish');
+  assert.equal(new URL(requests[4].url).pathname, '/api/v1/code/chat-inference/offline');
+}
+
+console.log('chat inference worker & harness tests passed');

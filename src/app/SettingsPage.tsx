@@ -67,6 +67,7 @@ import { createFocusCooldown } from './focusCooldown';
 import { DurangoDispatchSettings } from './DurangoDispatchSettings';
 import { DurangoDeployWatcherSetting } from './DurangoDeployWatcherSetting';
 import { DurangoBotsSetting } from './DurangoBotsSetting';
+import { DurangoChatInferenceSetting } from './DurangoChatInferenceSetting';
 import { filterUtilityOneShotModels, filterUtilityOneShotProviders } from './utilityModels';
 import SkillsSettings from './SkillsSettings';
 import McpsSettings from './McpsSettings';
@@ -1207,6 +1208,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 modelGroups={agentModelGroups}
               />
               <DurangoBotsSetting />
+              <DurangoChatInferenceSetting authenticated={accountState.authenticated} />
               <DurangoDeployWatcherSetting authenticated={accountState.authenticated} />
             </>
           )}

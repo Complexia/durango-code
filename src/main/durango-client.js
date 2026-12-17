@@ -582,6 +582,35 @@ const botLanePath = (laneId, action) => {
   return `/code/bots/lanes/${encodeURIComponent(id)}/${action}`;
 };
 
+const chatInferenceJobPath = (jobId, action) => {
+  const id = str(jobId).trim();
+  if (!id) throw new DurangoError('api', 'A chat inference job id is required.');
+  return `/code/chat-inference/jobs/${encodeURIComponent(id)}/${action}`;
+};
+
+const CHAT_INFERENCE_PROVIDERS = new Set(['codex', 'claude', 'antigravity', 'grok', 'muse']);
+
+export const normalizeChatInferenceJob = (job) => {
+  if (!job || typeof job !== 'object') return null;
+  const jobId = str(job.jobId).trim();
+  const leaseId = str(job.leaseId).trim();
+  const provider = str(job.provider).trim().toLowerCase();
+  const modelId = str(job.modelId).trim();
+  if (!jobId || !leaseId || !CHAT_INFERENCE_PROVIDERS.has(provider) || !modelId) return null;
+  const reasoningEffort = str(job.reasoningEffort).trim() || null;
+  const promptPayload = typeof job.promptPayload === 'string' ? job.promptPayload : '';
+  const attempt = Number.isSafeInteger(job.attempt) && job.attempt > 0 ? job.attempt : 1;
+  return {
+    jobId,
+    leaseId,
+    provider,
+    modelId,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    promptPayload,
+    attempt,
+  };
+};
+
 /**
  * The account a desktop session belongs to (its user id, else its token), for
  * requests pinned to one account (`account` below): a sync started for one
@@ -659,7 +688,7 @@ export const createDurangoClient = ({
         );
       }
       // A long poll can finish after the desktop has switched accounts.
-      if (pinAccount && (data?.dispatch || data?.steer || data?.ok)) await checkAccount();
+      if (pinAccount && (data?.dispatch || data?.steer || data?.job || data?.ok)) await checkAccount();
       return data ?? {};
     }
   };
@@ -985,6 +1014,140 @@ export const createDurangoClient = ({
     async noticeBotThreadTurn(body = {}) {
       const data = await request('POST', '/code/bots/threads/notice', { body });
       return { ok: data.ok === true, ...(data.stale === true ? { stale: true } : {}) };
+    },
+    // --- Durango Chat local inference (chat-inference-worker.js) ---------------
+    /**
+     * Heartbeat advertising this computer's opted-in local CLI providers for
+     * isolated Durango Chat turns (`POST /api/v1/code/chat-inference/heartbeat`).
+     */
+    async sendChatInferenceHeartbeat({
+      machineId,
+      name,
+      platform,
+      protocolVersion = 1,
+      capabilities = ['isolated-text-only'],
+      providers = [],
+      signal,
+      account,
+    } = {}) {
+      const id = str(machineId).trim();
+      if (!id) throw new DurangoError('api', 'A machine id is required.');
+      const data = await request('POST', '/code/chat-inference/heartbeat', {
+        body: {
+          machineId: id,
+          name: str(name).trim() || 'Computer',
+          platform: str(platform).trim() || 'unknown',
+          protocolVersion,
+          capabilities: Array.isArray(capabilities) ? capabilities : ['isolated-text-only'],
+          providers: Array.isArray(providers) ? providers : [],
+        },
+        headers: { 'x-durango-machine-id': id },
+        signal,
+        ...(account ? { account, pinAccount: true } : {}),
+      });
+      return {
+        ok: data.ok !== false,
+        now: typeof data.now === 'number' && Number.isFinite(data.now) ? data.now : Date.now(),
+        cancelledJobIds: Array.isArray(data.cancelledJobIds)
+          ? data.cancelledJobIds.filter((entry) => typeof entry === 'string' && entry).slice(0, 64)
+          : [],
+      };
+    },
+    /**
+     * Best-effort proactive offline beacon on disable, OS suspend, or app quit:
+     * `POST /api/v1/code/chat-inference/offline`. Never throws so teardown never blocks.
+     */
+    async reportChatInferenceOffline({ machineId, timeoutMs: beaconTimeoutMs = 2_000 } = {}) {
+      const id = str(machineId).trim();
+      if (!id) return { ok: false };
+      try {
+        await request('POST', '/code/chat-inference/offline', {
+          body: { machineId: id },
+          headers: { 'x-durango-machine-id': id },
+          timeout: beaconTimeoutMs,
+        });
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
+    },
+    /**
+     * Long-poll for the next isolated Durango Chat turn queued for this computer
+     * (`POST /api/v1/code/chat-inference/claim`).
+     */
+    async claimChatInferenceJob({ machineId, waitMs = DISPATCH_CLAIM_WAIT_MS, signal, account } = {}) {
+      const id = str(machineId).trim();
+      if (!id) throw new DurangoError('api', 'A machine id is required.');
+      const wait = clampInt(waitMs, 0, DISPATCH_CLAIM_WAIT_MS, DISPATCH_CLAIM_WAIT_MS);
+      const data = await request('POST', '/code/chat-inference/claim', {
+        pinAccount: true,
+        account,
+        body: { machineId: id, waitMs: wait },
+        headers: { 'x-durango-machine-id': id },
+        timeout: wait + (DISPATCH_CLAIM_TIMEOUT_MS - DISPATCH_CLAIM_WAIT_MS),
+        signal,
+      });
+      return { job: normalizeChatInferenceJob(data.job) };
+    },
+    /**
+     * Stream accumulated text/reasoning progress for an active isolated chat job
+     * (`POST /api/v1/code/chat-inference/jobs/:jobId/progress`).
+     */
+    async reportChatInferenceProgress({ jobId, machineId, leaseId, seq, text, reasoning, signal, account } = {}) {
+      const id = str(machineId).trim();
+      const data = await request('POST', chatInferenceJobPath(jobId, 'progress'), {
+        body: {
+          machineId: id,
+          leaseId: str(leaseId).trim(),
+          seq: Number.isFinite(Number(seq)) ? Math.floor(Number(seq)) : 0,
+          text: typeof text === 'string' ? text : '',
+          ...(typeof reasoning === 'string' && reasoning ? { reasoning } : {}),
+        },
+        headers: id ? { 'x-durango-machine-id': id } : undefined,
+        signal,
+        ...(account ? { account, pinAccount: true } : {}),
+      });
+      return {
+        ok: data.ok !== false,
+        cancelled: data.cancelled === true,
+      };
+    },
+    /**
+     * Report completion, cancellation, or error for an isolated chat job
+     * (`POST /api/v1/code/chat-inference/jobs/:jobId/finish`).
+     */
+    async finishChatInferenceJob({
+      jobId,
+      machineId,
+      leaseId,
+      ok,
+      text,
+      reasoning,
+      usage,
+      errorCode,
+      errorMessage,
+      cancelled,
+      signal,
+      account,
+    } = {}) {
+      const id = str(machineId).trim();
+      const data = await request('POST', chatInferenceJobPath(jobId, 'finish'), {
+        body: {
+          machineId: id,
+          leaseId: str(leaseId).trim(),
+          ok: ok === true,
+          ...(typeof text === 'string' ? { text } : {}),
+          ...(typeof reasoning === 'string' && reasoning ? { reasoning } : {}),
+          ...(usage && typeof usage === 'object' ? { usage } : {}),
+          ...(typeof errorCode === 'string' && errorCode ? { errorCode } : {}),
+          ...(typeof errorMessage === 'string' && errorMessage ? { errorMessage } : {}),
+          ...(cancelled === true ? { cancelled: true } : {}),
+        },
+        headers: id ? { 'x-durango-machine-id': id } : undefined,
+        signal,
+        ...(account ? { account, pinAccount: true } : {}),
+      });
+      return { ok: data.ok !== false };
     },
     // --- Bots (Sidebar v3): the person's Durango bots and their threads ---------
     /** Whether the connected Durango server supports non-blocking pending bot attachments (null before listBots). */

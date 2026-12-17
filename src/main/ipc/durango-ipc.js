@@ -18,6 +18,13 @@ import { createBotAttachmentManager } from '../bot-attachments.js';
 import { BOT_ALL_PROVIDERS, availableLocalBotProviders, grokOrMuseBotEffort, harnessModelFor, isBotProviderAllowed, localBotModelIds } from '../bot-harness-models.js';
 import { createAcpBotHarness, createCodexBotHarness, createHarnessLaneRunner, createMuseBotHarness, createWarmHarnessProcesses } from '../bot-harness-lanes.js';
 import { activeHarnessCooldowns, computeBotQuotaHealth } from '../bot-quota-health.js';
+import {
+  CHAT_INFERENCE_PROVIDERS,
+  normalizeChatInferenceSettings,
+  runIsolatedChatTurn,
+} from '../chat-inference-harnesses.js';
+import { createChatInferenceWorker } from '../chat-inference-worker.js';
+import { museAuthFilePath } from '../provider-updates.js';
 import { createDispatchRendererCommandRequester } from '../headless-dispatch.js';
 import { getCachedProviderUsageLimits, readProviderUsageLimits } from '../provider-usage-limits.js';
 import { claudeRateLimits } from '../usage-limits.js';
@@ -218,8 +225,10 @@ export function registerDurangoIpc({
   // and refreshed every few minutes or when the catalog changes.
   const DISPATCH_MODELS_TTL_MS = 5 * 60_000;
   let dispatchModelsCache = null;
+  let onDispatchModelsInvalidated = () => {};
   onAgentModelsChanged(() => {
     dispatchModelsCache = null;
+    onDispatchModelsInvalidated();
   });
   const listDispatchModels = async () => {
     if (dispatchModelsCache && Date.now() - dispatchModelsCache.at < DISPATCH_MODELS_TTL_MS) return dispatchModelsCache.models;
@@ -1036,6 +1045,100 @@ export function registerDurangoIpc({
     onStateChange: (state) => sendToAllWindows('durango:deployWatcherState', state),
   });
 
+  // --- Durango Chat local inference (chat-inference-worker.js) ----------------
+  // Strictly separate from Bots (bot-replies.js) and Agent Dispatch
+  // (durango-dispatch.js). Opt-in (off by default); answers isolated text-only
+  // Durango Chat turns using unmodified official local CLI harnesses.
+  const spawnChatInferenceHarness = (argv, { cwd, env } = {}) => {
+    const spec = spawnSpecForArgv(argv);
+    const child = spawnCodexServerProcess(spec.command, spec.args, {
+      cwd: cwd || os.tmpdir(),
+      env: withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) }),
+    });
+    const kill = child.kill.bind(child);
+    child.kill = (signal) => (signal ? kill(signal) : (killAgentChild(child), true));
+    return child;
+  };
+  const resolveAntigravityChatModel = async (modelSlug, reasoningEffort) => {
+    const allModels = await getAgentModels().catch(() => []);
+    const matched = allModels.find(
+      (candidate) =>
+        candidate?.providerId === 'antigravity' &&
+        (candidate.slug === modelSlug || candidate.id === modelSlug)
+    );
+    if (!matched) return { wireModelId: modelSlug, thoughtLevelValue: reasoningEffort };
+    const effort = antigravityReasoningEffortForModel(matched, reasoningEffort || null) ?? null;
+    return {
+      wireModelId: antigravityWireModelId(matched, effort),
+      thoughtLevelValue: effort ? (matched.antigravityThoughtLevelValues?.[effort] ?? effort) : null,
+    };
+  };
+  let lastChatInferenceLimitsRefreshAt = 0;
+  const CHAT_INFERENCE_LIMITS_REFRESH_MS = 5 * 60_000;
+  const maybeRefreshChatInferenceLimits = (allowedProviders) => {
+    const now = Date.now();
+    if (now - lastChatInferenceLimitsRefreshAt < CHAT_INFERENCE_LIMITS_REFRESH_MS) return;
+    lastChatInferenceLimitsRefreshAt = now;
+    const enabled = CHAT_INFERENCE_PROVIDERS.filter(
+      (providerId) => providerId !== 'muse' && allowedProviders?.[providerId] !== false
+    );
+    if (!enabled.length) return;
+    void readProviderUsageLimits({ providers: enabled, background: true })
+      .then(() => chatInferenceWorker.refreshProviders())
+      .catch(() => {});
+  };
+  const readChatInferenceAuthHints = async () => {
+    const hints = {};
+    if (process.env.META_API_KEY) {
+      hints.muse = { authMode: 'api_key' };
+    } else {
+      try {
+        const parsed = JSON.parse(await fs.readFile(museAuthFilePath(), 'utf8'));
+        const meta = parsed?.providers?.meta;
+        if (meta?.access_token) hints.muse = { authMode: 'subscription' };
+        else if (meta?.api_key) hints.muse = { authMode: 'api_key' };
+      } catch {}
+    }
+    return hints;
+  };
+  const chatInferenceWorker = createChatInferenceWorker({
+    client: durangoClient,
+    getMachineId: () => getDurangoDeviceId(),
+    getMachineName: () => getDispatchMachineName(),
+    platform: process.platform,
+    isSignedIn: isDispatchSignedIn,
+    isOnline: () => net.isOnline(),
+    listModels: listDispatchModels,
+    getLimits: () => getCachedProviderUsageLimits(),
+    getQuotaHealth: () =>
+      computeBotQuotaHealth({
+        providerLimits: getCachedProviderUsageLimits(),
+        claudeSdkLimits: claudeRateLimits(),
+        providers: CHAT_INFERENCE_PROVIDERS,
+      }),
+    getAuthHints: readChatInferenceAuthHints,
+    refreshLimits: maybeRefreshChatInferenceLimits,
+    runTurn: ({ provider, modelId, reasoningEffort, messages, signal, onProgress }) =>
+      runIsolatedChatTurn({
+        provider,
+        modelId,
+        reasoningEffort,
+        messages,
+        signal,
+        onProgress,
+        loadClaudeSdk,
+        resolveClaudeBinary,
+        spawnProcess: spawnChatInferenceHarness,
+        resolveAntigravityModel: resolveAntigravityChatModel,
+        clientVersion: app.getVersion(),
+        museAuthPath: museAuthFilePath(),
+      }),
+    onStateChange: (state) => sendToAllWindows('durango:chatInferenceState', state),
+  });
+  onDispatchModelsInvalidated = () => {
+    void chatInferenceWorker.refreshProviders().catch(() => {});
+  };
+
   let dispatchConfigureSeq = 0;
   const configureDurango = async (input) => {
     const seq = ++dispatchConfigureSeq;
@@ -1073,17 +1176,24 @@ export function registerDurangoIpc({
     }
     localBotsAccessMode = botSettings.accessMode;
     botAllowedProjectIds = settings.allowedProjectIds;
+    const chatInferenceSettings = normalizeChatInferenceSettings(input?.chatInference);
+    chatInferenceWorker.configure({ settings: chatInferenceSettings });
     return {
       ok: true,
       state: dispatchWorker.getState(),
       deployWatcherState: deployWatcher.getState(),
       botWorkerState: botReplyWorker.getState(),
+      chatInferenceState: chatInferenceWorker.getState(),
     };
   };
 
   ipcMain.handle('durango:configure', (_event, input) => configureDurango(input));
   ipcMain.handle('durango:dispatchState', () => dispatchWorker.getState());
   ipcMain.handle('durango:botWorkerState', () => botReplyWorker.getState());
+  ipcMain.handle('durango:chatInferenceState', () => {
+    void chatInferenceWorker.refreshProviders().catch(() => {});
+    return chatInferenceWorker.getState();
+  });
   ipcMain.handle('durango:stopBotLane', (_event, input) => botReplyWorker.cancelLane(input ?? {}));
   ipcMain.handle('durango:deployWatcherState', () => deployWatcher.getState());
   ipcMain.handle('durango:openDeployLog', async (_event, input) => {
@@ -1483,6 +1593,7 @@ export function registerDurangoIpc({
     botSessions,
     botWarmHarnessProcesses,
     botWarmProcesses,
+    chatInferenceWorker,
     checkoutSourceProject,
     claimDispatchRendererCommand,
     configureDurango,

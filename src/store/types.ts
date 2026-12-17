@@ -244,6 +244,26 @@ export type DurangoDispatchSettings = {
   maxRunning: number | null;
 };
 
+export type DurangoChatInferenceProviderId = 'codex' | 'claude' | 'antigravity' | 'grok' | 'muse';
+
+export type DurangoChatInferenceAllowedProvidersSetting = {
+  codex: boolean;
+  claude: boolean;
+  antigravity: boolean;
+  grok: boolean;
+  muse: boolean;
+};
+
+export type DurangoChatInferenceSettings = {
+  /**
+   * Opt-in (off by default). When enabled and signed in, answers isolated
+   * text-only Durango Chat turns on this computer via unmodified local CLIs.
+   */
+  enabled: boolean;
+  /** Per-provider opt-in toggles for local Durango Chat inference. */
+  allowedProviders: DurangoChatInferenceAllowedProvidersSetting;
+};
+
 /** Durango (durango.sh) integration preferences. */
 export type DurangoSettings = {
   /**
@@ -258,6 +278,8 @@ export type DurangoSettings = {
   deployWatcher: DurangoDeployWatcherSettings;
   /** Durango bots on this computer (main: bot-replies.js, local-bots.js). Absent = defaults. */
   bots?: DurangoBotsSettings;
+  /** "Answer Durango Chat on this computer" (main: chat-inference-worker.js). Off by default. */
+  chatInference?: DurangoChatInferenceSettings;
 };
 
 /**

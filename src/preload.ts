@@ -494,6 +494,7 @@ const orionApi: OrionBridgeApi = {
   durangoConfigure: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.configure, input),
   durangoDispatchState: () => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.dispatchState),
   durangoBotWorkerState: () => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.botWorkerState),
+  getChatInferenceState: () => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.chatInferenceState),
   stopBotLane: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.stopBotLane, input),
   durangoStopBotLane: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.durangoStopBotLane, input),
   durangoDispatchSettled: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.dispatchSettled, input),
@@ -506,6 +507,7 @@ const orionApi: OrionBridgeApi = {
   onDurangoDispatchState: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.dispatchState, callback),
   onDurangoBotWorkerState: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.botWorkerState, callback),
   onDurangoBotLiveUpdate: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.botLiveUpdate, callback),
+  onChatInferenceState: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.chatInferenceState, callback),
   // Deploy watcher (deploys changes landed elsewhere; main: durango-deploy-watcher.js)
   durangoDeployWatcherState: () => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.deployWatcherState),
   durangoOpenDeployLog: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.openDeployLog, input),

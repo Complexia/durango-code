@@ -424,6 +424,7 @@ export const IPC_CHANNELS = {
     dispatchState: 'durango:dispatchState',
     botWorkerState: 'durango:botWorkerState',
     botLiveUpdate: 'durango:botLiveUpdate',
+    chatInferenceState: 'durango:chatInferenceState',
     stopBotLane: 'bots:stopLane',
     durangoStopBotLane: 'durango:stopBotLane',
     dispatchSettled: 'durango:dispatchSettled',

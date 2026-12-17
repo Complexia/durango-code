@@ -46,6 +46,7 @@ import {
   MAX_THREAD_PANES,
   mergeDesktopControlSettings,
   mergeDurangoBotsSettings,
+  mergeDurangoChatInferenceSettings,
   mergeSnapShotSettings,
   migrateAppearanceSettings,
   pruneSavedViews,
@@ -713,6 +714,7 @@ const buildPersistedSettings = (state: OrionState) => ({
     ...defaultDurangoSettings,
     ...state.durangoSettings,
     bots: mergeDurangoBotsSettings(state.durangoSettings?.bots),
+    chatInference: mergeDurangoChatInferenceSettings(state.durangoSettings?.chatInference),
   },
   remoteControlSettings: {
     ...defaultRemoteControlSettings,
@@ -852,6 +854,7 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
       ...merged.durangoSettings?.deployWatcher,
     },
     bots: mergeDurangoBotsSettings(merged.durangoSettings?.bots),
+    chatInference: mergeDurangoChatInferenceSettings(merged.durangoSettings?.chatInference),
   };
   // The commit/PR message model used to live on epicsSettings; it now
   // also writes thread titles, so it moved to textGenerationSettings.

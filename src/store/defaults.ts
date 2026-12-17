@@ -25,6 +25,8 @@ import type {
   DesktopControlToolLoading,
   DurangoBotAllowedProvidersSetting,
   DurangoBotsSettings,
+  DurangoChatInferenceAllowedProvidersSetting,
+  DurangoChatInferenceSettings,
   DurangoDeployWatcherSettings,
   DurangoDispatchSettings,
   DurangoSettings,
@@ -247,10 +249,41 @@ export const defaultDurangoDispatchSettings: DurangoDispatchSettings = {
   maxRunning: null,
 };
 
+export const defaultDurangoChatInferenceAllowedProviders: DurangoChatInferenceAllowedProvidersSetting = {
+  codex: true,
+  claude: true,
+  antigravity: true,
+  grok: true,
+  muse: true,
+};
+
+export const defaultDurangoChatInferenceSettings: DurangoChatInferenceSettings = {
+  enabled: false,
+  allowedProviders: { ...defaultDurangoChatInferenceAllowedProviders },
+};
+
+export const mergeDurangoChatInferenceSettings = (value: unknown): DurangoChatInferenceSettings => {
+  const input = (value && typeof value === 'object' ? value : {}) as Partial<DurangoChatInferenceSettings>;
+  const rawProviders = (input.allowedProviders && typeof input.allowedProviders === 'object'
+    ? input.allowedProviders
+    : {}) as Partial<DurangoChatInferenceAllowedProvidersSetting>;
+  return {
+    enabled: input.enabled === true,
+    allowedProviders: {
+      codex: rawProviders.codex !== false,
+      claude: rawProviders.claude !== false,
+      antigravity: rawProviders.antigravity !== false,
+      grok: rawProviders.grok !== false,
+      muse: rawProviders.muse !== false,
+    },
+  };
+};
+
 export const defaultDurangoSettings: DurangoSettings = {
   includeProfileMemory: false,
   dispatch: defaultDurangoDispatchSettings,
   deployWatcher: defaultDurangoDeployWatcherSettings,
+  chatInference: defaultDurangoChatInferenceSettings,
 };
 
 export const defaultSnapShotSettings: SnapShotSettings = {

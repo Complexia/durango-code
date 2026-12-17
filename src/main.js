@@ -924,6 +924,7 @@ const clearAccountSession = async ({ preserveRepository = false } = {}) => {
   // Durango Chat dispatch stops polling the moment sign-out begins.
   dispatchWorker.accountChanged(durangoMock);
   botReplyWorker.accountChanged(durangoMock);
+  chatInferenceWorker.accountChanged(durangoMock);
   // The account's bots no longer reply here: nothing of theirs stays running.
   botWarmProcesses.closeAll('signed out');
   botWarmHarnessProcesses.closeAll('signed out');
@@ -957,6 +958,7 @@ const publishAccountState = async (session) => {
   // deploy watcher (never checks or deploys while signed out).
   dispatchWorker.accountChanged(durangoMock || account.authenticated);
   botReplyWorker.accountChanged(durangoMock || account.authenticated);
+  chatInferenceWorker.accountChanged(durangoMock || account.authenticated);
   // Signed in or out: the other side's bots reply from now on.
   if (wasAuthenticated !== null && wasAuthenticated !== account.authenticated) {
     botWarmProcesses.closeAll('account changed');
@@ -2237,6 +2239,7 @@ app.whenReady().then(async () => {
     powerMonitor.on('suspend', () => {
       dispatchWorker.suspend();
       botReplyWorker.suspend();
+      chatInferenceWorker.suspend();
       // Connections die over sleep, and timers stop: no warm process outlives it.
       botWarmProcesses.closeAll('the computer went to sleep');
       botWarmHarnessProcesses.closeAll('the computer went to sleep');
@@ -2248,6 +2251,7 @@ app.whenReady().then(async () => {
     powerMonitor.on('resume', () => {
       dispatchWorker.resume();
       botReplyWorker.resume();
+      chatInferenceWorker.resume();
       deployWatcher.resume();
       resumeWorkspaceSync();
       setOpenFileWatchersSuspended(false);
@@ -2272,11 +2276,13 @@ app.whenReady().then(async () => {
             dispatch: state.durangoSettings.dispatch,
             deployWatcher: state.durangoSettings.deployWatcher,
             bots: state.durangoSettings.bots,
+            chatInference: state.durangoSettings.chatInference,
             projects: state.projects,
           });
         }
         dispatchWorker.accountChanged(signedIn);
         botReplyWorker.accountChanged(signedIn);
+        chatInferenceWorker.accountChanged(signedIn);
         localBots.setActive(!signedIn);
         // A sync that failed last time is retried at start.
         if (signedIn) void syncLocalBotsToDurango();
@@ -2529,6 +2535,7 @@ let stopSkillsWatcherRef = () => {};
 // Wait until editor beforeunload has accepted the quit before tearing down services.
 app.on('will-quit', () => {
   void botReplyWorker.notifyOffline('quit');
+  void chatInferenceWorker.notifyOffline();
   getBrowserCopilotHub().cancelAllHandoffs();
   void disposeBrowserReplAll();
   disposeAntigravityLogin();
@@ -2548,6 +2555,7 @@ app.on('will-quit', (event) => {
   shutdownRemoteControl();
   dispatchWorker.stop();
   botReplyWorker.stop();
+  chatInferenceWorker.stop();
   void localBots.stop();
   botWarmProcesses.closeAll();
   botWarmHarnessProcesses.closeAll();
@@ -2585,6 +2593,7 @@ const settleQuitBarrierForUpdate = async () => {
   shutdownRemoteControl();
   dispatchWorker.stop();
   botReplyWorker.stop();
+  chatInferenceWorker.stop();
   void localBots.stop();
   botWarmProcesses.closeAll();
   botWarmHarnessProcesses.closeAll();
@@ -3044,6 +3053,7 @@ const {
   botReplyWorker,
   botWarmHarnessProcesses,
   botWarmProcesses,
+  chatInferenceWorker,
   checkoutSourceProject,
   claimDispatchRendererCommand,
   configureDurango,

@@ -1612,6 +1612,46 @@ export type DurangoBotLiveUpdate = {
   updatedAt: number;
 };
 
+export type DurangoChatInferenceProviderId = 'codex' | 'claude' | 'antigravity' | 'grok' | 'muse';
+export type DurangoChatInferenceAuthMode = 'subscription' | 'api_key' | 'unknown';
+export type DurangoChatInferenceQuotaHealth = 'ok' | 'low' | 'exhausted';
+export type DurangoChatInferenceAllowedProviders = Record<DurangoChatInferenceProviderId, boolean>;
+
+export type DurangoChatInferenceProviderState = {
+  id: DurangoChatInferenceProviderId;
+  label: string;
+  allowed: boolean;
+  available: boolean;
+  authMode: DurangoChatInferenceAuthMode;
+  planLabel?: string;
+  quotaHealth?: DurangoChatInferenceQuotaHealth;
+  cooldownUntil?: number;
+  cooldownReason?: string;
+  tosMode: 'official_cli_local';
+  modelCount: number;
+  models: Array<{
+    id: string;
+    label: string;
+    reasoningEfforts?: string[];
+  }>;
+};
+
+export type DurangoChatInferenceActiveJob = {
+  jobId: string;
+  provider: DurangoChatInferenceProviderId;
+  modelId: string;
+  startedAt: number;
+};
+
+export type DurangoChatInferenceState = {
+  enabled: boolean;
+  status: 'off' | 'signed_out' | 'offline' | 'unavailable' | 'connecting' | 'connected' | 'running' | 'paused' | 'error';
+  activeJobs: DurangoChatInferenceActiveJob[];
+  providers: DurangoChatInferenceProviderState[];
+  lastHeartbeatAt: number | null;
+  error: string | null;
+};
+
 export type DurangoDispatchState = {
   enabled: boolean;
   signedIn: boolean;
@@ -3534,19 +3574,27 @@ type OrionCodexBrowserIntegrationStatus = {
           allowedBotProviders?: Partial<DurangoBotAllowedProviders> | DurangoBotProviderId[];
           unattendedLocalTriggers?: boolean;
         };
+        /** "Answer Durango Chat on this computer" (Settings → Durango; main: chat-inference-worker.js). */
+        chatInference?: {
+          enabled: boolean;
+          allowedProviders?: Partial<DurangoChatInferenceAllowedProviders> | DurangoChatInferenceProviderId[];
+        };
         projects: Array<{ id: string; name: string; path: string }>;
       }) => Promise<{
         ok: boolean;
         state?: DurangoDispatchState;
         deployWatcherState?: DurangoDeployWatcherState;
         botWorkerState?: DurangoBotWorkerState;
+        chatInferenceState?: DurangoChatInferenceState;
       }>;
       durangoDispatchState: () => Promise<DurangoDispatchState>;
       durangoBotWorkerState: () => Promise<DurangoBotWorkerState>;
+      getChatInferenceState: () => Promise<DurangoChatInferenceState>;
       stopBotLane: (input: { laneId?: string; botId?: string }) => Promise<{ ok: boolean; stopped: boolean; laneIds: string[] }>;
       durangoStopBotLane: (input: { laneId?: string; botId?: string }) => Promise<{ ok: boolean; stopped: boolean; laneIds: string[] }>;
       onDurangoBotWorkerState: (cb: (state: DurangoBotWorkerState) => void) => () => void;
       onDurangoBotLiveUpdate: (cb: (update: DurangoBotLiveUpdate) => void) => () => void;
+      onChatInferenceState: (cb: (state: DurangoChatInferenceState) => void) => () => void;
       durangoDeployWatcherState: () => Promise<DurangoDeployWatcherState>;
       durangoOpenDeployLog: (input: { log: string }) => Promise<{ ok: boolean; error?: string }>;
       onDurangoDeployWatcherState: (cb: (state: DurangoDeployWatcherState) => void) => () => void;
