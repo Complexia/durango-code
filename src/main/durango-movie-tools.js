@@ -464,7 +464,7 @@ const titles = [
   ...(project.texts ?? []),
   ...(project.subtitles ?? []).map(t => ({ ...t, fontSize: project.subtitleStyle?.size ?? 44,
     color: project.subtitleStyle?.color ?? "#ffffff", y: .89, background: true })),
-];
+].filter(t => Boolean(t.text?.trim()));
 const logo = project.logoShotId && lookup({ id: project.logoShotId }).src;
 const endOf = (t: Title) => t.end ?? t.start + (t.duration ?? 2);
 export const canvasDuration = (fps: number) => {
@@ -494,7 +494,8 @@ export const CanvasCut = () => {
       width: width < height ? "18%" : "12%", maxHeight:"20%", objectFit:"contain"}}/>}
     {titles.map(t => {
       const color = t.color ?? "#ffffff";
-      const [r,g,b] = [1,3,5].map(i => parseInt(color.slice(i,i+2),16));
+      const hex = /^#[0-9a-f]{6}$/i.test(color);
+      const [r,g,b] = hex ? [1,3,5].map(i => parseInt(color.slice(i,i+2),16)) : [255,255,255];
       const ink = (r*299 + g*587 + b*114) / 1000 > 135 ? "#060607cb" : "#ffffffdf";
       return <Sequence key={t.id} {...span(t.start, endOf(t))}>
         <div style={{position:"absolute", left:100*(t.x ?? .5) + "%", top:100*(t.y ?? .5) + "%",
