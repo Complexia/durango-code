@@ -3628,6 +3628,49 @@ setInterval(() => {}, 1000);
     assert.equal(takeoverSnapRes.ok, false);
     assert.equal(takeoverSnapRes.escalated, true);
     assert.equal(takeoverSnapRes.escalationReason, 'takeover');
+
+    // Desktop Motor Cortex sends one stable run-scoped x-session-affinity across turns on gateway endpoints,
+    // and omits it on direct env-openai endpoints.
+    const seenGatewayAffinity = [];
+    let gatewayTurn = 0;
+    const affRes = await runDesktopMotorCortex({
+      goal: 'Complete two-step desktop task',
+      usePlaybook: false,
+      maxTurns: 3,
+      env: { AI_GATEWAY_API_KEY: 'vck_test_key' },
+      sources: { isDurangoSignedIn: async () => false, getDurangoCredentials: null, readGatewayApiKey: async () => null },
+      getSnapshot: async () => ({ window: { windowId: 1, app: 'Notes' }, text: 'button "Next" [ref=d1]', refs: [] }),
+      executeStep: async () => ({ ok: true }),
+      fetchImpl: async (_url, init) => {
+        seenGatewayAffinity.push(init.headers['x-session-affinity']);
+        gatewayTurn += 1;
+        const payload = gatewayTurn === 1
+          ? { steps: [{ action: 'sleep', ms: 1 }] }
+          : { done: true, summary: 'finished' };
+        return Response.json({ choices: [{ message: { content: JSON.stringify(payload) } }] });
+      },
+    });
+    assert.equal(affRes.ok, true);
+    assert.equal(seenGatewayAffinity.length, 2);
+    assert.match(seenGatewayAffinity[0], /^cortex-desktop-/);
+    assert.equal(seenGatewayAffinity[0], seenGatewayAffinity[1]);
+
+    let directOpenAiHeaders = null;
+    const directRes = await runDesktopMotorCortex({
+      goal: 'Direct OpenAI affinity omission check',
+      usePlaybook: false,
+      maxTurns: 1,
+      env: { OPENAI_API_KEY: 'sk-direct-test' },
+      sources: { isDurangoSignedIn: async () => false, getDurangoCredentials: null, readGatewayApiKey: async () => null },
+      getSnapshot: async () => ({ window: { windowId: 1, app: 'Notes' }, text: 'Notes ready', refs: [] }),
+      executeStep: async () => ({ ok: true }),
+      fetchImpl: async (_url, init) => {
+        directOpenAiHeaders = init.headers;
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ done: true, summary: 'ok' }) } }] });
+      },
+    });
+    assert.equal(directRes.ok, true);
+    assert.equal(directOpenAiHeaders['x-session-affinity'], undefined);
   }
 
   // (13) computer.type 1-shot semantic STALE_REF retry vs explicit ref STALE_REF,
