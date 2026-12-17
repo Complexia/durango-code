@@ -24,7 +24,9 @@ const {
   fetchRemoteLinkedFile,
   fetchRemoteLinkedMedia,
 } = await import('../src/main/remote/controller-uploads.js');
-const { createAttachmentProtocolHandler } = await import('../src/main/attachment-protocol.js');
+const { createAttachmentProtocolHandler, preserveReplyImages, replyImagePathFor } = await import(
+  '../src/main/attachment-protocol.js'
+);
 
 try {
   const projectDir = path.join(tmpRoot, 'repo');
@@ -627,6 +629,163 @@ try {
   );
   assert.match(hostLinkedSource, /O_NOFOLLOW/);
   assert.match(hostLinkedSource, /stats\.dev !== lstats\.dev \|\|[\s\n]*stats\.ino !== lstats\.ino/);
+
+  // 14. Remote reply screenshots: host snapshots, browser/device screenshot dirs,
+  //     host-verified reply-referenced images (e.g. /tmp), and controller-side preservation
+  {
+    const hostAttachDir = path.join(tmpRoot, 'host-reply-attachments');
+    const controllerAttachDir = path.join(tmpRoot, 'controller-reply-attachments');
+    const browserShotsDir = path.join(tmpRoot, 'browser-shots');
+    const deviceShotsDir = path.join(tmpRoot, 'device-shots');
+    const tmpShotsDir = path.join(tmpRoot, 'tmp-picker-shots');
+    await Promise.all([
+      fs.mkdir(hostAttachDir, { recursive: true }),
+      fs.mkdir(controllerAttachDir, { recursive: true }),
+      fs.mkdir(browserShotsDir, { recursive: true }),
+      fs.mkdir(deviceShotsDir, { recursive: true }),
+      fs.mkdir(tmpShotsDir, { recursive: true }),
+    ]);
+
+    const browserShot = path.join(browserShotsDir, 't15.jpg');
+    const browserShotBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
+    const browserNote = path.join(browserShotsDir, 'note.txt');
+    const deviceShot = path.join(deviceShotsDir, 'ios.png');
+    const tmpCreamShot = path.join(tmpShotsDir, 'cream.jpg');
+    const tmpCreamBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xaa, 0xbb, 0xff, 0xd9]);
+    const tmpUnreferencedShot = path.join(tmpShotsDir, 'other.jpg');
+    const tmpSymlinkShot = path.join(tmpShotsDir, 'symlink.jpg');
+    await Promise.all([
+      fs.writeFile(browserShot, browserShotBytes),
+      fs.writeFile(browserNote, 'not-media', 'utf-8'),
+      fs.writeFile(deviceShot, pngBytes),
+      fs.writeFile(tmpCreamShot, tmpCreamBytes),
+      fs.writeFile(tmpUnreferencedShot, tmpCreamBytes),
+    ]);
+    await fs.symlink(tmpUnreferencedShot, tmpSymlinkShot);
+
+    // Preserved snapshot on host survives workspace file deletion
+    const vanishedWsShot = path.join(workspaceDir, 'vanished-ws.png');
+    const vanishedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad]);
+    const hostSnapshotPath = replyImagePathFor(hostAttachDir, 'msg-vanished', vanishedWsShot);
+    await fs.writeFile(hostSnapshotPath, vanishedBytes);
+
+    remoteState.deps = {
+      ...savedDeps,
+      getAttachmentDirectoryPath: () => hostAttachDir,
+      getBrowserScreenshotsDirectory: () => browserShotsDir,
+      getDeviceScreenshotsDirectory: () => deviceShotsDir,
+      readThreadById: async (id) =>
+        id === 'host-thread-1'
+          ? {
+              id: 'host-thread-1',
+              projectId: 'proj-1',
+              messages: [
+                {
+                  id: 'msg-picker',
+                  role: 'agent',
+                  content: `### Cream\n![Redesigned](${tmpCreamShot})\n![Link](${tmpSymlinkShot})`,
+                },
+              ],
+            }
+          : null,
+    };
+
+    // 14a. Host serves browser-shots and device-shots for media: true, never text files
+    const browserRes = await handleLinkedFileRead({
+      href: browserShot,
+      threadId: 'host-thread-1',
+      media: true,
+    });
+    assert.equal(browserRes.ok, true);
+    assert.deepEqual(Buffer.from(browserRes.data, 'base64'), browserShotBytes);
+
+    const browserTextBlocked = await handleLinkedFileRead({
+      href: browserNote,
+      threadId: 'host-thread-1',
+      media: false,
+    });
+    assert.equal(browserTextBlocked.ok, false, 'non-media text in browser-shots must stay blocked');
+
+    const deviceRes = await handleLinkedFileRead({
+      href: deviceShot,
+      threadId: 'host-thread-1',
+      media: true,
+    });
+    assert.equal(deviceRes.ok, true);
+    assert.deepEqual(Buffer.from(deviceRes.data, 'base64'), pngBytes);
+
+    // 14b. Host serves preserved reply snapshot after workspace file no longer exists
+    const vanishedRes = await handleLinkedFileRead({
+      href: vanishedWsShot,
+      threadId: 'host-thread-1',
+      messageId: 'msg-vanished',
+      source: vanishedWsShot,
+      media: true,
+    });
+    assert.equal(vanishedRes.ok, true);
+    assert.deepEqual(Buffer.from(vanishedRes.data, 'base64'), vanishedBytes);
+
+    // 14c. Host-verified reply-referenced image outside workspace roots (e.g. /tmp/...)
+    const tmpWithoutMsg = await handleLinkedFileRead({
+      href: tmpCreamShot,
+      threadId: 'host-thread-1',
+      media: true,
+    });
+    assert.equal(tmpWithoutMsg.ok, false, 'outside image without messageId must stay blocked');
+
+    const tmpUnreferenced = await handleLinkedFileRead({
+      href: tmpUnreferencedShot,
+      threadId: 'host-thread-1',
+      messageId: 'msg-picker',
+      source: tmpUnreferencedShot,
+      media: true,
+    });
+    assert.equal(tmpUnreferenced.ok, false, 'unreferenced outside image must stay blocked');
+
+    const tmpSymlinkRes = await handleLinkedFileRead({
+      href: tmpSymlinkShot,
+      threadId: 'host-thread-1',
+      messageId: 'msg-picker',
+      source: tmpSymlinkShot,
+      media: true,
+    });
+    assert.equal(tmpSymlinkRes.ok, false, 'leaf symlink outside roots must stay blocked even if referenced');
+
+    const tmpAllowedRes = await handleLinkedFileRead({
+      href: tmpCreamShot,
+      threadId: 'host-thread-1',
+      messageId: 'msg-picker',
+      source: tmpCreamShot,
+      media: true,
+    });
+    assert.equal(tmpAllowedRes.ok, true);
+    assert.deepEqual(Buffer.from(tmpAllowedRes.data, 'base64'), tmpCreamBytes);
+
+    // 14d. Controller preserves remote reply image locally and serves it after host deletes file & goes offline
+    const remoteReplyUrl = `orion-attachment://remote/media?${new URLSearchParams({
+      machineId: 'machine-omarchy',
+      href: tmpCreamShot,
+      threadId: 'host-thread-1',
+      message: 'msg-picker',
+      source: tmpCreamShot,
+    }).toString()}`;
+    await preserveReplyImages(controllerAttachDir, [remoteReplyUrl], {
+      getRemoteAttachmentCacheDir: () => cacheDir,
+      resolveRemoteMedia: (input) => fetchRemoteLinkedMedia(input),
+    });
+    await fs.rm(tmpCreamShot);
+    simulateOffline = true;
+    const offlineHandler = createAttachmentProtocolHandler({
+      getAttachmentDirectoryPath: () => controllerAttachDir,
+      getRemoteAttachmentCacheDir: () => cacheDir,
+      resolveRemoteMedia: async () => ({ ok: false, error: 'offline' }),
+    });
+    const preservedRemoteResp = await offlineHandler(new Request(remoteReplyUrl));
+    assert.equal(preservedRemoteResp.status, 200);
+    assert.deepEqual(Buffer.from(await preservedRemoteResp.arrayBuffer()), tmpCreamBytes);
+    simulateOffline = false;
+    remoteState.deps = savedDeps;
+  }
 
   console.log('✓ remote linked files tests passed');
 } finally {

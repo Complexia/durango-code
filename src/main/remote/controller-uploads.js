@@ -737,6 +737,8 @@ export const fetchRemoteLinkedFile = async ({
   threadId,
   projectId,
   baseDirs,
+  messageId,
+  source,
   media = false,
 } = {}) => {
   try {
@@ -747,6 +749,8 @@ export const fetchRemoteLinkedFile = async ({
     }
     const cleanThreadId = typeof threadId === 'string' ? threadId.trim() : '';
     const cleanProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+    const cleanMessageId = typeof messageId === 'string' ? messageId.trim() : '';
+    const cleanSource = typeof source === 'string' ? source.trim() : '';
     const cleanBaseDirs = Array.isArray(baseDirs)
       ? baseDirs.filter((dir) => typeof dir === 'string' && dir.trim()).slice(0, 16)
       : [];
@@ -754,6 +758,8 @@ export const fetchRemoteLinkedFile = async ({
     const linkedScope = {
       ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
       ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
+      ...(cleanMessageId ? { messageId: cleanMessageId } : {}),
+      ...(cleanSource ? { source: cleanSource } : {}),
       ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
     };
 
@@ -930,6 +936,8 @@ export const fetchRemoteLinkedMedia = async ({
   href,
   threadId = '',
   projectId = '',
+  messageId = '',
+  source = '',
   baseDirs = [],
   allowStaleCache = false,
   cacheTtlMs = REMOTE_MEDIA_CACHE_TTL_MS,
@@ -941,6 +949,8 @@ export const fetchRemoteLinkedMedia = async ({
   }
   const cleanThreadId = typeof threadId === 'string' ? threadId.trim() : '';
   const cleanProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+  const cleanMessageId = typeof messageId === 'string' ? messageId.trim() : '';
+  const cleanSource = typeof source === 'string' ? source.trim() : '';
   const cleanBaseDirs = Array.isArray(baseDirs)
     ? baseDirs.filter((dir) => typeof dir === 'string' && dir.trim()).slice(0, 16)
     : [];
@@ -949,6 +959,8 @@ export const fetchRemoteLinkedMedia = async ({
     requestedHref,
     cleanThreadId,
     cleanProjectId,
+    cleanMessageId,
+    cleanSource,
     cleanBaseDirs,
   ]);
 
@@ -973,6 +985,8 @@ export const fetchRemoteLinkedMedia = async ({
       href: requestedHref,
       ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
       ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
+      ...(cleanMessageId ? { messageId: cleanMessageId } : {}),
+      ...(cleanSource ? { source: cleanSource } : {}),
       ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
       media: true,
     });

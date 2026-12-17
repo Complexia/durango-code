@@ -146,7 +146,8 @@ export const localMediaSrc = (src: string, baseDirs: string[]) => {
 export const remoteMediaSrc = (
   src: string,
   target: { machineId: string; threadId?: string; projectId?: string },
-  baseDirs: string[] = []
+  baseDirs: string[] = [],
+  reply?: { messageId: string; source: string } | null
 ) => {
   const params = new URLSearchParams();
   params.set('machineId', target.machineId);
@@ -155,6 +156,10 @@ export const remoteMediaSrc = (
   if (target.projectId) params.set('projectId', target.projectId);
   for (const dir of baseDirs) {
     if (dir) params.append('baseDir', dir);
+  }
+  if (reply?.messageId && reply?.source) {
+    params.set('message', reply.messageId);
+    params.set('source', reply.source);
   }
   return `orion-attachment://remote/media?${params.toString()}`;
 };

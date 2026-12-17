@@ -573,26 +573,59 @@ const renderThreadStatusDot = (thread: Thread) => {
   );
 };
 
-const replyBaseDirs = (thread: Thread | undefined, projectPath?: string) => {
+const replyBaseDirs = (thread: Thread | undefined, projectPath?: string, extraDirs: string[] = []) => {
   // Candidate dirs for resolving relative media paths in agent markdown: the
-  // thread's project dir, plus the grok CLI's per-session dir — Grok Imagine
-  // saves generated images there (~/.grok/sessions/<encoded-cwd>/<session-id>/
-  // images/N.jpg) and references them relative to it, not to the project.
+  // thread's workspaces and project dir, plus the grok CLI's per-session dir —
+  // Grok Imagine saves generated images there (~/.grok/sessions/<encoded-cwd>/
+  // <session-id>/images/N.jpg) and references them relative to it.
+  const dirs: string[] = [];
+  const pushDir = (candidate?: string | null) => {
+    if (typeof candidate === 'string' && candidate.trim() && !dirs.includes(candidate.trim())) {
+      dirs.push(candidate.trim());
+    }
+  };
+  pushDir(projectPath);
+  for (const extra of extraDirs) pushDir(extra);
+  for (const ws of threadDurangoWorkspaces(thread)) {
+    pushDir(ws.workingDir);
+    pushDir(ws.path);
+  }
   const grokSessionId = thread?.agentSessionIds?.grok;
-  return projectPath
-    ? grokSessionId
-      ? [projectPath, `~/.grok/sessions/${encodeURIComponent(projectPath)}/${grokSessionId}`]
-      : [projectPath]
-    : [];
+  if (grokSessionId) {
+    for (const dir of [...dirs]) {
+      pushDir(`~/.grok/sessions/${encodeURIComponent(dir)}/${grokSessionId}`);
+    }
+  }
+  return dirs;
 };
 
-const preserveRunImages = (threadId: string, messageId: string) => {
+const preserveRunImages = (threadId: string, messageId: string, extraDirs: string[] = []): Promise<void> => {
   const state = useOrionStore.getState();
   const thread = findThread(state.threads, threadId);
   const message = state.transcripts[threadId]?.messages.findLast((m) => m.id === messageId);
   if (thread && !thread.remote && message?.role === 'agent') {
-    const dir = thread.durangoWorkspace?.workingDir ?? findProjectById(state, thread.projectId)?.path;
-    preserveCompletedReplyImages(message.content, replyBaseDirs(thread, dir), message.id);
+    const projectPath = findProjectById(state, thread.projectId)?.path;
+    const primaryDir = thread.durangoWorkspace?.workingDir ?? projectPath;
+    const baseDirs = replyBaseDirs(thread, primaryDir, projectPath ? [...extraDirs, projectPath] : extraDirs);
+    return preserveCompletedReplyImages(message.content, baseDirs, message.id);
+  }
+  return Promise.resolve();
+};
+
+// Snapshot every agent reply image in a thread before removing or sweeping its
+// workspace, including transcripts that were never opened in this session.
+const preserveThreadReplyImages = async (threadId: string, extraDirs: string[] = []): Promise<void> => {
+  const state = useOrionStore.getState();
+  const thread = findThread(state.threads, threadId);
+  if (!thread || thread.remote) return;
+  const transcript = state.transcripts[threadId] ?? (await ensureThreadTranscript(threadId).catch(() => null));
+  if (!transcript?.messages?.length) return;
+  const projectPath = findProjectById(state, thread.projectId)?.path;
+  const primaryDir = thread.durangoWorkspace?.workingDir ?? projectPath;
+  const baseDirs = replyBaseDirs(thread, primaryDir, projectPath ? [...extraDirs, projectPath] : extraDirs);
+  for (const message of transcript.messages) {
+    if (message.role !== 'agent' || !message.content) continue;
+    await preserveCompletedReplyImages(message.content, baseDirs, message.id);
   }
 };
 
@@ -3155,9 +3188,11 @@ const App: React.FC = () => {
     );
     if (stillQuiet.length === 0) return;
     try {
+      const removingPaths = stillQuiet.map((verdict) => verdict.path);
+      await Promise.all([...threadIds].map((id) => preserveThreadReplyImages(id, removingPaths)));
       await Promise.all([...threadIds].map((id) => disposeThreadRuntime(id)));
       const result = await orion.pruneDurangoWorkspaces({
-        only: stillQuiet.map((verdict) => verdict.path),
+        only: removingPaths,
         keep: await busyPaths(threadIds),
         idleDays: WORKSPACE_SWEEP_IDLE_DAYS,
       });
@@ -3227,6 +3262,10 @@ const App: React.FC = () => {
       }
       markWorkspaceThreads('removal', sharingIds, true);
       try {
+        const removingDirs = [workspace.workingDir, workspace.path].filter(
+          (dir): dir is string => typeof dir === 'string' && dir.length > 0
+        );
+        await Promise.all(sharingIds.map((id) => preserveThreadReplyImages(id, removingDirs)));
         await Promise.all(sharingIds.map((id) => disposeThreadRuntime(id)));
         let result = await window.orion.removeDurangoWorkspace({
           name: workspace.name,
@@ -4572,16 +4611,22 @@ const App: React.FC = () => {
 
       if (event.type === 'activity' && event.activity) {
         enqueueBufferedActivity(tracked.threadId, tracked.messageId, event.activity);
-        if (event.activity.status === 'done' || event.activity.exitCode !== undefined) {
-          // A keyed update may carry only the result; the command is on the row.
-          const { key } = event.activity;
-          const merged = key
-            ? loadedMessages(tracked.threadId)
-                ?.find((message) => message.id === tracked.messageId)
-                ?.activities?.find((activity) => activity.key === key)
-            : undefined;
-          if (activityRanWorkspaceCommand(merged ?? event.activity)) {
-            void syncAgentWorkspace(tracked.threadId, tracked.messageId, false);
+        const { key } = event.activity;
+        const merged = key
+          ? loadedMessages(tracked.threadId)
+              ?.find((message) => message.id === tracked.messageId)
+              ?.activities?.find((activity) => activity.key === key)
+          : undefined;
+        const isWorkspaceCmd = activityRanWorkspaceCommand(merged ?? event.activity);
+        if (isWorkspaceCmd) {
+          if (event.activity.status === 'done' || event.activity.exitCode !== undefined) {
+            void syncAgentWorkspace(tracked.threadId, tracked.messageId, false).finally(
+              () => void preserveRunImages(tracked.threadId, tracked.messageId)
+            );
+          } else {
+            // Snapshot any screenshots already written before a mid-turn `ws rm` / `land` deletes the workspace.
+            flushChunkBuffers();
+            void preserveRunImages(tracked.threadId, tracked.messageId);
           }
         }
       }
@@ -4647,7 +4692,9 @@ const App: React.FC = () => {
           ...(event.stats ? { stats: event.stats } : {}),
           ...(event.codexCheckpoint ? { codexCheckpoint: event.codexCheckpoint } : {}),
         });
-        void syncAgentWorkspace(tracked.threadId, tracked.messageId, true);
+        void syncAgentWorkspace(tracked.threadId, tracked.messageId, true).finally(
+          () => void preserveRunImages(tracked.threadId, tracked.messageId)
+        );
         if (discardableShellTasks.length > 0) {
           const content = `Left running in the background: ${discardableShellTasks.join('; ')}`;
           const existingMonitor = [...(loadedMessages(tracked.threadId) ?? [])]
@@ -7474,6 +7521,7 @@ const App: React.FC = () => {
     clearActiveRun(runId);
     flushChunkBuffers();
     if (tracked) {
+      void preserveRunImages(tracked.threadId, tracked.messageId);
       updateThreadMessage(tracked.threadId, tracked.messageId, {
         status: 'stopped',
         completedAt: new Date().toISOString(),

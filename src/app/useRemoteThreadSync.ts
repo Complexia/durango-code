@@ -9,6 +9,7 @@ import {
   type Thread,
 } from '../store';
 import type { RemoteEvent, RemoteMachineEntry } from '../types';
+import { preserveCompletedReplyImages } from './markdown';
 import {
   REMOTE_START_GRACE_MS,
   adoptRemoteSettings,
@@ -145,6 +146,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   // of the next event it expects (streamSeq).
   const liveRef = React.useRef(new Map<string, Map<string, number>>());
   const flushStreamRef = React.useRef<() => void>(() => {});
+  const preservedRemoteRepliesRef = React.useRef(new Set<string>());
 
   const schedule = React.useCallback((threadId: string, delay = EVENT_REFRESH_DELAY_MS) => {
     if (!enabledRef.current) return;
@@ -288,6 +290,25 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         }));
       }
       if (missing.length > 0) void fetchAttachmentsRef.current(threadId, remote.machineId, hostThreadId, missing);
+      // Snapshot completed remote agent reply images locally while the host
+      // still has them (or before its workspace is swept), so reopening or
+      // going offline never breaks screenshots.
+      const remoteTarget = {
+        machineId: remote.machineId,
+        threadId: hostThreadId,
+        ...(remote.projectId ? { projectId: remote.projectId } : {}),
+      };
+      for (const message of hostMessages) {
+        if (message.role !== 'agent' || message.status === 'running' || !message.content) continue;
+        const key = `${remote.machineId}:${hostThreadId}:${message.id}:${message.content.length}`;
+        if (preservedRemoteRepliesRef.current.has(key)) continue;
+        if (preservedRemoteRepliesRef.current.size >= 512) {
+          const oldest = preservedRemoteRepliesRef.current.values().next().value;
+          if (oldest !== undefined) preservedRemoteRepliesRef.current.delete(oldest);
+        }
+        preservedRemoteRepliesRef.current.add(key);
+        void preserveCompletedReplyImages(message.content, [], message.id, remoteTarget);
+      }
       // That machine's model, access and effort for the thread (a model it
       // lacks falls back there), unless changed here since.
       const adopted = adoptRemoteSettings(current, remoteSettingsOf(host));

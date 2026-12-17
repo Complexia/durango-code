@@ -11,6 +11,7 @@ import { create } from 'zustand';
 mock.module('../src/store', () => ({ useOrionStore: create(() => ({ threads: [] })) }));
 const {
   MarkdownBaseDirContext,
+  MarkdownRemoteContext,
   MarkdownReplyContext,
   replyImageUrls,
   MarkdownContent,
@@ -252,6 +253,57 @@ try {
   await preserveReplyImages(attachments, [unsafe.href]);
   assert.equal((await serve(unsafe.href)).status, 404);
   assert.equal((await fs.readdir(attachments)).length, 4);
+
+  // Remote agent replies carry message/source snapshot params and preserve locally;
+  // remote file previews without MarkdownReplyContext keep live resolution.
+  const remoteTarget = { machineId: 'omarchy-1', threadId: 'remote-thread-1', projectId: 'remote-proj-1' };
+  const remoteShot = '/tmp/picker-refresh-shots/cream.jpg';
+  const remoteUrls = replyImageUrls(`![Cream](${remoteShot})`, [], 'remote-msg-1', remoteTarget);
+  assert.equal(remoteUrls.length, 1);
+  const parsedRemoteUrl = new URL(remoteUrls[0]);
+  assert.equal(parsedRemoteUrl.protocol, 'orion-attachment:');
+  assert.equal(parsedRemoteUrl.hostname, 'remote');
+  assert.equal(parsedRemoteUrl.searchParams.get('machineId'), 'omarchy-1');
+  assert.equal(parsedRemoteUrl.searchParams.get('href'), remoteShot);
+  assert.equal(parsedRemoteUrl.searchParams.get('message'), 'remote-msg-1');
+  assert.equal(parsedRemoteUrl.searchParams.get('source'), remoteShot);
+
+  const remoteReplyMarkup = renderToStaticMarkup(
+    <MarkdownRemoteContext.Provider value={remoteTarget}>
+      <MarkdownReplyContext.Provider value={{ id: 'remote-msg-1', running: false }}>
+        <StreamingMarkdownContent content={`![Cream](${remoteShot})`} refLinks />
+      </MarkdownReplyContext.Provider>
+    </MarkdownRemoteContext.Provider>
+  );
+  const renderedRemoteReplySrc = remoteReplyMarkup.match(/<img[^>]+src="([^"]+)"/)?.[1]?.replaceAll('&amp;', '&');
+  assert.equal(renderedRemoteReplySrc, remoteUrls[0]);
+
+  const remotePreviewMarkup = renderToStaticMarkup(
+    <MarkdownRemoteContext.Provider value={remoteTarget}>
+      <StreamingMarkdownContent content={`![Cream](${remoteShot})`} refLinks />
+    </MarkdownRemoteContext.Provider>
+  );
+  const renderedRemotePreviewSrc = remotePreviewMarkup.match(/<img[^>]+src="([^"]+)"/)?.[1]?.replaceAll('&amp;', '&');
+  assert.ok(renderedRemotePreviewSrc);
+  assert.equal(new URL(renderedRemotePreviewSrc).searchParams.get('message'), null);
+
+  const remoteCache = path.join(tmp, 'remote-cache');
+  await fs.mkdir(remoteCache, { recursive: true });
+  const cachedRemoteFile = path.join(remoteCache, 'cached-cream.jpg');
+  await fs.writeFile(cachedRemoteFile, 'remote-cream-bytes');
+  await preserveReplyImages(attachments, remoteUrls, {
+    getRemoteAttachmentCacheDir: () => remoteCache,
+    resolveRemoteMedia: async () => ({ ok: true, localPath: cachedRemoteFile }),
+  });
+  await fs.rm(cachedRemoteFile);
+  const remoteHandler = createAttachmentProtocolHandler({
+    getAttachmentDirectoryPath: () => attachments,
+    getRemoteAttachmentCacheDir: () => remoteCache,
+    resolveRemoteMedia: async () => ({ ok: false, error: 'gone' }),
+  });
+  const servedRemoteReply = await remoteHandler(new Request(remoteUrls[0]));
+  assert.equal(servedRemoteReply.status, 200);
+  assert.equal(await servedRemoteReply.text(), 'remote-cream-bytes');
 } finally {
   await fs.rm(tmp, { recursive: true, force: true });
 }

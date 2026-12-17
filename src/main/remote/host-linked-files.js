@@ -2,9 +2,11 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import { isPreviewFilePath } from '../../app/codeFiles.ts';
+import { MAX_REPLY_IMAGE_BYTES, replyImagePathFor } from '../attachment-protocol.js';
 import { linkedFileCandidates } from '../linked-navigation.js';
-import { mediaPreviewExtensions } from '../media.js';
+import { getMimeTypeForMediaPath, mediaPreviewExtensions } from '../media.js';
 import {
   ATTACHMENT_CHUNK_BYTES,
   MAX_MIRRORED_ATTACHMENT_BYTES,
@@ -15,6 +17,84 @@ import {
 const MAX_LINKED_HREF_CHARS = 4096;
 const MAX_LINKED_BASE_DIRS = 16;
 const SAFE_SESSION_SEGMENT = /^[A-Za-z0-9._-]+$/;
+const REPLY_IMAGE_EXT_PATTERN = /\.(?:apng|avif|gif|jpe?g|png|svg|webp)$/i;
+const REPLY_IMAGE_MENTION_PATTERN =
+  /(?<=^|[\s(])(?:file:\/\/|~\/|\/)[^\s`'"<>()[\]]*\.(?:apng|avif|gif|jpe?g|png|svg|webp)(?=$|[\s,;:!?)\]]|\.(?:\s|$))/gi;
+const REPLY_IMAGE_EMBED_SPACE_PATTERN =
+  /!\[[^\]\n]*\]\(\s*((?:file:\/\/|~\/|\/|[a-zA-Z]:[\\/])[^\r\n<>]*?[ \t][^\r\n<>]*?\.(?:apng|avif|gif|jpe?g|png|svg|webp))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/gi;
+
+const decodeHrefPath = (value) => {
+  if (typeof value !== 'string' || !/%[0-9a-f]{2}/i.test(value)) return typeof value === 'string' ? value : '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
+
+const isExplicitLocalImageTarget = (value) => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('//') || !REPLY_IMAGE_EXT_PATTERN.test(trimmed)) return false;
+  return trimmed.startsWith('/') || trimmed.startsWith('~/') || /^file:\/\//i.test(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed);
+};
+
+// Extract explicit local image targets referenced by a host agent reply
+// (Markdown images, reference images, inline-code/link/prose paths), skipping
+// fenced code blocks so code examples are never treated as live media paths.
+const extractReplyImageTargets = (content) => {
+  if (typeof content !== 'string' || !/\.(?:apng|avif|gif|jpe?g|png|svg|webp)\b/i.test(content)) {
+    return [];
+  }
+  const targets = new Set();
+  const addTarget = (raw) => {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (isExplicitLocalImageTarget(trimmed)) targets.add(trimmed);
+  };
+  let tree;
+  try {
+    tree = fromMarkdown(content);
+  } catch {
+    return [];
+  }
+  const definitions = new Map();
+  const references = new Set();
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'code') return;
+    if (node.type === 'definition' && node.identifier && node.url && !definitions.has(node.identifier)) {
+      definitions.set(node.identifier, node.url);
+    } else if (node.type === 'imageReference' && node.identifier) {
+      references.add(node.identifier);
+    } else if (node.type === 'image' && node.url) {
+      addTarget(node.url);
+    } else if (node.type === 'link' && node.url) {
+      addTarget(node.url);
+    } else if (node.type === 'inlineCode' && node.value) {
+      addTarget(node.value);
+    } else if (node.type === 'text' && node.value) {
+      if (node.value.includes('](')) {
+        for (const match of node.value.matchAll(REPLY_IMAGE_EMBED_SPACE_PATTERN)) {
+          addTarget(match[1]);
+        }
+      }
+      if (node.value.includes('/')) {
+        for (const match of node.value.matchAll(REPLY_IMAGE_MENTION_PATTERN)) {
+          addTarget(match[0]);
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) visit(child);
+    }
+  };
+  visit(tree);
+  for (const id of references) {
+    const url = definitions.get(id);
+    if (url) addTarget(url);
+  }
+  return [...targets];
+};
 
 const isMediaLinkedFilePath = (filePath) =>
   Boolean(filePath && mediaPreviewExtensions.has(path.extname(filePath).toLowerCase()));
@@ -122,32 +202,47 @@ const canonicalizeDirectory = async (candidate, homeDir) => {
 const collectThreadAuthoritativeDirs = (thread, projectById, homeDir) => {
   const dirs = [];
   if (!thread || typeof thread !== 'object') return dirs;
-  const workingDir =
-    thread?.durangoWorkspace?.workingDir ??
-    thread?.durangoWorkspace?.path ??
-    (typeof thread?.projectId === 'string' ? projectById.get(thread.projectId)?.path : null) ??
-    null;
+  const pushDir = (value) => {
+    if (typeof value === 'string' && value.trim() && !dirs.includes(value)) dirs.push(value);
+  };
+  const workingDirs = [];
+  const pushWorkingDir = (value) => {
+    if (typeof value === 'string' && value.trim() && !workingDirs.includes(value)) {
+      workingDirs.push(value);
+    }
+  };
 
-  if (typeof thread?.durangoWorkspace?.workingDir === 'string') dirs.push(thread.durangoWorkspace.workingDir);
-  if (typeof thread?.durangoWorkspace?.path === 'string') dirs.push(thread.durangoWorkspace.path);
+  pushDir(thread?.durangoWorkspace?.workingDir);
+  pushDir(thread?.durangoWorkspace?.path);
+  pushWorkingDir(thread?.durangoWorkspace?.workingDir ?? thread?.durangoWorkspace?.path);
+  if (Array.isArray(thread?.durangoWorkspaces)) {
+    for (const ws of thread.durangoWorkspaces) {
+      pushDir(ws?.workingDir);
+      pushDir(ws?.path);
+      pushWorkingDir(ws?.workingDir ?? ws?.path);
+    }
+  }
   if (typeof thread?.projectId === 'string') {
     const projectPath = projectById.get(thread.projectId)?.path;
-    if (typeof projectPath === 'string') dirs.push(projectPath);
+    pushDir(projectPath);
+    pushWorkingDir(projectPath);
   }
 
   const grokSessionId = thread?.agentSessionIds?.grok;
-  if (workingDir && typeof grokSessionId === 'string' && grokSessionId.trim()) {
-    const grokDir = safeSessionDir(
-      path.join(grokHomeRoot(homeDir), 'sessions', encodeURIComponent(workingDir)),
-      grokSessionId
-    );
-    if (grokDir) dirs.push(grokDir);
+  if (typeof grokSessionId === 'string' && grokSessionId.trim()) {
+    for (const workingDir of workingDirs) {
+      const grokDir = safeSessionDir(
+        path.join(grokHomeRoot(homeDir), 'sessions', encodeURIComponent(workingDir)),
+        grokSessionId
+      );
+      pushDir(grokDir);
+    }
   }
 
   const agySessionId = thread?.agentSessionIds?.antigravity;
   if (typeof agySessionId === 'string' && agySessionId.trim()) {
     const agyDir = safeSessionDir(antigravityBrainRoot(homeDir), agySessionId);
-    if (agyDir) dirs.push(agyDir);
+    pushDir(agyDir);
   }
 
   return dirs;
@@ -158,6 +253,7 @@ const resolveHostLinkedFileScope = async ({
   projectId = '',
   baseDirs = [],
   homeDir = os.homedir(),
+  mediaOnly = false,
 } = {}) => {
   let threadsIndex = null;
   if (typeof remoteState.deps?.readThreadsIndex === 'function') {
@@ -220,6 +316,18 @@ const resolveHostLinkedFileScope = async ({
     try {
       pushRawRoot(remoteState.deps.getAttachmentDirectoryPath());
     } catch {}
+  }
+  if (mediaOnly) {
+    if (typeof remoteState.deps?.getBrowserScreenshotsDirectory === 'function') {
+      try {
+        pushRawRoot(remoteState.deps.getBrowserScreenshotsDirectory());
+      } catch {}
+    }
+    if (typeof remoteState.deps?.getDeviceScreenshotsDirectory === 'function') {
+      try {
+        pushRawRoot(remoteState.deps.getDeviceScreenshotsDirectory());
+      } catch {}
+    }
   }
   if (rawAllowedRoots.length > 0 && typeof homeDir === 'string' && homeDir.trim()) {
     pushRawRoot(path.join(homeDir, '.claude', 'plans'));
@@ -304,10 +412,69 @@ export const readLinkedFileChunk = async (
   return { slice, bytesRead, nextOffset };
 };
 
+const openAndReadVerifiedLinkedChunk = async (
+  canonicalCandidate,
+  { offset, mediaOnly, previewOverride = null, maxBytesOverride = null }
+) => {
+  const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+  let handle = null;
+  try {
+    handle = await fs.open(canonicalCandidate, openFlags);
+    const [stats, lstats] = await Promise.all([handle.stat(), fs.lstat(canonicalCandidate)]);
+    if (
+      !stats.isFile() ||
+      !lstats.isFile() ||
+      stats.dev !== lstats.dev ||
+      stats.ino !== lstats.ino
+    ) {
+      return null;
+    }
+
+    const preview = previewOverride ?? isPreviewFilePath(canonicalCandidate);
+    const maxBytes =
+      maxBytesOverride ??
+      (preview || mediaOnly ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES);
+    if (stats.size > maxBytes) {
+      return {
+        ok: false,
+        tooLarge: true,
+        error:
+          preview || mediaOnly
+            ? `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB preview limit. Open it on the host.`
+            : `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB text limit. Open it on the host.`,
+      };
+    }
+    if (offset > stats.size) {
+      return { ok: false, error: 'Invalid file offset.' };
+    }
+
+    const { slice, nextOffset } = await readLinkedFileChunk(handle, {
+      size: stats.size,
+      offset,
+    });
+
+    return {
+      ok: true,
+      path: canonicalCandidate,
+      preview,
+      size: stats.size,
+      mtimeMs: stats.mtimeMs,
+      offset,
+      data: slice.toString('base64'),
+      nextOffset,
+    };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+};
+
 /**
  * Host handler for `linkedFileRead`: resolves a linked file reference on this
  * machine (strictly contained within host-authoritative canonical workspace,
- * project, attachment, and provider artifact directories) and returns one
+ * project, attachment, screenshot, and provider artifact directories, or a
+ * preserved/referenced image of the host's own agent reply) and returns one
  * base64 chunk bounded under MAX_FRAME_BYTES.
  */
 export const handleLinkedFileRead = async (message) => {
@@ -321,30 +488,62 @@ export const handleLinkedFileRead = async (message) => {
   }
 
   const homeDir = os.homedir();
+  const mediaOnly = message?.media === true;
+  const cleanThreadId = typeof message?.threadId === 'string' ? message.threadId.trim() : '';
+  const cleanProjectId = typeof message?.projectId === 'string' ? message.projectId.trim() : '';
+  const cleanMessageId = typeof message?.messageId === 'string' ? message.messageId.trim() : '';
+  const cleanSource = typeof message?.source === 'string' ? message.source.trim() : '';
+  const effectiveSource = cleanSource || decodeHrefPath(href);
+
+  // 1. Prefer this host's preserved reply snapshot (`attachments/reply-<hash>`).
+  //    It stays strictly inside the attachment directory and outlives workspace
+  //    removal, `/tmp` cleanup, and browser-shot expiration.
+  if (
+    mediaOnly &&
+    cleanMessageId &&
+    effectiveSource &&
+    typeof remoteState.deps?.getAttachmentDirectoryPath === 'function'
+  ) {
+    try {
+      const rawAttachDir = remoteState.deps.getAttachmentDirectoryPath();
+      const canonicalAttachDir = await canonicalizeDirectory(rawAttachDir, homeDir);
+      const snapshotPath = canonicalAttachDir
+        ? replyImagePathFor(canonicalAttachDir, cleanMessageId, effectiveSource)
+        : null;
+      if (snapshotPath && canonicalAttachDir) {
+        const canonicalSnapshot = await fs.realpath(snapshotPath).catch(() => null);
+        if (
+          canonicalSnapshot &&
+          !isUnsafeWindowsPath(canonicalSnapshot) &&
+          isPathWithinRoot(canonicalSnapshot, canonicalAttachDir) &&
+          isMediaLinkedFilePath(canonicalSnapshot)
+        ) {
+          const served = await openAndReadVerifiedLinkedChunk(canonicalSnapshot, {
+            offset,
+            mediaOnly: true,
+            previewOverride: true,
+          });
+          if (served) return served;
+        }
+      }
+    } catch {}
+  }
+
   const safeInputBaseDirs = Array.isArray(message?.baseDirs)
     ? message.baseDirs.filter((dir) => typeof dir === 'string' && !isUnsafeWindowsPath(dir))
     : [];
   const { allowedRoots, baseDirs } = await resolveHostLinkedFileScope({
-    threadId: typeof message?.threadId === 'string' ? message.threadId : '',
-    projectId: typeof message?.projectId === 'string' ? message.projectId : '',
+    threadId: cleanThreadId,
+    projectId: cleanProjectId,
     baseDirs: safeInputBaseDirs,
     homeDir,
+    mediaOnly,
   });
-  if (allowedRoots.length === 0) {
-    return { ok: false, error: 'The linked file could not be found on that machine.' };
-  }
 
   const candidates = linkedFileCandidates(href, baseDirs, homeDir);
-  if (candidates.length === 0) {
-    return { ok: false, error: 'The linked file could not be found on that machine.' };
-  }
 
-  const mediaOnly = message?.media === true;
-  const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
-
-  for (const candidate of candidates) {
-    let handle = null;
-    try {
+  if (allowedRoots.length > 0 && candidates.length > 0) {
+    for (const candidate of candidates) {
       if (isUnsafeWindowsPath(candidate)) continue;
       if (mediaOnly && !isMediaLinkedFilePath(candidate)) continue;
       const canonicalCandidate = await fs.realpath(candidate).catch(() => null);
@@ -357,54 +556,67 @@ export const handleLinkedFileRead = async (message) => {
       }
       if (mediaOnly && !isMediaLinkedFilePath(canonicalCandidate)) continue;
 
-      handle = await fs.open(canonicalCandidate, openFlags);
-      const [stats, lstats] = await Promise.all([handle.stat(), fs.lstat(canonicalCandidate)]);
-      if (
-        !stats.isFile() ||
-        !lstats.isFile() ||
-        stats.dev !== lstats.dev ||
-        stats.ino !== lstats.ino
-      ) {
-        continue;
-      }
-
-      const preview = isPreviewFilePath(canonicalCandidate);
-      const maxBytes =
-        preview || mediaOnly ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES;
-      if (stats.size > maxBytes) {
-        return {
-          ok: false,
-          tooLarge: true,
-          error:
-            preview || mediaOnly
-              ? `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB preview limit. Open it on the host.`
-              : `The linked file exceeds the ${maxBytes / 1024 ** 2} MiB text limit. Open it on the host.`,
-        };
-      }
-      if (offset > stats.size) {
-        return { ok: false, error: 'Invalid file offset.' };
-      }
-
-      const { slice, nextOffset } = await readLinkedFileChunk(handle, {
-        size: stats.size,
+      const served = await openAndReadVerifiedLinkedChunk(canonicalCandidate, {
         offset,
+        mediaOnly,
       });
-
-      return {
-        ok: true,
-        path: canonicalCandidate,
-        preview,
-        size: stats.size,
-        mtimeMs: stats.mtimeMs,
-        offset,
-        data: slice.toString('base64'),
-        nextOffset,
-      };
-    } catch {
-      // Try the next candidate base directory or stripped source location.
-    } finally {
-      await handle?.close().catch(() => {});
+      if (served) return served;
     }
+  }
+
+  // 3. Host-verified reply image fallback: when an agent reply on this host
+  //    explicitly embeds or mentions a local image path outside workspace roots
+  //    (e.g. `/tmp/shots/cream.jpg`) before a snapshot has been written, verify
+  //    that the exact target appears in that agent message and serve only a
+  //    non-symlink regular image file.
+  if (
+    mediaOnly &&
+    cleanMessageId &&
+    cleanThreadId &&
+    typeof remoteState.deps?.readThreadById === 'function'
+  ) {
+    try {
+      const fullThread = await remoteState.deps.readThreadById(cleanThreadId);
+      const agentMessage = Array.isArray(fullThread?.messages)
+        ? fullThread.messages.find((candidate) => candidate?.role === 'agent' && candidate?.id === cleanMessageId)
+        : null;
+      if (agentMessage && typeof agentMessage.content === 'string') {
+        const referencedTargets = extractReplyImageTargets(agentMessage.content);
+        const requestedDecoded = decodeHrefPath(href);
+        const continuationPaths = new Set(candidates);
+        for (const target of referencedTargets) {
+          const decodedTarget = decodeHrefPath(target);
+          const directMatch =
+            decodedTarget === effectiveSource ||
+            target === effectiveSource ||
+            decodedTarget === requestedDecoded ||
+            target === href;
+          if (!directMatch && offset === 0) continue;
+          for (const targetCandidate of linkedFileCandidates(target, [], homeDir)) {
+            if (isUnsafeWindowsPath(targetCandidate)) continue;
+            if (!getMimeTypeForMediaPath(targetCandidate).startsWith('image/')) continue;
+            const candidateLstat = await fs.lstat(targetCandidate).catch(() => null);
+            if (!candidateLstat?.isFile()) continue;
+            const canonicalCandidate = await fs.realpath(targetCandidate).catch(() => null);
+            if (
+              !canonicalCandidate ||
+              isUnsafeWindowsPath(canonicalCandidate) ||
+              !getMimeTypeForMediaPath(canonicalCandidate).startsWith('image/')
+            ) {
+              continue;
+            }
+            if (!directMatch && !continuationPaths.has(canonicalCandidate)) continue;
+            const served = await openAndReadVerifiedLinkedChunk(canonicalCandidate, {
+              offset,
+              mediaOnly: true,
+              previewOverride: true,
+              maxBytesOverride: MAX_REPLY_IMAGE_BYTES,
+            });
+            if (served) return served;
+          }
+        }
+      }
+    } catch {}
   }
 
   return { ok: false, error: 'The linked file could not be found on that machine.' };

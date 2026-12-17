@@ -72,17 +72,44 @@ const localCandidates = (url) => {
 // Use the original Markdown target, not the resolved path. A relative link's
 // base directory can disappear or change after landing. Message ids are UUIDs,
 // so reusing a screenshot filename on another turn keeps both versions.
-const replyImagePath = (directory, url) => {
-  const message = url.searchParams.get('message');
-  const source = url.searchParams.get('source');
-  if (!directory || !message || !source || !getMimeTypeForMediaPath(source).startsWith('image/')) return null;
-  const hash = createHash('sha256').update(JSON.stringify([message, source])).digest('hex');
-  return path.join(directory, `reply-${hash}${path.extname(source).toLowerCase()}`);
+export const replyImagePathFor = (directory, message, source) => {
+  const cleanMessage = typeof message === 'string' ? message.trim() : '';
+  const cleanSource = typeof source === 'string' ? source.trim() : '';
+  if (!directory || !cleanMessage || !cleanSource || !getMimeTypeForMediaPath(cleanSource).startsWith('image/')) {
+    return null;
+  }
+  const hash = createHash('sha256').update(JSON.stringify([cleanMessage, cleanSource])).digest('hex');
+  return path.join(directory, `reply-${hash}${path.extname(cleanSource).toLowerCase()}`);
 };
 
-const MAX_REPLY_IMAGE_BYTES = 25 * 1024 * 1024;
+const replyImagePath = (directory, url) =>
+  replyImagePathFor(directory, url.searchParams.get('message'), url.searchParams.get('source'));
+
+export const MAX_REPLY_IMAGE_BYTES = 25 * 1024 * 1024;
 // Many images may mount together. Bound memory to one image across IPC calls.
 const replyCopies = createSerialQueue();
+
+const copyVerifiedImageFile = async (canonical, destination, mime) => {
+  if (!canonical || getMimeTypeForMediaPath(canonical) !== mime) return false;
+  const opened = await openVerifiedRegularFile(canonical);
+  if (!opened) return false;
+  const { handle, stats } = opened;
+  try {
+    if (!stats.size || stats.size > MAX_REPLY_IMAGE_BYTES) return false;
+    // Read only the verified descriptor, bounded even if the file grows.
+    const data = Buffer.allocUnsafe(stats.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+      if (!bytesRead) return false;
+      offset += bytesRead;
+    }
+    await writeFileAtomic(destination, data, { mode: 0o600 });
+    return true;
+  } finally {
+    await handle.close();
+  }
+};
 
 const copyReplyImage = async (url, destination) => {
   // The streaming view and turn completion may both request the same copy.
@@ -90,40 +117,78 @@ const copyReplyImage = async (url, destination) => {
   const mime = getMimeTypeForMediaPath(destination);
   for (const candidate of localCandidates(url)) {
     const canonical = await fs.realpath(candidate).catch(() => null);
-    if (!canonical || getMimeTypeForMediaPath(canonical) !== mime) continue;
-    const opened = await openVerifiedRegularFile(canonical);
-    if (!opened) continue;
-    const { handle, stats } = opened;
-    try {
-      if (!stats.size || stats.size > MAX_REPLY_IMAGE_BYTES) return;
-      // Read only the verified descriptor, bounded even if the file grows.
-      const data = Buffer.allocUnsafe(stats.size);
-      let offset = 0;
-      while (offset < data.length) {
-        const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
-        if (!bytesRead) return;
-        offset += bytesRead;
-      }
-      await writeFileAtomic(destination, data, { mode: 0o600 });
-      return;
-    } finally {
-      await handle.close();
-    }
+    if (await copyVerifiedImageFile(canonical, destination, mime)) return;
   }
+};
+
+const copyRemoteReplyImage = async (url, destination, { getRemoteAttachmentCacheDir, resolveRemoteMedia }) => {
+  if (typeof resolveRemoteMedia !== 'function' || typeof getRemoteAttachmentCacheDir !== 'function') return;
+  if (await fs.lstat(destination).catch(() => null)) return;
+  const machineId = url.searchParams.get('machineId')?.trim() ?? '';
+  const href = url.searchParams.get('href')?.trim() ?? '';
+  if (!machineId || !href) return;
+  const threadId = url.searchParams.get('threadId')?.trim() ?? '';
+  const projectId = url.searchParams.get('projectId')?.trim() ?? '';
+  const messageId = url.searchParams.get('message')?.trim() ?? '';
+  const source = url.searchParams.get('source')?.trim() ?? '';
+  const baseDirs = url.searchParams
+    .getAll('baseDir')
+    .map((dir) => dir.trim())
+    .filter(Boolean);
+  const resolved = await resolveRemoteMedia({
+    machineId,
+    href,
+    ...(threadId ? { threadId } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(source ? { source } : {}),
+    ...(baseDirs.length ? { baseDirs } : {}),
+    allowStaleCache: true,
+  });
+  const rawRemoteCacheDir = getRemoteAttachmentCacheDir();
+  const canonicalRemoteCacheDir =
+    typeof rawRemoteCacheDir === 'string' &&
+    rawRemoteCacheDir.trim() &&
+    !isUnsafeWindowsPath(rawRemoteCacheDir)
+      ? await fs.realpath(path.resolve(rawRemoteCacheDir.trim())).catch(() => null)
+      : null;
+  if (
+    !canonicalRemoteCacheDir ||
+    !resolved?.ok ||
+    typeof resolved.localPath !== 'string' ||
+    !resolved.localPath.trim() ||
+    isUnsafeWindowsPath(resolved.localPath)
+  ) {
+    return;
+  }
+  const canonicalCandidate = await fs.realpath(path.resolve(resolved.localPath.trim())).catch(() => null);
+  if (!canonicalCandidate || !isInsideDirectory(canonicalCandidate, canonicalRemoteCacheDir)) return;
+  const mime = getMimeTypeForMediaPath(destination);
+  await copyVerifiedImageFile(canonicalCandidate, destination, mime);
 };
 
 // Only the desktop bridge can request a copy. Loading a protocol URL (e.g.
 // from a Markdown preview) never causes writes or downloads remote media.
-export const preserveReplyImages = async (directory, urls) => {
+export const preserveReplyImages = async (
+  directory,
+  urls,
+  { getRemoteAttachmentCacheDir, resolveRemoteMedia } = {}
+) => {
   if (!Array.isArray(urls)) return;
   for (const raw of urls.slice(0, 32)) {
     try {
       if (typeof raw !== 'string' || raw.length > 32768) continue;
       const url = new URL(raw);
-      if (url.protocol !== 'orion-attachment:' || url.host !== 'local' || url.pathname !== '/media') continue;
+      if (url.protocol !== 'orion-attachment:' || url.pathname !== '/media') continue;
       const destination = replyImagePath(directory, url);
       if (!destination) continue;
-      await replyCopies.enqueue(() => copyReplyImage(url, destination));
+      if (url.host === 'local') {
+        await replyCopies.enqueue(() => copyReplyImage(url, destination));
+      } else if (url.host === 'remote') {
+        await replyCopies.enqueue(() =>
+          copyRemoteReplyImage(url, destination, { getRemoteAttachmentCacheDir, resolveRemoteMedia })
+        );
+      }
     } catch {
       // A missing source or a full disk must not affect the turn or other images.
     }
@@ -157,11 +222,43 @@ export const createAttachmentProtocolHandler = ({
     let stats = null;
 
     if (url.hostname === 'remote') {
-      if (typeof resolveRemoteMedia === 'function') {
+      const rawAttachmentDir =
+        typeof getAttachmentDirectoryPath === 'function' ? getAttachmentDirectoryPath() : null;
+      const attachmentDir =
+        typeof rawAttachmentDir === 'string' &&
+        rawAttachmentDir.trim() &&
+        !isUnsafeWindowsPath(rawAttachmentDir)
+          ? path.resolve(rawAttachmentDir.trim())
+          : null;
+      const canonicalAttachmentDir = attachmentDir
+        ? await fs.realpath(attachmentDir).catch(() => null)
+        : null;
+      const snapshot = replyImagePath(attachmentDir, url);
+      if (snapshot && canonicalAttachmentDir) {
+        const canonicalSnapshot = await fs.realpath(snapshot).catch(() => null);
+        const isMediaPreview =
+          canonicalSnapshot &&
+          mediaPreviewExtensions.has(path.extname(canonicalSnapshot).toLowerCase());
+        if (
+          canonicalSnapshot &&
+          isMediaPreview &&
+          isInsideDirectory(canonicalSnapshot, canonicalAttachmentDir)
+        ) {
+          const opened = await openVerifiedRegularFile(canonicalSnapshot);
+          if (opened) {
+            filePath = canonicalSnapshot;
+            fileHandle = opened.handle;
+            stats = opened.stats;
+          }
+        }
+      }
+      if (!fileHandle && typeof resolveRemoteMedia === 'function') {
         const machineId = url.searchParams.get('machineId')?.trim() ?? '';
         const href = url.searchParams.get('href')?.trim() ?? '';
         const threadId = url.searchParams.get('threadId')?.trim() ?? '';
         const projectId = url.searchParams.get('projectId')?.trim() ?? '';
+        const messageId = url.searchParams.get('message')?.trim() ?? '';
+        const source = url.searchParams.get('source')?.trim() ?? '';
         const baseDirs = url.searchParams
           .getAll('baseDir')
           .map((dir) => dir.trim())
@@ -172,6 +269,8 @@ export const createAttachmentProtocolHandler = ({
             href,
             ...(threadId ? { threadId } : {}),
             ...(projectId ? { projectId } : {}),
+            ...(messageId ? { messageId } : {}),
+            ...(source ? { source } : {}),
             ...(baseDirs.length ? { baseDirs } : {}),
             allowStaleCache: Boolean(request.headers.get('range')),
           });

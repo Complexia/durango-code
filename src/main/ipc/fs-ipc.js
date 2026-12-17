@@ -24,6 +24,8 @@ export function registerFsIpc({
   readRepositorySession,
   pushOrionSourceControl,
   runOneShotForModelId,
+  getRemoteAttachmentCacheDir,
+  resolveRemoteMedia,
 }) {
   // Open directory picker
   ipcMain.handle('dialog:openDirectory', async () => {
@@ -1036,7 +1038,10 @@ export function registerFsIpc({
   };
 
   ipcMain.handle('attachment:preserveReplyImages', (_event, urls) =>
-    preserveReplyImages(getAttachmentDirectoryPath(), urls)
+    preserveReplyImages(getAttachmentDirectoryPath(), urls, {
+      getRemoteAttachmentCacheDir,
+      resolveRemoteMedia,
+    })
   );
   ipcMain.handle('attachment:save', saveAttachment);
   ipcMain.handle('attachment:saveImage', saveAttachment);

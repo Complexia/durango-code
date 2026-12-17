@@ -2038,6 +2038,8 @@ app.whenReady().then(async () => {
       mintRelayTicket,
       projectRepoIds,
       getAttachmentDirectoryPath,
+      getBrowserScreenshotsDirectory: () => browserScreenshotsDirectory(),
+      getDeviceScreenshotsDirectory: () => path.join(app.getPath('userData'), 'devices', 'screenshots'),
       getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
       threadGitState: (threadId) => remoteThreadGitState(threadId),
       listAgentQuestions: (threadId) => listAgentQuestions(threadId),
@@ -3007,6 +3009,11 @@ const {
   readRepositorySession,
   pushOrionSourceControl: (...args) => cloudIpc.pushOrionSourceControl(...args),
   runOneShotForModelId,
+  getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
+  resolveRemoteMedia: async (input) => {
+    await remoteControlReady;
+    return fetchRemoteLinkedMedia(input);
+  },
 });
 
 cloudIpc = registerCloudIpc({

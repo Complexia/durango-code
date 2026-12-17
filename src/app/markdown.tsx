@@ -45,26 +45,55 @@ export const markdownUrlTransform = (url: string) =>
     ? url
     : defaultUrlTransform(url);
 
-// Scope only agent replies. File previews, bot messages, and paired machines
-// keep their existing live media resolution.
+// Scope only agent replies. File previews and bot messages keep their live
+// media resolution; agent replies on both local and paired machines snapshot
+// images into attachment storage so workspace cleanup never breaks them.
 export const MarkdownReplyContext = React.createContext<{ id: string; running: boolean } | null>(null);
 
+const isPreservableReplyImage = (src: string) =>
+  imageFileNamePattern.test(src) &&
+  !src.startsWith('//') &&
+  (!/^[a-z][\w+.-]*:/i.test(src) || isLocalFilePath(src) || /^file:\/\//i.test(src));
+
 const localReplyImage = (src: string, baseDirs: string[], messageId: string) => {
-  if (!imageFileNamePattern.test(src) || src.startsWith('//')) return null;
-  if (/^[a-z][\w+.-]*:/i.test(src) && !isLocalFilePath(src) && !/^file:\/\//i.test(src)) return null;
+  if (!isPreservableReplyImage(src)) return null;
   const local = localMediaSrc(src, baseDirs);
   // A workspace may have been detached by the time we reopen the thread.
   const url = local === src ? 'orion-attachment://local/media?' : local + '&';
   return url + new URLSearchParams({ message: messageId, source: decodeMediaPath(src) });
 };
 
+type RemoteReplyMediaTarget = { machineId: string; threadId?: string; projectId?: string };
+
+const remoteReplyImage = (
+  src: string,
+  remoteTarget: RemoteReplyMediaTarget,
+  baseDirs: string[],
+  messageId: string
+) => {
+  if (!isPreservableReplyImage(src)) return null;
+  return remoteMediaSrc(src, remoteTarget, remoteTarget.threadId ? [] : baseDirs, {
+    messageId,
+    source: decodeMediaPath(src),
+  });
+};
+
 // A background thread may never mount, and lazy images may never scroll into
 // view. Collect its images once at completion using the same Markdown parsing
 // and path previews as the transcript, including paths containing spaces.
-export const replyImageUrls = (content: string, baseDirs: string[], messageId: string) => {
+export const replyImageUrls = (
+  content: string,
+  baseDirs: string[],
+  messageId: string,
+  remoteTarget: RemoteReplyMediaTarget | null = null
+) => {
   if (!/\.(?:apng|avif|gif|jpe?g|png|svg|webp)\b/i.test(content)) return [];
   const tree = fromMarkdown(normalizeMarkdownLocalTargets(content)) as MarkdownNode;
   remarkMediaPathPreviews()(tree);
+  const toReplyUrl = (src: string) =>
+    remoteTarget
+      ? remoteReplyImage(src, remoteTarget, baseDirs, messageId)
+      : localReplyImage(src, baseDirs, messageId);
   const urls = new Set<string>();
   const definitions = new Map<string, string>();
   const references = new Set<string>();
@@ -74,7 +103,7 @@ export const replyImageUrls = (content: string, baseDirs: string[], messageId: s
     }
     if (node.type === 'imageReference' && node.identifier) references.add(node.identifier);
     if (node.type === 'image' && node.url) {
-      const url = localReplyImage(node.url, baseDirs, messageId);
+      const url = toReplyUrl(node.url);
       if (url) urls.add(url);
     }
     node.children?.forEach(visit);
@@ -82,19 +111,37 @@ export const replyImageUrls = (content: string, baseDirs: string[], messageId: s
   visit(tree);
   for (const id of references) {
     const src = definitions.get(id);
-    const url = src && localReplyImage(src, baseDirs, messageId);
+    const url = src && toReplyUrl(src);
     if (url) urls.add(url);
   }
   return [...urls];
 };
 
-export const preserveCompletedReplyImages = (content: string, baseDirs: string[], messageId: string) => {
+export const preserveCompletedReplyImages = (
+  content: string,
+  baseDirs: string[],
+  messageId: string,
+  remoteTarget: RemoteReplyMediaTarget | null = null
+): Promise<void> => {
   try {
-    const urls = replyImageUrls(content, baseDirs, messageId);
-    if (urls.length) void window.orion?.preserveReplyImages?.(urls).catch(() => {});
+    const urls = replyImageUrls(content, baseDirs, messageId, remoteTarget);
+    if (urls.length && window.orion?.preserveReplyImages) {
+      return window.orion.preserveReplyImages(urls).catch(() => {});
+    }
   } catch {
     // Malformed Markdown must never interrupt turn completion.
   }
+  return Promise.resolve();
+};
+
+const MAX_REMEMBERED_PRESERVED_URLS = 512;
+const preservedCompletedReplyUrls = new Set<string>();
+const rememberPreservedCompletedUrl = (url: string) => {
+  if (preservedCompletedReplyUrls.size >= MAX_REMEMBERED_PRESERVED_URLS) {
+    const oldest = preservedCompletedReplyUrls.values().next().value;
+    if (oldest !== undefined) preservedCompletedReplyUrls.delete(oldest);
+  }
+  preservedCompletedReplyUrls.add(url);
 };
 
 export const MarkdownMedia: React.FC<{
@@ -108,10 +155,23 @@ export const MarkdownMedia: React.FC<{
   const sourceAccount = useSourceAttachmentAccount();
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const reply = useContext(MarkdownReplyContext);
-  const replyUrl = reply && !remoteTarget && src ? localReplyImage(src, baseDirs, reply.id) : null;
-  // A screenshot shown mid-turn can be gone by the time the agent finishes.
+  const replyUrl =
+    reply && src
+      ? remoteTarget
+        ? remoteReplyImage(src, remoteTarget, baseDirs, reply.id)
+        : localReplyImage(src, baseDirs, reply.id)
+      : null;
+  // Snapshot images both while streaming (a screenshot shown mid-turn can be
+  // gone by the time the agent finishes) and when viewing a completed reply
+  // whose snapshot was not captured yet (e.g. remote mirrors or older threads)
+  // before workspace cleanup runs.
   React.useEffect(() => {
-    if (reply?.running && replyUrl) void window.orion?.preserveReplyImages?.([replyUrl]).catch(() => {});
+    if (!replyUrl) return;
+    if (!reply?.running) {
+      if (preservedCompletedReplyUrls.has(replyUrl)) return;
+      rememberPreservedCompletedUrl(replyUrl);
+    }
+    void window.orion?.preserveReplyImages?.([replyUrl]).catch(() => {});
   }, [reply?.running, replyUrl]);
   if (!src) return null;
 
@@ -123,9 +183,10 @@ export const MarkdownMedia: React.FC<{
     sourceAttachmentSrc(src, sourceAccount) ??
     (/^(https?|data|blob|orion-attachment|orion-source-attachment):/i.test(src)
       ? src
-      : remoteTarget
-        ? remoteMediaSrc(src, remoteTarget, remoteTarget.threadId ? [] : baseDirs)
-        : replyUrl ?? localMediaSrc(src, baseDirs));
+      : replyUrl ??
+        (remoteTarget
+          ? remoteMediaSrc(src, remoteTarget, remoteTarget.threadId ? [] : baseDirs)
+          : localMediaSrc(src, baseDirs)));
 
   // A preview of a path the agent only mentioned disappears when the file
   // isn't there; an image the agent embedded keeps its broken-image marker.
