@@ -89,8 +89,21 @@ export const selectPlatformArtifacts = (osName, artifactPaths) => {
   return byFormat;
 };
 
+// Publish a usable download and feed before starting Docker. An Arch build
+// or upload failure must still fail CI so the missing package can be retried.
+export async function publishLinuxPackages({ artifactPaths, upload, publish, buildPacman }) {
+  const debs = artifactPaths.filter((file) => artifactFormat(file) === 'deb');
+  if (debs.length !== 1) throw new Error(`Expected one Linux .deb, found ${debs.length}`);
+  await upload('deb', debs[0]);
+  await publish({ pendingArch: true });
+  const pacman = await buildPacman(debs[0]);
+  await upload('pacman', pacman);
+  await publish();
+}
+
 export const buildPlatformManifest = ({ version, osName, arch, releasedAt, artifacts, signed, releaseNotes = [] }) => {
   const formats = platformFormats[osName];
+  const updates = formats.updates.filter((format) => artifacts.some((artifact) => artifact.format === format));
   return {
     product: productName,
     version,
@@ -103,8 +116,8 @@ export const buildPlatformManifest = ({ version, osName, arch, releasedAt, artif
     download: formats.download,
     // `update` is the first update format, for readers that predate
     // `updates`.
-    update: formats.updates[0],
-    updates: formats.updates,
+    update: updates[0],
+    updates,
     // One line per change (scripts/release-notes.mjs); the update feed passes
     // them to electron-updater as `releaseNotes`.
     releaseNotes,

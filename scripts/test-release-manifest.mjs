@@ -7,6 +7,7 @@ import {
   isReleaseVersion,
   platformLatestKey,
   platformManifestKey,
+  publishLinuxPackages,
   releaseArtifactLocation,
   releaseOsName,
   selectPlatformArtifacts,
@@ -107,6 +108,44 @@ assert.equal(linux.download, 'deb');
 assert.equal(linux.update, 'deb');
 assert.deepEqual(linux.updates, ['deb', 'pacman']);
 assert.equal(linux.artifacts.pacman.key, 'releases/v1.2.4-rc.1/linux/x64/Durango-Code-1.2.4-rc.1-linux-x64.pacman');
+
+// Docker and Arch upload failures leave a Debian-only release and fail
+// the job. A failed Debian upload must never advance either manifest.
+for (const failAt of ['deb', 'build', 'pacman', null]) {
+  const uploads = [];
+  const published = [];
+  const failure = new Error('release step failed');
+  const release = publishLinuxPackages({
+    artifactPaths: ['out/app.deb'],
+    upload(format, file) {
+      assert.equal(file, `out/app.${format}`);
+      if (failAt === format) throw failure;
+      uploads.push(artifact('linux', 'x64', format));
+    },
+    publish({ pendingArch = false } = {}) {
+      const manifest = buildPlatformManifest({ version: '1.2.3', osName: 'linux', arch: 'x64', artifacts: uploads });
+      assert.equal(manifest.download, 'deb');
+      assert.equal(manifest.update, 'deb');
+      assert.deepEqual(manifest.updates, Object.keys(manifest.artifacts));
+      assert.equal(pendingArch, !manifest.artifacts.pacman);
+      published.push(manifest.updates);
+    },
+    buildPacman(deb) {
+      assert.equal(deb, 'out/app.deb');
+      assert.deepEqual(published, [['deb']]);
+      if (failAt === 'build') throw failure;
+      return 'out/app.pacman';
+    },
+  });
+  if (failAt) await assert.rejects(release, (error) => error === failure);
+  else await release;
+  if (failAt === 'deb') assert.deepEqual(published, []);
+  else if (failAt) assert.deepEqual(published, [['deb']]);
+  else assert.deepEqual(published, [['deb'], ['deb', 'pacman']]);
+}
+for (const artifactPaths of [[], ['a.deb', 'b.deb']]) {
+  await assert.rejects(publishLinuxPackages({ artifactPaths }), (error) => error.message.includes('Expected one Linux .deb'));
+}
 
 // The legacy latest.json keeps the shape older orion-next deploys read.
 const mac = buildPlatformManifest({

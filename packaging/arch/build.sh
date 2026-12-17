@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Arch Linux package from a release's .deb:
 #   packaging/arch/build.sh <path/to.deb> <version> <output dir>
-# makepkg runs in an archlinux:base-devel container (Docker), so this works
+# makepkg runs in the Arch Linux base-devel container (Docker), so this works
 # on the Ubuntu release runner. The package is written as
 # <output dir>/durango-code-<version>-x86_64.pacman, the extension
 # electron-updater looks for in latest-linux.yml.
@@ -17,10 +17,22 @@ trap 'rm -rf "$work"' EXIT
 cp "$deb" "$work/durango-code.deb"
 # pacman versions cannot contain '-': 1.2.3-rc.1 becomes 1.2.3rc.1, which
 # pacman still orders before 1.2.3.
-sed "s/^pkgver=.*/pkgver=${version//-/}/" "$here/PKGBUILD" > "$work/PKGBUILD"
+while IFS= read -r line; do
+  if [[ "$line" == pkgver=* ]]; then
+    line="pkgver=${version//-/}"
+  fi
+  printf '%s\n' "$line"
+done < "$here/PKGBUILD" > "$work/PKGBUILD"
 chmod -R a+rwX "$work"
 
-docker run --rm --platform linux/amd64 -v "$work:/build" archlinux:base-devel bash -euc '
+# Prefer Arch's own registry. Fall back only on pull failure, never on
+# makepkg errors, which should surface directly in the release job.
+image=ghcr.io/archlinux/archlinux:base-devel
+if ! docker pull --platform linux/amd64 "$image"; then
+  image=archlinux:base-devel
+  docker pull --platform linux/amd64 "$image"
+fi
+docker run --rm --platform linux/amd64 -v "$work:/build" "$image" bash -euc '
   useradd -m builder
   cd /build
   # --nodeps: the dependencies matter on install, not for repackaging.

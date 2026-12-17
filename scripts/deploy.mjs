@@ -20,6 +20,7 @@ import {
   legacyLatestKey,
   platformLatestKey,
   platformManifestKey,
+  publishLinuxPackages,
   productName,
   releaseArtifactLocation,
   releaseOsName,
@@ -120,12 +121,6 @@ process.env.DURANGO_RELEASE_NOTES = JSON.stringify(releaseNotes);
 if (!isResume) {
   await fs.rm(path.join(rootDir, 'out', 'make'), { recursive: true, force: true });
   run('bun', ['run', 'make', '--', `--platform=${platform}`, `--arch=${arch}`]);
-  if (osName === 'linux') {
-    // The Arch Linux package repackages the .deb (needs Docker).
-    const debPath = (await findArtifacts(path.join(rootDir, 'out', 'make'))).find((entry) => entry.endsWith('.deb'));
-    if (!debPath) throw new Error('Linux release did not produce a .deb to repackage for Arch Linux');
-    run('bash', [path.join(rootDir, 'packaging', 'arch', 'build.sh'), debPath, version, path.join(rootDir, 'out', 'make', 'pacman', arch)]);
-  }
 }
 
 const artifactPaths = await findArtifacts(path.join(rootDir, 'out', 'make'));
@@ -147,8 +142,6 @@ if (isMacRelease) {
   await assessMacApp(macAppPath);
 }
 
-const releaseArtifacts = selectPlatformArtifacts(osName, artifactPaths);
-
 const client = new S3Client({
   region: 'auto',
   endpoint: config.endpoint,
@@ -161,7 +154,29 @@ const client = new S3Client({
 const releasedAt = new Date().toISOString();
 const artifacts = [];
 
-for (const [format, artifactPath] of releaseArtifacts) {
+if (osName === 'linux' && !isResume) {
+  await publishLinuxPackages({
+    artifactPaths,
+    upload: uploadArtifact,
+    publish: publishManifest,
+    buildPacman(debPath) {
+      const out = path.join(rootDir, 'out', 'make', 'pacman', arch);
+      run('bash', [path.join(rootDir, 'packaging', 'arch', 'build.sh'), debPath, version, out]);
+      return path.join(out, `durango-code-${version}-x86_64.pacman`);
+    },
+  });
+} else {
+  for (const [format, artifactPath] of selectPlatformArtifacts(osName, artifactPaths)) {
+    await uploadArtifact(format, artifactPath);
+  }
+  await publishManifest();
+}
+
+if (ciRelease) {
+  await watchCiRelease(rootDir, ciRelease);
+}
+
+async function uploadArtifact(format, artifactPath) {
   const { fileName, key } = releaseArtifactLocation({ version, osName, arch, format });
   const stat = await fs.stat(artifactPath);
   const sha256 = await sha256File(artifactPath);
@@ -220,21 +235,20 @@ for (const [format, artifactPath] of releaseArtifacts) {
   console.log(`Uploaded ${key}`);
 }
 
-const manifest = buildPlatformManifest({ version, osName, arch, releasedAt, artifacts, signed: macSignedRelease, releaseNotes });
+async function publishManifest({ pendingArch = false } = {}) {
+  const manifest = buildPlatformManifest({ version, osName, arch, releasedAt, artifacts, signed: macSignedRelease, releaseNotes });
 
-await uploadJson(client, config.bucket, platformManifestKey({ version, osName, arch }), manifest, 'public, max-age=31536000, immutable');
-if (publishLatest) {
-  await uploadJson(client, config.bucket, platformLatestKey({ osName, arch }), manifest, 'no-store');
-  if (isMacRelease) {
-    await uploadJson(client, config.bucket, legacyLatestKey, buildLegacyMacManifest(manifest), 'no-store');
+  const cacheControl = pendingArch ? 'no-store' : 'public, max-age=31536000, immutable';
+  await uploadJson(client, config.bucket, platformManifestKey({ version, osName, arch }), manifest, cacheControl);
+  if (publishLatest) {
+    await uploadJson(client, config.bucket, platformLatestKey({ osName, arch }), manifest, 'no-store');
+    if (isMacRelease) {
+      await uploadJson(client, config.bucket, legacyLatestKey, buildLegacyMacManifest(manifest), 'no-store');
+    }
+    console.log(`Published ${productName} ${version} for ${osName}-${arch}`);
+  } else {
+    console.log(`Uploaded prerelease ${productName} ${version} for ${osName}-${arch}; the latest ${osName} release is unchanged`);
   }
-  console.log(`Published ${productName} ${version} for ${osName}-${arch}`);
-} else {
-  console.log(`Uploaded prerelease ${productName} ${version} for ${osName}-${arch}; the latest ${osName} release is unchanged`);
-}
-
-if (ciRelease) {
-  await watchCiRelease(rootDir, ciRelease);
 }
 
 function parseArgs(argv) {
