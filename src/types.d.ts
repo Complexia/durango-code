@@ -3055,7 +3055,6 @@ type OrionCodexBrowserIntegrationStatus = {
         runId?: string;
         clientUserMessageId?: string;
         codexQueued?: boolean;
-        codexChatDispatch?: boolean;
         threadId: string;
         /** The transcript message the run writes to (forwarded to remote controllers). */
         outputMessageId?: string;

@@ -53,6 +53,7 @@ async function test() {
   assert.deepEqual(stopping.params('turn/interrupt'), { threadId: 'T', turnId: 'compacting' });
   const fork = await run({ forkSession: true, codexLastTurnId: 'previous' });
   assert.equal(fork.params('thread/fork').lastTurnId, 'previous');
+  assert.equal(fork.params('thread/fork').config['features.instant_interrupt'], false);
   assert.equal(fork.params('turn/start').threadId, 'fork');
   assert.deepEqual(fork.sessions, ['fork']);
   const aside = await run({ aside: true });
@@ -68,6 +69,7 @@ async function test() {
   const queueContexts = new Map();
   const fresh = await run(settingsInput, {}, { resumeSessionId: null, queueContexts });
   assert.equal(fresh.params('thread/start').config.developer_instructions, 'Separate config');
+  assert.equal(fresh.params('thread/start').config['features.instant_interrupt'], false);
   const first = fresh.params('turn/start');
   assert.deepEqual(first.input, [{ type: 'text', text: 'question' }]);
   const preferences = first.additionalContext['durango-preferences'];
@@ -134,6 +136,7 @@ async function test() {
   plan.send('item/completed', { item: { type: 'plan', id: 'p', text: 'steps' } });
   assert.deepEqual(plan.events, ['steps', 'plan']);
   const resumed = await run({}, { 'thread/resume': { thread: { id: 'T' }, collaborationMode: { mode: 'plan' } } });
+  assert.equal(resumed.params('thread/resume').config['features.instant_interrupt'], false);
   assert.equal(resumed.params('turn/start').collaborationMode.mode, 'default');
 
   const opts = { providerOptions: { codexAskForApproval: true, codexStepSwitching: true } };

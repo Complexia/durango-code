@@ -59,10 +59,9 @@ export const codexAppServerConfig = (model, input) => {
     service_tier: codexServiceTierForModel(model, input.codexServiceTier),
     ...codexPersonalizationConfig(options),
     ...codexModelConfig(model, options),
+    // Let in-flight tools finish on turn/steer. Stop still sends turn/interrupt.
+    'features.instant_interrupt': false,
   };
-  // Codex can interrupt a running tool on native turn/steer. Chat directions
-  // must leave it running. Keep this override local to Chat-started runs.
-  if (input.codexChatDispatch) config['features.instant_interrupt'] = false;
   if (options.codexStepSwitching === true && !input.aside) config['features.step_model_switching'] = true;
   if (options.networkAccess) config['sandbox_workspace_write.network_access'] = true;
   if (options.webSearch) config['tools.web_search'] = true;

@@ -941,7 +941,6 @@ const App: React.FC = () => {
         botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
         turnOptions?: {
           followUpAccess?: RemoteCommandRequest['command']['accessMode'];
-          chatDispatch?: boolean;
           codexCompact?: boolean;
           codexPlan?: boolean;
           queuedMessageId?: string;
@@ -5395,7 +5394,6 @@ const App: React.FC = () => {
       // user message bubble to the main chat transcript).
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
-        chatDispatch?: boolean;
         codexCompact?: boolean;
         codexPlan?: boolean;
         queuedMessageId?: string;
@@ -5843,7 +5841,6 @@ const App: React.FC = () => {
               codexUserText: !omitUserMessage && /(^\s*\/|\$|\[@)/.test(promptText) ? promptText : '',
               ...(!omitUserMessage ? { clientUserMessageId } : {}),
               ...(turnOptions?.queuedMessageId ? { codexQueued: true } : {}),
-              ...(turnOptions?.chatDispatch ? { codexChatDispatch: true } : {}),
               codexReasoningEffort: getEffectiveCodexReasoningEffort(model, thread.codexReasoningEffort),
               codexServiceTier: thread.codexServiceTier ?? defaultCodexServiceTier,
             }
@@ -5987,7 +5984,6 @@ const App: React.FC = () => {
       botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
-        chatDispatch?: boolean;
         codexCompact?: boolean;
         codexPlan?: boolean;
         queuedMessageId?: string;
@@ -10188,7 +10184,6 @@ const App: React.FC = () => {
               remoteBotTurnTrigger,
               {
                 shouldCancel: isRemoteTurnCancelled,
-                chatDispatch: fromChat,
                 followUpAccess,
                 ...(typeof command.hopDepth === 'number' ||
                 (Array.isArray(command.remoteOriginChain) && command.remoteOriginChain.length > 0) ||
