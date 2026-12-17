@@ -25,6 +25,7 @@ import {
 } from '../chat-inference-harnesses.js';
 import { createChatInferenceWorker } from '../chat-inference-worker.js';
 import { museAuthFilePath } from '../provider-updates.js';
+import { getCachedAntigravityAcpInfo } from '../antigravity-models-probe.js';
 import { createDispatchRendererCommandRequester } from '../headless-dispatch.js';
 import { getCachedProviderUsageLimits } from '../provider-usage-limits.js';
 import { claudeRateLimits } from '../usage-limits.js';
@@ -1062,6 +1063,10 @@ export function registerDurangoIpc({
   };
   const readChatInferenceAuthHints = async () => {
     const hints = {};
+    const agyTier = getCachedAntigravityAcpInfo()?.planTier;
+    if (agyTier?.name) {
+      hints.antigravity = { authMode: 'subscription', planLabel: agyTier.name };
+    }
     if (process.env.META_API_KEY) {
       hints.muse = { authMode: 'api_key' };
     } else {

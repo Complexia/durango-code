@@ -204,12 +204,22 @@ export function useAppLifecycleAndAuth({
   const providerUpdatesCheckedOnceRef = useRef(false);
   const providerUpdatesInteractiveCheckedRef = useRef(false);
   const providerUpdatesCheckingRef = useRef(false);
+  const providerUpdatesInteractiveCheckingRef = useRef(false);
   const providerUpdatesSeqRef = useRef(0);
+  const providerUpdatesInteractiveSeqRef = useRef(0);
+  const inProvidersTabRef = useRef(false);
+  inProvidersTabRef.current = Boolean(settingsOpen && settingsTab === 'providers');
   const refreshProviderUpdates = useCallback(async (options?: { background?: boolean }) => {
     if (!window.orion?.checkProviderUpdates) return;
     const background = options?.background === true;
+    // Never let a background tick supersede an in-flight interactive check.
+    if (background && providerUpdatesInteractiveCheckingRef.current) return;
     const seq = ++providerUpdatesSeqRef.current;
+    const interactiveSeq = background ? 0 : ++providerUpdatesInteractiveSeqRef.current;
     providerUpdatesCheckingRef.current = true;
+    if (!background) {
+      providerUpdatesInteractiveCheckingRef.current = true;
+    }
     setProviderUpdatesChecking(true);
     try {
       const nextState = await window.orion.checkProviderUpdates({
@@ -226,6 +236,9 @@ export function useAppLifecycleAndAuth({
       if (seq !== providerUpdatesSeqRef.current) return;
       setProviderUpdateState(null);
     } finally {
+      if (!background && interactiveSeq === providerUpdatesInteractiveSeqRef.current) {
+        providerUpdatesInteractiveCheckingRef.current = false;
+      }
       if (seq === providerUpdatesSeqRef.current) {
         providerUpdatesCheckingRef.current = false;
         setProviderUpdatesChecking(false);
@@ -404,7 +417,9 @@ export function useAppLifecycleAndAuth({
   useEffect(() => {
     if (!storeHydrated) return undefined;
     if (providerUpdatesCheckedOnceRef.current || providerUpdatesCheckingRef.current) {
-      void refreshProviderUpdates({ background: !providerUpdatesInteractiveCheckedRef.current });
+      void refreshProviderUpdates({
+        background: !providerUpdatesInteractiveCheckedRef.current && !inProvidersTabRef.current,
+      });
       return undefined;
     }
     const timer = window.setTimeout(() => {
@@ -418,9 +433,11 @@ export function useAppLifecycleAndAuth({
   }, [storeHydrated, refreshProviderUpdates]);
 
   // Opening Settings → Providers checks live provider auth/status once even if
-  // the boot check already ran in lightweight background mode.
+  // a lightweight background check already ran or is currently in flight.
   useEffect(() => {
-    if (!storeHydrated || providerUpdatesInteractiveCheckedRef.current || providerUpdatesCheckingRef.current) return;
+    if (!storeHydrated || providerUpdatesInteractiveCheckedRef.current || providerUpdatesInteractiveCheckingRef.current) {
+      return;
+    }
     if (settingsOpen && settingsTab === 'providers') void refreshProviderUpdates();
   }, [storeHydrated, settingsOpen, settingsTab, refreshProviderUpdates]);
 
@@ -453,8 +470,9 @@ export function useAppLifecycleAndAuth({
       if (storeHydrated) {
         if (!onboardingCompleted) void refreshDetectedProviders();
         const isAntigravityAuth = !event?.providerId || event.providerId === 'antigravity';
-        const inProvidersTab = settingsOpen && settingsTab === 'providers';
-        void refreshProviderUpdates({ background: !isAntigravityAuth && !inProvidersTab });
+        const needsProvidersInteractive =
+          settingsOpen && settingsTab === 'providers' && !providerUpdatesInteractiveCheckedRef.current;
+        void refreshProviderUpdates({ background: !isAntigravityAuth && !needsProvidersInteractive });
       }
     });
   }, [onboardingCompleted, refreshAgentModels, refreshDetectedProviders, refreshProviderUpdates, settingsOpen, settingsTab, storeHydrated]);

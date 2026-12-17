@@ -233,6 +233,7 @@ let cachedAntigravityAcpInfo = {
   supportsLogout: false,
   updatedAt: 0,
   probedAuth: false,
+  probedTier: false,
 };
 
 export const setAntigravityClientVersion = (version) => {
@@ -256,6 +257,7 @@ export const getCachedAntigravityAcpInfo = () => ({
   supportsLogout: cachedAntigravityAcpInfo.supportsLogout,
   updatedAt: cachedAntigravityAcpInfo.updatedAt,
   probedAuth: cachedAntigravityAcpInfo.probedAuth,
+  probedTier: cachedAntigravityAcpInfo.probedTier,
 });
 
 const planTierListeners = new Set();
@@ -292,6 +294,7 @@ export const setCachedAntigravityPlanTier = (tier, { expectedGeneration } = {}) 
   cachedAntigravityAcpInfo = {
     ...cachedAntigravityAcpInfo,
     planTier: normalized,
+    probedTier: true,
     updatedAt: Date.now(),
   };
   if (changed) {
@@ -338,6 +341,7 @@ export const clearCachedAntigravityAcpInfo = ({ keepAuthCapabilities = false } =
     supportsLogout: keepAuthCapabilities ? cachedAntigravityAcpInfo.supportsLogout : false,
     updatedAt: 0,
     probedAuth: keepAuthCapabilities ? cachedAntigravityAcpInfo.probedAuth : false,
+    probedTier: false,
   };
   if (hadTier) {
     emitPlanTierChanged(null);

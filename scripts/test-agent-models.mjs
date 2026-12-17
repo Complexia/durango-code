@@ -725,8 +725,13 @@ assert.deepEqual(
   const beforeInvalidate = discoveries;
   invalidateAgentModelsCache();
   assert.equal((await getAgentModels()).length, refreshed.length, 'an invalidated catalog should still answer immediately');
+  assert.equal(discoveries, beforeInvalidate + 1, 'an invalidated background read should start one background discovery');
   await getAgentModels({ fresh: true });
-  assert.equal(discoveries, beforeInvalidate + 1, 'a fresh request after invalidation should await one new discovery');
+  assert.equal(
+    discoveries,
+    beforeInvalidate + 2,
+    'an explicit fresh request must supersede an in-flight non-fresh discovery so live probes (e.g. Codex) run'
+  );
 
   // Clearing a provider's discovered catalog (logout / account switch) must
   // drop both in-memory and persisted entries so signed-out empty discovery
@@ -1215,19 +1220,23 @@ assert.equal(
   assert.equal(preserved.length, fullAntigravity.length, 'failed confirmation retry preserves previous full Antigravity catalog');
 
   // Concurrent `fresh: true` refreshes must deduplicate onto the same in-flight
-  // discovery instead of spawning duplicate `agy acp` probes in parallel.
+  // discovery, a `fresh: true` call must supersede an in-flight `fresh: false`
+  // discovery, and `invalidateAgentModelsCache()` must cancel an in-flight fresh
+  // discovery so the next fresh call probes again.
   const dedupeCacheDir = await mkdtemp(path.join(os.tmpdir(), 'orion-models-dedupe-'));
   try {
-    let freshCalls = 0;
-    let releaseFresh;
-    const freshGate = new Promise((resolve) => {
-      releaseFresh = resolve;
-    });
+    const seenFreshFlags = [];
+    let releaseCurrent;
+    const armGate = () =>
+      new Promise((resolve) => {
+        releaseCurrent = resolve;
+      });
+    let activeGate = armGate();
     await configureAgentModelsCache(path.join(dedupeCacheDir, 'models.json'), {
       discoverers: {
-        antigravity: async () => {
-          freshCalls += 1;
-          await freshGate;
+        antigravity: async ({ fresh } = {}) => {
+          seenFreshFlags.push(Boolean(fresh));
+          await activeGate;
           return [
             {
               id: 'antigravity:gemini-4-neon',
@@ -1242,12 +1251,57 @@ assert.equal(
       },
     });
     invalidateAgentModelsCache();
+    // 1. Concurrent `fresh: true` calls share one in-flight probe.
     const p1 = getAgentModels({ fresh: true });
     const p2 = getAgentModels({ fresh: true });
-    releaseFresh();
+    releaseCurrent();
     const [m1, m2] = await Promise.all([p1, p2]);
-    assert.equal(freshCalls, 1, 'concurrent fresh refreshes must share one in-flight probe');
+    assert.deepEqual(seenFreshFlags, [true], 'concurrent fresh refreshes must share one in-flight probe');
     assert.equal(m1.length, m2.length);
+
+    // 2. `fresh: true` supersedes an in-flight `fresh: false` full discovery.
+    seenFreshFlags.length = 0;
+    const bgGate = armGate();
+    const releaseBg = releaseCurrent;
+    activeGate = bgGate;
+    invalidateAgentModelsCache();
+    const bgPromise = getAgentModels({ fresh: false });
+    await Promise.resolve();
+    const freshGate = armGate();
+    const releaseFresh = releaseCurrent;
+    activeGate = freshGate;
+    const freshPromise = getAgentModels({ fresh: true });
+    releaseBg();
+    releaseFresh();
+    await Promise.all([bgPromise, freshPromise]);
+    assert.deepEqual(
+      seenFreshFlags,
+      [false, true],
+      'fresh: true must supersede an in-flight fresh: false discovery instead of coalescing onto it'
+    );
+
+    // 3. `invalidateAgentModelsCache()` resets in-flight fresh tracking so a
+    // subsequent fresh call starts a new probe.
+    seenFreshFlags.length = 0;
+    const firstFreshGate = armGate();
+    const releaseFirstFresh = releaseCurrent;
+    activeGate = firstFreshGate;
+    invalidateAgentModelsCache();
+    const invalidatedP1 = getAgentModels({ fresh: true });
+    await Promise.resolve();
+    invalidateAgentModelsCache();
+    const secondFreshGate = armGate();
+    const releaseSecondFresh = releaseCurrent;
+    activeGate = secondFreshGate;
+    const invalidatedP2 = getAgentModels({ fresh: true });
+    releaseFirstFresh();
+    releaseSecondFresh();
+    await Promise.all([invalidatedP1, invalidatedP2]);
+    assert.deepEqual(
+      seenFreshFlags,
+      [true, true],
+      'invalidateAgentModelsCache must allow a new fresh probe to supersede an invalidated in-flight one'
+    );
     await new Promise((resolve) => setTimeout(resolve, 30));
   } finally {
     await rm(dedupeCacheDir, { recursive: true, force: true }).catch(() => {});

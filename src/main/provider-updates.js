@@ -874,12 +874,25 @@ export const normalizeEnabledProviderIds = (input) => {
 const ANTIGRAVITY_ACP_INFO_TTL_MS = 60 * 60 * 1000;
 let lastAntigravityAuthSnapshot = null; // { auth, authGeneration }
 
+const recordAntigravityAuthSnapshot = (auth, generation) => {
+  // Only cache definitive auth results (never transient errors/timeouts/unknown)
+  // and drop results whose auth generation changed while the probe was in flight.
+  if (typeof auth?.authenticated !== 'boolean') return;
+  if (auth.status !== 'authenticated' && auth.status !== 'unauthenticated') return;
+  if (generation !== getAntigravityAuthGeneration()) return;
+  lastAntigravityAuthSnapshot = { auth, authGeneration: generation };
+};
+
 const cachedAntigravityAuthForBackground = (cachedAcp) => {
   const generation = getAntigravityAuthGeneration();
-  if (lastAntigravityAuthSnapshot && lastAntigravityAuthSnapshot.authGeneration === generation) {
-    return lastAntigravityAuthSnapshot.auth;
-  }
+  const snapshot =
+    lastAntigravityAuthSnapshot && lastAntigravityAuthSnapshot.authGeneration === generation
+      ? lastAntigravityAuthSnapshot.auth
+      : null;
+  // Prefer a live ACP plan tier over any older `authenticated: false` snapshot
+  // (e.g. if a turn or ACP probe succeeded without bumping auth generation).
   if (cachedAcp?.planTier) {
+    if (snapshot?.authenticated === true) return snapshot;
     return {
       authenticated: true,
       status: 'authenticated',
@@ -887,6 +900,7 @@ const cachedAntigravityAuthForBackground = (cachedAcp) => {
       detail: 'Signed in',
     };
   }
+  if (snapshot) return snapshot;
   return {
     authenticated: null,
     status: 'unknown',
@@ -935,7 +949,7 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
     !force &&
     cached.probedAuth &&
     Date.now() - cached.updatedAt < ANTIGRAVITY_ACP_INFO_TTL_MS &&
-    (!includeTier || cached.planTier !== null);
+    (!includeTier || cached.probedTier || cached.planTier !== null);
   if (isFresh) {
     return {
       ok: true,
@@ -999,9 +1013,7 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null, { b
     } else {
       const generation = getAntigravityAuthGeneration();
       auth = await getProviderAuthStatus(config);
-      if (generation === getAntigravityAuthGeneration()) {
-        lastAntigravityAuthSnapshot = { auth, authGeneration: generation };
-      }
+      recordAntigravityAuthSnapshot(auth, generation);
       if (auth.authenticated === false) {
         setCachedAntigravityPlanTier(null, { expectedGeneration: generation });
       }
@@ -1179,7 +1191,11 @@ export const detectProvider = async (config, enabledProviderIds = null) => {
       },
     };
   }
+  const generation = config.id === 'antigravity' ? getAntigravityAuthGeneration() : null;
   const auth = await getProviderAuthStatus(config);
+  if (config.id === 'antigravity') {
+    recordAntigravityAuthSnapshot(auth, generation);
+  }
   return {
     id: config.id,
     label: config.label,

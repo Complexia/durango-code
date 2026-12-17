@@ -13,6 +13,7 @@ import {
   logoutAntigravityOverAcp,
   probeAntigravityAcpMetadata,
   setAntigravityClientVersion,
+  setCachedAntigravityPlanTier,
 } from '../src/main/antigravity-models-probe.js';
 import {
   antigravitySignInFiles,
@@ -31,7 +32,9 @@ import {
   authenticateProviderTool,
   cancelAntigravityLogin,
   checkProviderUpdate,
+  checkProviderUpdates,
   detectHeadlessEnvironment,
+  detectProvider,
   disposeAntigravityLogin,
   isMiseInstall,
   isNativeClaudeInstall,
@@ -39,6 +42,7 @@ import {
   miseUpgradeCommand,
   parseJsonFromOutput,
   parseProviderAuthStatusOutput,
+  providerUpdateCheckPromises,
   providerUpdaterConfigs,
   readClaudeUpdateChannel,
   readCliVersion,
@@ -400,6 +404,118 @@ exit 1
     .split(/\r?\n/)
     .slice(bgInvocations.length + fgInvocations.length);
   assert.deepEqual(afterBgInvocations, ['--version']);
+
+  // `detectProvider` records signed-out Antigravity auth so subsequent background
+  // update checks preserve `authenticated: false` (never clobbering onboarding's
+  // Credits on-ramp into indeterminate `authenticated: null`), while a live
+  // `planTier` takes precedence over an older `authenticated: false` snapshot,
+  // and transient errors (`authenticated: null`) are never cached.
+  clearCachedAntigravityAcpInfo();
+  const signedOutAgyCommand = path.join(fixtureDir, 'agy-signed-out-fixture');
+  await writeFile(
+    signedOutAgyCommand,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '1.5.32\n'
+  exit 0
+fi
+if [ "$1" = "models" ]; then
+  printf 'You are not logged into Antigravity.\n' >&2
+  exit 1
+fi
+exit 1
+`,
+    'utf8'
+  );
+  await chmod(signedOutAgyCommand, 0o755);
+  const signedOutAgyConfig = {
+    id: 'antigravity',
+    label: 'Antigravity',
+    command: signedOutAgyCommand,
+    statusCommand: ['models'],
+    readLatestVersion: async () => '1.5.32',
+  };
+  const detectedSignedOut = await detectProvider(signedOutAgyConfig);
+  assert.equal(detectedSignedOut.auth.authenticated, false);
+  const bgAfterDetectSignedOut = await checkProviderUpdate(signedOutAgyConfig, null, { background: true });
+  assert.equal(
+    bgAfterDetectSignedOut.auth.authenticated,
+    false,
+    'background check after detectProvider must preserve definitive signed-out state'
+  );
+  // A live ACP planTier from an active turn supersedes the older signed-out snapshot.
+  setCachedAntigravityPlanTier({ name: 'Pro', id: 'pro', upgradeUri: null });
+  const bgAfterLiveTier = await checkProviderUpdate(signedOutAgyConfig, null, { background: true });
+  assert.equal(
+    bgAfterLiveTier.auth.authenticated,
+    true,
+    'live cached ACP planTier must take precedence over an older authenticated:false snapshot'
+  );
+  // Clearing ACP info bumps auth generation and invalidates the cached auth snapshot + probedTier.
+  clearCachedAntigravityAcpInfo();
+  assert.equal(getCachedAntigravityAcpInfo().probedTier, false);
+  const bgAfterClear = await checkProviderUpdate(signedOutAgyConfig, null, { background: true });
+  assert.equal(bgAfterClear.auth.authenticated, null);
+
+  // Transient/empty-output probe (`status: 'unknown'`) must not overwrite a
+  // cached definitive auth snapshot.
+  const emptyErrorAgyCommand = path.join(fixtureDir, 'agy-empty-error-fixture');
+  await writeFile(
+    emptyErrorAgyCommand,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '1.5.32\n'
+  exit 0
+fi
+exit 0
+`,
+    'utf8'
+  );
+  await chmod(emptyErrorAgyCommand, 0o755);
+  await checkProviderUpdate(agyFixtureConfig, null, { background: false });
+  const unknownFg = await checkProviderUpdate(
+    {
+      id: 'antigravity',
+      label: 'Antigravity',
+      command: emptyErrorAgyCommand,
+      statusCommand: ['models'],
+      readLatestVersion: async () => '1.5.32',
+    },
+    null,
+    { background: false }
+  );
+  assert.equal(unknownFg.auth.status, 'unknown');
+  const bgAfterUnknown = await checkProviderUpdate(agyFixtureConfig, null, { background: true });
+  assert.equal(
+    bgAfterUnknown.auth.authenticated,
+    true,
+    'indeterminate status:unknown probe must not overwrite cached authenticated snapshot'
+  );
+  clearCachedAntigravityAcpInfo();
+
+  // `checkProviderUpdates` deduplication: background callers join an in-flight
+  // foreground check, while foreground callers do not join an in-flight background check.
+  const fakeFg = new Promise(() => {});
+  const fakeBg = new Promise(() => {});
+  providerUpdateCheckPromises.set('antigravity|fg', fakeFg);
+  assert.equal(
+    checkProviderUpdates({ enabledProviderIds: ['antigravity'], background: true }),
+    fakeFg,
+    'background checkProviderUpdates must reuse an in-flight foreground check'
+  );
+  assert.equal(
+    checkProviderUpdates({ enabledProviderIds: ['antigravity'], background: false }),
+    fakeFg,
+    'foreground checkProviderUpdates must reuse an in-flight foreground check'
+  );
+  providerUpdateCheckPromises.delete('antigravity|fg');
+  providerUpdateCheckPromises.set('antigravity|bg', fakeBg);
+  assert.equal(
+    checkProviderUpdates({ enabledProviderIds: ['antigravity'], background: true }),
+    fakeBg,
+    'background checkProviderUpdates must reuse an in-flight background check'
+  );
+  providerUpdateCheckPromises.delete('antigravity|bg');
 
   const controller = new AbortController();
   const chunks = [];

@@ -52,7 +52,9 @@ export const providerSignInFiles = (env = process.env, homeDir = home()) => ({
 // disposing warm `agy acp` sessions, and triggering parallel model/auth probes.
 // Only track existence (`present` vs `missing`) for that token file so actual
 // sign-in and sign-out transitions are still caught without reacting to routine
-// token refreshes.
+// token refreshes. (Tradeoff: an external in-place overwrite that switches
+// accounts without unlinking first won't auto-fire until Settings → Providers
+// refreshes or `settings.json` changes.)
 const PRESENCE_ONLY_BASENAMES = new Set(['antigravity-oauth-token']);
 
 const isPresenceOnlyFile = (filePath) =>

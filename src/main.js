@@ -948,6 +948,7 @@ const publishAccountState = async (session) => {
     lastPublishedAccountAuthenticated !== null &&
     lastPublishedAccountAuthenticated !== account.authenticated
   ) {
+    invalidateAgentModelsCache();
     notifyWorkspaceSyncAccountChanged();
   }
   lastPublishedAccountAuthenticated = account.authenticated;
@@ -3894,6 +3895,7 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
       }
       invalidateAgentModelsCache();
       clearProviderUsageLimitsCache([providerId]);
+      getAgentModels({ fresh: true }).catch(() => {});
       sendToAllWindows('providers:authenticated', { providerId });
     });
   }
