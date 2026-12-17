@@ -18,6 +18,7 @@ import { providerCommandSpec, runProviderCommand } from './provider-cli.js';
 import { readFxConnections } from './fx-provider.js';
 import {
   authenticateAntigravityOverAcp,
+  getAntigravityAuthGeneration,
   getCachedAntigravityAcpInfo,
   logoutAntigravityOverAcp,
   probeAntigravityAcpMetadata,
@@ -866,7 +867,33 @@ export const normalizeEnabledProviderIds = (input) => {
   return new Set(input.enabledProviderIds.map(String));
 };
 
-const ANTIGRAVITY_ACP_INFO_TTL_MS = 5 * 60 * 1000;
+// Live `agy acp` turns already refresh the cached plan tier and auth
+// capabilities, and sign-in/sign-out/logout immediately clear the cache via
+// `clearCachedAntigravityAcpInfo()`. Keep the passive TTL long so routine
+// Settings opens and background checks never cold-boot `agy acp` repeatedly.
+const ANTIGRAVITY_ACP_INFO_TTL_MS = 60 * 60 * 1000;
+let lastAntigravityAuthSnapshot = null; // { auth, authGeneration }
+
+const cachedAntigravityAuthForBackground = (cachedAcp) => {
+  const generation = getAntigravityAuthGeneration();
+  if (lastAntigravityAuthSnapshot && lastAntigravityAuthSnapshot.authGeneration === generation) {
+    return lastAntigravityAuthSnapshot.auth;
+  }
+  if (cachedAcp?.planTier) {
+    return {
+      authenticated: true,
+      status: 'authenticated',
+      label: 'Signed in',
+      detail: 'Signed in',
+    };
+  }
+  return {
+    authenticated: null,
+    status: 'unknown',
+    label: 'Installed',
+    detail: 'Installed — open Settings → Providers to verify sign-in.',
+  };
+};
 
 /**
  * Detects whether Durango Code is running in a headless or SSH-backed Linux
@@ -934,7 +961,7 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
   };
 };
 
-export const checkProviderUpdate = async (config, enabledProviderIds = null) => {
+export const checkProviderUpdate = async (config, enabledProviderIds = null, { background = false } = {}) => {
   const commandPath = await resolveCommandPath(config.command);
   const enabled = !enabledProviderIds || enabledProviderIds.has(config.id);
   if (!enabled) {
@@ -960,22 +987,33 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null) => 
       },
     };
   }
-  const auth = await getProviderAuthStatus(config);
+  let auth;
   let antigravityMeta = {};
   if (config.id === 'antigravity' && commandPath) {
-    if (auth.authenticated === false) {
-      setCachedAntigravityPlanTier(null);
+    const cachedAcp = getCachedAntigravityAcpInfo();
+    if (background) {
+      // Background update checks (boot + 2h timer) only need local CLI version
+      // + release manifest — never cold-boot `agy models` or `agy acp` against
+      // Google Cloud Code while the app is idle.
+      auth = cachedAntigravityAuthForBackground(cachedAcp);
+    } else {
+      const generation = getAntigravityAuthGeneration();
+      auth = await getProviderAuthStatus(config);
+      if (generation === getAntigravityAuthGeneration()) {
+        lastAntigravityAuthSnapshot = { auth, authGeneration: generation };
+      }
+      if (auth.authenticated === false) {
+        setCachedAntigravityPlanTier(null, { expectedGeneration: generation });
+      }
     }
-    const info = await getAntigravityProviderInfo({
-      includeTier: auth.authenticated === true,
-    }).catch(() => null);
-    if (info) {
-      antigravityMeta = {
-        planTier: auth.authenticated === false ? null : info.planTier,
-        authMethods: info.authMethods,
-        supportsLogout: info.supportsLogout,
-      };
-    }
+    const latestCachedAcp = getCachedAntigravityAcpInfo();
+    antigravityMeta = {
+      planTier: auth.authenticated === false ? null : latestCachedAcp.planTier,
+      authMethods: latestCachedAcp.authMethods,
+      supportsLogout: latestCachedAcp.supportsLogout,
+    };
+  } else {
+    auth = await getProviderAuthStatus(config);
   }
   const base = {
     id: config.id,
@@ -1073,8 +1111,9 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null) => 
 
 export const runProviderUpdateCheck = async (input = {}) => {
   const enabledProviderIds = normalizeEnabledProviderIds(input);
+  const background = input?.background === true;
   const providers = await Promise.all(
-    providerUpdaterConfigs.map((config) => checkProviderUpdate(config, enabledProviderIds))
+    providerUpdaterConfigs.map((config) => checkProviderUpdate(config, enabledProviderIds, { background }))
   );
   return {
     checkedAt: new Date().toISOString(),
@@ -1086,8 +1125,11 @@ export const runProviderUpdateCheck = async (input = {}) => {
 export const providerUpdateCheckPromises = new Map();
 export const checkProviderUpdates = (input = {}) => {
   const enabledProviderIds = normalizeEnabledProviderIds(input);
-  const key = enabledProviderIds ? [...enabledProviderIds].sort().join(',') : '*';
-  const existing = providerUpdateCheckPromises.get(key);
+  const background = input?.background === true;
+  const baseKey = enabledProviderIds ? [...enabledProviderIds].sort().join(',') : '*';
+  const fgKey = `${baseKey}|fg`;
+  const key = background ? `${baseKey}|bg` : fgKey;
+  const existing = providerUpdateCheckPromises.get(fgKey) ?? (background ? providerUpdateCheckPromises.get(key) : null);
   if (existing) return existing;
 
   const check = runProviderUpdateCheck(input);

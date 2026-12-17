@@ -140,7 +140,6 @@ export function registerAgentTurnIpc({
 }) {
   ipcMain.handle('agent:listModels', async (_event, input) => {
     const fresh = input?.force === true;
-    if (fresh) invalidateAgentModelsCache();
     return listAgentModelsWithAvailability({ fresh });
   });
 

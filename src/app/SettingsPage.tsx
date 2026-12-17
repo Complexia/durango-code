@@ -727,13 +727,13 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
       return undefined;
     }
     if (settingsTab !== 'providers') return undefined;
-    void refreshAntigravityInfo(true);
+    void refreshAntigravityInfo(false);
     const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
       if (event.providerId === 'antigravity') void refreshAntigravityInfo(true);
     });
     const onFocus = () => {
       antigravityFocusCooldownRef.current.trigger(() => {
-        void refreshAntigravityInfo(true);
+        void refreshAntigravityInfo(false);
       });
     };
     window.addEventListener('focus', onFocus);

@@ -202,17 +202,25 @@ export function useAppLifecycleAndAuth({
   );
 
   const providerUpdatesCheckedOnceRef = useRef(false);
+  const providerUpdatesInteractiveCheckedRef = useRef(false);
   const providerUpdatesCheckingRef = useRef(false);
   const providerUpdatesSeqRef = useRef(0);
-  const refreshProviderUpdates = useCallback(async () => {
+  const refreshProviderUpdates = useCallback(async (options?: { background?: boolean }) => {
     if (!window.orion?.checkProviderUpdates) return;
+    const background = options?.background === true;
     const seq = ++providerUpdatesSeqRef.current;
     providerUpdatesCheckingRef.current = true;
     setProviderUpdatesChecking(true);
     try {
-      const nextState = await window.orion.checkProviderUpdates({ enabledProviderIds });
+      const nextState = await window.orion.checkProviderUpdates({
+        enabledProviderIds,
+        ...(background ? { background: true } : {}),
+      });
       if (seq !== providerUpdatesSeqRef.current) return;
       providerUpdatesCheckedOnceRef.current = true;
+      if (!background) {
+        providerUpdatesInteractiveCheckedRef.current = true;
+      }
       setProviderUpdateState(nextState);
     } catch {
       if (seq !== providerUpdatesSeqRef.current) return;
@@ -231,7 +239,7 @@ export function useAppLifecycleAndAuth({
 
   useEffect(() => {
     const interval = window.setInterval(() => {
-      void refreshProviderUpdates();
+      void refreshProviderUpdates({ background: true });
     }, PROVIDER_UPDATE_CHECK_INTERVAL_MS);
 
     return () => {
@@ -379,7 +387,7 @@ export function useAppLifecycleAndAuth({
         // or sign-out so fx's Durango credits auth status stays current.
         if (storeHydratedRef.current) {
           if (!onboardingCompletedRef.current) void refreshDetectedProvidersRef.current(true);
-          void refreshProviderUpdatesRef.current();
+          void refreshProviderUpdatesRef.current({ background: true });
         }
       }
     });
@@ -396,12 +404,12 @@ export function useAppLifecycleAndAuth({
   useEffect(() => {
     if (!storeHydrated) return undefined;
     if (providerUpdatesCheckedOnceRef.current || providerUpdatesCheckingRef.current) {
-      void refreshProviderUpdates();
+      void refreshProviderUpdates({ background: !providerUpdatesInteractiveCheckedRef.current });
       return undefined;
     }
     const timer = window.setTimeout(() => {
       if (!providerUpdatesCheckedOnceRef.current && !providerUpdatesCheckingRef.current) {
-        void refreshProviderUpdates();
+        void refreshProviderUpdates({ background: true });
       }
     }, PROVIDER_UPDATE_BOOT_DELAY_MS);
     return () => {
@@ -409,10 +417,10 @@ export function useAppLifecycleAndAuth({
     };
   }, [storeHydrated, refreshProviderUpdates]);
 
-  // Opening Settings → Providers before the boot delay fires (or after an
-  // initial failure) checks right away.
+  // Opening Settings → Providers checks live provider auth/status once even if
+  // the boot check already ran in lightweight background mode.
   useEffect(() => {
-    if (!storeHydrated || providerUpdatesCheckedOnceRef.current || providerUpdatesCheckingRef.current) return;
+    if (!storeHydrated || providerUpdatesInteractiveCheckedRef.current || providerUpdatesCheckingRef.current) return;
     if (settingsOpen && settingsTab === 'providers') void refreshProviderUpdates();
   }, [storeHydrated, settingsOpen, settingsTab, refreshProviderUpdates]);
 
@@ -440,14 +448,16 @@ export function useAppLifecycleAndAuth({
   // `enabledProviderIds`.
   useEffect(() => {
     if (!window.orion?.onProviderAuthenticated) return undefined;
-    return window.orion.onProviderAuthenticated(() => {
+    return window.orion.onProviderAuthenticated((event) => {
       void refreshAgentModels(true);
       if (storeHydrated) {
         if (!onboardingCompleted) void refreshDetectedProviders();
-        void refreshProviderUpdates();
+        const isAntigravityAuth = !event?.providerId || event.providerId === 'antigravity';
+        const inProvidersTab = settingsOpen && settingsTab === 'providers';
+        void refreshProviderUpdates({ background: !isAntigravityAuth && !inProvidersTab });
       }
     });
-  }, [onboardingCompleted, refreshAgentModels, refreshDetectedProviders, refreshProviderUpdates, storeHydrated]);
+  }, [onboardingCompleted, refreshAgentModels, refreshDetectedProviders, refreshProviderUpdates, settingsOpen, settingsTab, storeHydrated]);
 
   // Drafts saved by the last session list their threads again, like ones
   // typed into this session.

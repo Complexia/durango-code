@@ -345,6 +345,62 @@ exit 0
   assert.equal(disabledMissing.status, 'missing');
   assert.equal(disabledMissing.auth.status, 'missing');
 
+  // Background Antigravity update checks must only inspect local CLI version
+  // and the public manifest — never spawning `agy models` or `agy acp`.
+  const agyFixtureLog = path.join(fixtureDir, 'agy-update-invoked.log');
+  const agyFixtureCommand = path.join(fixtureDir, 'agy-update-fixture');
+  await writeFile(
+    agyFixtureCommand,
+    `#!/bin/sh
+printf '%s\n' "$*" >> '${agyFixtureLog}'
+if [ "$1" = "--version" ]; then
+  printf '1.5.32\n'
+  exit 0
+fi
+if [ "$1" = "models" ]; then
+  printf 'gemini-4-neon\tGemini 4 Neon\n'
+  exit 0
+fi
+exit 1
+`,
+    'utf8'
+  );
+  await chmod(agyFixtureCommand, 0o755);
+  const agyFixtureConfig = {
+    id: 'antigravity',
+    label: 'Antigravity',
+    command: agyFixtureCommand,
+    statusCommand: ['models'],
+    readLatestVersion: async () => '1.5.33',
+  };
+  const bgAgyState = await checkProviderUpdate(agyFixtureConfig, null, { background: true });
+  assert.equal(bgAgyState.currentVersion, '1.5.32');
+  assert.equal(bgAgyState.latestVersion, '1.5.33');
+  assert.equal(bgAgyState.updateAvailable, true);
+  const bgInvocations = (await readFile(agyFixtureLog, 'utf8')).trim().split(/\r?\n/);
+  assert.deepEqual(
+    bgInvocations,
+    ['--version'],
+    'background Antigravity update checks must not invoke `models` or `acp`'
+  );
+
+  const fgAgyState = await checkProviderUpdate(agyFixtureConfig, null, { background: false });
+  assert.equal(fgAgyState.auth.authenticated, true);
+  const fgInvocations = (await readFile(agyFixtureLog, 'utf8')).trim().split(/\r?\n/).slice(bgInvocations.length);
+  assert.deepEqual(
+    fgInvocations,
+    ['models', '--version'],
+    'interactive Antigravity update checks run `models` and `--version` without spawning a second `acp` probe'
+  );
+  // Subsequent background check reuses the cached interactive auth without re-spawning `models`.
+  const bgAgyAfterFg = await checkProviderUpdate(agyFixtureConfig, null, { background: true });
+  assert.equal(bgAgyAfterFg.auth.authenticated, true);
+  const afterBgInvocations = (await readFile(agyFixtureLog, 'utf8'))
+    .trim()
+    .split(/\r?\n/)
+    .slice(bgInvocations.length + fgInvocations.length);
+  assert.deepEqual(afterBgInvocations, ['--version']);
+
   const controller = new AbortController();
   const chunks = [];
   const result = await updateProviderTool(
@@ -747,6 +803,25 @@ exit 0
     await writeFile(path.join(watchRoot, '.gemini', 'antigravity-cli', 'settings.json'), '{"auth":"api"}', 'utf8');
     assert.deepEqual(await watcher.check({ force: true }), ['antigravity']);
 
+    // Creating `antigravity-oauth-token` (sign-in) triggers a change, rewriting it
+    // in place (routine hourly OAuth access-token refresh) does NOT, and deleting
+    // it (sign-out) triggers a change again.
+    const oauthTokenPath = path.join(watchRoot, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    await writeFile(oauthTokenPath, '{"access_token":"tok-1"}', 'utf8');
+    assert.deepEqual(await watcher.check({ force: true }), ['antigravity']);
+    await writeFile(oauthTokenPath, '{"access_token":"tok-2-refreshed-longer-payload"}', 'utf8');
+    assert.deepEqual(
+      await watcher.check({ force: true }),
+      [],
+      'in-place OAuth access-token refreshes must not trigger sign-in watch'
+    );
+    await rm(oauthTokenPath, { force: true });
+    assert.deepEqual(
+      await watcher.check({ force: true }),
+      ['antigravity'],
+      'removing antigravity-oauth-token on sign-out must still trigger sign-in watch'
+    );
+
     // Writing Vertex ADC should also trigger a change.
     await mkdir(path.join(watchRoot, '.config', 'gcloud'), { recursive: true });
     await writeFile(
@@ -755,7 +830,7 @@ exit 0
       'utf8'
     );
     assert.deepEqual(await watcher.check({ force: true }), ['antigravity']);
-    assert.ok(seenChanges.length >= 2);
+    assert.ok(seenChanges.length >= 4);
 
     watcher.close();
     assert.equal(watcher.watchedDirCount(), 0, 'close() should release all fs watchers');

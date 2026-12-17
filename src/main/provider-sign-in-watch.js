@@ -46,11 +46,24 @@ export const providerSignInFiles = (env = process.env, homeDir = home()) => ({
   opencode: [path.join(env.XDG_DATA_HOME || path.join(homeDir, '.local', 'share'), 'opencode', 'auth.json')],
 });
 
+// `agy` rewrites `antigravity-oauth-token` on routine hourly OAuth access-token
+// refreshes for the same signed-in account. Tracking `mtimeMs:size` on that
+// file mistakes every hourly refresh for an account switch, wiping caches,
+// disposing warm `agy acp` sessions, and triggering parallel model/auth probes.
+// Only track existence (`present` vs `missing`) for that token file so actual
+// sign-in and sign-out transitions are still caught without reacting to routine
+// token refreshes.
+const PRESENCE_ONLY_BASENAMES = new Set(['antigravity-oauth-token']);
+
+const isPresenceOnlyFile = (filePath) =>
+  PRESENCE_ONLY_BASENAMES.has(path.basename(String(filePath || '')).toLowerCase());
+
 const fingerprint = async (files) => {
   const parts = await Promise.all(
     files.map(async (file) => {
       try {
         const stat = await fs.stat(file);
+        if (isPresenceOnlyFile(file)) return 'present';
         return `${stat.mtimeMs}:${stat.size}`;
       } catch {
         return 'missing';

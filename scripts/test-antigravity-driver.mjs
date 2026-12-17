@@ -368,11 +368,15 @@ await check('sign-in watch reports only providers whose files changed', async ()
   });
   assert.deepEqual(await watch.check(), [], 'the first check only records the baseline');
   assert.deepEqual(await watch.check(), []);
-  fs.writeFileSync(token, 'signed in as someone else');
-  assert.deepEqual(await watch.check(), ['antigravity']);
+  fs.writeFileSync(token, 'refreshed oauth access token');
+  assert.deepEqual(await watch.check(), [], 'in-place Antigravity OAuth refresh does not trigger a sign-in storm');
+  fs.rmSync(token);
+  assert.deepEqual(await watch.check(), ['antigravity'], 'Antigravity sign-out triggers');
+  fs.writeFileSync(token, 'signed in again');
+  assert.deepEqual(await watch.check(), ['antigravity'], 'Antigravity sign-in triggers');
   fs.rmSync(other);
   assert.deepEqual(await watch.check(), ['grok'], 'signing out counts too');
-  assert.deepEqual(seen, [['antigravity'], ['grok']]);
+  assert.deepEqual(seen, [['antigravity'], ['antigravity'], ['grok']]);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

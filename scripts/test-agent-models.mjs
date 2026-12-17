@@ -1213,6 +1213,45 @@ assert.equal(
   });
   assert.equal(failedRetryCalls, 2);
   assert.equal(preserved.length, fullAntigravity.length, 'failed confirmation retry preserves previous full Antigravity catalog');
+
+  // Concurrent `fresh: true` refreshes must deduplicate onto the same in-flight
+  // discovery instead of spawning duplicate `agy acp` probes in parallel.
+  const dedupeCacheDir = await mkdtemp(path.join(os.tmpdir(), 'orion-models-dedupe-'));
+  try {
+    let freshCalls = 0;
+    let releaseFresh;
+    const freshGate = new Promise((resolve) => {
+      releaseFresh = resolve;
+    });
+    await configureAgentModelsCache(path.join(dedupeCacheDir, 'models.json'), {
+      discoverers: {
+        antigravity: async () => {
+          freshCalls += 1;
+          await freshGate;
+          return [
+            {
+              id: 'antigravity:gemini-4-neon',
+              providerId: 'antigravity',
+              providerLabel: 'Antigravity',
+              label: 'Gemini 4 Neon',
+              slug: 'gemini-4-neon',
+              command: 'agy',
+            },
+          ];
+        },
+      },
+    });
+    invalidateAgentModelsCache();
+    const p1 = getAgentModels({ fresh: true });
+    const p2 = getAgentModels({ fresh: true });
+    releaseFresh();
+    const [m1, m2] = await Promise.all([p1, p2]);
+    assert.equal(freshCalls, 1, 'concurrent fresh refreshes must share one in-flight probe');
+    assert.equal(m1.length, m2.length);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  } finally {
+    await rm(dedupeCacheDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 console.log('Agent model discovery and cache tests passed.');

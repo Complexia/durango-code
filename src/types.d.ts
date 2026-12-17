@@ -2778,7 +2778,7 @@ type OrionCodexBrowserIntegrationStatus = {
           };
         }>;
       }>;
-      checkProviderUpdates: (input?: { enabledProviderIds?: string[] }) => Promise<{
+      checkProviderUpdates: (input?: { enabledProviderIds?: string[]; background?: boolean }) => Promise<{
         checkedAt: string;
         updatesAvailable: number;
         providers: Array<{

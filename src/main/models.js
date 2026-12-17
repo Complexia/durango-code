@@ -1659,6 +1659,7 @@ let agentModelsCacheFile = null;
 let activeAgentModelDiscoverers = agentModelDiscoverers;
 let agentModelsDiskCacheLoad = Promise.resolve();
 let agentModelsDiscoveryPromise = null;
+let agentModelsDiscoveryCoversAll = false;
 let discoveredProviderModels = {};
 let discoveredProviderModelsAt = {};
 let cachedAgentModels = null;
@@ -1796,6 +1797,7 @@ export const configureAgentModelsCache = (filePath, { discoverers = agentModelDi
 export const invalidateAgentModelsCache = () => {
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
+  agentModelsDiscoveryCoversAll = false;
   cachedAgentModelsAt = 0;
   discoveredProviderModelsAt = {};
 };
@@ -1810,6 +1812,7 @@ export const clearDiscoveredProviderModels = (providerIds) => {
   if (ids.length === 0) return;
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
+  agentModelsDiscoveryCoversAll = false;
   cachedAgentModelsAt = 0;
   let removedAny = false;
   for (const providerId of ids) {
@@ -1853,10 +1856,21 @@ const selectDueDiscoverers = (discoverers, { fresh = false, now = Date.now() } =
 };
 
 const refreshAgentModels = ({ fresh = false } = {}) => {
-  if (agentModelsDiscoveryPromise) return agentModelsDiscoveryPromise;
+  if (agentModelsDiscoveryPromise) {
+    // Reuse any in-flight discovery that already covers every provider (either
+    // an explicit `fresh` probe or a full post-invalidation discovery). Only
+    // supersede an in-flight partial background refresh (which skipped slow
+    // providers like Antigravity) when a caller explicitly asks for `fresh`.
+    if (!fresh || agentModelsDiscoveryCoversAll) return agentModelsDiscoveryPromise;
+    agentModelsCacheGeneration += 1;
+    agentModelsDiscoveryPromise = null;
+    agentModelsDiscoveryCoversAll = false;
+  }
   const cacheGeneration = agentModelsCacheGeneration;
   const dueDiscoverers = selectDueDiscoverers(activeAgentModelDiscoverers, { fresh });
   const queriedProviders = Object.keys(dueDiscoverers);
+  const coversAll =
+    Boolean(fresh) || queriedProviders.length === Object.keys(activeAgentModelDiscoverers).length;
   const discovery = discoverAgentModels(dueDiscoverers, {
     fresh,
     previousProviderModels: discoveredProviderModels,
@@ -1891,9 +1905,11 @@ const refreshAgentModels = ({ fresh = false } = {}) => {
   const sharedDiscovery = discovery.finally(() => {
     if (agentModelsDiscoveryPromise === sharedDiscovery) {
       agentModelsDiscoveryPromise = null;
+      agentModelsDiscoveryCoversAll = false;
     }
   });
   agentModelsDiscoveryPromise = sharedDiscovery;
+  agentModelsDiscoveryCoversAll = coversAll;
   return sharedDiscovery;
 };
 

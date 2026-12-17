@@ -26,7 +26,7 @@ import {
 import { createChatInferenceWorker } from '../chat-inference-worker.js';
 import { museAuthFilePath } from '../provider-updates.js';
 import { createDispatchRendererCommandRequester } from '../headless-dispatch.js';
-import { getCachedProviderUsageLimits, readProviderUsageLimits } from '../provider-usage-limits.js';
+import { getCachedProviderUsageLimits } from '../provider-usage-limits.js';
 import { claudeRateLimits } from '../usage-limits.js';
 import { createLocalBotEngine } from '../local-bots.js';
 import { createBotThreadTools, withThreadReportFooter } from '../bot-thread-tools.js';
@@ -404,21 +404,9 @@ export function registerDurangoIpc({
   const botHarnessDownUntil = new Map(); // providerId -> { until, reason }
   const isBotHarnessDown = (providerId) => (botHarnessDownUntil.get(providerId)?.until ?? 0) > Date.now();
   const getBotHarnessCooldowns = () => activeHarnessCooldowns(botHarnessDownUntil);
-  // Gently refresh cached provider usage limits at most every 5 minutes (never polling aggressively).
-  const BOT_USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
-  let lastUsageRefreshAt = 0;
-  const maybeRefreshUsageLimits = () => {
-    const now = Date.now();
-    if (now - lastUsageRefreshAt < BOT_USAGE_REFRESH_INTERVAL_MS) return;
-    lastUsageRefreshAt = now;
-    const enabled = BOT_ALL_PROVIDERS.filter(
-      (providerId) =>
-        providerId !== 'muse' &&
-        isBotProviderAllowed(providerId, currentBotSettings.allowedBotProviders)
-    );
-    if (!enabled.length) return;
-    void readProviderUsageLimits({ providers: enabled, background: true }).catch(() => {});
-  };
+  // Quota limits are fetched on demand when the user opens Settings → Usage;
+  // bots read whatever is already cached in memory plus live rate-limit
+  // cooldowns without polling provider CLIs in the background.
   const getBotQuotaHealth = () =>
     computeBotQuotaHealth({
       providerLimits: getCachedProviderUsageLimits(),
@@ -724,7 +712,6 @@ export function registerDurangoIpc({
   const BOT_MACHINE_INFO_TTL_MS = 2 * 60_000;
   let botMachineInfoCache = null;
   const botMachineInfo = async () => {
-    maybeRefreshUsageLimits();
     if (botMachineInfoCache && Date.now() - botMachineInfoCache.at < BOT_MACHINE_INFO_TTL_MS) {
       return {
         ...botMachineInfoCache.info,
@@ -1073,20 +1060,6 @@ export function registerDurangoIpc({
       thoughtLevelValue: effort ? (matched.antigravityThoughtLevelValues?.[effort] ?? effort) : null,
     };
   };
-  let lastChatInferenceLimitsRefreshAt = 0;
-  const CHAT_INFERENCE_LIMITS_REFRESH_MS = 5 * 60_000;
-  const maybeRefreshChatInferenceLimits = (allowedProviders) => {
-    const now = Date.now();
-    if (now - lastChatInferenceLimitsRefreshAt < CHAT_INFERENCE_LIMITS_REFRESH_MS) return;
-    lastChatInferenceLimitsRefreshAt = now;
-    const enabled = CHAT_INFERENCE_PROVIDERS.filter(
-      (providerId) => providerId !== 'muse' && allowedProviders?.[providerId] !== false
-    );
-    if (!enabled.length) return;
-    void readProviderUsageLimits({ providers: enabled, background: true })
-      .then(() => chatInferenceWorker.refreshProviders())
-      .catch(() => {});
-  };
   const readChatInferenceAuthHints = async () => {
     const hints = {};
     if (process.env.META_API_KEY) {
@@ -1117,7 +1090,6 @@ export function registerDurangoIpc({
         providers: CHAT_INFERENCE_PROVIDERS,
       }),
     getAuthHints: readChatInferenceAuthHints,
-    refreshLimits: maybeRefreshChatInferenceLimits,
     runTurn: ({ provider, modelId, reasoningEffort, messages, signal, onProgress }) =>
       runIsolatedChatTurn({
         provider,
