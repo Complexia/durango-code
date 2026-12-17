@@ -355,10 +355,12 @@ try {
     });
     assert.equal(envGateway[0].kind, 'env-gateway');
 
-    // callCortexCompletion falls back across candidate models on HTTP 503
+    // callCortexCompletion falls back across candidate models on HTTP 503 and forwards x-session-affinity
     const attemptedModels = [];
+    const seenAffinity = [];
     const comp = await callCortexCompletion({
       messages: [{ role: 'user', content: 'hi' }],
+      sessionAffinity: 'cortex-test-affinity-1',
       sources: {
         isDurangoSignedIn: async () => true,
         getDurangoCredentials: async () => ({ key: 'dgo_k', baseUrl: 'https://durango.sh' }),
@@ -368,6 +370,7 @@ try {
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body);
         attemptedModels.push(body.model);
+        seenAffinity.push(init.headers['x-session-affinity']);
         if (attemptedModels.length === 1) {
           return new Response('overloaded', { status: 503 });
         }
@@ -377,8 +380,23 @@ try {
       },
     });
     assert.deepEqual(attemptedModels, [DEFAULT_CORTEX_MODEL, FALLBACK_CORTEX_MODELS[0]]);
+    assert.deepEqual(seenAffinity, ['cortex-test-affinity-1', 'cortex-test-affinity-1']);
     assert.equal(comp.model, FALLBACK_CORTEX_MODELS[0]);
     assert.equal(comp.provider, 'durango');
+
+    // Direct OpenAI env override omits x-session-affinity
+    let directOpenAiHeaders = null;
+    await callCortexCompletion({
+      messages: [{ role: 'user', content: 'hi' }],
+      sessionAffinity: 'cortex-test-affinity-2',
+      sources: { isDurangoSignedIn: async () => false, getDurangoCredentials: null, readGatewayApiKey: async () => null },
+      env: { OPENAI_API_KEY: 'sk-direct-test' },
+      fetchImpl: async (_url, init) => {
+        directOpenAiHeaders = init.headers;
+        return Response.json({ choices: [{ message: { content: '{"status":"done","result":"ok"}' } }] });
+      },
+    });
+    assert.equal(directOpenAiHeaders['x-session-affinity'], undefined);
   }
 
   // =========================================================================

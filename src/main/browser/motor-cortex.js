@@ -7,6 +7,7 @@
 // - Deterministic CAPTCHA / 2FA / login-wall escalation & Take Over / Read-Only enforcement
 //
 // Pure Node ESM using standard global `fetch` (zero Electron / zero `bun` dependency).
+import { randomUUID } from 'node:crypto';
 import { fxGatewayModelId } from '../fx-provider.js';
 import { hasSecretRef, redactSecrets } from '../secret-requests.js';
 import { sanitizeCapturedUrl } from './network-capture.js';
@@ -348,6 +349,7 @@ const postChatCompletion = async ({
   messages,
   maxTokens = 1200,
   temperature = 0.1,
+  sessionAffinity = null,
   signal,
   timeoutMs = CORTEX_HTTP_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
@@ -362,11 +364,16 @@ const postChatCompletion = async ({
         max_tokens: maxTokens,
         ...(includeResponseFormat ? { response_format: { type: 'json_object' } } : {}),
       };
+      const affinityHeader =
+        typeof sessionAffinity === 'string' && sessionAffinity.trim()
+          ? { 'x-session-affinity': sessionAffinity.trim().slice(0, 200) }
+          : {};
       const response = await fetchImpl(url, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${apiKey}`,
+          ...affinityHeader,
         },
         body: JSON.stringify(payload),
         signal: combined.signal,
@@ -414,6 +421,7 @@ const postChatCompletion = async ({
 export const callCortexCompletion = async ({
   messages,
   model = null,
+  sessionAffinity = null,
   signal = undefined,
   timeoutMs = CORTEX_HTTP_TIMEOUT_MS,
   maxTokens = 1200,
@@ -441,6 +449,7 @@ export const callCortexCompletion = async ({
           model: candidateModel,
           messages,
           maxTokens,
+          sessionAffinity: provider.kind === 'env-openai' ? null : sessionAffinity,
           signal,
           timeoutMs,
           fetchImpl,
@@ -1085,6 +1094,8 @@ export const runBrowserGoal = async ({
   const refMetaMap = new Map();
   const actionLog = [];
   let pageState = null;
+  // Pin every turn of this run to one upstream prompt-cache backend on Vercel/Durango gateways.
+  const sessionAffinity = `cortex-browser-${randomUUID()}`;
 
   const captureRefMeta = (state) => {
     if (!state || !Array.isArray(state.refs)) return;
@@ -1473,6 +1484,7 @@ export const runBrowserGoal = async ({
           : await callCortexCompletion({
               messages,
               model,
+              sessionAffinity,
               signal,
               timeoutMs: remainingMs,
               env,

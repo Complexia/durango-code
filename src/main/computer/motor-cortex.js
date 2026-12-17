@@ -8,6 +8,7 @@
 //
 // Pure Node ESM (zero Electron imports, zero bun-only APIs).
 
+import { randomUUID } from 'node:crypto';
 import { hasSecretRef } from '../secret-requests.js';
 import {
   getBrowserMotorCortexConfig,
@@ -295,6 +296,7 @@ const postChatCompletion = async ({
   messages,
   maxTokens = 1_000,
   temperature = 0.1,
+  sessionAffinity = null,
   signal,
   timeoutMs = CORTEX_HTTP_TIMEOUT_MS,
   deadline = null,
@@ -316,11 +318,16 @@ const postChatCompletion = async ({
         max_tokens: maxTokens,
         ...(useResponseFormat ? { response_format: { type: 'json_object' } } : {}),
       };
+      const affinityHeader =
+        typeof sessionAffinity === 'string' && sessionAffinity.trim()
+          ? { 'x-session-affinity': sessionAffinity.trim().slice(0, 200) }
+          : {};
       const res = await fetchImpl(url, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${apiKey}`,
+          ...affinityHeader,
         },
         body: JSON.stringify(body),
         signal: combined.signal,
@@ -364,6 +371,7 @@ const callDesktopCortex = async ({
   model = null,
   providers = [],
   complete = null,
+  sessionAffinity = null,
   signal,
   timeoutMs = CORTEX_HTTP_TIMEOUT_MS,
   deadline = null,
@@ -410,6 +418,7 @@ const callDesktopCortex = async ({
           model: candidateModel,
           messages,
           maxTokens,
+          sessionAffinity: provider.kind === 'env-openai' ? null : sessionAffinity,
           signal,
           timeoutMs: Math.min(timeoutMs, remaining),
           deadline: effectiveDeadline,
@@ -927,6 +936,8 @@ export const runDesktopMotorCortex = async ({
   }
 
   const systemPrompt = buildSystemPrompt({ readOnly });
+  // Pin every turn of this run to one upstream prompt-cache backend on Vercel/Durango gateways.
+  const sessionAffinity = `cortex-desktop-${randomUUID()}`;
   let prevSnapshot = null;
   let latestSnapshot = null;
   let consecutiveInvalid = 0;
@@ -1148,6 +1159,7 @@ export const runDesktopMotorCortex = async ({
         model,
         providers,
         complete,
+        sessionAffinity,
         signal,
         timeoutMs: Math.min(CORTEX_HTTP_TIMEOUT_MS, remainingBeforeLlm),
         deadline,
