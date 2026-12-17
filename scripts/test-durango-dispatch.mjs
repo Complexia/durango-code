@@ -31,6 +31,7 @@ import {
   resolveDispatchModel,
   dispatchEffort,
   answeredRequestSummary,
+  isSteerableDispatchModel,
 } from '../src/main/durango-dispatch.js';
 import { checkoutFolderName, chooseCheckoutDir, cliSupportsClone, createSourceCheckout, sourceCheckoutRoot } from '../src/main/source-checkout.js';
 import { linuxPasswordStore } from '../src/main/linux-password-store-policy.js';
@@ -390,6 +391,76 @@ try {
       assert.equal(worker.getState().running.length, 1);
     });
   }
+
+  await test('isSteerableDispatchModel matches steerable providers only', async () => {
+    for (const modelId of ['antigravity:gemini-4-neon', 'claude:claude-opus-5-5', 'fx:default', 'codex:test']) {
+      assert.equal(isSteerableDispatchModel(modelId), true, `${modelId} should be steerable`);
+    }
+    for (const modelId of ['grok:grok-4', 'cursor:auto', 'kimi:k2', 'muse:m1', 'opencode:default', 'invalid', '', null]) {
+      assert.equal(isSteerableDispatchModel(modelId), false, `${String(modelId)} should not be steerable`);
+    }
+  });
+
+  // Repro: active Antigravity, Claude, and fx Chat dispatches report steerRunId and accept live steer offers.
+  for (const modelId of ['antigravity:gemini-4-neon', 'claude:claude-opus-5-5', 'fx:default']) {
+    await test(`Chat steer reports steerRunId and delivers offer for ${modelId}`, async () => {
+      const actions = [];
+      const injected = [];
+      const offer = { steerId: 'receipt-1', runId: 'run-steer', threadId: 'desk-1', message: 'Check edge cases too.' };
+      const path = '/api/v1/code/dispatches/disp_1';
+      server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+      server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire({ modelId }) } }));
+      server.always('POST', path, (_req, body) => {
+        if (!body.steerRunId || actions.length) return { json: { ok: true } };
+        return { json: { ok: true, steer: offer } };
+      });
+      server.always('POST', path + '/steer', (_req, body) => {
+        actions.push(body.action);
+        return { json: { ok: true } };
+      });
+      const bridge = createDispatchRendererCommandRequester({
+        dispatchRemoteCommand({ command, commandId }) {
+          void (async () => {
+            const { ok } = await bridge.claim({ commandId });
+            if (ok) injected.push(command.prompt);
+            bridge.resolve({ commandId, threadId: command.threadId, ok });
+          })();
+          return 1;
+        },
+      });
+      const { worker } = makeWorker({
+        heartbeatMs: 10,
+        startResult: { ok: true, threadId: 'desk-1', steerRunId: 'run-steer', modelId,
+          accessMode: 'workspace-write', reasoningEffort: 'high' },
+        deps: { steerRun: (command, authorized, commit) => bridge.request(command, 500, authorized, commit) },
+      });
+      worker.configure({ settings: { enabled: true, accessMode: 'workspace-write', maxRunning: 1 }, projects });
+      worker.accountChanged(true);
+      await waitUntil(() => actions.length >= 2, `steer receipt for ${modelId}`);
+      assert.deepEqual(actions, ['claim', 'delivered'], `delivered steer for ${modelId}`);
+      assert.deepEqual(injected, [offer.message], `injected steer for ${modelId}`);
+    });
+  }
+
+  await test('Chat steer omits steerRunId for non-steerable providers', async () => {
+    const reportedBodies = [];
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.on('POST', '/api/v1/code/dispatches/claim', () => ({ json: { dispatch: dispatchWire({ modelId: 'grok:grok-4' }) } }));
+    server.always('POST', '/api/v1/code/dispatches/disp_1', (_req, body) => {
+      reportedBodies.push(body);
+      return { json: { ok: true } };
+    });
+    const { worker } = makeWorker({
+      heartbeatMs: 10,
+      startResult: { ok: true, threadId: 'desk-grok', steerRunId: 'run-grok', modelId: 'grok:grok-4',
+        accessMode: 'workspace-write', reasoningEffort: 'high' },
+      deps: { steerRun: async () => ({ ok: true }) },
+    });
+    worker.configure({ settings: { enabled: true, accessMode: 'workspace-write', maxRunning: 1 }, projects });
+    worker.accountChanged(true);
+    await waitUntil(() => reportedBodies.some((body) => body.status === 'running'), 'grok running report');
+    assert.equal(reportedBodies.find((body) => body.status === 'running')?.steerRunId, undefined);
+  });
 
   await test('claim loop: registers, long-polls, null results keep polling, dispatch starts a run and reports running', async () => {
     let claims = 0;

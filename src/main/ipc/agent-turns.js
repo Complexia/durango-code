@@ -2299,9 +2299,10 @@ export function registerAgentTurnIpc({
           ? { clientUserMessageId: options.clientUserMessageId } : {}),
         ...(typeof options?.rawText === 'string' ? { rawText: options.rawText } : {}),
       });
-      if (codexResult || options?.sameTurnOnly) return codexResult || false;
+      if (codexResult) return codexResult;
+      if (codexSteerableRunDrivers.has(runId) || codexGoalRunDrivers.has(runId)) return false;
       if (await steerFxRun(runId, text, attachments)) return true;
-      if (await steerAntigravityRun(runId, text, attachments)) return true;
+      if (await steerAntigravityRun(runId, text, attachments, { sameTurnOnly: options?.sameTurnOnly === true })) return true;
       return await steerClaudeSdkRun(runId, text, attachments);
     } catch (error) {
       if (error instanceof ImageValidationError) {

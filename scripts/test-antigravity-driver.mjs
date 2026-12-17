@@ -632,6 +632,64 @@ await check('fake: a steer supersedes the running prompt; only the newest ends t
   assert.equal(agent.sent.filter((message) => message.method === 'session/prompt').length, 2);
 });
 
+await check('fake: sameTurnOnly steer succeeds on accept and returns false cleanly on immediate error', async () => {
+  // 1. Accepted sameTurnOnly steer via steerAntigravityRun supersedes the prompt.
+  const first = deferred();
+  const second = deferred();
+  const okAgent = fakeAgent({ respond: baseRespond([first, second]), steerAcceptWaitMs: 30 });
+  antigravityRunDrivers.set('run-chat-steer-ok', okAgent.driver);
+  try {
+    void okAgent.driver.start();
+    await tick(20);
+    const steering = steerAntigravityRun('run-chat-steer-ok', 'consult another model', [], { sameTurnOnly: true });
+    await tick(20);
+    first.resolve({ stopReason: 'end_turn' });
+    assert.equal(await steering, true);
+    second.resolve({ stopReason: 'end_turn' });
+    await tick(40);
+    assert.equal(okAgent.events.turnEnds.length, 1);
+  } finally {
+    antigravityRunDrivers.delete('run-chat-steer-ok');
+  }
+
+  // 2. Immediate non-BUSY JSON-RPC error during sameTurnOnly steer returns false without killing the active turn.
+  const activePrompt = deferred();
+  const baseErrRespond = baseRespond([activePrompt]);
+  let promptCalls = 0;
+  const errAgent = fakeAgent({
+    steerAcceptWaitMs: 40,
+    respond: async (method, params) => {
+      if (method === 'session/prompt') {
+        promptCalls += 1;
+        if (promptCalls === 1) return activePrompt.promise;
+        return { error: { code: -32000, message: 'Steer rejected by session' } };
+      }
+      return baseErrRespond(method, params);
+    },
+  });
+  antigravityRunDrivers.set('run-chat-steer-err', errAgent.driver);
+  try {
+    void errAgent.driver.start();
+    await tick(20);
+    const rejected = await steerAntigravityRun('run-chat-steer-err', 'should fail cleanly', [], { sameTurnOnly: true });
+    assert.equal(rejected, false, 'sameTurnOnly steer returns false on immediate JSON-RPC error');
+    assert.equal(errAgent.events.fatal, null, 'rejected sameTurnOnly steer does not fail the running turn');
+    activePrompt.resolve({ stopReason: 'end_turn' });
+    await tick(40);
+    assert.equal(errAgent.events.turnEnds.length, 1, 'original turn still finishes normally');
+  } finally {
+    antigravityRunDrivers.delete('run-chat-steer-err');
+  }
+
+  // 3. agent:steerTurn IPC must not short-circuit sameTurnOnly before non-Codex providers.
+  const agentTurnsSrc = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src/main/ipc/agent-turns.js'),
+    'utf8'
+  );
+  assert.doesNotMatch(agentTurnsSrc, /if\s*\(\s*codexResult\s*\|\|\s*options\?\.sameTurnOnly\s*\)/);
+  assert.match(agentTurnsSrc, /steerAntigravityRun\(runId,\s*text,\s*attachments,\s*\{\s*sameTurnOnly:\s*options\?\.sameTurnOnly === true\s*\}\)/);
+});
+
 await check('fake: /goal marker split across chunks is hidden', async () => {
   const prompt = deferred();
   const agent = fakeAgent({ respond: baseRespond([prompt]), promptText: '/goal make it' });

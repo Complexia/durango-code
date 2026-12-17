@@ -2,7 +2,15 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { agentProviders, fallbackAgentModels, findAgentModel } from '../src/agentCatalog';
+import {
+  agentProviders,
+  fallbackAgentModels,
+  findAgentModel,
+  modelSupportsSteer,
+  providerFollowUpSupport,
+  providerSupportsSteer,
+} from '../src/agentCatalog';
+import { STEERABLE_DISPATCH_PROVIDERS } from '../src/main/durango-dispatch.js';
 import { runCodexCommand } from '../src/app/codexComposerActions';
 import { parseCodexCommand } from '../src/app/slashCommands';
 import { ModelPickerPopover } from '../src/app/ModelPickerPopover';
@@ -334,6 +342,23 @@ assert.equal(
   assert.deepEqual(actions.slice(-2), ['priority', 'clear']);
 
   useOrionStore.setState({ threads: prevThreads, transcripts: prevTranscripts });
+}
+
+// 9. Chat dispatch steerable providers stay in lockstep with providerFollowUpSupport.
+{
+  const catalogSteerable = Object.entries(providerFollowUpSupport)
+    .filter(([, support]) => support.steer)
+    .map(([providerId]) => providerId)
+    .sort();
+  assert.deepEqual([...STEERABLE_DISPATCH_PROVIDERS].sort(), catalogSteerable);
+  assert.equal(modelSupportsSteer('antigravity:gemini-4-neon'), true);
+  assert.equal(modelSupportsSteer('claude:claude-opus-5-5'), true);
+  assert.equal(modelSupportsSteer('codex:gpt-5.4'), true);
+  assert.equal(modelSupportsSteer('fx:default'), true);
+  assert.equal(modelSupportsSteer('grok:grok-4'), false);
+  assert.equal(modelSupportsSteer('unknown:model'), false);
+  assert.equal(providerSupportsSteer('antigravity'), true);
+  assert.equal(providerSupportsSteer('grok'), false);
 }
 
 console.log('mid-turn model picker tests passed');

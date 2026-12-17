@@ -1282,6 +1282,12 @@ export const agentModelSuccessors: Record<string, string> = {
 const providerIdOfModelId = (id: string | null | undefined) =>
   id && id.includes(':') ? id.slice(0, id.indexOf(':')) : '';
 
+export const providerSupportsSteer = (providerId: string | null | undefined): boolean =>
+  Boolean(providerId && providerFollowUpSupport[providerId as AgentProviderId]?.steer === true);
+
+export const modelSupportsSteer = (modelId: string | null | undefined): boolean =>
+  providerSupportsSteer(providerIdOfModelId(modelId));
+
 export const resolveAntigravityModelAndEffort = (
   models: AgentModel[],
   id: string | null | undefined

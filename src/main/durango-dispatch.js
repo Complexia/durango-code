@@ -267,6 +267,14 @@ export const dispatchEffort = (effort, model) => {
   return listed.find((entry) => entry === wanted) ?? listed.find((entry) => modelKey(entry) === modelKey(wanted)) ?? (model ? wanted : wanted.toLowerCase());
 };
 
+// Providers with live mid-turn steering (kept in step with providerFollowUpSupport in src/agentCatalog.ts).
+export const STEERABLE_DISPATCH_PROVIDERS = new Set(['codex', 'antigravity', 'claude', 'fx']);
+export const isSteerableDispatchModel = (modelId) => {
+  if (typeof modelId !== 'string') return false;
+  const colon = modelId.indexOf(':');
+  return colon > 0 && STEERABLE_DISPATCH_PROVIDERS.has(modelId.slice(0, colon));
+};
+
 // Only renderer-confirmed selections. Never substitute the requested settings.
 export const dispatchSettings = (result) => {
   if (!result?.modelId) return undefined;
@@ -969,10 +977,9 @@ export const createDispatchWorker = ({
       }
       entry.threadId = result.threadId;
       entry.effective = dispatchSettings(result);
-      // Only native same-turn acceptance can be confirmed. Other providers
-      // may interrupt, open a continuation or acknowledge before absorption.
+      // Report the run ID for every provider that supports live mid-turn steering.
       if (dispatch.sourceChat && !dispatch.bot && dispatch.origin === 'chat' &&
-          entry.effective?.modelId.startsWith('codex:') && result.steerRunId && steerRun) {
+          isSteerableDispatchModel(entry.effective?.modelId) && result.steerRunId && steerRun) {
         entry.steerRunId = result.steerRunId;
       }
       publish();

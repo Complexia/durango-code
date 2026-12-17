@@ -153,7 +153,9 @@ import {
   fallbackAgentModels,
   findAgentModel,
   isClaudeCodeCliModelId,
+  modelSupportsSteer,
   providerFollowUpSupport,
+  providerSupportsSteer,
   resolveAntigravityModelAndEffort,
   withResolvedModelDescriptions,
   type AgentModel,
@@ -10225,16 +10227,19 @@ const App: React.FC = () => {
         if (!result.ok && createdThread) {
           useOrionStore.getState().deleteThread(threadId);
         }
+        const startedModelId = result.ok ? result.settings?.modelId : undefined;
+        const isCodex = startedModelId?.startsWith('codex:') === true;
+        const supportsSteer = modelSupportsSteer(startedModelId);
         let steerRunId: string | undefined;
-        if (result.ok && dispatch && (followUpAccess || result.settings?.modelId.startsWith('codex:'))) {
+        if (result.ok && dispatch && (followUpAccess || isCodex || (fromChat && supportsSteer))) {
           const startup = await result.startup;
           if (!startup.ok) return { ok: false, threadId, error: startup.error || 'The agent could not start.' };
-          if (fromChat && result.settings?.modelId.startsWith('codex:')) {
+          if (fromChat && supportsSteer) {
             steerRunId = startup.runId;
           }
           saveAccessOnStart?.();
           // The driver's current model catalog may differ from the picker's.
-          if (result.settings?.modelId.startsWith('codex:')) result.settings.reasoningEffort = startup.codexReasoningEffort;
+          if (isCodex && result.settings) result.settings.reasoningEffort = startup.codexReasoningEffort;
         }
         if (result.ok && dispatch) {
           // From here the settle watcher reports the outcome to Durango Chat.
@@ -10430,7 +10435,7 @@ const App: React.FC = () => {
           const run = steerTargetForThread(threadId);
           return !!thread && !thread.remote && !thread.subagent && thread.projectId === command.projectId &&
             thread.accessMode === targetThread.accessMode && !!command.callerAccessMode &&
-            !!run && run.runId === command.runId && run.agentModel.providerId === 'codex' &&
+            !!run && run.runId === command.runId && providerSupportsSteer(run.agentModel.providerId) &&
             isActiveDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.liveDispatchId,
               runOutputMessages.current.get(run.runId)?.messageId);
         };

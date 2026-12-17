@@ -357,9 +357,9 @@ const normalizeSlashCommands = (commands) => {
 // Cleaned up in finalizeRun.
 export const antigravityRunDrivers = new Map();
 
-export const steerAntigravityRun = (runId, text, attachments) => {
+export const steerAntigravityRun = (runId, text, attachments, options) => {
   const driver = antigravityRunDrivers.get(runId);
-  return driver && !driver.aside ? driver.steer(text, attachments) : false;
+  return driver && !driver.aside ? driver.steer(text, attachments, options) : false;
 };
 
 export const cancelAntigravityRun = async (runId) => {
@@ -2812,7 +2812,7 @@ export const createAntigravityAcpDriver = ({
   // refused steer at once; an accepted one only when the turn ends. False
   // when there is no running turn to take it (or agy keeps refusing it), so
   // the caller sends it as the next turn instead.
-  const runSteer = async (text, steerAttachments = [], { internal = false } = {}) => {
+  const runSteer = async (text, steerAttachments = [], { internal = false, sameTurnOnly = false } = {}) => {
     if (!steeringSupported || !turnActive || ended || cancelling || !activeSessionId) return false;
     const prompt = await buildAcpPromptBlocks(text, steerAttachments, resolvePromptCapabilities());
     const wasSettling = settling;
@@ -2840,7 +2840,7 @@ export const createAntigravityAcpDriver = ({
         await new Promise((resolve) => setTimeout(resolve, steerRetryDelayMs));
         continue;
       }
-      if (internal && early?.error) {
+      if ((internal || sameTurnOnly) && early?.error) {
         if (promptSequence === sequence) promptSequence = prevSequence;
         break;
       }
