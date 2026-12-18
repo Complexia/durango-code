@@ -7,7 +7,7 @@
 // snapshot:configure. Captures go into a pending queue that the renderer
 // drains with snapshot:takePending (on mount, and on each snapshot:available
 // event), so a capture taken while no window is open is not lost.
-import { BrowserWindow, app, globalShortcut, ipcMain, nativeImage, systemPreferences } from 'electron';
+import { app, globalShortcut, ipcMain, nativeImage, systemPreferences } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -16,7 +16,7 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { getAttachmentDirectoryPath } from './paths.js';
 import { writeFileAtomic } from './atomic-write.js';
-import { isHudWindow } from './computer/hud.js';
+import { getAppWindows } from './events.js';
 import {
   SNAPSHOT_DEFAULT_ACCELERATOR,
   SNAPSHOT_MAX_PNG_BYTES,
@@ -134,11 +134,8 @@ const runHelper = async (args, timeout = 5000) => {
 // ---------------------------------------------------------------------------
 // Trigger
 
-const appWindows = () =>
-  BrowserWindow.getAllWindows().filter((candidate) => !candidate.isDestroyed() && !isHudWindow(candidate));
-
 const publishState = () => {
-  for (const window of appWindows()) {
+  for (const window of getAppWindows()) {
     window.webContents.send('snapshot:state', snapShotState());
   }
 };
@@ -319,7 +316,7 @@ const playCaptureSound = () => {
 };
 
 const focusApp = () => {
-  let window = appWindows()[0] ?? null;
+  let window = getAppWindows()[0] ?? null;
   if (!window) window = openWindow() ?? null;
   if (!window) return;
   if (window.isMinimized()) window.restore();
@@ -331,14 +328,14 @@ const focusApp = () => {
 const deliver = (attachments) => {
   pending.push(...attachments);
   focusApp();
-  for (const window of appWindows()) {
+  for (const window of getAppWindows()) {
     window.webContents.send('snapshot:available');
   }
 };
 
 const reportError = (message) => {
   lastError = { message, at: new Date().toISOString() };
-  for (const window of appWindows()) {
+  for (const window of getAppWindows()) {
     window.webContents.send('snapshot:error', lastError);
   }
   publishState();

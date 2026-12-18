@@ -15,6 +15,7 @@ import {
   LogOut,
   MousePointerClick,
   Palette,
+  PawPrint,
   Play,
   Plug,
   RefreshCw,
@@ -89,6 +90,7 @@ import type {
   WorkspaceSyncStatus,
 } from './appTypes';
 import { ReleaseNotesList } from './AppUpdateUi';
+import { CompanionSettingsPanel } from './CompanionSettings';
 import { SnapShotSettingsPanel } from './SnapShotSettings';
 import { DesktopControlSettingsPanel } from './DesktopControlSettings';
 import { CustomizationsSettings } from './themes/CustomizationsSettings';
@@ -192,6 +194,14 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
           'theme',
         ],
       },
+      ...(typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent)
+        ? [{
+            id: 'companion' as const,
+            label: 'Companion',
+            Icon: PawPrint,
+            keywords: ['pet', 'live', 'meeting', 'audio', 'screen', 'assistant', 'transcript', 'microphone', 'suggestions'],
+          }]
+        : []),
       {
         id: 'cosmetics',
         label: 'Themes',
@@ -934,14 +944,16 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
           {settingsTab === 'devices' && 'DEVICES'}
           {settingsTab === 'dev-servers' && 'DEV SERVERS'}
           {settingsTab === 'workspaces' && 'WORKSPACES'}
+          {settingsTab === 'companion' && 'COMPANION'}
           {settingsTab === 'cosmetics' && 'THEMES'}
           {settingsTab === 'usage' && 'USAGE'}
           {settingsTab === 'experimental' && 'EXPERIMENTAL'}
         </div>
 
         <div
-          className={`settings-panel${settingsTab === 'general' || settingsTab === 'experimental' || settingsTab === 'usage' || settingsTab === 'cosmetics' || settingsTab === 'workspaces' || settingsTab === 'skills' || settingsTab === 'dev-servers' || settingsTab === 'devices' || settingsTab === 'remote-control' ? ' settings-panel-grouped' : ''}`}
+          className={`settings-panel${settingsTab === 'companion' || settingsTab === 'general' || settingsTab === 'experimental' || settingsTab === 'usage' || settingsTab === 'cosmetics' || settingsTab === 'workspaces' || settingsTab === 'skills' || settingsTab === 'dev-servers' || settingsTab === 'devices' || settingsTab === 'remote-control' ? ' settings-panel-grouped' : ''}`}
         >
+          {settingsTab === 'companion' && <CompanionSettingsPanel />}
           {settingsTab === 'account' && (
             <>
               <div className="account-row">

@@ -9,7 +9,7 @@ export const setEventWindowProvider = (provider) => {
   getWindowsImpl = typeof provider === 'function' ? provider : null;
 };
 
-const getAllWindows = () => {
+export const getAppWindows = () => {
   if (getWindowsImpl) return getWindowsImpl();
   try {
     return require('electron')?.BrowserWindow?.getAllWindows?.() ?? [];
@@ -118,7 +118,7 @@ export const sendToAllWindows = (channel, rawPayload) => {
   }
   const payload = channel === 'agent:turnEvent' ? redactSecrets(rawPayload) : rawPayload;
   let delivered = 0;
-  for (const window of getAllWindows()) {
+  for (const window of getAppWindows()) {
     if (!window.isDestroyed()) {
       window.webContents.send(channel, payload);
       delivered += 1;

@@ -3698,6 +3698,12 @@ type OrionCodexBrowserIntegrationStatus = {
       ) => Promise<OrionWorkspaceSyncStatus>;
       workspaceSyncNow: () => Promise<OrionWorkspaceSyncStatus>;
       onWorkspaceSyncState: (cb: (state: OrionWorkspaceSyncStatus) => void) => () => void;
+      companion: {
+        status: () => Promise<import('./shared/companion').CompanionStatus>;
+        setVisible: (visible: boolean) => Promise<import('./shared/companion').CompanionStatus>;
+        setHideFromCapture: (hidden: boolean) => Promise<import('./shared/companion').CompanionStatus>;
+        onStatus: (cb: (status: import('./shared/companion').CompanionStatus) => void) => () => void;
+      };
       // SnapShot (Settings > Computer Use > SnapShot, macOS)
       snapShotConfigure: (settings: import('./store').SnapShotSettings) => Promise<OrionSnapShotState>;
       snapShotGetState: () => Promise<OrionSnapShotState>;

@@ -4,6 +4,11 @@
 
 ## Features
 
+### [Companion for macOS](docs/companion.md)
+- Chat with a floating pet while working in any app
+- Opt in to screen context, on-device English transcription and proactive replies
+- Use your local Codex, Claude Code or Antigravity sign-in
+
 ### Agents Tab (default)
 - Sidebar with projects and threads
 - Add local folders as projects

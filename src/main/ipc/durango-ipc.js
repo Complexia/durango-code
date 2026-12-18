@@ -1,5 +1,5 @@
 import { remoteModelEfforts, remoteThreadRuntime } from '../../app/remote-control-policy.ts';
-import { app, BrowserWindow, ipcMain, net, Notification, shell } from 'electron';
+import { app, ipcMain, net, Notification, shell } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -42,7 +42,7 @@ import { execFileAsync, shellPathSyncPromise, spawnSpecForArgv } from '../shell-
 import { readMcpRuntimeConfig } from '../mcps.js';
 import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js';
 import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
-import { sendToAllWindows } from '../events.js';
+import { sendToAllWindows, getAppWindows } from '../events.js';
 import { externalWebUrl } from '../linked-navigation.js';
 import { canControlRemoteMachines, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, remoteUserAction, setRemoteThreadState, stopRemoteTurn, steerRemoteTurn } from '../remote-control.js';
 import { formatThreadForAgent, readThreadForAgent } from '../thread-reader.js';
@@ -110,7 +110,7 @@ export function registerDurangoIpc({
   // garbage-collect them and drop the click handler.
   const dispatchNotifications = new Set();
   const focusThreadInWindow = (threadId) => {
-    const win = BrowserWindow.getAllWindows()[0];
+    const win = getAppWindows()[0];
     if (win) {
       if (win.isMinimized()) win.restore();
       win.show();
@@ -852,7 +852,7 @@ export function registerDurangoIpc({
     const forget = () => localBotNotifications.delete(notification);
     notification.on('click', () => {
       forget();
-      const win = BrowserWindow.getAllWindows()[0];
+      const win = getAppWindows()[0];
       if (!win) return;
       if (win.isMinimized()) win.restore();
       win.show();
@@ -1039,11 +1039,13 @@ export function registerDurangoIpc({
   // unmodified official local CLI harnesses with full Durango Code + Durango
   // Chat tool capabilities and per-thread warm session reuse.
   const chatInferenceSessions = createChatInferenceSessionStore();
-  const spawnChatInferenceHarness = (argv, { cwd, env } = {}) => {
-    const spec = spawnSpecForArgv(argv);
+  const spawnChatInferenceHarness = (argv, { cwd, env } = {}, subscriptionEnv = null) => {
+    // The macOS Companion already has Durango's synced PATH. Don't reload a
+    // login shell that might re-introduce an API key or gateway override.
+    const spec = subscriptionEnv ? { command: argv[0], args: argv.slice(1) } : spawnSpecForArgv(argv);
     const child = spawnCodexServerProcess(spec.command, spec.args, {
-      cwd: cwd || os.homedir(),
-      env: withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) }),
+      cwd: cwd || (subscriptionEnv ? os.tmpdir() : os.homedir()),
+      env: subscriptionEnv ?? withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) }),
     });
     const kill = child.kill.bind(child);
     child.kill = (signal) => (signal ? kill(signal) : (killAgentChild(child), true));
@@ -1080,6 +1082,26 @@ export function registerDurangoIpc({
       } catch {}
     }
     return hints;
+  };
+  const runCompanionTurn = async ({ provider, modelId, messages, signal, onProgress, readInput }) => {
+    await shellPathSyncPromise;
+    const env = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' };
+    for (const key of Object.keys(env)) {
+      if (/^(?:OPENAI_|ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|GEMINI_API_KEY|ANTIGRAVITY_API_KEY|GOOGLE_API_KEY|GOOGLE_GENAI_USE_VERTEXAI|GOOGLE_APPLICATION_CREDENTIALS)/i.test(key)) delete env[key];
+    }
+    return runChatInferenceTurn({
+      isolatedTextOnly: true,
+      provider, modelId, messages, signal, onProgress, env,
+      companion: { readInput },
+      reasoningEffort: 'low',
+      loadClaudeSdk,
+      resolveClaudeBinary,
+      spawnProcess: (argv, options) => spawnChatInferenceHarness(argv, options, env),
+      resolveAntigravityModel: resolveAntigravityChatModel,
+      clientVersion: app.getVersion(),
+      handshakeTimeoutMs: 12_000,
+      turnInactivityTimeoutMs: 20_000,
+    });
   };
   const chatInferenceWorker = createChatInferenceWorker({
     client: durangoClient,
@@ -1137,7 +1159,7 @@ export function registerDurangoIpc({
         registerOrionMcp: async ({ providerId, modelId: resolvedModelId, cwd, threadId: chatThreadId, accessMode: turnAccess }) => {
           const userServers = await getResolvedUserServers(providerId, cwd, signal);
           return await registerMcpBridgeForRun({
-            getSender: () => BrowserWindow.getAllWindows()[0]?.webContents ?? null,
+            getSender: () => getAppWindows()[0]?.webContents ?? null,
             threadId: chatThreadId || jobId,
             runId: jobId,
             projectPath: cwd,
@@ -1650,6 +1672,7 @@ export function registerDurangoIpc({
     listDispatchModels,
     localBots,
     requestDispatchRendererCommand,
+    runCompanionTurn,
     resolveDispatchRendererCommand,
     sourceCheckoutAvailable,
     syncLocalBotsToDurango,

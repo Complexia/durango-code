@@ -514,6 +514,13 @@ const orionApi: OrionBridgeApi = {
   onDurangoDeployWatcherState: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.deployWatcherState, callback),
   onDurangoFocusThread: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.focusThread, callback),
 
+  // Only the separate, sandboxed Companion panel gets session access.
+  companion: {
+    status: () => ipcRenderer.invoke(IPC_CHANNELS.companion.getStatus),
+    setVisible: (visible) => ipcRenderer.invoke(IPC_CHANNELS.companion.setVisible, visible),
+    setHideFromCapture: (hidden) => ipcRenderer.invoke(IPC_CHANNELS.companion.setHideFromCapture, hidden),
+    onStatus: (callback) => subscribe(IPC_CHANNELS.companion.status, callback),
+  },
   // SnapShot (Settings → Computer Use → SnapShot, macOS)
   snapShotConfigure: (settings) => ipcRenderer.invoke(IPC_CHANNELS.snapShot.configure, settings),
   snapShotGetState: () => ipcRenderer.invoke(IPC_CHANNELS.snapShot.getState),

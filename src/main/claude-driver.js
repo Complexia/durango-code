@@ -1,4 +1,3 @@
-import { BrowserWindow } from 'electron';
 import path from 'node:path';
 import { durangoAgentEnv } from './durango-agent-env.js';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from './claude-input.js';
@@ -22,7 +21,7 @@ import {
 import { getClaudeConnectorsFilePath } from './paths.js';
 import { existsSync } from 'node:fs';
 import crypto from 'node:crypto';
-import { emitAgentEvent } from './events.js';
+import { emitAgentEvent, getAppWindows } from './events.js';
 import { recordClaudeRateLimit } from './usage-limits.js';
 import { extractSkillNameFromActivity, recordSkillUsage } from './skills-usage.js';
 import { captureGitChangeSnapshot, summarizeChangedFilesWithSnapshot } from './git-utils.js';
@@ -1933,7 +1932,7 @@ export const listClaudeSlashCommands = async ({ sender, threadId, projectPath })
 
 const getLiveBrowserWindows = () => {
   try {
-    return BrowserWindow.getAllWindows().filter(
+    return getAppWindows().filter(
       (win) => !win.isDestroyed() && !win.webContents.isDestroyed()
     );
   } catch {

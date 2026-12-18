@@ -438,6 +438,18 @@ export const IPC_CHANNELS = {
     openDeployLog: 'durango:openDeployLog',
     focusThread: 'durango:focusThread',
   },
+  companion: {
+    status: 'companion:status',
+    getStatus: 'companion:getStatus',
+    setVisible: 'companion:setVisible',
+    setHideFromCapture: 'companion:setHideFromCapture',
+    get: 'companion:get',
+    action: 'companion:action',
+    sources: 'companion:sources',
+    layout: 'companion:layout',
+    state: 'companion:state',
+    focus: 'companion:focus',
+  },
   snapShot: {
     configure: 'snapshot:configure',
     getState: 'snapshot:getState',

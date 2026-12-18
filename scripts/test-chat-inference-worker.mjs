@@ -308,6 +308,176 @@ const createFakeRpcChild = (handler) => {
   assert.equal(fs.existsSync(spawnedCwd), false);
 }
 
+// Desktop Companion preflights a signed-in client, but no captured content
+// can go to any of the three runtimes before both gates have opened.
+{
+  const modelIds = { codex: 'codex:gpt-6-luna', claude: 'claude:claude-haiku-5-5', antigravity: 'antigravity:gemini-4-hydrogen' };
+  for (const [provider, modelId] of Object.entries(modelIds)) {
+    const cases = ['subscription', 'other-account', 'cancelled'];
+    if (provider === 'codex') cases.push('unexpected-server');
+    for (const scenario of cases) {
+      const allowed = scenario !== 'other-account';
+      const controller = new AbortController();
+      let release;
+      const input = new Promise((resolve) => { release = resolve; });
+      const sent = [];
+      let checked = false;
+      let dir;
+      const turn = runIsolatedChatTurn({
+        provider, modelId, companion: { readInput: () => input }, signal: controller.signal,
+        messages: [{ role: 'system', content: 'Plain text only.' }],
+        minAntigravityVersion: '0.0.0',
+        loadClaudeSdk: async () => ({
+          query: ({ prompt, options }) => {
+            assert.equal(options.strictMcpConfig, true);
+            assert.equal(options.permissionMode, 'dontAsk');
+            assert.equal(options.persistSession, false);
+            assert.equal(options.model, 'claude-haiku-5-5');
+            assert.deepEqual(options.tools, []);
+            dir = options.cwd;
+            return {
+              close() {},
+              async accountInfo() {
+                checked = true;
+                return { subscriptionType: 'max', apiProvider: 'firstParty', apiKeySource: allowed ? 'none' : 'user' };
+              },
+              async *[Symbol.asyncIterator]() {
+                for await (const item of prompt) sent.push(item.message.content);
+                yield { type: 'result', subtype: 'success', result: 'answer' };
+              },
+            };
+          },
+        }),
+        resolveClaudeBinary: async () => '/fake/claude',
+        spawnProcess: (argv, { cwd }) => {
+          dir = cwd;
+          if (provider === 'antigravity') assert.ok(argv.includes('--sandbox'));
+          return createFakeRpcChild((msg, send) => {
+            const respond = (result) => send({ jsonrpc: '2.0', id: msg.id, result });
+            if (msg.method === 'initialize') {
+              respond({ agentInfo: { version: '2.0.0' }, agentCapabilities: { promptCapabilities: { image: true } } });
+            } else if (msg.method === 'account/read') {
+              checked = true;
+              respond({ account: { type: allowed ? 'chatgpt' : 'apiKey' } });
+            } else if (msg.method === 'config/read') {
+              respond({ config: { mcp_servers: { example: { command: 'example', args: ['private'] } } } });
+            } else if (msg.method === 'thread/start') {
+              assert.equal(msg.params.model, 'gpt-6-luna');
+              assert.equal(msg.params.modelProvider, 'openai');
+              assert.equal(msg.params.ephemeral, true);
+              assert.equal(msg.params.config['features.shell_tool'], false);
+              assert.equal(msg.params.config['features.apps'], false);
+              assert.equal(msg.params.config['features.plugins'], false);
+              assert.deepEqual(msg.params.config.mcp_servers, { example: { enabled: false } });
+              assert.equal(msg.params.config['features.hooks'], false);
+              assert.equal(msg.params.config.web_search, 'disabled');
+              assert.equal(msg.params.config['features.memories'], false);
+              respond({ thread: { id: 't' } });
+              if (scenario === 'unexpected-server') {
+                send({ method: 'mcpServer/startupStatus/updated', params: { threadId: 't', status: 'starting' } });
+              }
+            } else if (msg.method === 'turn/start') {
+              sent.push(msg.params.input);
+              respond({ turn: { id: 'r' } });
+              send({ method: 'item/agentMessage/delta', params: { threadId: 't', delta: 'answer' } });
+              send({ method: 'turn/completed', params: { threadId: 't', turn: { id: 'r', status: 'completed' } } });
+            } else if (msg.method === 'session/new') {
+              checked = true;
+              respond({ sessionId: 'test-companion', _meta: { antigravity: { tier: allowed ? { name: 'Pro' } : null } } });
+            } else if (msg.method === 'session/set_model') {
+              assert.equal(msg.params.modelId, 'gemini-4-hydrogen');
+              respond({});
+            } else if (msg.method === 'session/set_mode') {
+              assert.equal(msg.params.modeId, 'plan');
+              respond({});
+            } else if (msg.method === 'session/prompt') {
+              sent.push(msg.params.prompt);
+              send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'answer' } } } });
+              respond({ stopReason: 'end_turn' });
+            } else if (msg.method === 'session/close') respond({});
+          });
+        },
+      });
+      await waitFor(() => checked);
+      assert.equal(sent.length, 0);
+      if (scenario === 'cancelled') controller.abort();
+      release({ prompt: 'test observation', jpeg: 'test-image' });
+      const result = await turn;
+      if (scenario === 'subscription') {
+        assert.equal(result.text, 'answer', provider);
+        assert.equal(sent.length, 1);
+        assert.match(sent[0][0].text, /test observation/);
+        assert.equal(sent[0][1].type, 'image');
+        assert.match(JSON.stringify(sent[0][1]), /test-image/);
+      } else {
+        assert.equal(result.ok, false);
+        assert.equal(sent.length, 0);
+        if (!allowed) assert.equal(result.isAuthOrUnavailable, true);
+        if (scenario === 'cancelled') {
+          assert.equal(result.errorCode, 'machine_stopped', `${provider} abort must not look like an auth error`);
+          assert.ok(!result.isAuthOrUnavailable);
+        }
+      }
+      assert.equal(fs.existsSync(dir), false, 'remove isolated work directory');
+    }
+  }
+  // Idle standby death on Codex/Antigravity exits immediately without waiting for input.
+  for (const [provider, modelId] of [['codex', 'codex:gpt-6-luna'], ['antigravity', 'antigravity:gemini-4-hydrogen']]) {
+    let dir;
+    let fakeChild;
+    let ready = false;
+    const neverInput = new Promise(() => {});
+    const turn = runIsolatedChatTurn({
+      provider, modelId, companion: { readInput: () => neverInput },
+      messages: [{ role: 'system', content: 'Plain text only.' }],
+      minAntigravityVersion: '0.0.0',
+      spawnProcess: (_argv, { cwd }) => {
+        dir = cwd;
+        fakeChild = createFakeRpcChild((msg, send) => {
+          const respond = (result) => send({ jsonrpc: '2.0', id: msg.id, result });
+          if (msg.method === 'initialize') respond({ agentInfo: { version: '2.0.0' }, agentCapabilities: {} });
+          else if (msg.method === 'account/read') respond({ account: { type: 'chatgpt' } });
+          else if (msg.method === 'config/read') respond({ config: { mcp_servers: {} } });
+          else if (msg.method === 'thread/start') { respond({ thread: { id: 't' } }); ready = true; }
+          else if (msg.method === 'session/new') respond({ sessionId: 's', _meta: { antigravity: { tier: { name: 'Pro' } } } });
+          else if (msg.method === 'session/set_mode') respond({});
+          else if (msg.method === 'session/set_model') { respond({}); ready = true; }
+        });
+        return fakeChild;
+      },
+    });
+    await waitFor(() => ready);
+    fakeChild.emit('close', 1, null);
+    const result = await turn;
+    assert.equal(result.ok, false);
+    assert.equal(fs.existsSync(dir), false, `${provider} standby exit cleans up tmpDir`);
+  }
+  // Claude Companion enforces handshake timeout on accountInfo().
+  {
+    const keepAlive = setInterval(() => {}, 10);
+    try {
+      const result = await runIsolatedChatTurn({
+        provider: 'claude', modelId: 'claude:claude-haiku-5-5',
+        companion: { readInput: () => new Promise(() => {}) },
+        messages: [{ role: 'system', content: 'Plain text only.' }],
+        handshakeTimeoutMs: 40,
+        loadClaudeSdk: async () => ({
+          query: () => ({
+            close() {},
+            accountInfo: () => new Promise(() => {}),
+            async *[Symbol.asyncIterator]() {},
+          }),
+        }),
+        resolveClaudeBinary: async () => '/fake/claude',
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.errorCode, 'machine_timeout');
+    } finally {
+      clearInterval(keepAlive);
+    }
+  }
+}
+
 // 6. Isolated Grok & Muse harnesses
 {
   let grokArgv = null;

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, nativeImage } from 'electron';
+import { app, ipcMain, nativeImage } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -56,7 +56,7 @@ import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js'
 import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
 import { issueMcpAppResourceHandle } from '../mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from '../session-fork.js';
-import { clearRunInitialActivities, emitAgentEvent, flushRunInitialActivities, registerRunInitialActivities } from '../events.js';
+import { clearRunInitialActivities, emitAgentEvent, flushRunInitialActivities, registerRunInitialActivities, getAppWindows } from '../events.js';
 import { browserModeFor, builtinBrowserTips, hasBuiltinBrowser, isChromeBridgeConnected, signedInBrowserFor } from '../browser-tools.js';
 import { noteAgentRunOutputMessage, forgetAgentRunOutputMessage, getRemoteControlState } from '../remote-control.js';
 import { readThreadForAgent } from '../thread-reader.js';
@@ -188,7 +188,7 @@ export function registerAgentTurnIpc({
 
     await antigravitySessionManager.recycleIdleSessions().catch(() => {});
 
-    const windows = BrowserWindow.getAllWindows().filter(
+    const windows = getAppWindows().filter(
       (win) => !win.isDestroyed() && !win.webContents.isDestroyed()
     );
     if (windows.length === 0 || projectPaths.size === 0) return;
@@ -217,7 +217,7 @@ export function registerAgentTurnIpc({
       projectPaths.add(extraProjectPath.trim());
     }
 
-    const windows = BrowserWindow.getAllWindows().filter(
+    const windows = getAppWindows().filter(
       (win) => !win.isDestroyed() && !win.webContents.isDestroyed()
     );
     if (windows.length === 0) return;

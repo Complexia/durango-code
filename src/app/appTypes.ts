@@ -204,6 +204,7 @@ export type SettingsTab =
   | 'instructions'
   | 'skills'
   | 'split-view'
+  | 'companion'
   | 'computer-use'
   | 'devices'
   | 'dev-servers'

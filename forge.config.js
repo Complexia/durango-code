@@ -60,6 +60,12 @@ module.exports = {
       CFBundleDisplayName: 'Durango Code',
       NSAppleEventsUsageDescription:
         'Durango Code uses Apple Events so agents can control Mac apps on your behalf.',
+      NSMicrophoneUsageDescription:
+        'Companion can transcribe your voice on this Mac when you include the microphone.',
+      NSAudioCaptureUsageDescription:
+        'Companion can transcribe meeting audio on this Mac when you start listening.',
+      NSSpeechRecognitionUsageDescription:
+        'Companion uses on-device speech recognition to follow your conversation.',
     },
     osxSign: {
       identity: macSigningIdentity,
@@ -246,6 +252,11 @@ module.exports = {
           },
           {
             entry: 'src/preload.ts',
+            config: 'vite.preload.config.mjs',
+            target: 'preload',
+          },
+          {
+            entry: 'src/companion-preload.ts',
             config: 'vite.preload.config.mjs',
             target: 'preload',
           },

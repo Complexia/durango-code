@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 const scriptPath = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(scriptPath), '..');
 export const snapshotHelperSource = path.join(root, 'native', 'snapshot-helper', 'main.swift');
+const sources = [snapshotHelperSource, path.join(path.dirname(snapshotHelperSource), 'Companion.swift')];
 export const snapshotHelperBuildDir = path.join(root, 'native', 'snapshot-helper', 'build');
 export const snapshotHelperBinary = path.join(snapshotHelperBuildDir, 'durango-snapshot');
 const minimumMacOS = '12.0';
@@ -25,7 +26,7 @@ const isFresh = () => {
   try {
     const binMtime = fs.statSync(snapshotHelperBinary).mtimeMs;
     const latestInputMtime = Math.max(
-      fs.statSync(snapshotHelperSource).mtimeMs,
+      ...sources.map((source) => fs.statSync(source).mtimeMs),
       fs.statSync(scriptPath).mtimeMs
     );
     return binMtime >= latestInputMtime;
@@ -67,7 +68,7 @@ export const buildSnapshotHelper = ({ ifNeeded = false, hostOnly = false, log = 
         ...linkerFlags,
         '-o',
         output,
-        snapshotHelperSource,
+        ...sources,
       ],
       { stdio: 'inherit' }
     );

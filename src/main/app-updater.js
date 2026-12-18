@@ -1,5 +1,6 @@
-import { BrowserWindow, app, autoUpdater as nativeAutoUpdater, net } from 'electron';
+import { app, autoUpdater as nativeAutoUpdater, net } from 'electron';
 import path from 'node:path';
+import { getAppWindows } from './events.js';
 import fs from 'node:fs/promises';
 import { DEFAULT_UPDATE_FEED_BASE_URL } from './web-origin.js';
 import { installLinuxPackage, readLinuxPackageType } from './linux-package-install.js';
@@ -131,7 +132,7 @@ export const publishAppUpdateState = (patch) => {
     currentVersion: app.getVersion(),
   };
 
-  for (const window of BrowserWindow.getAllWindows()) {
+  for (const window of getAppWindows()) {
     window.webContents.send('appUpdate:state', appUpdateState);
   }
 

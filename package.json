@@ -143,6 +143,8 @@
     "test:root-file-drop": "bun scripts/test-root-file-drop.tsx",
     "test:heic-attachments": "node scripts/run-electron-test.mjs scripts/test-heic-attachments.mjs",
     "test:snapshot": "node --no-warnings scripts/test-snapshot.mjs",
+    "test:companion": "bun scripts/test-companion.ts",
+    "test:chat-inference": "node --no-warnings scripts/test-chat-inference-worker.mjs",
     "test:computer-use": "node --no-warnings scripts/test-computer-use.mjs",
     "test:computer-helper": "node --no-warnings scripts/test-computer-helper.mjs",
     "build:snapshot-helper": "node scripts/build-snapshot-helper.mjs",

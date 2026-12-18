@@ -32,6 +32,7 @@
 //   clipboard-get
 //   clipboard-set --stdin-json
 //   watch-modifiers --pair shift [--interval-ms 50] [--parent-pid <pid>]
+//   companion --display-id <id> [--window-id <id>] [--exclude-id <id>] [--screen] [--audio] [--mic]
 //   watch-takeover [--parent-pid <pid>] [--mouse-threshold 28] [--interval-ms 40]
 //   trigger-steps --pair shift --polls L,LR,-,...
 //   takeover-steps --stdin-json
@@ -5438,6 +5439,8 @@ case "clipboard-set":
   runCLI { try handleClipboardSet(payload: readStdinJson()) }
 case "watch-modifiers":
   watchModifiers(args)
+case "companion":
+  runCompanion(args)
 case "watch-takeover":
   watchTakeover(args)
 case "trigger-steps":

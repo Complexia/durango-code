@@ -16,6 +16,9 @@ import { IPC_CHANNELS } from '../src/shared/ipc-contracts.ts';
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const preloadPath = path.join(rootDir, 'src', 'preload.ts');
 const preloadSource = fs.readFileSync(preloadPath, 'utf8');
+const companionSource = fs.readFileSync(path.join(rootDir, 'src', 'companion-preload.ts'), 'utf8');
+assert.match(companionSource, /contextBridge\.exposeInMainWorld\('companion'/);
+assert.doesNotMatch(companionSource.slice(companionSource.indexOf('const companion:')), /'orion'|\bipcRenderer\s*[,}]/);
 
 // 1. Preload security invariant: never expose raw ipcRenderer.
 assert.ok(
@@ -50,7 +53,10 @@ for (const [group, entries] of Object.entries(IPC_CHANNELS)) {
 // 2. Every declared channel must be referenced by preload.ts.
 const missingInPreload = [];
 for (const [channel, ref] of declaredChannels) {
-  if (!preloadSource.includes(`IPC_CHANNELS.${ref}`) && !preloadSource.includes(`'${channel}'`)) {
+  const panelOnly = ref.startsWith('companion.') && !['companion.getStatus', 'companion.setVisible', 'companion.setHideFromCapture', 'companion.status'].includes(ref);
+  const source = panelOnly ? companionSource : preloadSource;
+  if (panelOnly) assert.doesNotMatch(preloadSource, new RegExp(`IPC_CHANNELS\\.${ref.replace('.', '\\.')}\\b`));
+  if (!source.includes(`IPC_CHANNELS.${ref}`) && !source.includes(`'${channel}'`)) {
     missingInPreload.push(`${ref} (${channel})`);
   }
 }

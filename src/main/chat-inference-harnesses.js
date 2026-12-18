@@ -8,7 +8,7 @@ import { codexPersonalizationConfig, codexUtilityPrivacyOptions } from './codex-
 import { closeAntigravitySession } from './antigravity-protocol.js';
 import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError } from './antigravity-driver.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
-import { getAntigravityClientVersion } from './antigravity-models-probe.js';
+import { extractAntigravityPlanTier, getAntigravityClientVersion } from './antigravity-models-probe.js';
 import { createJsonRpcPeer, isApiErrorAnswer, isApiLimitError } from './bot-harness-lanes.js';
 import { activeHarnessCooldowns, BOT_QUOTA_EXHAUSTED_PERCENT, BOT_QUOTA_LOW_PERCENT } from './bot-quota-health.js';
 import {
@@ -621,7 +621,16 @@ const buildAcpMcpServersList = ({ orionMcp, chatMcp, preferHttp = false }) => {
 
 // --- Individual CLI runners --------------------------------------------------
 
+// Companion is a local UI for the user's own signed-in runtime. Verify the
+// actual session before releasing any speech or screen context to a prompt.
+// Never silently use API billing, another provider, or a remote job.
+const subscriptionRequired = (name) =>
+  classifyChatInferenceError(`Sign in to ${name} with your subscription in Settings → Providers.`);
+
+const PEER_CLOSED = Symbol('peer_closed');
+
 const runClaudeChatTurn = async ({
+  companion,
   cwd,
   modelSlug,
   reasoningEffort,
@@ -638,6 +647,8 @@ const runClaudeChatTurn = async ({
   loadClaudeSdk,
   resolveClaudeBinary,
   env = process.env,
+  handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
+  turnInactivityTimeoutMs = TURN_INACTIVITY_TIMEOUT_MS,
 }) => {
   if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
   const [sdk, binary] = await Promise.all([
@@ -668,6 +679,41 @@ const runClaudeChatTurn = async ({
     const textCtx = {};
     const reasoningCtx = {};
     const activity = createActivityTracker();
+    // The SDK can report which account the binary is using before the first
+    // message in an async iterable. Keep the message gated until that check.
+    let allowPrompt;
+    const authorized = new Promise((resolve) => { allowPrompt = resolve; });
+    async function* input() {
+      const request = await authorized;
+      if (!request || signal?.aborted) return;
+      const content = [{ type: 'text', text: request.prompt }];
+      if (request.jpeg) {
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/jpeg', data: request.jpeg },
+        });
+      }
+      yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
+    }
+
+    let inactivityTimer = null;
+    let timedOut = false;
+    const clearInactivity = () => {
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      inactivityTimer = null;
+    };
+    const armInactivity = () => {
+      clearInactivity();
+      if (!(turnInactivityTimeoutMs > 0)) return;
+      inactivityTimer = setTimeout(() => {
+        inactivityTimer = null;
+        timedOut = true;
+        try {
+          abortController.abort();
+        } catch {}
+      }, turnInactivityTimeoutMs);
+      inactivityTimer.unref?.();
+    };
 
     const mcpServers = isolatedTextOnly
       ? {}
@@ -715,7 +761,7 @@ const runClaudeChatTurn = async ({
 
     try {
       query = sdk.query({
-        prompt: promptText,
+        prompt: companion ? input() : promptText,
         options: {
           cwd,
           ...(modelSlug ? { model: modelSlug } : {}),
@@ -728,17 +774,52 @@ const runClaudeChatTurn = async ({
           mcpServers,
           includePartialMessages: true,
           ...permOptions,
+          ...(companion ? { strictMcpConfig: true, permissionMode: 'dontAsk' } : {}),
           ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
           abortController,
           stderr: (chunk) => {
             stderrTail = `${stderrTail}${chunk}`.slice(-STDERR_TAIL_CHARS);
           },
-          env: withClaudeEnv({ ...env, FORCE_COLOR: '0', NO_COLOR: '1' }),
+          env: companion ? env : withClaudeEnv({ ...env, FORCE_COLOR: '0', NO_COLOR: '1' }),
         },
       });
 
+      if (companion) {
+        let handshakeTimer = null;
+        const account = await Promise.race([
+          query.accountInfo(),
+          new Promise((_, reject) => {
+            if (!(handshakeTimeoutMs > 0)) return;
+            handshakeTimer = setTimeout(() => {
+              timedOut = true;
+              try {
+                abortController.abort();
+              } catch {}
+              reject(new Error('Claude Code timed out checking your account.'));
+            }, handshakeTimeoutMs);
+            handshakeTimer.unref?.();
+          }),
+        ]).finally(() => {
+          if (handshakeTimer) clearTimeout(handshakeTimer);
+        });
+        if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+        if (
+          !account?.subscriptionType ||
+          (account.apiProvider && account.apiProvider !== 'firstParty') ||
+          (account.apiKeySource && account.apiKeySource !== 'none')
+        ) {
+          return subscriptionRequired('Claude Code');
+        }
+        const request = await companion.readInput();
+        if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+        if (!request) return subscriptionRequired('Claude Code');
+        allowPrompt(request);
+      }
+
+      armInactivity();
       for await (const message of query) {
-        if (signal?.aborted) break;
+        armInactivity();
+        if (signal?.aborted || timedOut) break;
         if (typeof message?.session_id === 'string' && message.session_id) {
           capturedSessionId = message.session_id;
         }
@@ -806,9 +887,14 @@ const runClaudeChatTurn = async ({
       }
     } catch (error) {
       if (signal?.aborted) return classifyChatInferenceError(error, { aborted: true });
+      if (timedOut) {
+        return classifyChatInferenceError('Claude Code turn timed out after inactivity.', { timedOut: true });
+      }
       const detail = `${errorText(error)}\n${stderrTail}`.trim();
       return { ...classifyChatInferenceError(detail), resumeFailed: Boolean(resumeSessionId && !text) };
     } finally {
+      clearInactivity();
+      allowPrompt(false);
       signal?.removeEventListener?.('abort', onAbort);
       try {
         query?.close?.();
@@ -819,6 +905,9 @@ const runClaudeChatTurn = async ({
     }
 
     if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+    if (timedOut) {
+      return classifyChatInferenceError('Claude Code turn timed out after inactivity.', { timedOut: true });
+    }
     if (failure) {
       return {
         ...classifyChatInferenceError(`${failure}\n${stderrTail}`.trim()),
@@ -866,6 +955,7 @@ const runClaudeChatTurn = async ({
 };
 
 const runCodexChatTurn = async ({
+  companion,
   cwd,
   modelSlug,
   reasoningEffort,
@@ -907,6 +997,8 @@ const runCodexChatTurn = async ({
   let needBreakBeforeText = false;
   let inactivityTouch = () => {};
   const activity = createActivityTracker();
+  let markPeerClosed;
+  const peerClosed = new Promise((resolve) => { markPeerClosed = () => resolve(PEER_CLOSED); });
 
   const child = spawnProcess(['codex', 'app-server'], { cwd });
   const peer = createJsonRpcPeer(child, {
@@ -928,6 +1020,13 @@ const runCodexChatTurn = async ({
       const params = message.params ?? {};
       if (params.threadId && codexThreadId && params.threadId !== codexThreadId) return;
       switch (message.method) {
+        case 'mcpServer/startupStatus/updated':
+          if (companion && (params.status === 'starting' || params.status === 'ready')) {
+            lastError = 'Codex could not start without external tools.';
+            peer.close();
+            markPeerClosed();
+          }
+          return;
         case 'item/started': {
           const item = params.item ?? {};
           const itemType = str(item.type);
@@ -1014,6 +1113,7 @@ const runCodexChatTurn = async ({
       }
     },
     onExit: (reason) => {
+      markPeerClosed();
       const waiter = turnWaiter;
       turnWaiter = null;
       waiter?.({ ok: false, error: lastError || `Codex stopped: ${reason}\n${peer.stderrTail()}` });
@@ -1046,15 +1146,48 @@ const runCodexChatTurn = async ({
     if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
     if (init.error) return classifyChatInferenceError(`${errorText(init.error)}\n${peer.stderrTail()}`.trim());
     peer.notify('initialized', {});
+    let companionMcpServers = {};
+    if (companion) {
+      const handshake = { timeoutMs: handshakeTimeoutMs };
+      const [account, configured] = await Promise.all([
+        peer.request('account/read', { refreshToken: false }, handshake),
+        peer.request('config/read', { cwd, includeLayers: false }, handshake),
+      ]);
+      if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+      if (account.result?.account?.type !== 'chatgpt') return subscriptionRequired('Codex');
+      if (!configured.result?.config) return classifyChatInferenceError('Could not check Codex tools.');
+      // The app-server merges tables. An empty map leaves user MCPs enabled.
+      // Override each server by name without copying its command or secrets.
+      companionMcpServers = Object.fromEntries(
+        Object.keys(configured.result.config.mcp_servers ?? {}).map((name) => [name, { enabled: false }])
+      );
+    }
 
     const threadConfig = isolatedTextOnly
       ? {
           ...(modelSlug ? { model: modelSlug } : {}),
           ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
-          model_reasoning_summary: 'detailed',
+          model_reasoning_summary: companion ? 'none' : 'detailed',
+          ...(companion
+            ? {
+                web_search: 'disabled',
+                project_doc_max_bytes: 0,
+                'features.shell_tool': false,
+                'features.unified_exec': false,
+                'features.view_image': false,
+                'features.apps': false,
+                'features.multi_agent': false,
+                'features.hooks': false,
+                'features.plugin_hooks': false,
+                'features.plugins': false,
+                'features.js_repl': false,
+                'features.code_mode': false,
+                'features.remote_plugin': false,
+              }
+            : {}),
           ...codexPersonalizationConfig(codexUtilityPrivacyOptions),
           tools: { web_search: false },
-          mcp_servers: {},
+          mcp_servers: companion ? companionMcpServers : {},
         }
       : mergeDottedMcpServers({
           ...(runtimeMcpConfig && typeof runtimeMcpConfig === 'object' ? runtimeMcpConfig : {}),
@@ -1117,6 +1250,7 @@ const runCodexChatTurn = async ({
         {
           cwd,
           ephemeral: isolatedTextOnly || !threadId,
+          ...(companion ? { modelProvider: 'openai' } : {}),
           ...(modelSlug ? { model: modelSlug } : {}),
           sandbox,
           approvalPolicy: 'never',
@@ -1134,6 +1268,10 @@ const runCodexChatTurn = async ({
       }
     }
 
+    const request = companion ? await Promise.race([companion.readInput(), peerClosed]) : { prompt: promptToSend };
+    if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+    if (request === PEER_CLOSED || peer.closed) return classifyChatInferenceError(lastError || 'Codex stopped.');
+    if (!request) return subscriptionRequired('Codex');
     let timedOut = false;
     const armInactivity = () => {
       clearInactivity();
@@ -1163,7 +1301,10 @@ const runCodexChatTurn = async ({
       {
         threadId: codexThreadId,
         ...(modelSlug ? { model: modelSlug } : {}),
-        input: [{ type: 'text', text: promptToSend }],
+        input: [
+          { type: 'text', text: request.prompt },
+          ...(request.jpeg ? [{ type: 'image', url: `data:image/jpeg;base64,${request.jpeg}` }] : []),
+        ],
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
       },
       { timeoutMs: handshakeTimeoutMs }
@@ -1211,6 +1352,7 @@ const runCodexChatTurn = async ({
 };
 
 const runAcpChatTurn = async ({
+  companion,
   provider,
   cwd,
   modelSlug,
@@ -1236,7 +1378,7 @@ const runAcpChatTurn = async ({
 
   const argv =
     provider === 'antigravity'
-      ? ['agy', 'acp', '--process-per-session']
+      ? ['agy', 'acp', '--process-per-session', ...(companion ? ['--sandbox'] : [])]
       : [
           'grok',
           'agent',
@@ -1255,6 +1397,8 @@ const runAcpChatTurn = async ({
   let needBreakBeforeText = false;
   let inactivityTouch = () => {};
   const activity = createActivityTracker();
+  let markPeerClosed;
+  const peerClosed = new Promise((resolve) => { markPeerClosed = () => resolve(PEER_CLOSED); });
 
   const choosePermissionOption = (options) => {
     if (!Array.isArray(options) || options.length === 0) return null;
@@ -1264,6 +1408,9 @@ const runAcpChatTurn = async ({
 
   const child = spawnProcess(argv, { cwd });
   const peer = createJsonRpcPeer(child, {
+    onExit: () => {
+      markPeerClosed();
+    },
     onRequest: (message) => {
       inactivityTouch();
       if (message.method === 'session/request_permission') {
@@ -1285,6 +1432,10 @@ const runAcpChatTurn = async ({
       if (!update || typeof update !== 'object') return;
       const kind = update.sessionUpdate;
       if (kind === 'tool_call') {
+        if (companion) {
+          peer.close();
+          return;
+        }
         activity.start(update.toolCallId, update.title || update.name || 'tool');
         if (text.trim()) needBreakBeforeText = true;
         onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
@@ -1430,12 +1581,14 @@ const runAcpChatTurn = async ({
           `${errorText(sessionRes.error) || `${provider} did not return a session id.`}\n${peer.stderrTail()}`.trim()
         );
       }
+      if (companion && !extractAntigravityPlanTier(sessionRes.result)) return subscriptionRequired('Antigravity');
     }
 
     const modeId = provider === 'antigravity'
       ? (isolatedTextOnly || accessMode === 'read-only' ? 'plan' : 'default')
       : 'default';
-    await peer.request('session/set_mode', { sessionId, modeId }, handshake).catch(() => {});
+    const mode = await peer.request('session/set_mode', { sessionId, modeId }, handshake).catch(() => null);
+    if (companion && (!mode || mode.error)) return classifyChatInferenceError('Could not start Antigravity in plan mode.');
     if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
 
     if (provider === 'antigravity' && (wireModelId || modelSlug)) {
@@ -1461,7 +1614,16 @@ const runAcpChatTurn = async ({
       }
     }
 
-    const { prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: !nativeInstructions });
+    const request = companion ? await Promise.race([companion.readInput(), peerClosed]) : null;
+    if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+    if (companion && (request === PEER_CLOSED || peer.closed)) {
+      return classifyChatInferenceError(`${provider} stopped.`);
+    }
+    if (companion && !request) return subscriptionRequired('Antigravity');
+    const { prompt: fullPrompt } = formatIsolatedChatPrompt(
+      request ? [...messages, { role: 'user', content: request.prompt }] : messages,
+      { includeSystem: !nativeInstructions }
+    );
     const promptToSend = resumed ? formatResumedTurnsPrompt(resumeCandidate.newTurns) : fullPrompt;
 
     let timedOut = false;
@@ -1483,7 +1645,12 @@ const runAcpChatTurn = async ({
 
     const response = await peer.request('session/prompt', {
       sessionId,
-      prompt: [{ type: 'text', text: promptToSend }],
+      prompt: [
+        { type: 'text', text: promptToSend },
+        ...(request?.jpeg && caps.promptCapabilities?.image
+          ? [{ type: 'image', mimeType: 'image/jpeg', data: request.jpeg }]
+          : []),
+      ],
     });
 
     if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
@@ -1731,6 +1898,7 @@ const runMuseChatTurn = async ({
  * temporary directory with tools and MCP servers disabled.
  */
 export const runChatInferenceTurn = async ({
+  companion = null,
   provider,
   modelId,
   reasoningEffort = null,
@@ -1769,9 +1937,10 @@ export const runChatInferenceTurn = async ({
     };
   }
 
+  const effectiveIsolated = isolatedTextOnly || Boolean(companion);
   const effectiveAccessMode = normalizeChatInferenceAccessMode(accessMode);
   const scratchDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'durango-chat-'));
-  const cwd = isolatedTextOnly ? scratchDir : (workDir || os.homedir());
+  const cwd = effectiveIsolated ? scratchDir : (workDir || os.homedir());
 
   let orionMcp = null;
   let chatMcp = null;
@@ -1780,7 +1949,7 @@ export const runChatInferenceTurn = async ({
   try {
     const modelSlug = normalizeModelSlugForProvider(providerId, modelId);
 
-    if (!isolatedTextOnly) {
+    if (!effectiveIsolated) {
       const [orionRes, chatRes, claudeServers] = await Promise.all([
         typeof registerOrionMcp === 'function'
           ? Promise.resolve(
@@ -1819,11 +1988,12 @@ export const runChatInferenceTurn = async ({
         };
       }
       return await runClaudeChatTurn({
+        companion,
         cwd,
         modelSlug,
         reasoningEffort,
         accessMode: effectiveAccessMode,
-        isolatedTextOnly,
+        isolatedTextOnly: effectiveIsolated,
         messages,
         threadId,
         sessions,
@@ -1835,6 +2005,8 @@ export const runChatInferenceTurn = async ({
         loadClaudeSdk,
         resolveClaudeBinary,
         env,
+        handshakeTimeoutMs,
+        turnInactivityTimeoutMs,
       });
     }
 
@@ -1848,11 +2020,12 @@ export const runChatInferenceTurn = async ({
 
     if (providerId === 'codex') {
       return await runCodexChatTurn({
+        companion,
         cwd,
         modelSlug,
         reasoningEffort,
         accessMode: effectiveAccessMode,
-        isolatedTextOnly,
+        isolatedTextOnly: effectiveIsolated,
         messages,
         threadId,
         sessions,
@@ -1877,6 +2050,7 @@ export const runChatInferenceTurn = async ({
         if (resolved?.thoughtLevelValue) thoughtLevelValue = resolved.thoughtLevelValue;
       }
       return await runAcpChatTurn({
+        companion,
         provider: providerId,
         cwd,
         modelSlug,
@@ -1884,7 +2058,7 @@ export const runChatInferenceTurn = async ({
         reasoningEffort,
         thoughtLevelValue,
         accessMode: effectiveAccessMode,
-        isolatedTextOnly,
+        isolatedTextOnly: effectiveIsolated,
         messages,
         threadId,
         sessions,
@@ -1907,7 +2081,7 @@ export const runChatInferenceTurn = async ({
         modelSlug,
         reasoningEffort,
         accessMode: effectiveAccessMode,
-        isolatedTextOnly,
+        isolatedTextOnly: effectiveIsolated,
         messages,
         orionMcp,
         chatMcp,

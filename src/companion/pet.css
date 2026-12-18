@@ -1,0 +1,34 @@
+.companion-pet {
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 3px 4px rgb(6 12 20 / 23%));
+  pointer-events: none;
+}
+.companion-pet .pet-head { transform-origin: 56px 84px; animation: companion-nod 5s ease-in-out infinite; }
+.companion-pet .pet-tail { transform-origin: 81px 99px; animation: companion-tail 3.3s ease-in-out infinite; }
+.companion-pet .pet-eyes { transform-origin: 56px 56px; animation: companion-blink 5.8s linear infinite; }
+.companion-pet.live .pet-head { animation-duration: 3.6s; }
+.companion-pet.live .pet-eyes { filter: drop-shadow(0 0 4px rgb(95 255 219 / 38%)); }
+.companion-pet.paused .pet-eyes { transform: scaleY(.18); animation: none; }
+.companion-pet.thinking .pet-head { animation: companion-think 1.6s ease-in-out infinite; }
+.companion-pet.thinking .pet-tail { animation-duration: 1.25s; }
+@keyframes companion-blink {
+  0%, 38%, 41%, 84%, 87%, 100% { transform: scaleY(1); }
+  39.5%, 85.5% { transform: scaleY(.08); }
+}
+@keyframes companion-nod {
+  0%, 100% { transform: translateY(0); }
+  46% { transform: translateY(-2px) rotate(-2deg); }
+  76% { transform: rotate(1.4deg); }
+}
+@keyframes companion-tail {
+  0%, 100% { transform: rotate(4deg); }
+  55% { transform: rotate(-12deg); }
+}
+@keyframes companion-think {
+  0%, 100% { transform: rotate(-5deg); }
+  50% { transform: rotate(4deg) translateY(-3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .companion-pet * { animation: none !important; }
+}

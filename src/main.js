@@ -137,15 +137,15 @@ import { configureWorkspaceSync, initWorkspaceSync, notifyAccountChanged as noti
 import { disposeSnapShot, registerSnapShotIpc, resolveSnapShotHelper, startSnapShot } from './main/snapshot.js';
 import { createComputerManager, setComputerManager } from './main/computer-tools.js';
 import { createHelperClient } from './main/computer/helper-client.js';
-import { createComputerHud, isHudWindow } from './main/computer/hud.js';
+import { createComputerHud } from './main/computer/hud.js';
+import { registerCompanion } from './main/companion/window.js';
 import { normalizeDesktopControlSettings } from './main/computer/policy.js';
 import computerReplWorkerSource from './main/computer/repl-worker.cjs?raw';
 
-// Main app windows only (excludes the floating non-activating Computer Use HUD
-// BrowserWindow so macOS Dock reopen, window-all-closed, focus, and IPC
-// broadcasts never mistake the HUD pill for a main Durango Code window).
+// The floating HUD and Companion must never receive app broadcasts or
+// count as a working project renderer for Dock reopen or agent dispatch.
 const getAppWindows = () =>
-  BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isHudWindow(win));
+  BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && mainWindowWebContentsIds.has(win.webContents.id));
 setEventWindowProvider(() => getAppWindows());
 import { startDurangoWorkspaceWatch, stopAllDurangoWorkspaceServers, stopDurangoWorkspaceWatch } from './main/durango-workspaces.js';
 import { registerTerminalManager } from './main/terminal-manager.js';
@@ -669,6 +669,7 @@ const readAccountSession = async () => {
 };
 
 const writeAccountSession = async (session) => {
+  if (inMemoryAccountSession?.user?.id !== session?.user?.id) companion.reset();
   inMemoryAccountSession = session;
 
   // In packaged builds, never persist account tokens without OS-backed
@@ -905,6 +906,7 @@ const durangoIpcError = (error) => ({
 });
 
 const clearAccountSession = async ({ preserveRepository = false } = {}) => {
+  companion.reset();
   const repositoryClear = preserveRepository ? Promise.resolve() : repositoryCredentials.clear({ revokeRemote: true });
   // The Durango key follows the repository credential: an expired session
   // keeps it (it is unusable while signed out and is revoked with the next
@@ -1456,6 +1458,8 @@ const createWindow = ({ show = true } = {}) => {
     // it never prevents Electron from firing `window-all-closed`.
     if (getAppWindows().length === 0) {
       computerManager.closeHud();
+      // An intentionally open Companion keeps window-all-closed from firing.
+      if (companion.isVisible()) disposeRendererBoundWork();
     }
   });
   return mainWindow;
@@ -1997,7 +2001,7 @@ app.whenReady().then(async () => {
       broadcast: (channel, payload) => sendToAllWindows(channel, payload),
       dispatchRendererCommand: (payload) => dispatchRemoteCommand(payload),
       stopTurn: (input) => stopRemoteOwnedThreadTurn(input),
-      hasLiveRenderer: () => BrowserWindow.getAllWindows().some((win) => !win.isDestroyed()),
+      hasLiveRenderer: () => getAppWindows().length > 0,
       applyRemoteHopRestriction: (threadId, { hopDepth, remoteOriginChain } = {}) => {
         const nextHop = Number.isFinite(Number(hopDepth)) && Number(hopDepth) > 0
           ? Math.floor(Number(hopDepth))
@@ -2088,6 +2092,7 @@ app.whenReady().then(async () => {
   createWindow();
 
   if (process.platform === 'darwin') {
+    companion.start();
     app.setAboutPanelOptions({
       applicationName: PRODUCT_DISPLAY_NAME,
       applicationVersion: app.getVersion(),
@@ -2123,6 +2128,8 @@ app.whenReady().then(async () => {
         {
           label: 'View',
           submenu: [
+            { label: 'Toggle Companion', click: () => companion.toggle() },
+            { type: 'separator' },
             { role: 'reload' },
             { role: 'forceReload' },
             { role: 'toggleDevTools' },
@@ -2164,7 +2171,7 @@ app.whenReady().then(async () => {
     // A quit may be briefly draining agent persistence after the old window
     // closes. Do not recreate an interactive renderer that can only reject
     // new turns while the process is committed to exiting.
-    if (appShutdownRequested) return;
+    if (appShutdownRequested || companion.isOpening()) return;
     if (getAppWindows().length === 0) {
       // Closing the previous window can still be pausing a live /goal and
       // patching that state into the separately persisted transcripts. Do not
@@ -2214,6 +2221,7 @@ app.whenReady().then(async () => {
     // refresh that provider's models, plan tier and status as if it had signed in here.
     providerSignInWatch = createProviderSignInWatch({
       onChange: (providerIds) => {
+        companion.providerChanged(providerIds);
         if (providerIds.includes('antigravity')) {
           clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
           clearDiscoveredProviderModels('antigravity');
@@ -2549,6 +2557,7 @@ app.on('will-quit', () => {
 });
 
 app.on('will-quit', (event) => {
+  companion.dispose();
   disposeSnapShot();
   computerManager.dispose();
   shutdownWorkspaceSync();
@@ -2573,7 +2582,9 @@ app.on('will-quit', (event) => {
     void waitForPendingQuitWork().finally(() => {
       quitAfterPendingWork = false;
       quitBarrierSatisfied = true;
-      app.quit();
+      // With only an idle panel left, the barrier can resolve inside the
+      // original will-quit event. Electron ignores a reentrant quit there.
+      setImmediate(() => app.quit());
     });
   }
 });
@@ -2587,6 +2598,7 @@ const settleQuitBarrierForUpdate = async () => {
   // Stop remote lifecycle work before taking the persistence-queue snapshot.
   // Otherwise a pairing/revoke could start after this pre-drain and be skipped
   // when will-quit sees the already-satisfied updater barrier.
+  companion.dispose();
   disposeSnapShot();
   computerManager.dispose();
   shutdownWorkspaceSync();
@@ -3299,10 +3311,15 @@ ipcMain.handle('app:focusWindow', () => {
 // processes to their responsible process, so granting Orion covers every CLI
 // it spawns. There is no API to query Automation without prompting, so its
 // status is always reported as 'unknown'.
-const computerUseSettingsPanes = {
+const privacySettingsPanes = {
   accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
   'screen-recording': 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+  microphone: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
   automation: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Automation',
+};
+const openPrivacySettings = async (kind) => {
+  const pane = Object.hasOwn(privacySettingsPanes, kind) ? privacySettingsPanes[kind] : null;
+  if (pane && pane.startsWith('x-apple.systempreferences:')) await shell.openExternal(pane);
 };
 
 // Automation state can only be learned by sending a real Apple Event: macOS
@@ -3493,8 +3510,7 @@ ipcMain.handle('computerUse:requestPermission', async (_event, kind) => {
     } else {
       return { ok: false, error: `Unknown permission: ${kind}`, state: await getComputerUsePermissions() };
     }
-    const pane = Object.hasOwn(computerUseSettingsPanes, kind) ? computerUseSettingsPanes[kind] : null;
-    if (pane && pane.startsWith('x-apple.systempreferences:')) await shell.openExternal(pane);
+    await openPrivacySettings(kind);
     return { ok: true, state: await getComputerUsePermissions() };
   } catch (error) {
     return { ok: false, error: getProcessErrorMessage(error), state: await getComputerUsePermissions() };
@@ -3527,6 +3543,30 @@ ipcMain.handle('computerUse:openChromeDebugSetup', async () => {
 // SnapShot (Settings → Computer Use → SnapShot): a capture taken while no
 // window is open opens one; never while the app is quitting.
 registerSnapShotIpc({ createWindow: () => (appShutdownRequested ? null : createWindow()) });
+const companion = registerCompanion({
+  openPrivacySettings,
+  isMain: (event) => mainWindowWebContentsIds.has(event.sender.id) && event.senderFrame === event.sender.mainFrame,
+  isQuitting: () => appShutdownRequested,
+  resolveHelper: resolveSnapShotHelper,
+  runTurn: async ({ input, ...turn }) => {
+    const enabled = async () => {
+      const store = await readPersistedStoreState().catch(() => null);
+      return !turn.signal.aborted && store?.providerSettings?.[turn.provider]?.enabled !== false;
+    };
+    if (!(await enabled())) {
+      return { ok: false, isAuthOrUnavailable: true };
+    }
+    return durangoIpc.runCompanionTurn({
+      ...turn,
+      // Recheck after both the local account handshake and the user's
+      // request. Either can finish first, minutes apart.
+      readInput: async () => {
+        const request = await input;
+        return request && await enabled() ? request : null;
+      },
+    });
+  },
+});
 
 // Desktop Control (Settings → Computer Use → Desktop Control, macOS):
 // Durango-owned native Computer Use runtime (`computer_repl` + background AX +
