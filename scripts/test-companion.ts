@@ -22,6 +22,8 @@ assert.equal(settings.model, 'codex:gpt-6-luna');
 assert.equal(settings.mic, false);
 assert.equal(settings.hideFromCapture, true);
 assert.equal(companionSettings({ model: 'fx:openai/gpt-6-luna' as never }).model, settings.model);
+assert.equal(companionSettings({ model: 'antigravity:gemini-helium' }).model, 'antigravity:gemini-helium');
+assert.equal(companionSettings({ model: 'antigravity:gemini-4-hydrogen' as never }).model, 'antigravity:gemini-helium');
 assert.equal(companionSettings({ mic: 'true' as never }).mic, false);
 assert.equal(companionSettings({ hideFromCapture: false }).hideFromCapture, false);
 assert.equal(meetingCue(decision), decision);
@@ -170,7 +172,7 @@ const advance = (ms: number) => {
   advance(2000);
   await flush();
   assert.equal(sent.length, 0, 'idle and ordinary speech cannot start an inference');
-  session.configure({ model: 'antigravity:gemini-4-hydrogen', mic: true, hideFromCapture: false });
+  session.configure({ model: 'antigravity:gemini-helium', mic: true, hideFromCapture: false });
   assert.deepEqual(session.settings, { ...settings, hideFromCapture: false }, 'cannot change live provider or capture inputs, but can toggle screen-share hiding');
   session.configure({ hideFromCapture: true });
   emit(speak('I am still undecided', false));
@@ -218,7 +220,7 @@ const advance = (ms: number) => {
   assert.ok(!sent.at(-1)?.prompt.includes(question), 'pause clears screen text too');
   // While paused, inputs and capture source can change without losing history,
   // while the session stays pinned to its provider.
-  session.configure({ mic: true, model: 'antigravity:gemini-4-hydrogen' });
+  session.configure({ mic: true, model: 'antigravity:gemini-helium' });
   session.selectSource({ id: 'display:1', kind: 'display', name: 'Display 1' });
   assert.equal(session.settings.mic, true);
   assert.equal(session.settings.model, settings.model);
@@ -392,6 +394,60 @@ const advance = (ms: number) => {
   emit(speak(question));
   await flush();
   assert.doesNotMatch(sent.at(-1)!.prompt, /Private/);
+  session.stop();
+}
+{
+  // Instant-answer hotkey (`assist`) works even with proactive suggestions muted,
+  // shows the peek card immediately, fetches a fresh screen image while live,
+  // never drops a reply on SKIP, stays up for 60s, and still works while paused.
+  const { session, start, emit, runs, sent, replies, getSnapshotCalls } = fixture({ proactive: false });
+  session.assist();
+  await flush();
+  assert.equal(runs.length, 0, 'assist does nothing while off');
+  start();
+  emit(slide);
+  emit(speak('Hey Roman, what do you think about splitting the table?'));
+  await flush();
+  assert.equal(sent.length, 0, 'proactive off stays quiet before hotkey');
+  session.assist();
+  assert.equal(session.state().pending?.kind, 'assist');
+  assert.equal(session.state().suggestion, session.state().pending?.id, 'peek card opens immediately while thinking');
+  await flush();
+  assert.equal(getSnapshotCalls(), 1, 'hotkey assist captures an on-demand JPEG while live');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].jpeg, 'IMAGE');
+  assert.match(sent[0].prompt, /Instant catch-up requested via hotkey/);
+  assert.match(sent[0].prompt, /Hey Roman/);
+  assert.match(sent[0].prompt, /separate tables/);
+  runs[0].onProgress({ text: 'Start with one table.' });
+  assert.equal(session.state().pending?.text, 'Start with one table.');
+  replies[0]({ ok: true, text: 'Start with one table until read load proves a split.\nContext: They are debating splitting hot and cold records.' });
+  await flush();
+  assert.equal(session.state().answers.length, 1);
+  assert.equal(session.state().answers[0].kind, 'assist');
+  assert.equal(session.state().suggestion, session.state().answers[0].id);
+  advance(30_000);
+  assert.equal(session.state().suggestion, session.state().answers[0].id, 'hotkey assist stays visible past 25s');
+  advance(30_000);
+  assert.equal(session.state().suggestion, null, 'hotkey assist fades after 60s');
+  // Dismissing while an assist is in flight aborts it cleanly.
+  session.assist();
+  assert.equal(session.state().pending?.kind, 'assist');
+  session.dismiss();
+  assert.equal(session.state().pending, null);
+  assert.equal(session.state().suggestion, null);
+  assert.equal(runs.at(-1)!.signal.aborted, true);
+  // Paused sessions can still answer from transcript without requesting a JPEG.
+  session.pause();
+  const snapshotsBeforePause = getSnapshotCalls();
+  session.assist();
+  await flush();
+  assert.equal(getSnapshotCalls(), snapshotsBeforePause, 'paused assist does not request a JPEG');
+  assert.equal(sent.at(-1)?.jpeg, undefined);
+  assert.match(sent.at(-1)!.prompt, /Hey Roman/);
+  replies.at(-1)!({ ok: true, text: 'You can ask for the write volume first.' });
+  await flush();
+  assert.equal(session.state().answers.length, 2);
   session.stop();
 }
 assert.equal(timers.size, 0);

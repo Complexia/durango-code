@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AudioLines, EyeOff, Keyboard, ShieldCheck } from 'lucide-react';
+import { AudioLines, EyeOff, Keyboard, ShieldCheck, Zap } from 'lucide-react';
 import { Pet } from '../companion/Pet';
 import type { CompanionStatus } from '../shared/companion';
 
@@ -55,6 +55,18 @@ export function CompanionSettingsPanel() {
           </div>
           <kbd className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs">⌥ ⇧ Space</kbd>
         </div>
+        <div className="setting-row">
+          <div className="grid w-16 shrink-0 place-items-center"><Zap size={19} /></div>
+          <div className="setting-label flex-1">
+            <div className="setting-label-title">Answer now</div>
+            <div className="setting-label-desc !text-[var(--text-secondary)] !leading-relaxed">
+              {status?.visible && !status.assistShortcut
+                ? 'Shortcut unavailable. Use Help me answer in the bubble.'
+                : 'Get a clear answer and quick context from the live session without typing or switching apps.'}
+            </div>
+          </div>
+          <kbd className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs">⌥ ⇧ ↩</kbd>
+        </div>
       </div>
       <div className="settings-group-label">Live sessions</div>
       <div className="settings-group">
@@ -74,7 +86,7 @@ export function CompanionSettingsPanel() {
           <div className="setting-label flex-1">
             <div className="setting-label-title">Your local subscription</div>
             <div className="setting-label-desc !text-[var(--text-secondary)] !leading-relaxed">
-              Sign in under Providers to use GPT-6 Luna, Claude Haiku 5.5 or Gemini 4 Hydrogen.
+              Sign in under Providers to use GPT-6 Luna, Claude Haiku 5.5 or Gemini Helium.
               Each reply sends recent text to your chosen provider and counts toward your usage.
               Direct questions include an image when screen context is on. Pause stops capture. End clears the session from Companion.
             </div>

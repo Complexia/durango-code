@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as Reac
 import { createRoot } from 'react-dom/client';
 import {
   ArrowUp, AudioLines, Captions, Check, CircleAlert, Copy, Lightbulb, MessageCircle, Mic,
-  Minus, Monitor, Pause, Play, Power, Quote, SlidersHorizontal, Sparkles, Square, Trash2, Volume2, X,
+  Minus, Monitor, Pause, Play, Power, Quote, SlidersHorizontal, Sparkles, Square, Trash2, Volume2, X, Zap,
 } from 'lucide-react';
 import '@fontsource-variable/inter';
 import { Pet } from './Pet';
@@ -74,11 +74,14 @@ function Reply({ answer, pending, peek }: { answer: CompanionAnswer; pending: bo
     return () => clearTimeout(timer);
   }, [copied]);
   const suggestion = answer.kind === 'suggestion';
+  const assist = answer.kind === 'assist';
   return (
-    <article className={'reply' + (suggestion ? ' idea' : '')}>
-      {!suggestion && <p className="question">{answer.question}</p>}
+    <article className={'reply' + (suggestion || assist ? ' idea' : '')}>
+      {!suggestion && !assist && <p className="question">{answer.question}</p>}
       <div className="reply-tools">
-        {suggestion ? <><Quote size={15} fill="currentColor" />Suggested reply</> : <><Sparkles size={14} />Companion</>}
+        {suggestion ? <><Quote size={15} fill="currentColor" />Suggested reply</>
+          : assist ? <><Zap size={14} />Instant answer</>
+          : <><Sparkles size={14} />Companion</>}
         <span className="flex-1" />
         {!pending && <IconButton label={copied ? 'Copied' : 'Copy reply'} icon={copied ? Check : Copy}
           onClick={() => { bridge.action({ type: 'copy', id: answer.id }); setCopied(true); }} />}
@@ -180,6 +183,12 @@ function Panel({ state }: { state: CompanionState }) {
     else if (!active && !hasChat) setConfigure(true);
   }, [active, live, starting, hasChat]);
   useEffect(() => {
+    if (pending?.kind === 'assist') {
+      setCaptions(false);
+      setConfigure(false);
+    }
+  }, [pending?.id, pending?.kind]);
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (captions) setCaptions(false);
@@ -237,7 +246,10 @@ function Panel({ state }: { state: CompanionState }) {
             : <History state={state} key={String(captions)} captions={captions} />}
           {!starting && active && !captions && !showSetup && (
             <div className="quick">
-              <button onClick={() => ask(describe)}><Sparkles size={13} />{describe}</button>
+              <button onClick={() => (settings.audio || settings.screen ? act('assist') : ask(describe))}>
+                <Sparkles size={13} />{describe}
+                {(settings.audio || settings.screen) && state.assistShortcut && <kbd className="hotkey">⌥⇧↩</kbd>}
+              </button>
               <button onClick={() => ask('Catch me up on the last few minutes. What matters most?')}>Catch me up</button>
             </div>
           )}
@@ -256,7 +268,11 @@ function Panel({ state }: { state: CompanionState }) {
                   <button className="send" disabled={!draft.trim()} aria-label="Send question" onClick={send}><ArrowUp size={16} /></button>}
               </div>
               {!showSetup && <div className="model-line"><ModelName model={settings.model} />
-                {state.shortcut && <span className="ml-auto">⌥ ⇧ Space</span>}</div>}
+                {(state.shortcut || state.assistShortcut) && (
+                  <span className="ml-auto">
+                    {[state.assistShortcut && '⌥⇧↩ answer', state.shortcut && '⌥⇧Space chat'].filter(Boolean).join(' · ')}
+                  </span>
+                )}</div>}
             </footer>
           )}
         </div>
@@ -281,7 +297,11 @@ function Panel({ state }: { state: CompanionState }) {
           </div>
         )}
         <button className="pet-button" data-hit {...petDrag} onClick={() => act(collapsed ? 'expand' : 'collapse')}
-          title={state.shortcut ? 'Drag to move · ⌥ ⇧ Space to chat' : 'Drag to move · Click to chat'} aria-label={collapsed ? 'Open Companion' : 'Minimize Companion'}>
+          title={[
+            'Drag to move',
+            state.assistShortcut && '⌥ ⇧ ↩ to answer',
+            state.shortcut ? '⌥ ⇧ Space to chat' : 'Click to chat',
+          ].filter(Boolean).join(' · ')} aria-label={collapsed ? 'Open Companion' : 'Minimize Companion'}>
           <Pet size={82} live={live} thinking={Boolean(pending) || starting} paused={phase === 'paused'} />
         </button>
       </div>

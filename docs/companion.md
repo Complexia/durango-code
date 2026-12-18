@@ -4,7 +4,7 @@ Companion is a floating assistant that stays above your other apps while Durango
 
 ## Start a session
 
-1. Sign in to a supported client under **Settings → Providers**. The default is GPT-6 Luna through Codex. You can also use Claude Haiku 5.5 through Claude Code or Gemini 4 Hydrogen through Antigravity.
+1. Sign in to a supported client under **Settings → Providers**. The default is GPT-6 Luna through Codex. You can also use Claude Haiku 5.5 through Claude Code or Gemini Helium through Antigravity.
 2. Turn on **Settings → Companion → Show Companion** or choose **View → Toggle Companion**. Click the pet to open its bubble. Drag the pet or the bubble header to move it.
 3. For a standalone question, type in **Ask without capture**. For a meeting, choose the model and capture source in the bubble. Select a meeting window to narrow what Companion sees. It doesn’t join the call.
 4. Choose **Screen context**, **App audio** or **System audio**, and optionally **My microphone**. Turn off **Suggest replies** if you only want answers when you ask. **Hide from screen shares** is enabled by default so macOS hides the pet and bubbles from Zoom, Meet and screen recordings; turn it off if you want to capture Companion itself.
@@ -15,6 +15,7 @@ A window limits the image to that window. App audio can include other windows or
 ## During a conversation
 
 - Use **⌥ ⇧ Space** to focus the chat from another app. If the shortcut is already in use, click the pet. **Escape** collapses the bubble.
+- Use **⌥ ⇧ ↩** during a live or paused session to immediately get a suggested answer and quick context without typing or leaving your current app. When minimized to the pet, the answer pops up without taking keyboard focus and includes a fresh screen image if screen context is on.
 - Ask a follow-up, choose **Help me answer** or **Catch me up**, or open the transcript to check what was heard. A typed question takes priority over an automatic reply.
 - A small decision or question detector runs on your Mac. It listens for questions and trade-offs in call audio. With call audio off, clear questions visible on screen can trigger a suggestion. Your own microphone adds context without triggering suggestions by itself.
 - Minimize to the pet to keep listening. Suggested replies appear without taking keyboard focus and fade after 25 seconds. The lightbulb toggles suggestions. Dismiss a card with its close button or open it to continue the conversation.

@@ -65,6 +65,7 @@ const noop = () => {};
     ['antigravity:gemini-4-neon', 'gemini-4-neon', /Neon|Gemini 4/i],
     ['antigravity:gemini-4-hydrogen', 'gemini-4-hydrogen', /Gemini 4|reasoning/i],
     ['antigravity:gemini-4-carbon', 'gemini-4-carbon', /Gemini 4|everyday/i],
+    ['antigravity:gemini-helium', 'gemini-helium', /Gemini|lightweight/i],
     ['antigravity:gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator-neon', /orchestrator/i],
     ['antigravity:gemini-pro-orchestrator', 'gemini-pro-orchestrator', /single-agent|plan-and-execute/i],
     ['antigravity:gemini-pro-orchestrator-argon', 'gemini-pro-orchestrator-argon', /orchestrator/i],

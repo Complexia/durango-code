@@ -311,7 +311,7 @@ const createFakeRpcChild = (handler) => {
 // Desktop Companion preflights a signed-in client, but no captured content
 // can go to any of the three runtimes before both gates have opened.
 {
-  const modelIds = { codex: 'codex:gpt-6-luna', claude: 'claude:claude-haiku-5-5', antigravity: 'antigravity:gemini-4-hydrogen' };
+  const modelIds = { codex: 'codex:gpt-6-luna', claude: 'claude:claude-haiku-5-5', antigravity: 'antigravity:gemini-helium' };
   for (const [provider, modelId] of Object.entries(modelIds)) {
     const cases = ['subscription', 'other-account', 'cancelled'];
     if (provider === 'codex') cases.push('unexpected-server');
@@ -385,7 +385,7 @@ const createFakeRpcChild = (handler) => {
               checked = true;
               respond({ sessionId: 'test-companion', _meta: { antigravity: { tier: allowed ? { name: 'Pro' } : null } } });
             } else if (msg.method === 'session/set_model') {
-              assert.equal(msg.params.modelId, 'gemini-4-hydrogen');
+              assert.equal(msg.params.modelId, 'gemini-helium');
               respond({});
             } else if (msg.method === 'session/set_mode') {
               assert.equal(msg.params.modeId, 'plan');
@@ -422,7 +422,7 @@ const createFakeRpcChild = (handler) => {
     }
   }
   // Idle standby death on Codex/Antigravity exits immediately without waiting for input.
-  for (const [provider, modelId] of [['codex', 'codex:gpt-6-luna'], ['antigravity', 'antigravity:gemini-4-hydrogen']]) {
+  for (const [provider, modelId] of [['codex', 'codex:gpt-6-luna'], ['antigravity', 'antigravity:gemini-helium']]) {
     let dir;
     let fakeChild;
     let ready = false;

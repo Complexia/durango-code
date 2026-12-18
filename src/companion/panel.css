@@ -130,7 +130,7 @@ time { color: var(--dim); font-variant-numeric: tabular-nums; font-size: 12px; }
 .peek { padding: 12px 17px 15px; width: 340px; }
 .peek .reply-tools { margin-right: -6px; gap: 4px; }
 .peek .reply-tools > svg { margin-right: 3px; }
-.peek .body { font-size: 15px; font-weight: 490; line-height: 1.48; max-height: 182px; overflow-y: auto; user-select: text; }
+.peek .body { font-size: 15px; font-weight: 490; line-height: 1.48; max-height: 240px; overflow-y: auto; user-select: text; }
 .follow { margin-top: 13px; gap: 6px; font-size: 12px; font-weight: 525; color: var(--dim); }
 .follow:hover { color: var(--mint); }
 .typing { display: flex; gap: 4px; padding: 7px 0; }
@@ -143,6 +143,7 @@ time { color: var(--dim); font-variant-numeric: tabular-nums; font-size: 12px; }
 .quick button { font-size: 11.5px; font-weight: 510; color: #d7dde9; background: var(--raised); gap: 5px; padding: 7px 10px; border-radius: 16px; }
 .quick button:first-child { color: var(--mint); }
 .quick button:hover { background: rgb(221 237 255 / 12%); }
+.quick .hotkey { font-family: inherit; font-size: 10.5px; color: var(--dim); margin-left: 2px; }
 footer { padding: 12px 14px 14px; }
 .composer {
   padding: 7px 8px 7px 12px; gap: 8px;

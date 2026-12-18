@@ -10,6 +10,7 @@ import { startMacCapture } from './capture.js';
 import { CompanionSession } from './session.ts';
 
 const shortcut = 'Alt+Shift+Space';
+const assistShortcut = 'Alt+Shift+Return';
 const supported = process.platform === 'darwin';
 const preferences = () => path.join(app.getPath('userData'), 'companion.json');
 const clamp = (n, min, max) => Math.round(Math.max(min, Math.min(max, n)));
@@ -27,6 +28,7 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
   let opening = false;
   let quitting = false;
   let registered = false;
+  let assistRegistered = false;
   let anchor = null;
   let drag = null;
   let ignore = false;
@@ -40,6 +42,7 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
   const status = () => ({
     visible: Boolean(panel),
     shortcut: registered,
+    assistShortcut: assistRegistered,
     phase: session?.phase ?? 'off',
     hideFromCapture: (session?.settings ?? savedSettings).hideFromCapture,
   });
@@ -144,7 +147,9 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
     drag = null;
     choices = [];
     if (registered) globalShortcut.unregister(shortcut);
+    if (assistRegistered) globalShortcut.unregister(assistShortcut);
     registered = false;
+    assistRegistered = false;
     if (!current.isDestroyed()) current.destroy();
     if (persist) save();
     publishStatus();
@@ -206,6 +211,15 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
       if (!panel) return;
       if (collapsed || !panel.isFocused()) collapse(false, true);
       else collapse(true);
+    });
+    assistRegistered = globalShortcut.register(assistShortcut, () => {
+      if (!panel || !session) return;
+      if (session.phase === 'live' || session.phase === 'paused') {
+        if (!panel.isVisible()) panel.showInactive();
+        session.assist();
+      } else if (session.phase === 'off') {
+        collapse(false, true);
+      }
     });
     const loading = MAIN_WINDOW_VITE_DEV_SERVER_URL
       ? win.loadURL(new URL('companion.html', MAIN_WINDOW_VITE_DEV_SERVER_URL).href)
@@ -270,6 +284,7 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
         break;
       }
       case 'ask': session.ask(action.question); break;
+      case 'assist': session.assist(); break;
       case 'cancel': session.cancel(); break;
       case 'clear': session.clear(); break;
       case 'dismiss': session.dismiss(); break;

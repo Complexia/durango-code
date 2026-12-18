@@ -2,7 +2,7 @@
 export const companionModels = [
   { id: 'codex:gpt-6-luna', provider: 'codex', label: 'GPT-6 Luna', client: 'Codex' },
   { id: 'claude:claude-haiku-5-5', provider: 'claude', label: 'Claude Haiku 5.5', client: 'Claude Code' },
-  { id: 'antigravity:gemini-4-hydrogen', provider: 'antigravity', label: 'Gemini 4 Hydrogen', client: 'Antigravity' },
+  { id: 'antigravity:gemini-helium', provider: 'antigravity', label: 'Gemini Helium', client: 'Antigravity' },
 ] as const;
 export type CompanionModel = (typeof companionModels)[number];
 export type CompanionSettings = {
@@ -14,24 +14,32 @@ export type CompanionSettings = {
   hideFromCapture: boolean;
 };
 
-export const companionSettings = (raw?: Partial<CompanionSettings> | null): CompanionSettings => ({
-  model: companionModels.find((model) => model.id === raw?.model)?.id ?? companionModels[0].id,
-  screen: raw?.screen !== false,
-  audio: raw?.audio !== false,
-  mic: raw?.mic === true,
-  proactive: raw?.proactive !== false,
-  hideFromCapture: raw?.hideFromCapture !== false,
-});
+const retiredCompanionModels: Record<string, CompanionModel['id']> = {
+  'antigravity:gemini-4-hydrogen': 'antigravity:gemini-helium',
+};
+
+export const companionSettings = (raw?: Partial<CompanionSettings> | null): CompanionSettings => {
+  const requested = typeof raw?.model === 'string' ? (retiredCompanionModels[raw.model] ?? raw.model) : undefined;
+  return {
+    model: companionModels.find((model) => model.id === requested)?.id ?? companionModels[0].id,
+    screen: raw?.screen !== false,
+    audio: raw?.audio !== false,
+    mic: raw?.mic === true,
+    proactive: raw?.proactive !== false,
+    hideFromCapture: raw?.hideFromCapture !== false,
+  };
+};
 
 export type CompanionSource = { id: string; name: string; kind: 'display' | 'window' };
 export type CompanionStatus = {
   visible: boolean;
   shortcut: boolean;
+  assistShortcut: boolean;
   phase: 'off' | 'starting' | 'live' | 'paused';
   hideFromCapture: boolean;
 };
 export type CompanionLine = { source: 'system' | 'mic'; at: number; text: string; final: boolean };
-export type CompanionAnswer = { id: number; kind: 'ask' | 'suggestion'; question: string; text: string };
+export type CompanionAnswer = { id: number; kind: 'ask' | 'suggestion' | 'assist'; question: string; text: string };
 export type CompanionState = CompanionStatus & {
   generation: number;
   settings: CompanionSettings;
@@ -50,7 +58,7 @@ export type CompanionState = CompanionStatus & {
   speechSupported: boolean;
 };
 
-export type CompanionCommand = 'start' | 'stop' | 'pause' | 'cancel' | 'clear' | 'dismiss' | 'collapse' | 'expand' | 'hide';
+export type CompanionCommand = 'start' | 'stop' | 'pause' | 'cancel' | 'clear' | 'dismiss' | 'collapse' | 'expand' | 'hide' | 'assist';
 export type CompanionAction =
   | { type: CompanionCommand }
   | { type: 'permission'; name: 'screen' | 'microphone' }

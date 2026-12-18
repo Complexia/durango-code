@@ -286,7 +286,7 @@ export class CompanionSession {
 
   private consider(cue: string | null, line: Line | null) {
     clearTimeout(this.cueTimer);
-    if (!this.settings.proactive || this.pending?.kind === 'ask' || Date.now() < this.quietUntil) return;
+    if (!this.settings.proactive || (this.pending && this.pending.kind !== 'suggestion') || Date.now() < this.quietUntil) return;
     let last = this.lastCue;
     if (last && last.line === line && line && (!cue || !sameCue(last.text, cue))) {
       // A second question appended to the same utterance often just asks
@@ -305,7 +305,7 @@ export class CompanionSession {
     const suggest = () => {
       const now = Date.now();
       this.recentCalls = this.recentCalls.filter((at) => now - at < 60_000);
-      if (this.phase !== 'live' || !this.settings.proactive || this.pending?.kind === 'ask' ||
+      if (this.phase !== 'live' || !this.settings.proactive || (this.pending && this.pending.kind !== 'suggestion') ||
           now < this.quietUntil || this.recentCalls.length >= MAX_SUGGESTIONS_PER_MINUTE) return;
       if (this.lastCue && now - this.lastCue.at < 2800 && !cue.endsWith('?')) return;
       this.recentCalls.push(now);
@@ -321,7 +321,7 @@ export class CompanionSession {
   dismiss() {
     clearTimeout(this.cueTimer);
     clearTimeout(this.expiry);
-    if (this.pending?.kind === 'suggestion') this.cancel();
+    if (this.pending?.kind === 'suggestion' || this.pending?.kind === 'assist') this.cancel();
     this.suggestion = null;
     this.options.changed();
   }
@@ -329,6 +329,7 @@ export class CompanionSession {
   cancel() {
     clearTimeout(this.cueTimer);
     clearTimeout(this.deadline);
+    if (this.pending && this.suggestion === this.pending.id) this.suggestion = null;
     this.turn?.abort();
     this.turn = null;
     this.pending = null;
@@ -341,17 +342,25 @@ export class CompanionSession {
     void this.request('ask', question.trim().slice(0, 2000));
   }
 
+  assist() {
+    if (this.phase !== 'live' && this.phase !== 'paused') return;
+    this.quietUntil = Date.now() + 8_000;
+    void this.request('assist', 'Instant answer');
+  }
+
   private async request(kind: CompanionAnswer['kind'], question: string) {
     this.dismiss();
     this.cancel();
     const model = this.model;
     const auto = kind === 'suggestion';
+    const assist = kind === 'assist';
     const usedStandby = Boolean(this.standby);
     this.turn = this.standby ?? prepareTurn(model, this.options.runTurn);
     this.standby = null;
     this.error = this.permission = null;
     const answer: CompanionAnswer = { id: ++this.sequence, question, kind, text: '' };
     this.pending = answer;
+    if (assist) this.suggestion = answer.id;
     this.options.changed();
     this.deadline = setTimeout(() => {
       this.cancel();
@@ -362,8 +371,8 @@ export class CompanionSession {
     const prompt = buildCompanionPrompt({
       transcript: this.lines.slice(-24), screens: this.screens, answers: this.answers,
     }, answer);
-    // Automatic suggestions use on-device OCR. Only a direct request fetches
-    // an on-demand screen image, and only when the user explicitly enabled it.
+    // Automatic suggestions use on-device OCR. Direct questions and hotkey
+    // assists fetch an on-demand screen image when screen context is enabled.
     let jpeg: string | undefined;
     if (!auto && this.phase === 'live' && this.settings.screen && (this.frameReady || this.jpeg)) {
       jpeg = this.jpeg ?? (this.captureHandle?.snapshot ? await this.captureHandle.snapshot().catch(() => undefined) : undefined);
@@ -375,7 +384,7 @@ export class CompanionSession {
       const lower = partial.toLowerCase();
       if (!partial || (auto && ('skip'.startsWith(lower) || 'suggested reply:'.startsWith(lower)))) return;
       answer.text = partial.slice(0, 6000);
-      if (auto) this.suggestion = answer.id;
+      if (auto || assist) this.suggestion = answer.id;
       this.options.changed();
     };
     let result = await this.turn.submit({ prompt, jpeg }, onProgress);
@@ -400,12 +409,12 @@ export class CompanionSession {
     } else {
       answer.text = text;
       this.answers = [...this.answers, answer].slice(-MAX_ANSWERS);
-      if (auto) {
+      if (auto || assist) {
         this.suggestion = answer.id;
         this.expiry = setTimeout(() => {
           if (this.suggestion === answer.id) this.suggestion = null;
           this.options.changed();
-        }, 25_000);
+        }, assist ? 60_000 : 25_000);
       }
     }
     this.options.changed();

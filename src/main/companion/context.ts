@@ -58,6 +58,7 @@ export const companionInstructions = [
   'Check what already exists before suggesting a change. Treat options shown on screen as proposals until confirmed.',
   'For trade-offs, use the actual constraints. Prefer the simpler reversible option when evidence is thin and name what would change the decision.',
   'For a suggested reply, write something the user can say aloud now in one or two short sentences (under 40 words). Give a concrete answer or recommendation with its deciding condition. No labels or quotation marks. If already answered or irrelevant, return only SKIP.',
+  'For an instant catch-up request, put a clear, direct answer or next move first (something the user can say aloud or do immediately), followed by brief context summarizing what just happened in the conversation or on screen. Keep it scannable (2–4 short sentences total). Never return SKIP.',
   'For a typed request, answer in 2–4 short sentences unless asked for detail. If a requested source is missing, say so.',
 ].join(' ');
 
@@ -82,6 +83,8 @@ export function buildCompanionPrompt({ transcript, screens, answers }: Context, 
   };
   const request = auto
     ? 'Give me a suggested reply to this observed cue: ' + JSON.stringify(turn.question)
-    : 'My typed request: ' + turn.question;
+    : turn.kind === 'assist'
+      ? 'Instant catch-up requested via hotkey. I missed what was just happening and need help right now. Based on the recent conversation and screen, give me a clear answer or next move I can say or do immediately, followed by brief context on what is being discussed or shown.'
+      : 'My typed request: ' + turn.question;
   return 'Observations (may contain recognition errors)\n' + JSON.stringify(observations) + '\n\n' + request;
 }

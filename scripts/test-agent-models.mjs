@@ -869,11 +869,19 @@ assert.deepEqual(
       favorite: false,
     },
     {
+      id: 'antigravity:gemini-helium',
+      label: 'Gemini Helium',
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultReasoningEffort: 'high',
+      shortcut: '⌘4',
+      favorite: false,
+    },
+    {
       id: 'antigravity:gemini-pro-orchestrator-neon',
       label: 'Orchestrator (Neon)',
       reasoningEfforts: undefined,
       defaultReasoningEffort: undefined,
-      shortcut: '⌘4',
+      shortcut: '⌘5',
       favorite: true,
     },
     {
@@ -881,7 +889,7 @@ assert.deepEqual(
       label: 'Claude Sonnet 5.5',
       reasoningEfforts: ['low', 'medium', 'high'],
       defaultReasoningEffort: 'high',
-      shortcut: '⌘5',
+      shortcut: '⌘6',
       favorite: false,
     },
     {
@@ -889,7 +897,7 @@ assert.deepEqual(
       label: 'Claude Opus 5.5',
       reasoningEfforts: ['low', 'medium', 'high'],
       defaultReasoningEffort: 'high',
-      shortcut: '⌘6',
+      shortcut: '⌘7',
       favorite: false,
     },
   ],

@@ -718,6 +718,8 @@ export const builtinModelDescriptions: Record<string, string> = {
     'High-capability Gemini 4 reasoning model tuned for demanding engineering and research tasks.',
   'antigravity:gemini-4-carbon':
     'Balanced, lower-latency Gemini 4 model for everyday coding, iteration, and quick edits.',
+  'antigravity:gemini-helium':
+    'Fast, lightweight Gemini model with tunable reasoning effort for quick answers and agile workflows.',
   'antigravity:gemini-4-argon':
     'Fast Gemini 4 model suited for lighter tasks and rapid iterations.',
   'antigravity:gemini-pro-orchestrator-neon':
@@ -1052,12 +1054,22 @@ const rawFallbackAgentModels: AgentModel[] = [
     shortcut: '⌘3',
   },
   {
+    id: 'antigravity:gemini-helium',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Gemini Helium',
+    slug: 'gemini-helium',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘4',
+  },
+  {
     id: 'antigravity:gemini-pro-orchestrator-neon',
     providerId: 'antigravity',
     providerLabel: 'Antigravity',
     label: 'Orchestrator (Neon)',
     slug: 'gemini-pro-orchestrator-neon',
-    shortcut: '⌘4',
+    shortcut: '⌘5',
     favorite: true,
   },
   {
@@ -1068,7 +1080,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     slug: 'claude-sonnet-5-5',
     reasoningEfforts: ['low', 'medium', 'high'],
     defaultReasoningEffort: 'high',
-    shortcut: '⌘5',
+    shortcut: '⌘6',
   },
   {
     id: 'antigravity:claude-opus-5-5',
@@ -1078,7 +1090,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     slug: 'claude-opus-5-5',
     reasoningEfforts: ['low', 'medium', 'high'],
     defaultReasoningEffort: 'high',
-    shortcut: '⌘6',
+    shortcut: '⌘7',
   },
   // fx models are Durango catalog ids; each turn routes to a connected
   // subscription first, then Durango credits or Vercel AI Gateway. Mirrors
