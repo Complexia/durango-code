@@ -6,6 +6,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { AgentRunGroup, groupTranscriptRuns } from '../src/app/chat';
+import { getSteerByDefault, setSteerByDefault, useSteerByDefault } from '../src/app/followUpBehavior';
 import { STEERED_RUN_CAPTION, type AgentActivity, type Message } from '../src/store';
 
 const step = (id: string, fields: Partial<AgentActivity> = {}): AgentActivity => ({
@@ -195,5 +196,34 @@ assert.equal(whole.key, 'r1');
 const windowed = groupTranscriptRuns([prompt, before, steer, { ...after, id: 'r2a', status: 'done', statusText: STEERED_RUN_CAPTION, activities: [readNote] }, steer2, { ...after, id: 'r2b' }], 3)[0];
 assert.ok(windowed.kind === 'run');
 assert.deepEqual([windowed.parts.map((part) => part.id).join('+'), windowed.steersRead], ['r2a+u4+r2b', 0]);
+
+// --- Steer-by-default preference: enabled out of the box, explicit opt-out persists -----------
+{
+  const Probe = () => <>{String(useSteerByDefault())}</>;
+  assert.equal(renderToStaticMarkup(<Probe />), 'true', 'SSR default should steer on Enter');
+
+  const stored = new Map<string, string>();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => stored.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        stored.set(k, v);
+      },
+    },
+  };
+  try {
+    assert.equal(getSteerByDefault(), true, 'unset preference defaults to steer');
+    setSteerByDefault(false);
+    assert.equal(stored.get('durango.steerByDefault'), 'false');
+    assert.equal(getSteerByDefault(), false, 'explicit false disables steer by default');
+    setSteerByDefault(true);
+    assert.equal(stored.get('durango.steerByDefault'), 'true');
+    assert.equal(getSteerByDefault(), true, 're-enabling restores steer by default');
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  }
+}
 
 console.log('steered run tests passed');

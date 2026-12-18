@@ -4,12 +4,14 @@ const key = 'durango.steerByDefault';
 const listeners = new Set<() => void>();
 let enabled: boolean | undefined;
 
+const parse = (value: string | null) => value !== 'false';
+
 function read() {
   if (enabled === undefined) {
     try {
-      enabled = window.localStorage.getItem(key) === 'true';
+      enabled = parse(window.localStorage.getItem(key));
     } catch {
-      enabled = false;
+      enabled = true;
     }
   }
   return enabled;
@@ -18,7 +20,7 @@ function read() {
 const notify = () => listeners.forEach((listener) => listener());
 const onStorage = (event: StorageEvent) => {
   if (event.key !== key && event.key !== null) return;
-  enabled = event.newValue === 'true';
+  enabled = parse(event.newValue);
   notify();
 };
 
@@ -34,7 +36,9 @@ function subscribe(listener: () => void) {
   };
 }
 
-export const useSteerByDefault = () => useSyncExternalStore(subscribe, read, () => false);
+export const getSteerByDefault = () => read();
+
+export const useSteerByDefault = () => useSyncExternalStore(subscribe, read, () => true);
 
 export function setSteerByDefault(value: boolean) {
   enabled = value;
