@@ -271,7 +271,7 @@ export const DurangoChatInferenceSetting: React.FC<{ authenticated: boolean }> =
           <div className="setting-label-title">Local CLI providers for Durango Chat</div>
           <div className="setting-label-desc">
             Choose which official local CLIs on this computer appear under the{' '}
-            <strong>My computer</strong> tab in Durango Chat.
+            <strong>My computers</strong> tab in Durango Chat.
           </div>
 
           <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">

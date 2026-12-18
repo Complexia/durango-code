@@ -600,4 +600,72 @@ const createFakeRpcChild = (handler) => {
   assert.equal(new URL(requests[4].url).pathname, '/api/v1/code/chat-inference/offline');
 }
 
+// 9. durango-client.js auto-refreshes unbound legacy keys on 403 device_key_required
+{
+  let refreshes = 0;
+  let calls = 0;
+  const authHeaders = [];
+  const client = createDurangoClient({
+    credentials: {
+      get: async () => ({ key: 'dgo_unbound_legacy', keyId: 'k_old', baseUrl: 'https://durango.sh' }),
+      refresh: async (oldKeyId) => {
+        assert.equal(oldKeyId, 'k_old');
+        refreshes += 1;
+        return { key: 'dgo_bound_new', keyId: 'k_new', baseUrl: 'https://durango.sh' };
+      },
+      peek: async () => ({ key: 'dgo_unbound_legacy', keyId: 'k_old', baseUrl: 'https://durango.sh' }),
+    },
+    readSession: async () => ({ token: 'sess_1', user: { id: 'u_1' } }),
+    fetchImpl: async (_url, init) => {
+      calls += 1;
+      authHeaders.push(init.headers.authorization);
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: 'A device-bound Durango Code key is required for Chat inference.',
+              code: 'device_key_required',
+            },
+          }),
+          { status: 403 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, now: 67890, cancelledJobIds: [] }), { status: 200 });
+    },
+  });
+
+  const hb = await client.sendChatInferenceHeartbeat({ machineId: 'm_1', name: 'My Mac', platform: 'darwin', providers: [] });
+  assert.deepEqual(hb, { ok: true, now: 67890, cancelledJobIds: [] });
+  assert.equal(refreshes, 1);
+  assert.deepEqual(authHeaders, ['Bearer dgo_unbound_legacy', 'Bearer dgo_bound_new']);
+
+  // Persistent 403 device_key_required after one refresh stops retrying and throws.
+  let persistentRefreshes = 0;
+  let persistentCalls = 0;
+  const failingClient = createDurangoClient({
+    credentials: {
+      get: async () => ({ key: 'dgo_old', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+      refresh: async () => {
+        persistentRefreshes += 1;
+        return { key: 'dgo_still_bad', keyId: 'k2', baseUrl: 'https://durango.sh' };
+      },
+      peek: async () => ({ key: 'dgo_old', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+    },
+    readSession: async () => ({ token: 'sess_1', user: { id: 'u_1' } }),
+    fetchImpl: async () => {
+      persistentCalls += 1;
+      return new Response(
+        JSON.stringify({ error: { message: 'Still unbound', code: 'device_key_required' } }),
+        { status: 403 }
+      );
+    },
+  });
+  await assert.rejects(
+    () => failingClient.sendChatInferenceHeartbeat({ machineId: 'm_1', name: 'My Mac', platform: 'darwin', providers: [] }),
+    (err) => err?.status === 403 && err?.apiCode === 'device_key_required'
+  );
+  assert.equal(persistentRefreshes, 1);
+  assert.equal(persistentCalls, 2);
+}
+
 console.log('chat inference worker & harness tests passed');

@@ -668,6 +668,7 @@ export const createDurangoClient = ({
         throw networkError('Durango', error);
       }
       const data = await readJson(response);
+      const apiCode = errorCodeFrom(data);
       if (response.status === 401) {
         // The key was revoked (for example from Durango's API keys page) or
         // expired: re-mint once with the desktop session, then give up.
@@ -680,11 +681,18 @@ export const createDurangoClient = ({
           status: 401,
         });
       }
+      if (response.status === 403 && apiCode === 'device_key_required' && attempt === 0) {
+        // An older unbound key works for dispatch/bots, but Chat inference
+        // requires a device-bound key: re-mint once with deviceId and retry.
+        credential = await credentials.refresh(credential.keyId);
+        await checkAccount();
+        continue;
+      }
       if (!response.ok) {
         throw new DurangoError(
           'api',
           errorMessageFrom(data) || `Durango request failed (${response.status}).`,
-          { status: response.status, apiCode: errorCodeFrom(data) }
+          { status: response.status, apiCode }
         );
       }
       // A long poll can finish after the desktop has switched accounts.
