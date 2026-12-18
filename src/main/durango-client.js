@@ -1101,7 +1101,7 @@ export const createDurangoClient = ({
      * Stream accumulated text/reasoning progress for an active isolated chat job
      * (`POST /api/v1/code/chat-inference/jobs/:jobId/progress`).
      */
-    async reportChatInferenceProgress({ jobId, machineId, leaseId, seq, text, reasoning, signal, account } = {}) {
+    async reportChatInferenceProgress({ jobId, machineId, leaseId, seq, text, reasoning, activity, signal, account } = {}) {
       const id = str(machineId).trim();
       const data = await request('POST', chatInferenceJobPath(jobId, 'progress'), {
         body: {
@@ -1110,6 +1110,7 @@ export const createDurangoClient = ({
           seq: Number.isFinite(Number(seq)) ? Math.floor(Number(seq)) : 0,
           text: typeof text === 'string' ? text : '',
           ...(typeof reasoning === 'string' && reasoning ? { reasoning } : {}),
+          ...(Array.isArray(activity) && activity.length > 0 ? { activity } : {}),
         },
         headers: id ? { 'x-durango-machine-id': id } : undefined,
         signal,
@@ -1121,7 +1122,31 @@ export const createDurangoClient = ({
       };
     },
     /**
-     * Report completion, cancellation, or error for an isolated chat job
+     * Execute one Durango Chat server tool on behalf of an active local chat job
+     * (`POST /api/v1/code/chat-inference/jobs/:jobId/tool`).
+     */
+    async callChatInferenceTool({ jobId, machineId, leaseId, toolCallId, name, input, signal, account } = {}) {
+      const id = str(machineId).trim();
+      const data = await request('POST', chatInferenceJobPath(jobId, 'tool'), {
+        body: {
+          machineId: id,
+          leaseId: str(leaseId).trim(),
+          toolCallId: str(toolCallId).trim(),
+          name: str(name).trim(),
+          input: input ?? {},
+        },
+        headers: id ? { 'x-durango-machine-id': id } : undefined,
+        timeoutMs: 130_000,
+        signal,
+        ...(account ? { account, pinAccount: true } : {}),
+      });
+      return {
+        ok: data.ok !== false,
+        result: data.result,
+      };
+    },
+    /**
+     * Report completion, cancellation, or error for a chat inference job
      * (`POST /api/v1/code/chat-inference/jobs/:jobId/finish`).
      */
     async finishChatInferenceJob({
@@ -1131,6 +1156,7 @@ export const createDurangoClient = ({
       ok,
       text,
       reasoning,
+      activity,
       usage,
       errorCode,
       errorMessage,
@@ -1146,6 +1172,7 @@ export const createDurangoClient = ({
           ok: ok === true,
           ...(typeof text === 'string' ? { text } : {}),
           ...(typeof reasoning === 'string' && reasoning ? { reasoning } : {}),
+          ...(Array.isArray(activity) && activity.length > 0 ? { activity } : {}),
           ...(usage && typeof usage === 'object' ? { usage } : {}),
           ...(typeof errorCode === 'string' && errorCode ? { errorCode } : {}),
           ...(typeof errorMessage === 'string' && errorMessage ? { errorMessage } : {}),

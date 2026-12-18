@@ -259,6 +259,7 @@ export const defaultDurangoChatInferenceAllowedProviders: DurangoChatInferenceAl
 
 export const defaultDurangoChatInferenceSettings: DurangoChatInferenceSettings = {
   enabled: false,
+  accessMode: 'full-access',
   allowedProviders: { ...defaultDurangoChatInferenceAllowedProviders },
 };
 
@@ -267,8 +268,13 @@ export const mergeDurangoChatInferenceSettings = (value: unknown): DurangoChatIn
   const rawProviders = (input.allowedProviders && typeof input.allowedProviders === 'object'
     ? input.allowedProviders
     : {}) as Partial<DurangoChatInferenceAllowedProvidersSetting>;
+  const accessMode =
+    input.accessMode === 'read-only' || input.accessMode === 'workspace-write' || input.accessMode === 'full-access'
+      ? input.accessMode
+      : 'full-access';
   return {
     enabled: input.enabled === true,
+    accessMode,
     allowedProviders: {
       codex: rawProviders.codex !== false,
       claude: rawProviders.claude !== false,

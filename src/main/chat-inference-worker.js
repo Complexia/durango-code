@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { DISPATCH_CLAIM_WAIT_MS, DurangoError } from './durango-client.js';
 import {
   CHAT_INFERENCE_PROVIDERS,
@@ -7,19 +8,18 @@ import {
 
 // Worker for "Durango Chat on this computer" (local subscription inference).
 //
-// Strictly opt-in (`enabled: false` by default) and completely independent of
-// Bots (bot-replies.js) and Agent Dispatch (durango-dispatch.js).
-//
-// When enabled and signed in:
+// Strictly opt-in (`enabled: false` by default). When enabled and signed in:
 // 1. Sends a heartbeat every 20 s advertising opted-in local CLI providers,
 //    models, auth mode, quota health, and cooldowns; honors `cancelledJobIds`.
 // 2. Runs a claim long-poll loop (`POST /api/v1/code/chat-inference/claim`).
-// 3. Streams isolated text/reasoning progress (~350 ms throttled, monotonic
-//    `seq`), honors server cancellation, and reports final result/error.
+// 3. Streams full-capability replies (text, reasoning, and tool activity, ~350 ms
+//    throttled with monotonic `seq`), bridges Durango Chat server tools over
+//    `POST /api/v1/code/chat-inference/jobs/:jobId/tool`, honors cancellation,
+//    and reports final result/error.
 // 4. Sends a proactive `offline` beacon on disable, sign-out, suspend, or quit.
 
-export const CHAT_INFERENCE_PROTOCOL_VERSION = 1;
-export const CHAT_INFERENCE_CAPABILITIES = Object.freeze(['isolated-text-only']);
+export const CHAT_INFERENCE_PROTOCOL_VERSION = 2;
+export const CHAT_INFERENCE_CAPABILITIES = Object.freeze(['full-agent', 'chat-tools', 'warm-sessions']);
 export const CHAT_INFERENCE_HEARTBEAT_MS = 20_000;
 export const CHAT_INFERENCE_PROGRESS_THROTTLE_MS = 350;
 export const CHAT_INFERENCE_LEASE_KEEPALIVE_MS = 30_000;
@@ -51,22 +51,24 @@ const abortableSleep = (ms, signal) =>
   });
 
 const parsePromptPayload = (raw) => {
-  if (raw && typeof raw === 'object' && Array.isArray(raw.messages)) {
+  const normalize = (obj) => {
+    if (!obj || typeof obj !== 'object' || !Array.isArray(obj.messages)) return null;
+    const version = Number(obj.version) || 1;
+    // v1 payloads defaulted to isolatedTextOnly: true; v2 defaults to full capability unless explicitly true.
+    const isolatedTextOnly = version >= 2 ? obj.isolatedTextOnly === true : obj.isolatedTextOnly !== false;
     return {
-      version: Number(raw.version) || 1,
-      isolatedTextOnly: raw.isolatedTextOnly !== false,
-      messages: raw.messages,
+      version,
+      isolatedTextOnly,
+      threadId: typeof obj.threadId === 'string' && obj.threadId.trim() ? obj.threadId.trim() : null,
+      timezone: typeof obj.timezone === 'string' && obj.timezone.trim() ? obj.timezone.trim() : null,
+      tools: Array.isArray(obj.tools) ? obj.tools : [],
+      messages: obj.messages,
     };
-  }
+  };
+  if (raw && typeof raw === 'object') return normalize(raw);
   if (typeof raw !== 'string' || !raw.trim()) return null;
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.messages)) return null;
-    return {
-      version: Number(parsed.version) || 1,
-      isolatedTextOnly: parsed.isolatedTextOnly !== false,
-      messages: parsed.messages,
-    };
+    return normalize(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -140,6 +142,7 @@ export const createChatInferenceWorker = ({
 
   const getState = () => ({
     enabled: settings.enabled,
+    accessMode: settings.accessMode,
     status,
     activeJobs: [...activeJobs.values()].map(({ jobId, provider, modelId, startedAt }) => ({
       jobId,
@@ -353,10 +356,13 @@ export const createChatInferenceWorker = ({
         return;
       }
 
+      const threadId = payload.threadId || (typeof job.threadId === 'string' ? job.threadId : null);
+
       // Throttled, serialized progress reporter with monotonic `seq`.
       let seq = 0;
       let latestText = '';
       let latestReasoning = '';
+      let latestActivity = null;
       let dirty = false;
       let lastSentAt = 0;
       let throttleTimer = null;
@@ -378,6 +384,7 @@ export const createChatInferenceWorker = ({
         const nextSeq = (seq += 1);
         const textSnapshot = latestText;
         const reasoningSnapshot = latestReasoning;
+        const activitySnapshot = latestActivity;
         lastSentAt = now();
         inFlightProgress = Promise.resolve()
           .then(() =>
@@ -388,6 +395,7 @@ export const createChatInferenceWorker = ({
               seq: nextSeq,
               text: textSnapshot,
               ...(reasoningSnapshot ? { reasoning: reasoningSnapshot } : {}),
+              ...(Array.isArray(activitySnapshot) && activitySnapshot.length > 0 ? { activity: activitySnapshot } : {}),
               signal: jobAbort.signal,
               account,
             })
@@ -434,20 +442,57 @@ export const createChatInferenceWorker = ({
         throttleTimer.unref?.();
       };
 
-      const onProgress = ({ text = '', reasoning = '' } = {}) => {
+      const onProgress = ({ text = '', reasoning = '', activity = null } = {}) => {
         if (typeof text === 'string' && text.length >= latestText.length) latestText = text;
         if (typeof reasoning === 'string' && reasoning.length >= latestReasoning.length) latestReasoning = reasoning;
+        if (Array.isArray(activity) && activity.length > 0) latestActivity = activity;
         dirty = true;
         scheduleProgress();
       };
 
+      // Bridge Durango Chat server tools (`durango_chat` MCP server) back to Durango.
+      const callServerTool =
+        typeof client?.callChatInferenceTool === 'function'
+          ? async (name, args) => {
+              const toolCallId = `ct_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+              try {
+                const res = await client.callChatInferenceTool({
+                  jobId: job.jobId,
+                  machineId,
+                  leaseId: job.leaseId,
+                  toolCallId,
+                  name,
+                  input: args ?? {},
+                  signal: jobAbort.signal,
+                  account,
+                });
+                const textOut = typeof res?.result === 'string'
+                  ? res.result
+                  : JSON.stringify(res?.result ?? { ok: true });
+                return { ok: true, text: textOut };
+              } catch (error) {
+                return {
+                  ok: false,
+                  text: JSON.stringify({ ok: false, error: error?.message || String(error) }),
+                };
+              }
+            }
+          : null;
+
       let outcome;
       try {
         outcome = await runTurn({
+          jobId: job.jobId,
+          leaseId: job.leaseId,
+          threadId,
           provider: job.provider,
           modelId: job.modelId,
           reasoningEffort: job.reasoningEffort ?? null,
+          accessMode: settings.accessMode,
+          isolatedTextOnly: payload.isolatedTextOnly,
+          tools: payload.tools,
           messages: payload.messages,
+          callServerTool,
           signal: jobAbort.signal,
           onProgress,
         });
@@ -466,6 +511,10 @@ export const createChatInferenceWorker = ({
         }
       }
 
+      const finalActivity = Array.isArray(outcome?.activity) && outcome.activity.length > 0
+        ? outcome.activity
+        : latestActivity;
+
       if (serverCancelled || jobAbort.signal.aborted || outcome?.cancelled) {
         await finishJobWithRetry({
           jobId: job.jobId,
@@ -475,6 +524,7 @@ export const createChatInferenceWorker = ({
           cancelled: true,
           ...(latestText ? { text: latestText } : {}),
           ...(latestReasoning ? { reasoning: latestReasoning } : {}),
+          ...(Array.isArray(finalActivity) && finalActivity.length > 0 ? { activity: finalActivity } : {}),
           errorCode: 'machine_stopped',
           errorMessage: 'Turn was cancelled.',
           account,
@@ -492,6 +542,7 @@ export const createChatInferenceWorker = ({
           ok: true,
           text: finalText,
           ...(finalReasoning ? { reasoning: finalReasoning } : {}),
+          ...(Array.isArray(finalActivity) && finalActivity.length > 0 ? { activity: finalActivity } : {}),
           ...(outcome.usage ? { usage: outcome.usage } : {}),
           account,
         });
@@ -515,6 +566,7 @@ export const createChatInferenceWorker = ({
         ok: false,
         ...(latestText ? { text: latestText } : {}),
         ...(latestReasoning ? { reasoning: latestReasoning } : {}),
+        ...(Array.isArray(finalActivity) && finalActivity.length > 0 ? { activity: finalActivity } : {}),
         errorCode,
         errorMessage,
         account,
@@ -690,7 +742,6 @@ export const createChatInferenceWorker = ({
       void runHeartbeatLoop(gen, signal);
       void runClaimLoop(gen, signal);
     } else {
-      // Already running; push a fresh heartbeat right away so provider toggles propagate immediately.
       void pushHeartbeat(loopAbort.signal).catch(() => {});
     }
   };

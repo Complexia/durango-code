@@ -9,7 +9,7 @@ import { getCloudRepoLink } from '../../cloud-sync.js';
 import { withClaudeEnv } from '../claude-env.js';
 import { createClaudeInputQueue, loadClaudeSdk, loadZod, resolveClaudeBinary } from '../claude-driver.js';
 import { spawnCodexServerProcess } from '../codex-server-process.js';
-import { registerBotToolsBridge, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
+import { CHAT_TOOLS_SERVER_NAME, registerBotToolsBridge, registerMcpBridgeForRun, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
 import { DurangoError, accountKeyOf } from '../durango-client.js';
 import { activeAgentRuns } from '../run-registry.js';
 import { createDispatchWorker, dispatchOrigin, dispatchSourceLabel, dispatchSourceUrl, isProjectAllowed, normalizeDispatchSettings } from '../durango-dispatch.js';
@@ -20,8 +20,9 @@ import { createAcpBotHarness, createCodexBotHarness, createHarnessLaneRunner, cr
 import { activeHarnessCooldowns, computeBotQuotaHealth } from '../bot-quota-health.js';
 import {
   CHAT_INFERENCE_PROVIDERS,
+  createChatInferenceSessionStore,
   normalizeChatInferenceSettings,
-  runIsolatedChatTurn,
+  runChatInferenceTurn,
 } from '../chat-inference-harnesses.js';
 import { createChatInferenceWorker } from '../chat-inference-worker.js';
 import { museAuthFilePath } from '../provider-updates.js';
@@ -1034,13 +1035,14 @@ export function registerDurangoIpc({
   });
 
   // --- Durango Chat local inference (chat-inference-worker.js) ----------------
-  // Strictly separate from Bots (bot-replies.js) and Agent Dispatch
-  // (durango-dispatch.js). Opt-in (off by default); answers isolated text-only
-  // Durango Chat turns using unmodified official local CLI harnesses.
+  // Opt-in (off by default); answers Durango Chat turns on this computer using
+  // unmodified official local CLI harnesses with full Durango Code + Durango
+  // Chat tool capabilities and per-thread warm session reuse.
+  const chatInferenceSessions = createChatInferenceSessionStore();
   const spawnChatInferenceHarness = (argv, { cwd, env } = {}) => {
     const spec = spawnSpecForArgv(argv);
     const child = spawnCodexServerProcess(spec.command, spec.args, {
-      cwd: cwd || os.tmpdir(),
+      cwd: cwd || os.homedir(),
       env: withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) }),
     });
     const kill = child.kill.bind(child);
@@ -1095,12 +1097,68 @@ export function registerDurangoIpc({
         providers: CHAT_INFERENCE_PROVIDERS,
       }),
     getAuthHints: readChatInferenceAuthHints,
-    runTurn: ({ provider, modelId, reasoningEffort, messages, signal, onProgress }) =>
-      runIsolatedChatTurn({
+    runTurn: ({
+      jobId,
+      threadId,
+      provider,
+      modelId,
+      reasoningEffort,
+      accessMode,
+      isolatedTextOnly,
+      tools,
+      messages,
+      callServerTool,
+      signal,
+      onProgress,
+    }) => {
+      const resolvedUserServersCache = new Map();
+      const getResolvedUserServers = (providerId, cwd, mcpSignal) => {
+        const key = `${providerId}:${cwd}`;
+        if (!resolvedUserServersCache.has(key)) {
+          resolvedUserServersCache.set(
+            key,
+            resolveBotMcpServers({ providerId, cwd, signal: mcpSignal }).catch(() => [])
+          );
+        }
+        return resolvedUserServersCache.get(key);
+      };
+      return runChatInferenceTurn({
         provider,
         modelId,
         reasoningEffort,
+        accessMode,
+        isolatedTextOnly,
+        tools,
         messages,
+        threadId,
+        workDir: os.homedir(),
+        sessions: chatInferenceSessions,
+        callServerTool,
+        registerOrionMcp: async ({ providerId, modelId: resolvedModelId, cwd, threadId: chatThreadId, accessMode: turnAccess }) => {
+          const userServers = await getResolvedUserServers(providerId, cwd, signal);
+          return await registerMcpBridgeForRun({
+            getSender: () => BrowserWindow.getAllWindows()[0]?.webContents ?? null,
+            threadId: chatThreadId || jobId,
+            runId: jobId,
+            projectPath: cwd,
+            projectId: null,
+            providerId,
+            modelId: resolvedModelId,
+            accessMode: turnAccess,
+            browserMode: turnAccess === 'read-only' ? 'off' : 'durango-chrome',
+            userServers,
+          });
+        },
+        registerChatTools: ({ tools: serverTools, call }) =>
+          registerBotToolsBridge({
+            tools: serverTools,
+            call,
+            serverName: CHAT_TOOLS_SERVER_NAME,
+          }),
+        getMcpRuntimeConfig: ({ cwd }) =>
+          readMcpRuntimeConfig({ cwd, shellCwd: os.homedir(), configArgs: [] }).catch(() => ({})),
+        getClaudeMcpServers: async ({ cwd, signal: mcpSignal }) =>
+          claudeOrionMcpServers(await getResolvedUserServers('claude', cwd, mcpSignal)),
         signal,
         onProgress,
         loadClaudeSdk,
@@ -1109,7 +1167,8 @@ export function registerDurangoIpc({
         resolveAntigravityModel: resolveAntigravityChatModel,
         clientVersion: app.getVersion(),
         museAuthPath: museAuthFilePath(),
-      }),
+      });
+    },
     onStateChange: (state) => sendToAllWindows('durango:chatInferenceState', state),
   });
   onDispatchModelsInvalidated = () => {
@@ -1154,6 +1213,9 @@ export function registerDurangoIpc({
     localBotsAccessMode = botSettings.accessMode;
     botAllowedProjectIds = settings.allowedProjectIds;
     const chatInferenceSettings = normalizeChatInferenceSettings(input?.chatInference);
+    if (!chatInferenceSettings.enabled) {
+      chatInferenceSessions.clear();
+    }
     chatInferenceWorker.configure({ settings: chatInferenceSettings });
     return {
       ok: true,

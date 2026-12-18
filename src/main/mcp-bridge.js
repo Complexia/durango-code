@@ -1534,7 +1534,13 @@ export const registerMcpBridgeForRun = async ({
  * config root). → null when the bridge can't start.
  */
 export const BOT_TOOLS_SERVER_NAME = 'durango_bot';
-export const registerBotToolsBridge = async ({ tools, call, userServers = [] }) => {
+export const CHAT_TOOLS_SERVER_NAME = 'durango_chat';
+export const registerBotToolsBridge = async ({
+  tools,
+  call,
+  userServers = [],
+  serverName = BOT_TOOLS_SERVER_NAME,
+}) => {
   try {
     const [{ shimPath, socketPath }, httpBridge] = await Promise.all([
       ensureMcpBridge(),
@@ -1546,7 +1552,7 @@ export const registerBotToolsBridge = async ({ tools, call, userServers = [] }) 
     const onDemandMcps = createOnDemandMcps(userServers);
     const session = {
       bot: { tools: Array.isArray(tools) ? tools : [], call },
-      providerId: 'bot',
+      providerId: serverName === CHAT_TOOLS_SERVER_NAME ? 'chat' : 'bot',
       accessMode: 'full-access',
       onDemandMcps,
       abortController: new AbortController(),
@@ -1555,7 +1561,7 @@ export const registerBotToolsBridge = async ({ tools, call, userServers = [] }) 
     };
     mcpBridgeSessions.set(token, session);
     return {
-      name: BOT_TOOLS_SERVER_NAME,
+      name: serverName,
       token,
       command: process.execPath,
       args: [shimPath, '--socket', socketPath, '--token', token, '--bot-tools'],

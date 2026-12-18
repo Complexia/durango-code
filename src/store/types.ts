@@ -254,12 +254,17 @@ export type DurangoChatInferenceAllowedProvidersSetting = {
   muse: boolean;
 };
 
+export type DurangoChatInferenceAccessMode = 'full-access' | 'workspace-write' | 'read-only';
+
 export type DurangoChatInferenceSettings = {
   /**
-   * Opt-in (off by default). When enabled and signed in, answers isolated
-   * text-only Durango Chat turns on this computer via unmodified local CLIs.
+   * Opt-in (off by default). When enabled and signed in, answers Durango Chat
+   * turns on this computer via unmodified local CLIs with full Durango Code
+   * and Durango Chat tool capabilities.
    */
   enabled: boolean;
+  /** Execution access level on this computer (default 'full-access', matching Bots). */
+  accessMode?: DurangoChatInferenceAccessMode;
   /** Per-provider opt-in toggles for local Durango Chat inference. */
   allowedProviders: DurangoChatInferenceAllowedProvidersSetting;
 };

@@ -1,8 +1,9 @@
+import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { withClaudeEnv } from './claude-env.js';
+import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv } from './claude-env.js';
 import { codexPersonalizationConfig, codexUtilityPrivacyOptions } from './codex-config.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
 import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError } from './antigravity-driver.js';
@@ -16,19 +17,25 @@ import {
   extractMuseReasoningFromJsonEvent,
 } from './stream-adapters.js';
 
-// Isolated local CLI harnesses for "Durango Chat on this computer".
+// Local CLI harnesses for "Durango Chat on this computer" (My computers).
 //
-// Strictly separate from Bots (bot-replies.js / bot-harness-lanes.js) and
-// Agent Dispatch (durango-dispatch.js):
-// - Every turn runs in a fresh empty temp directory (deleted in `finally`).
-// - Tools, MCP servers, file writes, shell commands, and project instructions
-//   are disabled across every harness.
+// Full-capability Durango Chat execution through unmodified official local CLIs:
+// - Runs in the user's real workspace (default `os.homedir()`) with configurable
+//   access mode (default `'full-access'`, matching Durango Code threads & Bots).
+// - Mounts BOTH Durango Code's full `orion` MCP server (built-in browser +
+//   signed-in Chrome, native desktop control, multi-machine/thread control,
+//   subagents, on-demand apps) AND the `durango_chat` server-tool MCP bridge
+//   (Durango Notes, Trackers, Memories, Past Chats, Library, Rich UI cards,
+//   non-Google connectors, Web Fetch).
+// - Reuses per-thread native CLI sessions across follow-up turns for prompt
+//   caching and fast multi-turn coherence, falling back transparently to a
+//   fresh session when history diverges or a resume fails.
 // - Every CLI is driven exclusively through its official local interface:
 //   - Claude Code: `@anthropic-ai/claude-agent-sdk` `query` (unmodified CLI)
-//   - Codex: `codex app-server` JSON-RPC (`ephemeral: true`, read-only)
-//   - Antigravity: `agy acp` JSON-RPC (never reads OAuth tokens or calls internal endpoints)
+//   - Codex: `codex app-server` JSON-RPC (`thread/start`, `thread/resume`, `turn/start`)
+//   - Antigravity: `agy acp` JSON-RPC (`session/new`, `session/load`, `session/prompt`)
 //   - Grok: `grok agent -m <slug> stdio` ACP
-//   - Muse: `muse exec --json --disable-approval --disable-write --disable-shell`
+//   - Muse: `muse exec --json`
 
 export const CHAT_INFERENCE_PROVIDERS = Object.freeze(['codex', 'claude', 'antigravity', 'grok', 'muse']);
 
@@ -48,11 +55,16 @@ export const DEFAULT_CHAT_INFERENCE_ALLOWED_PROVIDERS = Object.freeze({
   muse: true,
 });
 
+export const CHAT_INFERENCE_ACCESS_MODES = Object.freeze(['full-access', 'workspace-write', 'read-only']);
+export const DEFAULT_CHAT_INFERENCE_ACCESS_MODE = 'full-access';
+
 const HANDSHAKE_TIMEOUT_MS = 60_000;
-const TURN_INACTIVITY_TIMEOUT_MS = 4 * 60_000;
+const TURN_INACTIVITY_TIMEOUT_MS = 6 * 60_000;
 const STDERR_TAIL_CHARS = 4_000;
 const ERROR_MESSAGE_MAX_CHARS = 500;
 const STALE_LIMIT_MS = 30 * 60_000;
+const SESSION_IDLE_MS = 45 * 60_000;
+const SESSION_MAX_ENTRIES = 16;
 
 const MUSE_LOCAL_ALIASES = Object.freeze({
   'meta/muse-wonder': 'muse-wonder-1.0',
@@ -82,6 +94,11 @@ const errorText = (error) => {
   }
 };
 
+export const normalizeChatInferenceAccessMode = (raw) =>
+  raw === 'read-only' || raw === 'workspace-write' || raw === 'full-access'
+    ? raw
+    : DEFAULT_CHAT_INFERENCE_ACCESS_MODE;
+
 export const normalizeAllowedChatInferenceProviders = (raw) => {
   if (Array.isArray(raw)) {
     const allowed = new Set(raw.filter((id) => typeof id === 'string'));
@@ -95,7 +112,94 @@ export const normalizeChatInferenceSettings = (raw) => {
   const value = raw && typeof raw === 'object' ? raw : {};
   return {
     enabled: value.enabled === true,
+    accessMode: normalizeChatInferenceAccessMode(value.accessMode),
     allowedProviders: normalizeAllowedChatInferenceProviders(value.allowedProviders),
+  };
+};
+
+// --- Per-thread warm session store -------------------------------------------
+
+const sha256Short = (value) => crypto.createHash('sha256').update(String(value ?? '')).digest('hex').slice(0, 24);
+
+const historyFingerprint = (turns) =>
+  sha256Short(JSON.stringify(turns.map((t) => [t.role, t.content.slice(0, 500), t.content.length])));
+
+/**
+ * In-memory per-thread session store so consecutive turns on the same Durango
+ * Chat thread resume the native CLI session instead of re-sending full history.
+ */
+export const createChatInferenceSessionStore = ({
+  idleMs = SESSION_IDLE_MS,
+  maxEntries = SESSION_MAX_ENTRIES,
+  now = () => Date.now(),
+} = {}) => {
+  const entries = new Map(); // key -> { harnessSessionId, turnsCount, prefixHash, systemHash, updatedAt }
+
+  const keyFor = ({ threadId, provider, modelSlug, accessMode }) =>
+    `${str(threadId)}::${str(provider)}::${str(modelSlug)}::${str(accessMode)}`;
+
+  const prune = () => {
+    const cutoff = now() - idleMs;
+    for (const [key, entry] of entries.entries()) {
+      if (entry.updatedAt < cutoff) entries.delete(key);
+    }
+    while (entries.size > maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      entries.delete(oldestKey);
+    }
+  };
+
+  return {
+    lookup({ threadId, provider, modelSlug, accessMode, turns, systemPrompt }) {
+      if (!threadId || !Array.isArray(turns) || turns.length < 2) return null;
+      prune();
+      const key = keyFor({ threadId, provider, modelSlug, accessMode });
+      const saved = entries.get(key);
+      if (!saved) return null;
+      if (now() - saved.updatedAt >= idleMs) {
+        entries.delete(key);
+        return null;
+      }
+      // Require strictly growing conversation whose prefix matches what the kept session saw.
+      if (turns.length <= saved.turnsCount) return null;
+      const prefix = turns.slice(0, saved.turnsCount);
+      if (historyFingerprint(prefix) !== saved.prefixHash) return null;
+      const newTurns = turns.slice(saved.turnsCount);
+      if (newTurns.length === 0) return null;
+      return {
+        harnessSessionId: saved.harnessSessionId,
+        newTurns,
+      };
+    },
+    save({ threadId, provider, modelSlug, accessMode, harnessSessionId, turns, assistantText, systemPrompt }) {
+      if (!threadId || !harnessSessionId || !Array.isArray(turns)) return;
+      prune();
+      const completedTurns = assistantText
+        ? [...turns, { role: 'assistant', content: assistantText }]
+        : [...turns];
+      const key = keyFor({ threadId, provider, modelSlug, accessMode });
+      entries.delete(key);
+      entries.set(key, {
+        harnessSessionId,
+        turnsCount: completedTurns.length,
+        prefixHash: historyFingerprint(completedTurns),
+        systemHash: sha256Short(systemPrompt),
+        updatedAt: now(),
+      });
+    },
+    forget({ threadId, provider, modelSlug, accessMode }) {
+      if (!threadId) return;
+      entries.delete(keyFor({ threadId, provider, modelSlug, accessMode }));
+    },
+    forgetProvider(provider) {
+      for (const key of [...entries.keys()]) {
+        if (key.includes(`::${provider}::`)) entries.delete(key);
+      }
+    },
+    clear() {
+      entries.clear();
+    },
   };
 };
 
@@ -172,11 +276,6 @@ const inferCodexQuotaHealth = (report, now) => {
   return 'ok';
 };
 
-/**
- * Derive `{ authMode, planLabel }` from cached usage limits + env + optional hints.
- * Never reads Antigravity OAuth tokens directly — relies only on `limits.antigravity`
- * (from `agy usage --json`) and `env.GEMINI_API_KEY`.
- */
 export const detectProviderAuthInfo = (providerId, { limits = null, env = process.env, authHints = null } = {}) => {
   const hint = authHints?.[providerId];
   if (hint && (hint.authMode === 'subscription' || hint.authMode === 'api_key')) {
@@ -248,10 +347,6 @@ export const detectProviderAuthInfo = (providerId, { limits = null, env = proces
   return { authMode: 'unknown' };
 };
 
-/**
- * Build the `providers[]` list for `POST /api/v1/code/chat-inference/heartbeat`
- * and local Settings observability.
- */
 export const discoverChatInferenceProviders = ({
   models = [],
   allowedProviders = null,
@@ -330,7 +425,7 @@ export const discoverChatInferenceProviders = ({
   });
 };
 
-// --- Prompt formatting & model slug normalization ----------------------------
+// --- Prompt formatting, tool activity tracking & model slug normalization ----
 
 export const normalizeModelSlugForProvider = (provider, modelId) => {
   let raw = str(modelId).trim();
@@ -353,8 +448,8 @@ export const normalizeModelSlugForProvider = (provider, modelId) => {
 };
 
 /**
- * Split `messages` (`[{ role: 'system'|'user'|'assistant', content }]`) into a
- * `systemPrompt` and a single text `prompt` for local CLI harnesses.
+ * Split `messages` (`[{ role: 'system'|'user'|'assistant', content }]`) into
+ * `{ systemPrompt, turns, prompt }` for local CLI harnesses.
  */
 export const formatIsolatedChatPrompt = (messages, { includeSystem = false } = {}) => {
   const list = Array.isArray(messages) ? messages : [];
@@ -401,16 +496,143 @@ export const formatIsolatedChatPrompt = (messages, { includeSystem = false } = {
     includeSystem && systemPrompt
       ? `<system_instructions>\n${systemPrompt}\n</system_instructions>\n\n${conversation}`
       : conversation;
-  return { systemPrompt, prompt };
+  return { systemPrompt, turns, prompt };
 };
 
-// --- Individual isolated CLI runners -----------------------------------------
+const formatResumedTurnsPrompt = (newTurns) => {
+  if (!Array.isArray(newTurns) || newTurns.length === 0) return '';
+  if (newTurns.length === 1 && newTurns[0].role === 'user') return newTurns[0].content;
+  const last = newTurns[newTurns.length - 1];
+  const earlier = last.role === 'user' ? newTurns.slice(0, -1) : newTurns;
+  const lines = earlier.map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}:\n${turn.content}`);
+  if (last.role === 'user') {
+    return [
+      'Messages since your last reply:',
+      '',
+      lines.join('\n\n'),
+      '',
+      'Respond to the latest user message below:',
+      '',
+      last.content,
+    ].join('\n');
+  }
+  return ['Messages since your last reply:', '', lines.join('\n\n')].join('\n');
+};
 
-const runClaudeIsolatedTurn = async ({
-  tmpDir,
+const createActivityTracker = () => {
+  const steps = [];
+  const byId = new Map();
+  return {
+    start(id, name) {
+      const cleanName = String(name || 'tool').replace(/^mcp__(?:durango_chat|orion)__/, '').slice(0, 80);
+      const stepId = String(id || `step_${steps.length + 1}`).slice(0, 80);
+      let entry = byId.get(stepId);
+      if (!entry) {
+        entry = { id: stepId, name: cleanName, status: 'running' };
+        byId.set(stepId, entry);
+        steps.push(entry);
+      } else {
+        entry.name = cleanName;
+        entry.status = 'running';
+      }
+      return this.snapshot();
+    },
+    finish(id, status = 'done') {
+      const entry = byId.get(String(id || ''));
+      if (entry) entry.status = status === 'error' ? 'error' : 'done';
+      return this.snapshot();
+    },
+    finishAllRunning() {
+      for (const step of steps) {
+        if (step.status === 'running') step.status = 'done';
+      }
+      return this.snapshot();
+    },
+    snapshot() {
+      return steps.length > 0 ? steps.map((s) => ({ ...s })) : undefined;
+    },
+  };
+};
+
+const codexSandboxForAccessMode = (accessMode) => {
+  if (accessMode === 'read-only') return 'read-only';
+  if (accessMode === 'workspace-write') return 'workspace-write';
+  return 'danger-full-access';
+};
+
+const mergeDottedMcpServers = (config) => {
+  if (!config.mcp_servers || typeof config.mcp_servers !== 'object' || Array.isArray(config.mcp_servers)) {
+    return config;
+  }
+  const merged = { ...config.mcp_servers };
+  for (const key of Object.keys(config)) {
+    const match = key.match(/^mcp_servers\.([^.]+)\.(.+)$/);
+    if (!match) continue;
+    const [, serverName, field] = match;
+    merged[serverName] = { ...(merged[serverName] ?? {}), [field]: config[key] };
+    delete config[key];
+  }
+  config.mcp_servers = merged;
+  return config;
+};
+
+const buildClaudeMcpServersMap = ({ orionMcp, chatMcp, userMcpServers }) => {
+  const servers = { ...(userMcpServers && typeof userMcpServers === 'object' ? userMcpServers : {}) };
+  if (orionMcp?.command && Array.isArray(orionMcp.args)) {
+    servers.orion = {
+      command: orionMcp.command,
+      args: orionMcp.args,
+      env: { ELECTRON_RUN_AS_NODE: '1', ...(orionMcp.env ?? {}) },
+    };
+  }
+  if (chatMcp?.command && Array.isArray(chatMcp.args)) {
+    servers[chatMcp.name || 'durango_chat'] = {
+      command: chatMcp.command,
+      args: chatMcp.args,
+      env: { ELECTRON_RUN_AS_NODE: '1', ...(chatMcp.env ?? {}) },
+    };
+  }
+  return servers;
+};
+
+const buildAcpMcpServersList = ({ orionMcp, chatMcp, preferHttp = false }) => {
+  const list = [];
+  for (const bridge of [orionMcp, chatMcp]) {
+    if (!bridge) continue;
+    const name = bridge.name || 'orion';
+    if (preferHttp && bridge.httpUrl) {
+      list.push({
+        type: 'http',
+        name,
+        url: bridge.httpUrl,
+        headers: Array.isArray(bridge.httpHeaders) ? bridge.httpHeaders : [],
+      });
+    } else if (bridge.command && Array.isArray(bridge.args)) {
+      list.push({
+        name,
+        command: bridge.command,
+        args: bridge.args,
+        env: [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }],
+      });
+    }
+  }
+  return list;
+};
+
+// --- Individual CLI runners --------------------------------------------------
+
+const runClaudeChatTurn = async ({
+  cwd,
   modelSlug,
   reasoningEffort,
+  accessMode,
+  isolatedTextOnly,
   messages,
+  threadId,
+  sessions,
+  orionMcp,
+  chatMcp,
+  userMcpServers,
   signal,
   onProgress,
   loadClaudeSdk,
@@ -424,118 +646,237 @@ const runClaudeIsolatedTurn = async ({
   ]);
   if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
 
-  const { systemPrompt, prompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
-  const abortController = new AbortController();
-  const onAbort = () => abortController.abort();
-  signal?.addEventListener?.('abort', onAbort, { once: true });
+  const { systemPrompt, turns, prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+  const resumeCandidate =
+    !isolatedTextOnly && threadId && sessions
+      ? sessions.lookup({ threadId, provider: 'claude', modelSlug, accessMode, turns, systemPrompt })
+      : null;
 
-  let query = null;
-  let text = '';
-  let reasoning = '';
-  let usage = null;
-  let failure = null;
-  let stderrTail = '';
-  const textCtx = {};
-  const reasoningCtx = {};
+  const executeOnce = async ({ resumeSessionId, promptText }) => {
+    const abortController = new AbortController();
+    const onAbort = () => abortController.abort();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
 
-  try {
-    query = sdk.query({
-      prompt,
-      options: {
-        cwd: tmpDir,
-        ...(modelSlug ? { model: modelSlug } : {}),
-        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-        ...(systemPrompt ? { systemPrompt } : {}),
-        tools: [],
-        maxTurns: 1,
-        persistSession: false,
-        settingSources: [],
-        mcpServers: {},
-        includePartialMessages: true,
-        canUseTool: async () => ({
-          behavior: 'deny',
-          message: 'Tools are disabled in isolated Durango Chat mode.',
-        }),
-        ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
-        abortController,
-        stderr: (chunk) => {
-          stderrTail = `${stderrTail}${chunk}`.slice(-STDERR_TAIL_CHARS);
+    let query = null;
+    let text = '';
+    let reasoning = '';
+    let usage = null;
+    let failure = null;
+    let capturedSessionId = resumeSessionId || null;
+    let stderrTail = '';
+    let needBreakBeforeText = false;
+    const textCtx = {};
+    const reasoningCtx = {};
+    const activity = createActivityTracker();
+
+    const mcpServers = isolatedTextOnly
+      ? {}
+      : buildClaudeMcpServersMap({ orionMcp, chatMcp, userMcpServers });
+    const chatMcpPrefix = `mcp__${chatMcp?.name || 'durango_chat'}__`;
+    const allowedTools = isolatedTextOnly || accessMode === 'full-access'
+      ? undefined
+      : [
+          `${chatMcpPrefix}*`,
+          ...(accessMode === 'workspace-write' ? ['mcp__orion__*'] : []),
+        ];
+    const permOptions = isolatedTextOnly
+      ? {
+          tools: [],
+          maxTurns: 1,
+          persistSession: false,
+          settingSources: [],
+          canUseTool: async () => ({
+            behavior: 'deny',
+            message: 'Tools are disabled in isolated Durango Chat mode.',
+          }),
+        }
+      : {
+          ...claudePermissionOptionsForAccessMode(accessMode),
+          ...(allowedTools ? { allowedTools } : {}),
+          persistSession: Boolean(threadId),
+          settingSources: ['user', 'project'],
+          canUseTool: async (toolName, toolInput, toolOptions) => {
+            if (typeof toolName === 'string' && toolName.startsWith(chatMcpPrefix)) {
+              return { behavior: 'allow', updatedInput: toolInput };
+            }
+            if (typeof toolName === 'string' && toolName.startsWith('mcp__orion__') && accessMode !== 'read-only') {
+              return { behavior: 'allow', updatedInput: toolInput };
+            }
+            if (fullAccessApproves(accessMode, toolName, toolOptions)) {
+              return { behavior: 'allow', updatedInput: toolInput };
+            }
+            return {
+              behavior: 'deny',
+              message: `Tool "${toolName}" requires higher computer access (current mode: ${accessMode}).`,
+            };
+          },
+          ...(resumeSessionId ? { resume: resumeSessionId } : {}),
+        };
+
+    try {
+      query = sdk.query({
+        prompt: promptText,
+        options: {
+          cwd,
+          ...(modelSlug ? { model: modelSlug } : {}),
+          ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+          ...(systemPrompt
+            ? isolatedTextOnly
+              ? { systemPrompt }
+              : { systemPrompt: { type: 'preset', preset: 'claude_code', append: systemPrompt } }
+            : {}),
+          mcpServers,
+          includePartialMessages: true,
+          ...permOptions,
+          ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
+          abortController,
+          stderr: (chunk) => {
+            stderrTail = `${stderrTail}${chunk}`.slice(-STDERR_TAIL_CHARS);
+          },
+          env: withClaudeEnv({ ...env, FORCE_COLOR: '0', NO_COLOR: '1' }),
         },
-        env: withClaudeEnv({ ...env, FORCE_COLOR: '0', NO_COLOR: '1' }),
-      },
-    });
+      });
 
-    for await (const message of query) {
-      if (signal?.aborted) break;
-      const textDelta = extractClaudeTextFromJsonEvent(message, textCtx);
-      const reasoningDelta = extractClaudeReasoningFromJsonEvent(message, reasoningCtx);
-      if (textDelta) {
-        textCtx.textSeen = true;
-        text += textDelta;
-      }
-      if (reasoningDelta) {
-        reasoning += reasoningDelta;
-      }
-      if (textDelta || reasoningDelta) {
-        onProgress?.({ text, ...(reasoning ? { reasoning } : {}) });
-      }
-      if (message?.type === 'result') {
-        const msgUsage = message.usage;
-        if (msgUsage && typeof msgUsage === 'object') {
-          const inputTokens =
-            Number(msgUsage.input_tokens ?? 0) +
-            Number(msgUsage.cache_read_input_tokens ?? 0) +
-            Number(msgUsage.cache_creation_input_tokens ?? 0);
-          const outputTokens = Number(msgUsage.output_tokens ?? 0);
-          if (inputTokens > 0 || outputTokens > 0) {
-            usage = { inputTokens, outputTokens };
+      for await (const message of query) {
+        if (signal?.aborted) break;
+        if (typeof message?.session_id === 'string' && message.session_id) {
+          capturedSessionId = message.session_id;
+        }
+        // Track tool use blocks for live activity & clean paragraph breaks between pre/post-tool prose.
+        const event = message?.type === 'stream_event' ? message.event : message;
+        if (event?.type === 'content_block_start' && event?.content_block?.type === 'tool_use') {
+          activity.start(event.content_block.id, event.content_block.name);
+          if (text.trim()) needBreakBeforeText = true;
+          onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
+        }
+        if (message?.type === 'user' && Array.isArray(message?.message?.content)) {
+          let updated = false;
+          for (const block of message.message.content) {
+            if (block?.type === 'tool_result' && block.tool_use_id) {
+              activity.finish(block.tool_use_id, block.is_error ? 'error' : 'done');
+              updated = true;
+            }
+          }
+          if (updated) {
+            onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
           }
         }
-        if (message.subtype === 'success' && !message.is_error) {
-          if (!text && typeof message.result === 'string') {
-            text = message.result;
-            onProgress?.({ text, ...(reasoning ? { reasoning } : {}) });
+
+        const textDelta = extractClaudeTextFromJsonEvent(message, textCtx);
+        const reasoningDelta = extractClaudeReasoningFromJsonEvent(message, reasoningCtx);
+        if (textDelta) {
+          textCtx.textSeen = true;
+          if (needBreakBeforeText && text && !text.endsWith('\n\n')) {
+            text += text.endsWith('\n') ? '\n' : '\n\n';
           }
-        } else {
-          failure =
-            (Array.isArray(message.errors) && message.errors.filter(Boolean).join('; ')) ||
-            (typeof message.result === 'string' && message.result) ||
-            `Claude Code stopped (${message.subtype || 'error'}).`;
+          needBreakBeforeText = false;
+          text += textDelta;
         }
-        break;
+        if (reasoningDelta) {
+          reasoning += reasoningDelta;
+        }
+        if (textDelta || reasoningDelta) {
+          onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
+        }
+        if (message?.type === 'result') {
+          const msgUsage = message.usage;
+          if (msgUsage && typeof msgUsage === 'object') {
+            const inputTokens =
+              Number(msgUsage.input_tokens ?? 0) +
+              Number(msgUsage.cache_read_input_tokens ?? 0) +
+              Number(msgUsage.cache_creation_input_tokens ?? 0);
+            const outputTokens = Number(msgUsage.output_tokens ?? 0);
+            if (inputTokens > 0 || outputTokens > 0) {
+              usage = { inputTokens, outputTokens };
+            }
+          }
+          if (message.subtype === 'success' && !message.is_error) {
+            if (!text && typeof message.result === 'string') {
+              text = message.result;
+              onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
+            }
+          } else {
+            failure =
+              (Array.isArray(message.errors) && message.errors.filter(Boolean).join('; ')) ||
+              (typeof message.result === 'string' && message.result) ||
+              `Claude Code stopped (${message.subtype || 'error'}).`;
+          }
+          break;
+        }
       }
+    } catch (error) {
+      if (signal?.aborted) return classifyChatInferenceError(error, { aborted: true });
+      const detail = `${errorText(error)}\n${stderrTail}`.trim();
+      return { ...classifyChatInferenceError(detail), resumeFailed: Boolean(resumeSessionId && !text) };
+    } finally {
+      signal?.removeEventListener?.('abort', onAbort);
+      try {
+        query?.close?.();
+      } catch {}
+      try {
+        abortController.abort();
+      } catch {}
     }
-  } catch (error) {
-    if (signal?.aborted) return classifyChatInferenceError(error, { aborted: true });
-    const detail = `${errorText(error)}\n${stderrTail}`.trim();
-    return classifyChatInferenceError(detail);
-  } finally {
-    signal?.removeEventListener?.('abort', onAbort);
-    try {
-      query?.close?.();
-    } catch {}
-    try {
-      abortController.abort();
-    } catch {}
+
+    if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+    if (failure) {
+      return {
+        ...classifyChatInferenceError(`${failure}\n${stderrTail}`.trim()),
+        resumeFailed: Boolean(resumeSessionId && !text),
+      };
+    }
+    const finalActivity = activity.finishAllRunning();
+    return {
+      ok: true,
+      text,
+      sessionId: capturedSessionId,
+      ...(reasoning ? { reasoning } : {}),
+      ...(finalActivity ? { activity: finalActivity } : {}),
+      ...(usage ? { usage } : {}),
+    };
+  };
+
+  let result;
+  if (resumeCandidate) {
+    result = await executeOnce({
+      resumeSessionId: resumeCandidate.harnessSessionId,
+      promptText: formatResumedTurnsPrompt(resumeCandidate.newTurns),
+    });
+    if (!result.ok && result.resumeFailed && !signal?.aborted) {
+      sessions.forget({ threadId, provider: 'claude', modelSlug, accessMode });
+      result = await executeOnce({ resumeSessionId: null, promptText: fullPrompt });
+    }
+  } else {
+    result = await executeOnce({ resumeSessionId: null, promptText: fullPrompt });
   }
 
-  if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
-  if (failure) {
-    return classifyChatInferenceError(`${failure}\n${stderrTail}`.trim());
+  if (result.ok && !isolatedTextOnly && threadId && sessions && result.sessionId) {
+    sessions.save({
+      threadId,
+      provider: 'claude',
+      modelSlug,
+      accessMode,
+      harnessSessionId: result.sessionId,
+      turns,
+      assistantText: result.text,
+      systemPrompt,
+    });
   }
-  return {
-    ok: true,
-    text,
-    ...(reasoning ? { reasoning } : {}),
-    ...(usage ? { usage } : {}),
-  };
+  return result;
 };
 
-const runCodexIsolatedTurn = async ({
-  tmpDir,
+const runCodexChatTurn = async ({
+  cwd,
   modelSlug,
   reasoningEffort,
+  accessMode,
+  isolatedTextOnly,
   messages,
+  threadId,
+  sessions,
+  orionMcp,
+  chatMcp,
+  getMcpRuntimeConfig,
   signal,
   onProgress,
   spawnProcess,
@@ -544,43 +885,90 @@ const runCodexIsolatedTurn = async ({
   turnInactivityTimeoutMs = TURN_INACTIVITY_TIMEOUT_MS,
 }) => {
   if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
-  const { systemPrompt, prompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+  const { systemPrompt, turns, prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+
+  const resumeCandidate =
+    !isolatedTextOnly && threadId && sessions
+      ? sessions.lookup({ threadId, provider: 'codex', modelSlug, accessMode, turns, systemPrompt })
+      : null;
+
+  const runtimeMcpConfig =
+    !isolatedTextOnly && typeof getMcpRuntimeConfig === 'function'
+      ? await Promise.resolve(getMcpRuntimeConfig({ cwd })).catch(() => ({}))
+      : {};
 
   let text = '';
   let reasoning = '';
   let usage = null;
-  let threadId = null;
+  let codexThreadId = null;
   let activeTurnId = null;
   let turnWaiter = null;
   let lastError = null;
+  let needBreakBeforeText = false;
   let inactivityTouch = () => {};
+  const activity = createActivityTracker();
 
-  const child = spawnProcess(['codex', 'app-server'], { cwd: tmpDir });
+  const child = spawnProcess(['codex', 'app-server'], { cwd });
   const peer = createJsonRpcPeer(child, {
     onRequest: (message) => {
       inactivityTouch();
       const method = message.method;
       if (method === 'currentTime/read') return { currentTimeAt: Math.floor(Date.now() / 1000) };
       if (method === 'item/tool/requestUserInput') return { answers: {} };
-      if (/requestApproval$|Approval$/.test(method)) return { decision: 'decline' };
+      if (/requestApproval$|Approval$/.test(method)) {
+        if (!isolatedTextOnly && accessMode === 'full-access') {
+          return { decision: 'accept' };
+        }
+        return { decision: 'decline' };
+      }
       return undefined;
     },
     onNotification: (message) => {
       inactivityTouch();
       const params = message.params ?? {};
-      if (params.threadId && threadId && params.threadId !== threadId) return;
+      if (params.threadId && codexThreadId && params.threadId !== codexThreadId) return;
       switch (message.method) {
+        case 'item/started': {
+          const item = params.item ?? {};
+          const itemType = str(item.type);
+          if (itemType === 'agentMessage') {
+            if (text.trim()) needBreakBeforeText = true;
+            return;
+          }
+          if (itemType === 'mcpToolCall' || itemType === 'commandExecution' || itemType === 'fileChange' || itemType === 'webSearch') {
+            const label = item.tool || item.toolName || item.name || itemType;
+            activity.start(item.id || `${itemType}_${Date.now()}`, label);
+            if (text.trim()) needBreakBeforeText = true;
+            onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
+          }
+          return;
+        }
+        case 'item/completed': {
+          const item = params.item ?? {};
+          const itemType = str(item.type);
+          if (itemType === 'mcpToolCall' || itemType === 'commandExecution' || itemType === 'fileChange' || itemType === 'webSearch') {
+            const failed = item.status === 'failed' || Boolean(item.error);
+            activity.finish(item.id, failed ? 'error' : 'done');
+            if (text.trim()) needBreakBeforeText = true;
+            onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
+          }
+          return;
+        }
         case 'item/agentMessage/delta':
           if (typeof params.delta === 'string' && params.delta) {
+            if (needBreakBeforeText && text && !text.endsWith('\n\n')) {
+              text += text.endsWith('\n') ? '\n' : '\n\n';
+            }
+            needBreakBeforeText = false;
             text += params.delta;
-            onProgress?.({ text, ...(reasoning ? { reasoning } : {}) });
+            onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
           }
           return;
         case 'item/reasoning/summaryTextDelta':
         case 'item/reasoning/textDelta':
           if (typeof params.delta === 'string' && params.delta) {
             reasoning += params.delta;
-            onProgress?.({ text, ...(reasoning ? { reasoning } : {}) });
+            onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
           }
           return;
         case 'item/reasoning/summaryPartAdded':
@@ -633,8 +1021,8 @@ const runCodexIsolatedTurn = async ({
   });
 
   const onAbort = () => {
-    if (threadId && activeTurnId) {
-      void peer.request('turn/interrupt', { threadId, turnId: activeTurnId }, { timeoutMs: 2_000 }).catch(() => {});
+    if (codexThreadId && activeTurnId) {
+      void peer.request('turn/interrupt', { threadId: codexThreadId, turnId: activeTurnId }, { timeoutMs: 2_000 }).catch(() => {});
     }
     peer.close();
   };
@@ -659,32 +1047,91 @@ const runCodexIsolatedTurn = async ({
     if (init.error) return classifyChatInferenceError(`${errorText(init.error)}\n${peer.stderrTail()}`.trim());
     peer.notify('initialized', {});
 
-    const threadRes = await peer.request(
-      'thread/start',
-      {
-        cwd: tmpDir,
-        ephemeral: true,
-        ...(modelSlug ? { model: modelSlug } : {}),
-        sandbox: 'read-only',
-        approvalPolicy: 'never',
-        config: {
+    const threadConfig = isolatedTextOnly
+      ? {
           ...(modelSlug ? { model: modelSlug } : {}),
           ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
           model_reasoning_summary: 'detailed',
           ...codexPersonalizationConfig(codexUtilityPrivacyOptions),
           tools: { web_search: false },
           mcp_servers: {},
+        }
+      : mergeDottedMcpServers({
+          ...(runtimeMcpConfig && typeof runtimeMcpConfig === 'object' ? runtimeMcpConfig : {}),
+          ...(modelSlug ? { model: modelSlug } : {}),
+          ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
+          model_reasoning_summary: 'detailed',
+          tools: { web_search: true },
+          ...(orionMcp?.command && Array.isArray(orionMcp.args)
+            ? {
+                'mcp_servers.orion.command': orionMcp.command,
+                'mcp_servers.orion.args': orionMcp.args,
+                'mcp_servers.orion.env': { ELECTRON_RUN_AS_NODE: '1', ...(orionMcp.env ?? {}) },
+                'mcp_servers.orion.startup_timeout_sec': 30,
+                'mcp_servers.orion.tool_timeout_sec': 3600,
+                'mcp_servers.orion.default_tools_approval_mode': 'approve',
+              }
+            : {}),
+          ...(chatMcp?.command && Array.isArray(chatMcp.args)
+            ? {
+                [`mcp_servers.${chatMcp.name || 'durango_chat'}.command`]: chatMcp.command,
+                [`mcp_servers.${chatMcp.name || 'durango_chat'}.args`]: chatMcp.args,
+                [`mcp_servers.${chatMcp.name || 'durango_chat'}.env`]: { ELECTRON_RUN_AS_NODE: '1', ...(chatMcp.env ?? {}) },
+                [`mcp_servers.${chatMcp.name || 'durango_chat'}.startup_timeout_sec`]: 30,
+                [`mcp_servers.${chatMcp.name || 'durango_chat'}.tool_timeout_sec`]: 3600,
+                [`mcp_servers.${chatMcp.name || 'durango_chat'}.default_tools_approval_mode`]: 'approve',
+              }
+            : {}),
+        });
+
+    const sandbox = isolatedTextOnly ? 'read-only' : codexSandboxForAccessMode(accessMode);
+    let promptToSend = fullPrompt;
+    let resumed = false;
+
+    if (resumeCandidate) {
+      const resumeRes = await peer.request(
+        'thread/resume',
+        {
+          threadId: resumeCandidate.harnessSessionId,
+          cwd,
+          ...(modelSlug ? { model: modelSlug } : {}),
+          sandbox,
+          approvalPolicy: 'never',
+          config: threadConfig,
+          ...(systemPrompt ? { developerInstructions: systemPrompt } : {}),
         },
-        ...(systemPrompt ? { developerInstructions: systemPrompt } : {}),
-      },
-      { timeoutMs: handshakeTimeoutMs }
-    );
-    if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
-    threadId = threadRes.result?.thread?.id ?? null;
-    if (threadRes.error || typeof threadId !== 'string') {
-      return classifyChatInferenceError(
-        `${errorText(threadRes.error) || 'Codex did not return a thread id.'}\n${peer.stderrTail()}`.trim()
+        { timeoutMs: handshakeTimeoutMs }
       );
+      if (!resumeRes.error && typeof (resumeRes.result?.thread?.id ?? resumeCandidate.harnessSessionId) === 'string') {
+        codexThreadId = resumeRes.result?.thread?.id ?? resumeCandidate.harnessSessionId;
+        promptToSend = formatResumedTurnsPrompt(resumeCandidate.newTurns);
+        resumed = true;
+      } else {
+        sessions?.forget({ threadId, provider: 'codex', modelSlug, accessMode });
+      }
+    }
+
+    if (!resumed) {
+      const threadRes = await peer.request(
+        'thread/start',
+        {
+          cwd,
+          ephemeral: isolatedTextOnly || !threadId,
+          ...(modelSlug ? { model: modelSlug } : {}),
+          sandbox,
+          approvalPolicy: 'never',
+          config: threadConfig,
+          ...(systemPrompt ? { developerInstructions: systemPrompt } : {}),
+        },
+        { timeoutMs: handshakeTimeoutMs }
+      );
+      if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+      codexThreadId = threadRes.result?.thread?.id ?? null;
+      if (threadRes.error || typeof codexThreadId !== 'string') {
+        return classifyChatInferenceError(
+          `${errorText(threadRes.error) || 'Codex did not return a thread id.'}\n${peer.stderrTail()}`.trim()
+        );
+      }
     }
 
     let timedOut = false;
@@ -697,7 +1144,7 @@ const runCodexIsolatedTurn = async ({
         const waiter = turnWaiter;
         turnWaiter = null;
         if (activeTurnId) {
-          void peer.request('turn/interrupt', { threadId, turnId: activeTurnId }, { timeoutMs: 2_000 }).catch(() => {});
+          void peer.request('turn/interrupt', { threadId: codexThreadId, turnId: activeTurnId }, { timeoutMs: 2_000 }).catch(() => {});
         }
         peer.close();
         waiter?.({ ok: false, timedOut: true, error: 'Codex turn timed out after inactivity.' });
@@ -714,9 +1161,9 @@ const runCodexIsolatedTurn = async ({
     const started = await peer.request(
       'turn/start',
       {
-        threadId,
+        threadId: codexThreadId,
         ...(modelSlug ? { model: modelSlug } : {}),
-        input: [{ type: 'text', text: prompt }],
+        input: [{ type: 'text', text: promptToSend }],
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
       },
       { timeoutMs: handshakeTimeoutMs }
@@ -735,10 +1182,24 @@ const runCodexIsolatedTurn = async ({
     if (!outcome.ok) {
       return classifyChatInferenceError(outcome.error, { timedOut: timedOut || outcome.timedOut });
     }
+    if (!isolatedTextOnly && threadId && sessions && codexThreadId) {
+      sessions.save({
+        threadId,
+        provider: 'codex',
+        modelSlug,
+        accessMode,
+        harnessSessionId: codexThreadId,
+        turns,
+        assistantText: text,
+        systemPrompt,
+      });
+    }
+    const finalActivity = activity.finishAllRunning();
     return {
       ok: true,
       text,
       ...(reasoning ? { reasoning } : {}),
+      ...(finalActivity ? { activity: finalActivity } : {}),
       ...(usage ? { usage } : {}),
     };
   } finally {
@@ -749,14 +1210,20 @@ const runCodexIsolatedTurn = async ({
   }
 };
 
-const runAcpIsolatedTurn = async ({
+const runAcpChatTurn = async ({
   provider,
-  tmpDir,
+  cwd,
   modelSlug,
   wireModelId,
   reasoningEffort,
   thoughtLevelValue,
+  accessMode,
+  isolatedTextOnly,
   messages,
+  threadId,
+  sessions,
+  orionMcp,
+  chatMcp,
   signal,
   onProgress,
   spawnProcess,
@@ -784,31 +1251,62 @@ const runAcpIsolatedTurn = async ({
   let usage = null;
   let sessionId = null;
   let sessionClosed = false;
+  let replayingSession = false;
+  let needBreakBeforeText = false;
   let inactivityTouch = () => {};
+  const activity = createActivityTracker();
 
-  const child = spawnProcess(argv, { cwd: tmpDir });
+  const choosePermissionOption = (options) => {
+    if (!Array.isArray(options) || options.length === 0) return null;
+    const preferred = options.find((opt) => opt.kind === 'allow_always' || opt.kind === 'allow_once');
+    return preferred?.optionId ?? options[0]?.optionId ?? null;
+  };
+
+  const child = spawnProcess(argv, { cwd });
   const peer = createJsonRpcPeer(child, {
     onRequest: (message) => {
       inactivityTouch();
-      // Isolated chat-only mode: deny every permission request unconditionally.
       if (message.method === 'session/request_permission') {
+        if (!isolatedTextOnly && accessMode === 'full-access') {
+          const optionId = choosePermissionOption(message.params?.options);
+          if (optionId) return { outcome: { outcome: 'selected', optionId } };
+        }
         return { outcome: { outcome: 'cancelled' } };
       }
       return undefined;
     },
     onNotification: (message) => {
       inactivityTouch();
+      if (replayingSession) return;
       const update =
         message.method === 'session/update' || message.method === '_x.ai/session_notification'
           ? message.params?.update
           : null;
       if (!update || typeof update !== 'object') return;
       const kind = update.sessionUpdate;
+      if (kind === 'tool_call') {
+        activity.start(update.toolCallId, update.title || update.name || 'tool');
+        if (text.trim()) needBreakBeforeText = true;
+        onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
+        return;
+      }
+      if (kind === 'tool_call_update') {
+        if (update.status === 'completed' || update.status === 'failed' || update.status === 'cancelled') {
+          activity.finish(update.toolCallId, update.status === 'completed' ? 'done' : 'error');
+          if (text.trim()) needBreakBeforeText = true;
+          onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
+        }
+        return;
+      }
       if (kind === 'agent_message_chunk') {
         const chunk = update.content?.text;
         if (typeof chunk === 'string' && chunk) {
+          if (needBreakBeforeText && text && !text.endsWith('\n\n')) {
+            text += text.endsWith('\n') ? '\n' : '\n\n';
+          }
+          needBreakBeforeText = false;
           text += chunk;
-          onProgress?.({ text, ...(reasoning ? { reasoning } : {}) });
+          onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
         }
         return;
       }
@@ -816,20 +1314,21 @@ const runAcpIsolatedTurn = async ({
         const chunk = update.content?.text;
         if (typeof chunk === 'string' && chunk) {
           reasoning += chunk;
-          onProgress?.({ text, ...(reasoning ? { reasoning } : {}) });
+          onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
         }
       }
     },
   });
 
+  const keepSessionFiles = !isolatedTextOnly && Boolean(threadId);
   const closeSessionAndPeer = async () => {
     if (provider === 'antigravity' && sessionId && !sessionClosed && !peer.closed) {
       sessionClosed = true;
       await closeAntigravitySession({ sessionId, request: peer.request }).catch(() => {});
     }
     peer.close();
-    if (provider === 'antigravity' && sessionId) {
-      await removeAntigravitySessionFiles({ sessionId, cwd: tmpDir }).catch(() => {});
+    if (provider === 'antigravity' && sessionId && !keepSessionFiles) {
+      await removeAntigravitySessionFiles({ sessionId, cwd }).catch(() => {});
     }
   };
 
@@ -858,7 +1357,11 @@ const runAcpIsolatedTurn = async ({
       'initialize',
       {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientCapabilities: {
+          fs: isolatedTextOnly || accessMode === 'read-only'
+            ? { readTextFile: false, writeTextFile: false }
+            : { readTextFile: true, writeTextFile: true },
+        },
         clientInfo: { name: 'durango-chat-inference', version: resolvedClientVersion },
       },
       handshake
@@ -872,30 +1375,66 @@ const runAcpIsolatedTurn = async ({
     }
 
     const caps = init.result?.agentCapabilities ?? {};
-    const { systemPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+    const { systemPrompt, turns } = formatIsolatedChatPrompt(messages, { includeSystem: false });
     const nativeInstructions =
       provider === 'antigravity' &&
       caps._meta?.antigravity?.systemPrompt?.append === true &&
       Boolean(systemPrompt);
+    const preferHttp = caps.mcpCapabilities?.http === true;
+    const mcpServers = isolatedTextOnly ? [] : buildAcpMcpServersList({ orionMcp, chatMcp, preferHttp });
 
-    const sessionRes = await peer.request(
-      'session/new',
-      {
-        cwd: tmpDir,
-        mcpServers: [],
-        ...(nativeInstructions ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
-      },
-      handshake
-    );
-    if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
-    sessionId = sessionRes.result?.sessionId ?? null;
-    if (sessionRes.error || typeof sessionId !== 'string') {
-      return classifyChatInferenceError(
-        `${errorText(sessionRes.error) || `${provider} did not return a session id.`}\n${peer.stderrTail()}`.trim()
-      );
+    const resumeCandidate =
+      !isolatedTextOnly && provider === 'antigravity' && threadId && sessions && caps.loadSession === true
+        ? sessions.lookup({ threadId, provider, modelSlug, accessMode, turns, systemPrompt })
+        : null;
+
+    let resumed = false;
+    if (resumeCandidate) {
+      replayingSession = true;
+      let loadRes;
+      try {
+        loadRes = await peer.request(
+          'session/load',
+          {
+            sessionId: resumeCandidate.harnessSessionId,
+            cwd,
+            mcpServers,
+          },
+          handshake
+        );
+      } finally {
+        replayingSession = false;
+      }
+      if (!loadRes.error) {
+        sessionId = resumeCandidate.harnessSessionId;
+        resumed = true;
+      } else {
+        sessions?.forget({ threadId, provider, modelSlug, accessMode });
+      }
     }
 
-    const modeId = provider === 'antigravity' ? 'plan' : 'default';
+    if (!resumed) {
+      const sessionRes = await peer.request(
+        'session/new',
+        {
+          cwd,
+          mcpServers,
+          ...(nativeInstructions ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
+        },
+        handshake
+      );
+      if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
+      sessionId = sessionRes.result?.sessionId ?? null;
+      if (sessionRes.error || typeof sessionId !== 'string') {
+        return classifyChatInferenceError(
+          `${errorText(sessionRes.error) || `${provider} did not return a session id.`}\n${peer.stderrTail()}`.trim()
+        );
+      }
+    }
+
+    const modeId = provider === 'antigravity'
+      ? (isolatedTextOnly || accessMode === 'read-only' ? 'plan' : 'default')
+      : 'default';
     await peer.request('session/set_mode', { sessionId, modeId }, handshake).catch(() => {});
     if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
 
@@ -922,7 +1461,9 @@ const runAcpIsolatedTurn = async ({
       }
     }
 
-    const { prompt } = formatIsolatedChatPrompt(messages, { includeSystem: !nativeInstructions });
+    const { prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: !nativeInstructions });
+    const promptToSend = resumed ? formatResumedTurnsPrompt(resumeCandidate.newTurns) : fullPrompt;
+
     let timedOut = false;
     const armInactivity = () => {
       clearInactivity();
@@ -942,7 +1483,7 @@ const runAcpIsolatedTurn = async ({
 
     const response = await peer.request('session/prompt', {
       sessionId,
-      prompt: [{ type: 'text', text: prompt }],
+      prompt: [{ type: 'text', text: promptToSend }],
     });
 
     if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
@@ -968,10 +1509,25 @@ const runAcpIsolatedTurn = async ({
       return classifyChatInferenceError(text.trim());
     }
 
+    if (!isolatedTextOnly && provider === 'antigravity' && threadId && sessions && sessionId) {
+      sessions.save({
+        threadId,
+        provider,
+        modelSlug,
+        accessMode,
+        harnessSessionId: sessionId,
+        turns,
+        assistantText: text,
+        systemPrompt,
+      });
+    }
+
+    const finalActivity = activity.finishAllRunning();
     return {
       ok: true,
       text,
       ...(reasoning ? { reasoning } : {}),
+      ...(finalActivity ? { activity: finalActivity } : {}),
       ...(usage ? { usage } : {}),
     };
   } finally {
@@ -982,11 +1538,16 @@ const runAcpIsolatedTurn = async ({
   }
 };
 
-const runMuseIsolatedTurn = async ({
-  tmpDir,
+const runMuseChatTurn = async ({
+  cwd,
+  scratchDir,
   modelSlug,
   reasoningEffort,
+  accessMode,
+  isolatedTextOnly,
   messages,
+  orionMcp,
+  chatMcp,
   signal,
   onProgress,
   spawnProcess,
@@ -996,16 +1557,36 @@ const runMuseIsolatedTurn = async ({
   if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
 
   const { prompt } = formatIsolatedChatPrompt(messages, { includeSystem: true });
-  const promptFile = path.join(tmpDir, 'prompt.txt');
+  const promptFile = path.join(scratchDir, 'prompt.txt');
   await fs.writeFile(promptFile, prompt, { mode: 0o600 });
 
-  // Empty private XDG_CONFIG_HOME so no user MCP configs load.
-  const xdgConfigHome = path.join(tmpDir, 'xdg-config');
+  const xdgConfigHome = path.join(scratchDir, 'xdg-config');
   const museConfigDir = path.join(xdgConfigHome, 'muse');
   await fs.mkdir(museConfigDir, { recursive: true, mode: 0o700 });
+
+  const mcpServers = {};
+  if (!isolatedTextOnly) {
+    if (orionMcp?.command && Array.isArray(orionMcp.args)) {
+      mcpServers.orion = {
+        transport: 'stdio',
+        command: orionMcp.command,
+        args: orionMcp.args,
+        env: { ELECTRON_RUN_AS_NODE: '1', ...(orionMcp.env ?? {}) },
+      };
+    }
+    if (chatMcp?.command && Array.isArray(chatMcp.args)) {
+      mcpServers[chatMcp.name || 'durango_chat'] = {
+        transport: 'stdio',
+        command: chatMcp.command,
+        args: chatMcp.args,
+        env: { ELECTRON_RUN_AS_NODE: '1', ...(chatMcp.env ?? {}) },
+      };
+    }
+  }
+
   await fs.writeFile(
     path.join(museConfigDir, 'settings.json'),
-    `${JSON.stringify({ schema_version: 1, mcp_servers: {} }, null, 2)}\n`,
+    `${JSON.stringify({ schema_version: 1, mcp_servers: mcpServers }, null, 2)}\n`,
     { mode: 0o600 }
   );
 
@@ -1018,20 +1599,20 @@ const runMuseIsolatedTurn = async ({
     ...(realAuthPath && fsSync.existsSync(realAuthPath) ? { MUSE_AUTH_PATH: realAuthPath } : {}),
   };
 
+  const readOnly = isolatedTextOnly || accessMode === 'read-only';
   const argv = [
     'muse',
     'exec',
     '--json',
     '--disable-approval',
-    '--disable-write',
-    '--disable-shell',
+    ...(readOnly ? ['--disable-write', '--disable-shell'] : []),
     ...(modelSlug ? ['--model', modelSlug] : []),
     ...(reasoningEffort ? ['--reasoning-effort', reasoningEffort] : []),
     '--prompt-file',
     promptFile,
   ];
 
-  const child = spawnProcess(argv, { cwd: tmpDir, env: childEnv });
+  const child = spawnProcess(argv, { cwd, env: childEnv });
   let buffer = '';
   let stderr = '';
   let text = '';
@@ -1137,17 +1718,34 @@ const runMuseIsolatedTurn = async ({
   }
 };
 
-// --- Public isolated turn entrypoint -----------------------------------------
+// --- Public turn entrypoint --------------------------------------------------
 
 /**
- * Execute one isolated text-only Durango Chat turn on a local official CLI
- * harness in a fresh temporary directory (always removed in `finally`).
+ * Execute one Durango Chat turn on a local official CLI harness.
+ *
+ * When `isolatedTextOnly` is false (default for v2 full-capability turns),
+ * runs in `workDir` (default `os.homedir()`) with `accessMode`, full `orion`
+ * MCP tools, and the `durango_chat` server-tool bridge.
+ *
+ * When `isolatedTextOnly` is true (legacy v1 callers), runs in a fresh empty
+ * temporary directory with tools and MCP servers disabled.
  */
-export const runIsolatedChatTurn = async ({
+export const runChatInferenceTurn = async ({
   provider,
   modelId,
   reasoningEffort = null,
   messages = [],
+  tools = [],
+  threadId = null,
+  accessMode = DEFAULT_CHAT_INFERENCE_ACCESS_MODE,
+  isolatedTextOnly = false,
+  workDir = null,
+  sessions = null,
+  callServerTool = null,
+  registerOrionMcp = null,
+  registerChatTools = null,
+  getMcpRuntimeConfig = null,
+  getClaudeMcpServers = null,
   signal,
   onProgress,
   loadClaudeSdk,
@@ -1171,9 +1769,47 @@ export const runIsolatedChatTurn = async ({
     };
   }
 
-  const tmpDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'durango-chat-'));
+  const effectiveAccessMode = normalizeChatInferenceAccessMode(accessMode);
+  const scratchDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'durango-chat-'));
+  const cwd = isolatedTextOnly ? scratchDir : (workDir || os.homedir());
+
+  let orionMcp = null;
+  let chatMcp = null;
+  let userMcpServers = {};
+
   try {
     const modelSlug = normalizeModelSlugForProvider(providerId, modelId);
+
+    if (!isolatedTextOnly) {
+      const [orionRes, chatRes, claudeServers] = await Promise.all([
+        typeof registerOrionMcp === 'function'
+          ? Promise.resolve(
+              registerOrionMcp({
+                providerId,
+                modelId: modelSlug,
+                cwd,
+                threadId,
+                accessMode: effectiveAccessMode,
+              })
+            ).catch(() => null)
+          : Promise.resolve(null),
+        typeof registerChatTools === 'function' && Array.isArray(tools) && tools.length > 0 && typeof callServerTool === 'function'
+          ? Promise.resolve(
+              registerChatTools({
+                tools,
+                call: callServerTool,
+              })
+            ).catch(() => null)
+          : Promise.resolve(null),
+        providerId === 'claude' && typeof getClaudeMcpServers === 'function'
+          ? Promise.resolve(getClaudeMcpServers({ cwd, signal })).catch(() => ({}))
+          : Promise.resolve({}),
+      ]);
+      orionMcp = orionRes;
+      chatMcp = chatRes;
+      userMcpServers = claudeServers || {};
+    }
+
     if (providerId === 'claude') {
       if (typeof loadClaudeSdk !== 'function') {
         return {
@@ -1182,11 +1818,18 @@ export const runIsolatedChatTurn = async ({
           errorMessage: 'Claude Code SDK loader is unavailable on this computer.',
         };
       }
-      return await runClaudeIsolatedTurn({
-        tmpDir,
+      return await runClaudeChatTurn({
+        cwd,
         modelSlug,
         reasoningEffort,
+        accessMode: effectiveAccessMode,
+        isolatedTextOnly,
         messages,
+        threadId,
+        sessions,
+        orionMcp,
+        chatMcp,
+        userMcpServers,
         signal,
         onProgress,
         loadClaudeSdk,
@@ -1204,11 +1847,18 @@ export const runIsolatedChatTurn = async ({
     }
 
     if (providerId === 'codex') {
-      return await runCodexIsolatedTurn({
-        tmpDir,
+      return await runCodexChatTurn({
+        cwd,
         modelSlug,
         reasoningEffort,
+        accessMode: effectiveAccessMode,
+        isolatedTextOnly,
         messages,
+        threadId,
+        sessions,
+        orionMcp,
+        chatMcp,
+        getMcpRuntimeConfig,
         signal,
         onProgress,
         spawnProcess,
@@ -1226,14 +1876,20 @@ export const runIsolatedChatTurn = async ({
         if (resolved?.wireModelId) wireModelId = resolved.wireModelId;
         if (resolved?.thoughtLevelValue) thoughtLevelValue = resolved.thoughtLevelValue;
       }
-      return await runAcpIsolatedTurn({
+      return await runAcpChatTurn({
         provider: providerId,
-        tmpDir,
+        cwd,
         modelSlug,
         wireModelId,
         reasoningEffort,
         thoughtLevelValue,
+        accessMode: effectiveAccessMode,
+        isolatedTextOnly,
         messages,
+        threadId,
+        sessions,
+        orionMcp,
+        chatMcp,
         signal,
         onProgress,
         spawnProcess,
@@ -1245,11 +1901,16 @@ export const runIsolatedChatTurn = async ({
     }
 
     if (providerId === 'muse') {
-      return await runMuseIsolatedTurn({
-        tmpDir,
+      return await runMuseChatTurn({
+        cwd,
+        scratchDir,
         modelSlug,
         reasoningEffort,
+        accessMode: effectiveAccessMode,
+        isolatedTextOnly,
         messages,
+        orionMcp,
+        chatMcp,
         signal,
         onProgress,
         spawnProcess,
@@ -1266,6 +1927,19 @@ export const runIsolatedChatTurn = async ({
   } catch (error) {
     return classifyChatInferenceError(error, { aborted: signal?.aborted === true });
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    try {
+      orionMcp?.release?.();
+    } catch {}
+    try {
+      chatMcp?.release?.();
+    } catch {}
+    await fs.rm(scratchDir, { recursive: true, force: true }).catch(() => {});
   }
 };
+
+// Backwards-compatible alias for legacy callers and unit tests.
+export const runIsolatedChatTurn = (options = {}) =>
+  runChatInferenceTurn({
+    isolatedTextOnly: options.isolatedTextOnly !== false,
+    ...options,
+  });

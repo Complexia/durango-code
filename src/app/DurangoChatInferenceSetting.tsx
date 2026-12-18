@@ -5,6 +5,7 @@ import {
   defaultDurangoSettings,
   mergeDurangoChatInferenceSettings,
   useOrionStore,
+  type DurangoChatInferenceAccessMode,
   type DurangoChatInferenceAllowedProvidersSetting,
   type DurangoChatInferenceSettings,
 } from '../store';
@@ -20,6 +21,28 @@ import type {
 // src/main/chat-inference-worker.js + src/main/chat-inference-harnesses.js).
 // Completely separate from Bots (DurangoBotsSetting) and Agent Dispatch
 // (DurangoDispatchSettings). Strictly opt-in (off by default).
+
+const ACCESS_MODE_OPTIONS: readonly {
+  id: DurangoChatInferenceAccessMode;
+  label: string;
+  description: string;
+}[] = [
+  {
+    id: 'full-access',
+    label: 'Full access',
+    description: 'Full Durango Code capability: shell, files, browser, desktop control, and all Durango Chat tools.',
+  },
+  {
+    id: 'workspace-write',
+    label: 'Workspace write',
+    description: 'Read/write files and Durango Chat tools; prompts/declines privileged outside-workspace actions.',
+  },
+  {
+    id: 'read-only',
+    label: 'Read-only',
+    description: 'Durango Chat tools and read-only inspection only; disables file edits, shell writes, and browser control.',
+  },
+];
 
 const PROVIDER_ORDER: readonly DurangoChatInferenceProviderId[] = [
   'codex',
@@ -237,9 +260,9 @@ export const DurangoChatInferenceSetting: React.FC<{ authenticated: boolean }> =
             </span>
           </div>
           <div className="setting-label-desc">
-            Off by default. Let your own Durango Chat web and mobile sessions pick
-            models from your opted-in local CLI subscriptions on this computer.
-            Completely separate from Durango Bots and Agent Dispatch.
+            Off by default. Let your Durango Chat web and mobile sessions run directly on
+            this computer through your local CLI subscriptions with full Durango Code
+            capabilities, memories, and Durango Chat tools.
           </div>
         </div>
         <label
@@ -264,6 +287,39 @@ export const DurangoChatInferenceSetting: React.FC<{ authenticated: boolean }> =
           <div className="min-w-0 flex-1">{workerState.error}</div>
         </div>
       )}
+
+      {/* Access mode selector (Tailwind pills, no native select) */}
+      <div className="setting-row !items-start">
+        <div className="setting-label w-full">
+          <div className="setting-label-title">Computer access for Durango Chat</div>
+          <div className="setting-label-desc">
+            Choose what local capabilities Durango Chat sessions can use on this computer.
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {ACCESS_MODE_OPTIONS.map((option) => {
+              const active = (chatInference.accessMode ?? 'full-access') === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  disabled={!chatInference.enabled}
+                  onClick={() => updateChatInference({ accessMode: option.id })}
+                  className={`rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                    active
+                      ? 'bg-white/[0.12] text-white ring-1 ring-white/25'
+                      : 'bg-white/[0.03] text-neutral-400 ring-1 ring-white/[0.07] hover:bg-white/[0.06] hover:text-neutral-200'
+                  } disabled:cursor-not-allowed disabled:opacity-50`}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-1.5 text-[11px] text-neutral-400">
+            {ACCESS_MODE_OPTIONS.find((o) => o.id === (chatInference.accessMode ?? 'full-access'))?.description}
+          </div>
+        </div>
+      </div>
 
       {/* Per-provider opt-in toggles */}
       <div className="setting-row !items-start">
@@ -357,12 +413,12 @@ export const DurangoChatInferenceSetting: React.FC<{ authenticated: boolean }> =
               <ShieldCheck size={14} className="mt-0.5 shrink-0 text-emerald-300" />
               <div>
                 <span className="font-medium text-neutral-100">
-                  Isolated local execution &amp; privacy:
+                  Local CLI execution &amp; privacy:
                 </span>{' '}
-                Each turn invokes your unmodified official local CLI in a fresh empty
-                temporary folder with tools, files, MCP servers, and shell access
-                disabled. Your provider credentials never leave this computer. Personal
-                use only for your own signed-in Durango account.
+                Each turn drives your unmodified official local CLI under your own sign-in
+                with your selected access level, Durango Chat tools, and Durango Code
+                capabilities. Provider credentials never leave this computer. Personal use
+                only for your own signed-in Durango account.
               </div>
             </div>
 

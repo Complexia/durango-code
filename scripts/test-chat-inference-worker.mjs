@@ -14,9 +14,11 @@ import { PassThrough } from 'node:stream';
 import { createDurangoClient } from '../src/main/durango-client.js';
 import {
   classifyChatInferenceError,
+  createChatInferenceSessionStore,
   discoverChatInferenceProviders,
   formatIsolatedChatPrompt,
   normalizeModelSlugForProvider,
+  runChatInferenceTurn,
   runIsolatedChatTurn,
 } from '../src/main/chat-inference-harnesses.js';
 import { createChatInferenceWorker } from '../src/main/chat-inference-worker.js';
@@ -471,8 +473,8 @@ const createFakeRpcChild = (handler) => {
 
   assert.ok(heartbeats.length >= 1);
   assert.equal(heartbeats[0].machineId, 'mach_test_1');
-  assert.equal(heartbeats[0].protocolVersion, 1);
-  assert.deepEqual(heartbeats[0].capabilities, ['isolated-text-only']);
+  assert.equal(heartbeats[0].protocolVersion, 2);
+  assert.deepEqual(heartbeats[0].capabilities, ['full-agent', 'chat-tools', 'warm-sessions']);
 
   const job1Progress = progressCalls.filter((p) => p.jobId === 'job_1');
   assert.ok(job1Progress.length >= 1);
@@ -666,6 +668,284 @@ const createFakeRpcChild = (handler) => {
   );
   assert.equal(persistentRefreshes, 1);
   assert.equal(persistentCalls, 2);
+}
+
+// 10. Full-capability Codex turn: real workspace, full access, orion + durango_chat MCP,
+//     narration paragraph break after tool calls, activity tracking, and warm session resume.
+{
+  const sessions = createChatInferenceSessionStore();
+  const threadStarts = [];
+  const threadResumes = [];
+  const turnInputs = [];
+  const approvals = [];
+  const progressEvents = [];
+  let releasedOrion = false;
+  let releasedChat = false;
+
+  const spawnCodex = (_argv, opts) => {
+    assert.equal(opts.cwd, '/tmp');
+    return createFakeRpcChild((msg, send) => {
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: {} });
+        return;
+      }
+      if (msg.method === 'thread/start') {
+        threadStarts.push(msg.params);
+        send({ id: msg.id, result: { thread: { id: 'codex_thread_full_1' } } });
+        return;
+      }
+      if (msg.method === 'thread/resume') {
+        threadResumes.push(msg.params);
+        send({ id: msg.id, result: { thread: { id: msg.params.threadId } } });
+        return;
+      }
+      if (msg.method === 'turn/start') {
+        turnInputs.push(msg.params.input[0].text);
+        send({ id: msg.id, result: { turn: { id: 'turn_full_1' } } });
+        send({ method: 'turn/started', params: { threadId: msg.params.threadId, turn: { id: 'turn_full_1' } } });
+        // First turn simulates pre-tool narration + MCP tool call + post-tool answer.
+        if (turnInputs.length === 1) {
+          send({ method: 'item/agentMessage/delta', params: { threadId: msg.params.threadId, delta: "I'll check your notes." } });
+          send({
+            method: 'item/started',
+            params: { threadId: msg.params.threadId, item: { id: 'tc_1', type: 'mcpToolCall', tool: 'mcp__durango_chat__read_note' } },
+          });
+          send({ id: 999, method: 'command/requestApproval', params: {} });
+          send({
+            method: 'item/completed',
+            params: { threadId: msg.params.threadId, item: { id: 'tc_1', type: 'mcpToolCall', status: 'completed' } },
+          });
+          send({ method: 'item/agentMessage/delta', params: { threadId: msg.params.threadId, delta: 'Happy Saturday!' } });
+        } else {
+          send({ method: 'item/agentMessage/delta', params: { threadId: msg.params.threadId, delta: 'Follow-up done.' } });
+        }
+        send({ method: 'turn/completed', params: { threadId: msg.params.threadId, turn: { id: 'turn_full_1', status: 'completed' } } });
+        return;
+      }
+      if (msg.id === 999) {
+        approvals.push(msg.result);
+      }
+    });
+  };
+
+  const turn1 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'openai/gpt-6.1-sol',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'chat_thread_1',
+    workDir: '/tmp',
+    sessions,
+    tools: [{ name: 'read_note', description: 'Read note', inputSchema: { type: 'object', properties: {} } }],
+    callServerTool: async () => ({ ok: true, text: '{}' }),
+    registerOrionMcp: async () => ({
+      name: 'orion',
+      command: 'node',
+      args: ['orion-shim.js'],
+      release: () => { releasedOrion = true; },
+    }),
+    registerChatTools: async () => ({
+      name: 'durango_chat',
+      command: 'node',
+      args: ['chat-shim.js'],
+      release: () => { releasedChat = true; },
+    }),
+    messages: [
+      { role: 'system', content: 'Talk like a warm, attentive friend.' },
+      { role: 'user', content: "What's on for today?" },
+    ],
+    spawnProcess: spawnCodex,
+    onProgress: (snap) => progressEvents.push(snap),
+  });
+
+  assert.equal(turn1.ok, true);
+  assert.equal(turn1.text, "I'll check your notes.\n\nHappy Saturday!");
+  assert.equal(threadStarts.length, 1);
+  assert.equal(threadStarts[0].sandbox, 'danger-full-access');
+  assert.equal(threadStarts[0].ephemeral, false);
+  assert.equal(threadStarts[0].config.tools.web_search, true);
+  assert.equal(threadStarts[0].config['mcp_servers.orion.command'], 'node');
+  assert.equal(threadStarts[0].config['mcp_servers.durango_chat.command'], 'node');
+  assert.equal(releasedOrion, true);
+  assert.equal(releasedChat, true);
+  assert.deepEqual(turn1.activity, [{ id: 'tc_1', name: 'read_note', status: 'done' }]);
+  assert.ok(progressEvents.some((p) => Array.isArray(p.activity) && p.activity[0]?.name === 'read_note'));
+
+  // Follow-up turn on same threadId resumes the Codex session and sends only the new message.
+  const turn2 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'openai/gpt-6.1-sol',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'chat_thread_1',
+    workDir: '/tmp',
+    sessions,
+    messages: [
+      { role: 'system', content: 'Talk like a warm, attentive friend.' },
+      { role: 'user', content: "What's on for today?" },
+      { role: 'assistant', content: "I'll check your notes.\n\nHappy Saturday!" },
+      { role: 'user', content: 'And tomorrow?' },
+    ],
+    spawnProcess: spawnCodex,
+  });
+
+  assert.equal(turn2.ok, true);
+  assert.equal(turn2.text, 'Follow-up done.');
+  assert.equal(threadResumes.length, 1);
+  assert.equal(threadResumes[0].threadId, 'codex_thread_full_1');
+  assert.equal(turnInputs[1], 'And tomorrow?');
+}
+
+// 11. durango-client.js callChatInferenceTool contract
+{
+  let captured = null;
+  const client = createDurangoClient({
+    credentials: {
+      get: async () => ({ key: 'dgo_key', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+      refresh: async () => ({ key: 'dgo_key', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+      peek: async () => ({ key: 'dgo_key', keyId: 'k1', baseUrl: 'https://durango.sh' }),
+    },
+    readSession: async () => ({ token: 'sess_1', user: { id: 'u_1' } }),
+    fetchImpl: async (url, init) => {
+      captured = { url: String(url), body: JSON.parse(init.body) };
+      return new Response(JSON.stringify({ ok: true, result: { title: 'Daily Note', body: 'Phase 2' } }), { status: 200 });
+    },
+  });
+  const res = await client.callChatInferenceTool({
+    jobId: 'cjob_tool_1',
+    machineId: 'mach_1',
+    leaseId: 'lease_1',
+    toolCallId: 'ct_1',
+    name: 'read_note',
+    input: { date: '2026-12-19' },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.result, { title: 'Daily Note', body: 'Phase 2' });
+  assert.equal(captured.url, 'https://durango.sh/api/v1/code/chat-inference/jobs/cjob_tool_1/tool');
+  assert.equal(captured.body.name, 'read_note');
+  assert.deepEqual(captured.body.input, { date: '2026-12-19' });
+}
+
+// 12. Antigravity warm session resume suppresses replayed history chunks during session/load
+{
+  const sessions = createChatInferenceSessionStore();
+  let loads = 0;
+  const spawnAgy = () =>
+    createFakeRpcChild((msg, send) => {
+      if (msg.method === 'initialize') {
+        send({
+          id: msg.id,
+          result: {
+            agentInfo: { version: '99.0.0' },
+            agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } },
+          },
+        });
+        return;
+      }
+      if (msg.method === 'session/new') {
+        send({ id: msg.id, result: { sessionId: 'agy_sess_1' } });
+        return;
+      }
+      if (msg.method === 'session/load') {
+        loads += 1;
+        // Simulate agy acp replaying prior assistant chunks before resolving session/load.
+        send({
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'OLD REPLAYED REPLY ' } } },
+        });
+        send({
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'tool_call', toolCallId: 'old_tc', title: 'old_tool' } },
+        });
+        send({ id: msg.id, result: {} });
+        return;
+      }
+      if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/close') {
+        send({ id: msg.id, result: {} });
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        const text = loads > 0 ? 'Fresh follow-up!' : 'First reply!';
+        send({
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'agent_message_chunk', content: { text } } },
+        });
+        send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+    });
+
+  const t1 = await runChatInferenceTurn({
+    provider: 'antigravity',
+    modelId: 'gemini-4-neon',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'agy_thread_1',
+    workDir: '/tmp',
+    sessions,
+    messages: [{ role: 'user', content: 'Hello' }],
+    spawnProcess: spawnAgy,
+  });
+  assert.equal(t1.ok, true);
+  assert.equal(t1.text, 'First reply!');
+
+  const t2 = await runChatInferenceTurn({
+    provider: 'antigravity',
+    modelId: 'gemini-4-neon',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'agy_thread_1',
+    workDir: '/tmp',
+    sessions,
+    messages: [
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: 'First reply!' },
+      { role: 'user', content: 'Next question' },
+    ],
+    spawnProcess: spawnAgy,
+  });
+  assert.equal(loads, 1);
+  assert.equal(t2.ok, true);
+  assert.equal(t2.text, 'Fresh follow-up!');
+  assert.equal(t2.activity, undefined);
+}
+
+// 13. Claude Code headless turns configure canUseTool / allowedTools per accessMode
+{
+  let capturedOptions = null;
+  const fakeSdk = {
+    query: ({ options }) => {
+      capturedOptions = options;
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'result', subtype: 'success', is_error: false, result: 'OK', session_id: 'cl_sess_1' };
+        },
+        close() {},
+      };
+    },
+  };
+  const res = await runChatInferenceTurn({
+    provider: 'claude',
+    modelId: 'claude-opus-5-5',
+    accessMode: 'read-only',
+    isolatedTextOnly: false,
+    threadId: 'cl_thread_1',
+    workDir: '/tmp',
+    tools: [{ name: 'read_note', description: 'Read note', inputSchema: { type: 'object', properties: {} } }],
+    callServerTool: async () => ({ ok: true, text: '{}' }),
+    registerChatTools: async () => ({ name: 'durango_chat', command: 'node', args: ['shim.js'], release: () => {} }),
+    messages: [{ role: 'user', content: 'Hi' }],
+    loadClaudeSdk: async () => fakeSdk,
+  });
+  assert.equal(res.ok, true);
+  assert.ok(Array.isArray(capturedOptions.allowedTools));
+  assert.ok(capturedOptions.allowedTools.includes('mcp__durango_chat__*'));
+  assert.equal(typeof capturedOptions.canUseTool, 'function');
+  const chatAllow = await capturedOptions.canUseTool('mcp__durango_chat__read_note', { id: '1' }, {});
+  assert.equal(chatAllow.behavior, 'allow');
+  const orionDeny = await capturedOptions.canUseTool('mcp__orion__browser_open', {}, {});
+  assert.equal(orionDeny.behavior, 'deny');
+  const bashDeny = await capturedOptions.canUseTool('Bash', { command: 'rm -rf /' }, {});
+  assert.equal(bashDeny.behavior, 'deny');
 }
 
 console.log('chat inference worker & harness tests passed');
