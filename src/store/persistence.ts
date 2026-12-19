@@ -383,9 +383,7 @@ export const orionStorage: PersistStorage<unknown> = {
     if (typeof window === 'undefined' || !window.orion?.loadStore) {
       const cached = memoryStorage.get(name);
       if (cached === undefined) return null;
-      return typeof cached === 'string'
-        ? parseStorageValue(cached)
-        : (cached as StorageValue<Partial<OrionState>>);
+      return parseStorageValue(typeof cached === 'string' ? cached : serializePendingStore(cached));
     }
 
     let stored: string | null = null;

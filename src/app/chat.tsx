@@ -1912,17 +1912,19 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       nextStartId = earlierPageStart();
     }
 
-    // Debounce anchor layout reads off hot 60-120 Hz onScroll events; unmount
-    // already snapshots captureScrollAnchor synchronously.
+    // Debounce anchor layout reads off hot 60-120 Hz onScroll events; retain
+    // the previous anchor until the debounced capture succeeds so hiding the
+    // pane mid-debounce does not leave an anchorless position.
     if (anchorTimerRef.current !== null) {
       window.clearTimeout(anchorTimerRef.current);
       anchorTimerRef.current = null;
     }
+    const prevSaved = chatScrollPositionsRef.current.get(threadId);
     chatScrollPositionsRef.current.set(threadId, {
       top: element.scrollTop,
       pinned: chatPinnedRef.current,
       windowStartId: nextStartId,
-      anchor: null,
+      anchor: chatPinnedRef.current ? null : (prevSaved?.anchor ?? null),
     });
     if (!chatPinnedRef.current) {
       const captureThreadId = threadId;

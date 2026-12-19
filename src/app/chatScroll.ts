@@ -75,6 +75,8 @@ export const captureScrollAnchor = (container: HTMLElement): ChatScrollAnchor | 
   const scrollTop = container.scrollTop;
   // Message nodes are ordered monotonically down the scroll container; binary
   // search cuts offsetTop/offsetHeight layout reads from O(N) to O(log N).
+  // If any probed midpoint has no layout box (height <= 0, e.g. display:none),
+  // fall back to linear scan from `low` so hidden nodes cannot skew ordering.
   let low = 0;
   let high = nodes.length - 1;
   let firstVisibleIndex = -1;
@@ -82,6 +84,10 @@ export const captureScrollAnchor = (container: HTMLElement): ChatScrollAnchor | 
     const mid = (low + high) >>> 1;
     const node = nodes[mid];
     const height = elementHeight(node);
+    if (height <= 0) {
+      firstVisibleIndex = low;
+      break;
+    }
     const topInContent = elementTopInScrollContent(node, container);
     if (topInContent + height - scrollTop > 1) {
       firstVisibleIndex = mid;

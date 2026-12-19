@@ -488,8 +488,10 @@ const useThrottledThreads = () => {
 };
 
 let lastWarmup = 0;
-let lastWarmThreadsRef: unknown = null;
-let lastWarmTranscriptsRef: unknown = null;
+// Use WeakRef so warmup cache invalidation never strongly retains evicted
+// transcripts or deleted threads in memory.
+let lastWarmThreadsRef: WeakRef<object> | null = null;
+let lastWarmTranscriptsRef: WeakRef<object> | null = null;
 
 /**
  * Get transcript search ready before the first keystroke (hover, focus):
@@ -503,9 +505,12 @@ export const warmSearchIndex = () => {
   // Only drop cached remote scores/excerpts when thread or transcript state
   // actually changed since the last warmup.
   const state = useOrionStore.getState();
-  if (state.threads !== lastWarmThreadsRef || state.transcripts !== lastWarmTranscriptsRef) {
-    lastWarmThreadsRef = state.threads;
-    lastWarmTranscriptsRef = state.transcripts;
+  if (
+    state.threads !== lastWarmThreadsRef?.deref() ||
+    state.transcripts !== lastWarmTranscriptsRef?.deref()
+  ) {
+    lastWarmThreadsRef = new WeakRef(state.threads);
+    lastWarmTranscriptsRef = new WeakRef(state.transcripts);
     remoteBodyScores.clear();
     remoteExcerpts.clear();
   }

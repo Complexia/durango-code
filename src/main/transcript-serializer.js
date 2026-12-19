@@ -55,6 +55,25 @@ const serialize = (transcript) => new Promise((resolve, reject) => {
   }
 });
 
+const estimateMcpToolResultBytes = (toolResult, remaining) => {
+  if (!toolResult || typeof toolResult !== 'object') return 0;
+  let total = 256;
+  if (Array.isArray(toolResult.content)) {
+    for (const part of toolResult.content) {
+      if (total >= remaining) return total;
+      if (typeof part?.text === 'string') total += part.text.length;
+      else if (typeof part?.data === 'string') total += part.data.length;
+      else total += 128;
+    }
+  }
+  if (total < remaining && toolResult.structuredContent && typeof toolResult.structuredContent === 'object') {
+    try {
+      total += JSON.stringify(toolResult.structuredContent).length;
+    } catch {}
+  }
+  return total;
+};
+
 // Small saves are faster inline. Prior file size also catches large tool
 // results and attachments without a recursive traversal on every update.
 export const prepareTranscript = async (transcript, previousBytes = 0) => {
@@ -75,7 +94,9 @@ export const prepareTranscript = async (transcript, previousBytes = 0) => {
           (activity?.visual?.html?.length ?? 0) +
           (activity?.mcpApp?.inlineHtml?.length ?? 0) +
           128;
-        if (activity?.mcpApp?.toolResult) size += 32 * 1024;
+        if (size < limit && activity?.mcpApp?.toolResult) {
+          size += estimateMcpToolResultBytes(activity.mcpApp.toolResult, limit - size);
+        }
       }
     }
   }

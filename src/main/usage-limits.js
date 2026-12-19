@@ -13,6 +13,30 @@ let resolveDir = null;
 let filePath = null;
 let limits = null;
 let saveTimer = null;
+let writeInFlight = false;
+let writePending = false;
+
+const flushLimitsToDisk = () => {
+  if (!filePath) return;
+  if (writeInFlight) {
+    writePending = true;
+    return;
+  }
+  const targetPath = filePath;
+  const payload = JSON.stringify(limits);
+  writeInFlight = true;
+  writePending = false;
+  void writeFileAtomic(targetPath, payload)
+    .catch(() => {
+      // Best effort: the next event writes again.
+    })
+    .finally(() => {
+      writeInFlight = false;
+      if (writePending && filePath === targetPath) {
+        flushLimitsToDisk();
+      }
+    });
+};
 
 const load = () => {
   if (limits) return limits;
@@ -72,9 +96,7 @@ export const recordClaudeRateLimit = (message, now = Date.now()) => {
   if (!filePath || saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    void writeFileAtomic(filePath, JSON.stringify(limits)).catch(() => {
-      // Best effort: the next event writes again.
-    });
+    flushLimitsToDisk();
   }, 1000);
   saveTimer.unref?.();
 };
