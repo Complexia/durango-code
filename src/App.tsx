@@ -4148,8 +4148,9 @@ const App: React.FC = () => {
 
   const flushChunkBuffers = useCallback(() => {
     chunkBuffers.flushAll();
+    btwChunkBuffers.flushAll();
     flushActivityBuffers();
-  }, [chunkBuffers, flushActivityBuffers]);
+  }, [btwChunkBuffers, chunkBuffers, flushActivityBuffers]);
 
   useEffect(() => flushIntoStoreBeforeUnload(flushChunkBuffers), [flushChunkBuffers]);
 
@@ -7293,9 +7294,10 @@ const App: React.FC = () => {
           void window.orion?.stopAgentTurn?.(runId);
         }
       }
+      btwChunkBuffers.dropMessage(threadId, exchangeId);
       removeBtwExchange(threadId, exchangeId);
     },
-    [removeBtwExchange, sendRemoteBtw]
+    [btwChunkBuffers, removeBtwExchange, sendRemoteBtw]
   );
 
   // Queued follow-ups dispatch as soon as their thread has no run in flight —

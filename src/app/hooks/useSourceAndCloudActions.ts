@@ -311,13 +311,23 @@ export function useSourceAndCloudActions({
 
     let cancelled = false;
     let inFlight = false;
+    let timedOut = false;
+    const stopPolling = () => {
+      timedOut = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+      cloudDeployWatchRef.current.delete(projectPath);
+    };
     const poll = () => {
-      if (Date.now() - startedAt > CLOUD_DEPLOY_POLL_TIMEOUT_MS) {
-        window.clearInterval(timer);
-        cloudDeployWatchRef.current.delete(projectPath);
+      if (cancelled || timedOut) return;
+      const expired = Date.now() - startedAt > CLOUD_DEPLOY_POLL_TIMEOUT_MS;
+      if (expired) {
+        stopPolling();
+        if (document.hidden || inFlight) return;
+        // Perform one final status fetch if visible after returning past timeout.
+      } else if (document.hidden || inFlight) {
         return;
       }
-      if (document.hidden || inFlight) return;
       inFlight = true;
       void window.orion
         ?.getCloudAppState?.(projectPath)

@@ -193,6 +193,14 @@ export class MessageChunkBuffer {
     this.pending.get(messagePrefix(threadId, messageId))?.deliver();
   }
 
+  dropMessage(threadId: string, messageId: string) {
+    const key = messagePrefix(threadId, messageId);
+    const entry = this.pending.get(key);
+    if (!entry) return;
+    this.pending.delete(key);
+    window.clearTimeout(entry.timer);
+  }
+
   flushAll() {
     for (const entry of [...this.pending.values()]) entry.deliver();
   }

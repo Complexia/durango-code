@@ -916,8 +916,14 @@ const authenticateMcpHttpSession = (authHeader) => {
   if (!match) return null;
   const presented = match[1];
   const candidateSession = mcpBridgeSessions.get(presented);
-  if (!candidateSession) return null;
+  if (!candidateSession || typeof candidateSession.token !== 'string') return null;
   return constantTimeTokenEqual(presented, candidateSession.token) ? candidateSession : null;
+};
+
+export const invalidateMcpBridgeExtraTools = () => {
+  for (const session of mcpBridgeSessions.values()) {
+    session.httpMcpHandler?.resetExtraToolsCache?.();
+  }
 };
 
 const getHttpMcpHandler = (session) => {
@@ -1462,7 +1468,7 @@ export const registerMcpBridgeForRun = async ({
       setBrowserMode: (mode) => {
         if (session.browserMode !== mode) {
           session.browserMode = mode;
-          session.httpMcpHandler = null;
+          session.httpMcpHandler?.resetExtraToolsCache?.();
         }
       },
       // Persistent ACP sessions (Antigravity) reuse one MCP bridge lease across
@@ -1484,7 +1490,7 @@ export const registerMcpBridgeForRun = async ({
         if (nextModelId) session.modelId = nextModelId;
         if (nextAccessMode) session.accessMode = nextAccessMode;
         if (nextBrowserMode !== undefined) session.browserMode = nextBrowserMode;
-        session.httpMcpHandler = null;
+        session.httpMcpHandler?.resetExtraToolsCache?.();
         session.hopDepth =
           Number.isFinite(Number(nextHopDepth)) && Number(nextHopDepth) > 0
             ? Math.floor(Number(nextHopDepth))
@@ -1551,6 +1557,7 @@ export const registerBotToolsBridge = async ({
     let tokenRootCreated = false;
     const onDemandMcps = createOnDemandMcps(userServers);
     const session = {
+      token,
       bot: { tools: Array.isArray(tools) ? tools : [], call },
       providerId: serverName === CHAT_TOOLS_SERVER_NAME ? 'chat' : 'bot',
       accessMode: 'full-access',

@@ -37,6 +37,7 @@ export const createCompletedCodexQuestions = () => {
       }
     },
     list(threadId) {
+      prune();
       return [...runs.values()].flat().filter((request) => threadId === undefined || request.threadId === threadId);
     },
     answer(runId, requestId, answers) {

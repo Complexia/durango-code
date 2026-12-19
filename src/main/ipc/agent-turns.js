@@ -1,4 +1,5 @@
 import { app, ipcMain, nativeImage } from 'electron';
+import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -900,7 +901,8 @@ export function registerAgentTurnIpc({
       let fatalMeta = null;
       let acceptedCodexSessionId = resumeSessionId;
       let codexActionAccepted = false;
-      let jsonBuffer = '';
+      const stdoutDecoder = new StringDecoder('utf8');
+      const jsonChunks = [];
       const streamContext = { textSeen: false };
       const knownToolActivities = new Map();
 
@@ -1190,13 +1192,18 @@ export function registerAgentTurnIpc({
           subagentTracker.dispose(
             wasStopped ? 'stopped' : finalExitCode === 0 ? 'done' : 'error'
           );
-          if (jsonMode && jsonBuffer.trim()) {
-            try {
-              const parsed = JSON.parse(jsonBuffer.trim());
-              if (acpDriver) acpDriver.handleMessage(parsed);
-              else emitParsedJsonEvent(parsed);
-            } catch {}
-            jsonBuffer = '';
+          if (jsonMode) {
+            const decodedTail = stdoutDecoder.end();
+            if (decodedTail) jsonChunks.push(decodedTail);
+            const remaining = jsonChunks.length > 0 ? jsonChunks.join('').trim() : '';
+            jsonChunks.length = 0;
+            if (remaining) {
+              try {
+                const parsed = JSON.parse(remaining);
+                if (acpDriver) acpDriver.handleMessage(parsed);
+                else emitParsedJsonEvent(parsed);
+              } catch {}
+            }
           }
           finishReasoningActivity();
 
@@ -2018,7 +2025,7 @@ export function registerAgentTurnIpc({
       } else {
       child.stdout.on('data', (data) => {
         if (finalized) return;
-        const raw = data.toString();
+        const raw = typeof data === 'string' ? data : stdoutDecoder.write(data);
         if (!jsonMode) {
           stdoutSeen = stdoutSeen || raw.trim().length > 0;
           emitAgentEvent(event.sender, {
@@ -2030,17 +2037,24 @@ export function registerAgentTurnIpc({
           return;
         }
 
-        const searchStart = jsonBuffer.length;
-        jsonBuffer += raw;
         let lineStart = 0;
-        let newlineIdx = jsonBuffer.indexOf('\n', searchStart);
+        let newlineIdx = raw.indexOf('\n');
+        if (newlineIdx === -1) {
+          if (raw) jsonChunks.push(raw);
+          return;
+        }
         while (newlineIdx !== -1) {
-          const lineEnd = newlineIdx > lineStart && jsonBuffer.charCodeAt(newlineIdx - 1) === 13
-            ? newlineIdx - 1
-            : newlineIdx;
-          const trimmed = jsonBuffer.slice(lineStart, lineEnd).trim();
+          let line;
+          if (jsonChunks.length > 0) {
+            jsonChunks.push(raw.slice(lineStart, newlineIdx));
+            line = jsonChunks.join('');
+            jsonChunks.length = 0;
+          } else {
+            line = raw.slice(lineStart, newlineIdx);
+          }
           lineStart = newlineIdx + 1;
-          newlineIdx = jsonBuffer.indexOf('\n', lineStart);
+          newlineIdx = raw.indexOf('\n', lineStart);
+          const trimmed = line.trim();
           if (!trimmed) continue;
           try {
             const parsed = JSON.parse(trimmed);
@@ -2065,8 +2079,8 @@ export function registerAgentTurnIpc({
             }
           }
         }
-        if (lineStart > 0) {
-          jsonBuffer = jsonBuffer.slice(lineStart);
+        if (lineStart < raw.length) {
+          jsonChunks.push(raw.slice(lineStart));
         }
       });
 

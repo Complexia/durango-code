@@ -203,7 +203,7 @@ export const FileTreeNode: React.FC<{
       setCreating(action === 'new-file' ? 'file' : 'folder');
       setCreateValue('');
       if (!expanded) {
-        if (!children) {
+        if (!children || staleWhileCollapsedRef.current) {
           setLoading(true);
           await reloadChildren();
           setLoading(false);

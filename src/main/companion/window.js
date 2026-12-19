@@ -37,6 +37,7 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
   let preferencesQueue = Promise.resolve();
   let savedSettings = companionSettings();
   let publishTimer;
+  let hiddenCheck;
   const speechSupported = supported && Number(process.getSystemVersion().split('.')[0]) >= 26;
   const status = () => ({
     visible: Boolean(panel),
@@ -59,13 +60,22 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
       .then(() => writeFileAtomic(preferences(), data, { mode: 0o600 }))
       .catch(() => console.warn('Could not save Companion preferences.'));
   };
+  const stopIfHidden = () => {
+    if (app.isHidden() || !panel?.isVisible()) session?.stop();
+  };
   const publishStatus = () => {
     const next = status();
     if (JSON.stringify(next) === lastStatus) return;
     lastStatus = JSON.stringify(next);
     sendToAllWindows('companion:status', next);
-    if ((next.phase === 'live' || next.phase === 'starting') && (app.isHidden() || !panel?.isVisible())) {
-      session?.stop();
+    clearInterval(hiddenCheck);
+    if (next.phase === 'live' || next.phase === 'starting') {
+      stopIfHidden();
+      // Privacy fail-safe only while actively capturing (zero cost when idle):
+      // Electron's `app` has no 'hide' event, and ⌘H hides floating NSPanels
+      // via AppKit without reliably emitting BrowserWindow 'hide'.
+      hiddenCheck = setInterval(stopIfHidden, 2000);
+      hiddenCheck.unref();
     }
   };
   const changed = () => {
@@ -333,7 +343,9 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
       if (!speechSupported) savedSettings = { ...savedSettings, screen: true, audio: false, mic: false };
       if (Number.isFinite(saved?.anchor?.x) && Number.isFinite(saved?.anchor?.y)) anchor = saved.anchor;
       app.on('before-quit', () => { quitting = true; });
-      app.on('hide', () => { session?.stop(); });
+      app.on('did-resign-active', () => {
+        setTimeout(stopIfHidden, 50).unref?.();
+      });
       for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(event, displaysChanged);
       for (const event of ['lock-screen', 'suspend', 'user-did-resign-active']) powerMonitor.on(event, reset);
       if (saved?.visible === true) show(true);

@@ -284,14 +284,33 @@ const statSignature = async (filePath) => {
   }
 };
 
+const collectCodexConfigCandidates = (cwd, codexHome) => {
+  const candidates = [];
+  const seen = new Set();
+  const add = (filePath) => {
+    if (!filePath || seen.has(filePath)) return;
+    seen.add(filePath);
+    candidates.push(filePath);
+  };
+  add(path.join(homeDir(), '.codex', 'config.toml'));
+  if (codexHome) add(path.join(codexHome, 'config.toml'));
+  if (process.platform !== 'win32') add('/etc/codex/config.toml');
+  if (typeof cwd === 'string' && cwd) {
+    let dir = path.resolve(cwd);
+    for (let depth = 0; depth < 32; depth += 1) {
+      add(path.join(dir, '.codex', 'config.toml'));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return candidates;
+};
+
 const codexConfigStamp = async (options = {}) => {
   const codexBin = options.codexPath || (await resolveCommandPath('codex').catch(() => null));
-  const defaultCodexConfig = path.join(homeDir(), '.codex', 'config.toml');
-  const codexHomeConfig = process.env.CODEX_HOME
-    ? path.join(process.env.CODEX_HOME, 'config.toml')
-    : null;
-  const projectCodexConfig = options.cwd ? path.join(options.cwd, '.codex', 'config.toml') : null;
-  const paths = [codexBin, defaultCodexConfig, codexHomeConfig, projectCodexConfig];
+  const codexHome = options.env?.CODEX_HOME ?? process.env.CODEX_HOME ?? null;
+  const paths = [codexBin, ...collectCodexConfigCandidates(options.cwd, codexHome)];
   const sigs = await Promise.all(paths.map(statSignature));
   return sigs.join('|');
 };
@@ -299,19 +318,28 @@ const codexConfigStamp = async (options = {}) => {
 export const readCachedCodexConfigured = async (options = {}) => {
   options = { ...options, shellCwd: options.shellCwd ?? options.cwd ?? homeDir() };
   const hasCustomRunner = typeof options.run === 'function';
+  const hasConfigArgs = Array.isArray(options.configArgs) && options.configArgs.length > 0;
+  const codexHome = options.env?.CODEX_HOME ?? process.env.CODEX_HOME ?? null;
   const key = JSON.stringify([
     options.cwd ?? null,
     options.shellCwd ?? null,
     options.configArgs ?? [],
     options.codexPath ?? null,
+    codexHome,
   ]);
   const cached = codexListCache.get(key);
-  const stamp = !hasCustomRunner && (options.verifyStamp || !options.fresh)
-    ? await codexConfigStamp(options)
-    : null;
+  const stamp = !hasCustomRunner ? await codexConfigStamp(options) : null;
   const withinTtl = Boolean(cached && Date.now() - cached.at < CODEX_LIST_CACHE_MS);
-  const stampMatches = stamp === null || cached?.stamp === stamp;
-  if (!hasCustomRunner && !options.fresh && withinTtl && stampMatches) return cached.promise;
+  const stampMatches = stamp !== null && cached?.stamp === stamp;
+  // When configArgs select arbitrary external files/profiles, skip cross-turn
+  // cache reuse for collision verification (still deduplicates concurrent calls).
+  const allowCached =
+    !hasCustomRunner &&
+    !options.fresh &&
+    withinTtl &&
+    stampMatches &&
+    !(options.verifyStamp && hasConfigArgs);
+  if (allowCached) return cached.promise;
   const promise = readConfiguredMcps(options);
   if (!hasCustomRunner) {
     codexListCache.set(key, { at: Date.now(), stamp, promise });

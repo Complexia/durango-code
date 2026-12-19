@@ -533,15 +533,19 @@ const AgentRunPart = React.memo(function AgentRunPart({
   // While streaming text appends after all activities, update only the
   // trailing text segment in O(1) instead of re-sorting every step on each chunk.
   const previousSegmentsStateRef = useRef<{
+    messageId: string;
     activities: typeof message.activities;
     btwExchanges: typeof btwExchanges | undefined;
-    contentLength: number;
+    content: string;
+    prefix: string;
     maxMarkerOffset: number;
     segments: AgentRunSegment[];
   }>({
+    messageId: '',
     activities: undefined,
     btwExchanges: undefined,
-    contentLength: 0,
+    content: '',
+    prefix: '',
     maxMarkerOffset: 0,
     segments: [],
   });
@@ -549,31 +553,41 @@ const AgentRunPart = React.memo(function AgentRunPart({
     const prev = previousSegmentsStateRef.current;
     const activities = message.activities ?? [];
     if (
+      prev.messageId === message.id &&
       prev.activities === message.activities &&
       prev.btwExchanges === btwExchanges &&
       prev.segments.length > 0 &&
-      message.content.length >= prev.contentLength &&
-      prev.contentLength >= prev.maxMarkerOffset
+      message.content.length >= prev.content.length &&
+      prev.content.length >= prev.maxMarkerOffset &&
+      (prev.prefix.length === 0 || message.content.startsWith(prev.prefix))
     ) {
       const last = prev.segments[prev.segments.length - 1];
-      let next: AgentRunSegment[];
       if (last?.kind === 'text') {
-        next = prev.segments.slice();
+        const next = prev.segments.slice();
         next[next.length - 1] = {
           kind: 'text',
           text: message.content.slice(last.startOffset),
           startOffset: last.startOffset,
         };
-      } else if (message.content.length > prev.maxMarkerOffset) {
-        next = [
+        previousSegmentsStateRef.current = { ...prev, content: message.content, segments: next };
+        return next;
+      }
+      if (message.content === prev.content) {
+        return prev.segments;
+      }
+      if (message.content.length > prev.maxMarkerOffset) {
+        const next: AgentRunSegment[] = [
           ...prev.segments,
           { kind: 'text', text: message.content.slice(prev.maxMarkerOffset), startOffset: prev.maxMarkerOffset },
         ];
-      } else {
-        next = prev.segments;
+        previousSegmentsStateRef.current = {
+          ...prev,
+          content: message.content,
+          prefix: message.content.slice(0, prev.maxMarkerOffset),
+          segments: next,
+        };
+        return next;
       }
-      previousSegmentsStateRef.current = { ...prev, contentLength: message.content.length, segments: next };
-      return next;
     }
 
     const filteredActivities = activities.some(isSteerReadActivity)
@@ -599,15 +613,24 @@ const AgentRunPart = React.memo(function AgentRunPart({
         if (exchange.contentOffset > maxMarkerOffset) maxMarkerOffset = exchange.contentOffset;
       }
     }
+    const lastSegment = next[next.length - 1];
+    const prefixEnd =
+      lastSegment?.kind === 'text'
+        ? lastSegment.startOffset
+        : Number.isFinite(maxMarkerOffset)
+          ? Math.min(maxMarkerOffset, message.content.length)
+          : message.content.length;
     previousSegmentsStateRef.current = {
+      messageId: message.id,
       activities: message.activities,
       btwExchanges,
-      contentLength: message.content.length,
+      content: message.content,
+      prefix: message.content.slice(0, prefixEnd),
       maxMarkerOffset,
       segments: next,
     };
     return next;
-  }, [message.content, message.activities, btwExchanges]);
+  }, [message.id, message.content, message.activities, btwExchanges]);
   // A run that changes one theme several times shows its full card (with Save)
   // once, on the last change; earlier ones shrink to a line.
   const latestThemeCards = useMemo(() => {
@@ -1611,10 +1634,16 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     () => (findOpen && deferredFindQuery.trim() ? findTranscriptMatches(messages, deferredFindQuery) : { matches: [], totalOccurrences: 0 }),
     [findOpen, deferredFindQuery, messages]
   );
-  // extractTurnOutline only inspects user messages; keep the previous outline
-  // array reference across agent streaming chunks so outline components skip work.
-  const turnOutlineCacheRef = useRef<{ userMessages: Message[]; entries: ReturnType<typeof extractTurnOutline> }>({
+  // extractTurnOutline inspects user messages and records each message's index
+  // in `messages`; keep the previous array reference across agent streaming
+  // chunks while both user message refs and their array indices are unchanged.
+  const turnOutlineCacheRef = useRef<{
+    userMessages: Message[];
+    userIndices: number[];
+    entries: ReturnType<typeof extractTurnOutline>;
+  }>({
     userMessages: [],
+    userIndices: [],
     entries: [],
   });
   const turnOutline = useMemo(() => {
@@ -1624,18 +1653,22 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     for (let i = 0; i < messages.length; i += 1) {
       const msg = messages[i];
       if (msg.role !== 'user') continue;
-      if (same && prev.userMessages[userCount] !== msg) same = false;
+      if (same && (prev.userMessages[userCount] !== msg || prev.userIndices[userCount] !== i)) same = false;
       userCount += 1;
     }
     if (same && userCount === prev.userMessages.length) {
       return prev.entries;
     }
     const userMessages: Message[] = [];
+    const userIndices: number[] = [];
     for (let i = 0; i < messages.length; i += 1) {
-      if (messages[i].role === 'user') userMessages.push(messages[i]);
+      if (messages[i].role === 'user') {
+        userMessages.push(messages[i]);
+        userIndices.push(i);
+      }
     }
     const entries = extractTurnOutline(messages);
-    turnOutlineCacheRef.current = { userMessages, entries };
+    turnOutlineCacheRef.current = { userMessages, userIndices, entries };
     return entries;
   }, [messages]);
 
@@ -1669,6 +1702,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
 
   const scrollToMessageById = useCallback(
     (messageId: string, messageIndex: number) => {
+      if (anchorTimerRef.current !== null) {
+        window.clearTimeout(anchorTimerRef.current);
+        anchorTimerRef.current = null;
+      }
       cancelRestoreRef.current?.();
       jumpingToBottomRef.current = false;
       const { messages: all, windowStart: start } = windowRef.current;
@@ -1725,8 +1762,8 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       const first = transcriptSearch.matches[0];
       scrollToMessageById(first.messageId, first.messageIndex);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- jump only when query changes
-  }, [findQuery, findOpen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- jump only when deferred query updates matches
+  }, [deferredFindQuery, findOpen]);
 
   useEffect(() => {
     if (!findOpen || !activeFindMatch?.activityId) return;
@@ -1788,6 +1825,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   }, [outlineOpen]);
 
   const jumpToBottom = useCallback(() => {
+    if (anchorTimerRef.current !== null) {
+      window.clearTimeout(anchorTimerRef.current);
+      anchorTimerRef.current = null;
+    }
     cancelRestoreRef.current?.();
     chatPinnedRef.current = true;
     setIsScrolledUp(false);
@@ -1885,11 +1926,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     });
     if (!chatPinnedRef.current) {
       const captureThreadId = threadId;
-      const captureStartId = nextStartId;
       anchorTimerRef.current = window.setTimeout(() => {
         anchorTimerRef.current = null;
         const el = chatScrollRef.current;
-        if (!el || chatPinnedRef.current) return;
+        if (!el || el.clientHeight <= 0 || chatPinnedRef.current) return;
         const anchorStart = perfStart();
         const anchor = captureScrollAnchor(el);
         measureDesktop('scroll-anchor', anchorStart);
@@ -1898,7 +1938,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         chatScrollPositionsRef.current.set(captureThreadId, {
           ...current,
           top: el.scrollTop,
-          windowStartId: captureStartId,
+          windowStartId: windowRef.current.windowStartId ?? current.windowStartId,
           anchor,
         });
       }, 150);

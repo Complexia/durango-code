@@ -1,4 +1,5 @@
 import childProcess from 'node:child_process';
+import { errorMonitor } from 'node:events';
 import path from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
@@ -43,11 +44,11 @@ export function createDesktopPerfMonitor(options = {}) {
   const now = options.now ?? (() => performance.now());
 
   const boot = {};
+  const loggedBootStages = new Set();
   const ipcStats = new Map();
   const spawnStats = new Map();
   let recentStalls = [];
   let totalStalls = 0;
-  let bootLogged = false;
   let lag = null;
   let intervalTimer = null;
   const cleanups = [];
@@ -102,22 +103,26 @@ export function createDesktopPerfMonitor(options = {}) {
   const recordSpawn = (command, durationMs, opts) => {
     if (!enabled) return;
     const name = sanitizeCommandName(command);
+    // Async child process lifetimes are tracked in spawnStats only, never as
+    // main-thread stalls (normal CLIs and servers run for seconds/minutes).
     recordBucket(spawnStats, name, durationMs, opts);
-    recordStall('spawn', name, durationMs);
   };
 
   const instrumentIpcMain = (ipcMain) => {
     if (!enabled || ipcInstalled || !ipcMain) return;
     ipcInstalled = true;
+    cleanups.push(() => {
+      ipcInstalled = false;
+    });
 
     if (typeof ipcMain.handle === 'function') {
-      const origHandle = ipcMain.handle.bind(ipcMain);
-      ipcMain.handle = (channel, listener) => {
-        if (typeof listener !== 'function') return origHandle(channel, listener);
-        return origHandle(channel, (event, ...args) => {
+      const origHandle = ipcMain.handle;
+      ipcMain.handle = function instrumentedHandle(channel, listener) {
+        if (typeof listener !== 'function') return origHandle.call(this, channel, listener);
+        return origHandle.call(this, channel, function wrappedHandle(event, ...args) {
           const start = now();
           try {
-            const result = listener(event, ...args);
+            const result = listener.call(this, event, ...args);
             if (result && typeof result.then === 'function') {
               return result.then(
                 (value) => {
@@ -140,29 +145,71 @@ export function createDesktopPerfMonitor(options = {}) {
       };
       cleanups.push(() => {
         ipcMain.handle = origHandle;
-        ipcInstalled = false;
       });
     }
 
     if (typeof ipcMain.on === 'function') {
-      const origOn = ipcMain.on.bind(ipcMain);
-      ipcMain.on = (channel, listener) => {
-        if (typeof listener !== 'function') return origOn(channel, listener);
-        return origOn(channel, (event, ...args) => {
+      const origOn = ipcMain.on;
+      const origRemoveListener = typeof ipcMain.removeListener === 'function' ? ipcMain.removeListener : null;
+      const origOff = typeof ipcMain.off === 'function' ? ipcMain.off : null;
+      // Map (channel -> Map(originalListener -> wrappedListener[])) so off/removeListener
+      // cleanly detaches wrapped listeners even when the same function is registered twice.
+      const wrappedByChannel = new Map();
+      const wrapOnListener = (channel, listener) => {
+        const wrapped = function wrappedOn(event, ...args) {
           const start = now();
           let errored = false;
           try {
-            return listener(event, ...args);
+            return listener.call(this, event, ...args);
           } catch (error) {
             errored = true;
             throw error;
           } finally {
             recordIpc(channel, now() - start, { isError: errored });
           }
-        });
+        };
+        let byListener = wrappedByChannel.get(channel);
+        if (!byListener) {
+          byListener = new Map();
+          wrappedByChannel.set(channel, byListener);
+        }
+        let stack = byListener.get(listener);
+        if (!stack) {
+          stack = [];
+          byListener.set(listener, stack);
+        }
+        stack.push(wrapped);
+        return wrapped;
       };
+      const popWrappedListener = (channel, listener) => {
+        const byListener = wrappedByChannel.get(channel);
+        const stack = byListener?.get(listener);
+        if (!stack || stack.length === 0) return listener;
+        const wrapped = stack.pop();
+        if (stack.length === 0) byListener.delete(listener);
+        if (byListener.size === 0) wrappedByChannel.delete(channel);
+        return wrapped;
+      };
+
+      ipcMain.on = function instrumentedOn(channel, listener) {
+        if (typeof listener !== 'function') return origOn.call(this, channel, listener);
+        return origOn.call(this, channel, wrapOnListener(channel, listener));
+      };
+      if (origRemoveListener) {
+        ipcMain.removeListener = function instrumentedRemoveListener(channel, listener) {
+          return origRemoveListener.call(this, channel, popWrappedListener(channel, listener));
+        };
+      }
+      if (origOff) {
+        ipcMain.off = function instrumentedOff(channel, listener) {
+          return origOff.call(this, channel, popWrappedListener(channel, listener));
+        };
+      }
       cleanups.push(() => {
         ipcMain.on = origOn;
+        if (origRemoveListener) ipcMain.removeListener = origRemoveListener;
+        if (origOff) ipcMain.off = origOff;
+        wrappedByChannel.clear();
       });
     }
   };
@@ -172,20 +219,33 @@ export function createDesktopPerfMonitor(options = {}) {
     spawnInstalled = true;
     const proto = cpModule.ChildProcess.prototype;
     const origSpawn = proto.spawn;
-    proto.spawn = function instrumentedSpawn(spawnOptions) {
+    proto.spawn = function instrumentedSpawn(spawnOptions, ...rest) {
       const command = sanitizeCommandName(spawnOptions?.file);
       const start = now();
       let recorded = false;
+      const onExit = (code) => finish(typeof code === 'number' && code !== 0);
+      const onError = () => finish(true);
       const finish = (errored = false) => {
         if (recorded) return;
         recorded = true;
+        if (typeof this.off === 'function') {
+          this.off('exit', onExit);
+          this.off(errorMonitor, onError);
+        } else if (typeof this.removeListener === 'function') {
+          this.removeListener('exit', onExit);
+          this.removeListener(errorMonitor, onError);
+        }
         recordSpawn(command, now() - start, { isError: errored });
       };
       try {
-        const result = origSpawn.call(this, spawnOptions);
-        if (typeof this.once === 'function') {
-          this.once('exit', (code) => finish(typeof code === 'number' && code !== 0));
-          this.once('error', () => finish(true));
+        const result = Reflect.apply(origSpawn, this, [spawnOptions, ...rest]);
+        if (typeof result === 'number' && result < 0) {
+          finish(true);
+        } else if (typeof this.once === 'function') {
+          this.once('exit', onExit);
+          // Use errorMonitor so observing spawn failures never swallows
+          // unhandled `'error'` events on ChildProcess instances.
+          this.once(errorMonitor, onError);
         } else {
           finish(false);
         }
@@ -252,8 +312,17 @@ export function createDesktopPerfMonitor(options = {}) {
     lag.enable();
     intervalTimer = setInterval(() => {
       const data = snapshot();
-      if (bootLogged) delete data.boot;
-      else if (data.boot) bootLogged = true;
+      if (data.boot) {
+        const freshBoot = {};
+        for (const [stage, value] of Object.entries(data.boot)) {
+          if (!loggedBootStages.has(stage)) {
+            loggedBootStages.add(stage);
+            freshBoot[stage] = value;
+          }
+        }
+        if (Object.keys(freshBoot).length > 0) data.boot = freshBoot;
+        else delete data.boot;
+      }
       logger(data);
       resetIntervalCounters();
     }, logIntervalMs);

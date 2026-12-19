@@ -70,21 +70,63 @@ const VideoPreview = ({ src, name }: { src: string; name: string }) => {
  * observes tab metadata (path/dirty state), so editing no longer re-renders
  * the sidebar, transcript, settings, or composer.
  */
+const monacoModelUriForPath = (filePath: string) =>
+  `durango-tab:///${encodeURIComponent(filePath)}`;
+
 export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestCloseFile }: CodeEditorPaneProps) {
-  const { activeFilePath, activeFile, closeFile } =
+  const { activeFilePath, activeFile, openFilePaths, closeFile } =
     useOrionStore(
       useShallow((state) => ({
         activeFilePath: state.activeFilePath,
         activeFile: state.openFiles.find((file) => file.path === state.activeFilePath),
+        openFilePaths: state.openFiles.map((file) => file.path),
         closeFile: state.closeFile,
       }))
     );
   const editorContainerRef = useRef<HTMLDivElement>(null);
+  const monacoEditorRef = useRef<{ getModel: () => { uri?: { toString: () => string } } | null } | null>(null);
+  const monacoApiRef = useRef<{
+    Uri: { parse: (value: string) => unknown };
+    editor: { getModel: (uri: unknown) => { dispose: () => void } | null };
+  } | null>(null);
+  const trackedModelPathsRef = useRef<Set<string>>(new Set());
+  const activeFilePathRef = useRef<string | null>(activeFilePath);
+  const activeFileRemoteRef = useRef<boolean>(Boolean(activeFile?.remote));
+  const activeModelUriRef = useRef<string | null>(activeFilePath ? monacoModelUriForPath(activeFilePath) : null);
+  activeFilePathRef.current = activeFilePath;
+  activeFileRemoteRef.current = Boolean(activeFile?.remote);
+  activeModelUriRef.current = activeFilePath ? monacoModelUriForPath(activeFilePath) : null;
   const [editorBottomPadding, setEditorBottomPadding] = useState(280);
   const [textViews, setTextViews] = useState<Record<string, 'code' | 'preview'>>({});
   const [refreshingRemote, setRefreshingRemote] = useState(false);
 
   useEffect(() => () => flushEditorBuffers(), [activeFilePath]);
+
+  // Dispose Monaco ITextModels for tabs that were closed from openFiles so
+  // switching/closing tabs neither leaks models nor resurrects discarded edits.
+  useEffect(() => {
+    const monacoApi = monacoApiRef.current;
+    const openSet = new Set(openFilePaths);
+    if (activeFilePath) trackedModelPathsRef.current.add(activeFilePath);
+    if (monacoApi) {
+      for (const trackedPath of trackedModelPathsRef.current) {
+        if (openSet.has(trackedPath)) continue;
+        trackedModelPathsRef.current.delete(trackedPath);
+        try {
+          const uri = monacoApi.Uri.parse(monacoModelUriForPath(trackedPath));
+          monacoApi.editor.getModel(uri)?.dispose();
+        } catch {}
+      }
+    }
+  }, [openFilePaths, activeFilePath]);
+
+  const handleEditorMount = useCallback((editor: unknown, monacoApi: unknown) => {
+    monacoEditorRef.current = editor as typeof monacoEditorRef.current;
+    monacoApiRef.current = monacoApi as typeof monacoApiRef.current;
+    if (activeFilePathRef.current) {
+      trackedModelPathsRef.current.add(activeFilePathRef.current);
+    }
+  }, []);
 
   useEffect(() => {
     const editorContainer = editorContainerRef.current;
@@ -127,9 +169,17 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
     [editorBottomPadding, activeFile?.remote]
   );
 
+  // Stable callback reading refs updated during render: prevents @monaco-editor/react's
+  // readOnly setValue() effect from invoking a stale closure for the previous tab
+  // when switching from a writable local file to a read-only remote file.
   const handleEditorChange = useCallback((value: string | undefined) => {
-    if (activeFilePath && value !== undefined) editFile(activeFilePath, value);
-  }, [activeFilePath]);
+    const currentPath = activeFilePathRef.current;
+    if (!currentPath || value === undefined || activeFileRemoteRef.current) return;
+    const expectedUri = activeModelUriRef.current;
+    const actualUri = monacoEditorRef.current?.getModel()?.uri?.toString?.();
+    if (expectedUri && actualUri && actualUri !== expectedUri) return;
+    editFile(currentPath, value);
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -293,8 +343,9 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
             ) : (
               <React.Suspense fallback={<div className="editor-loading" />}>
                 <MonacoEditor
-                  path={activeFilePath ?? undefined}
+                  path={activeFilePath ? monacoModelUriForPath(activeFilePath) : undefined}
                   keepCurrentModel={false}
+                  onMount={handleEditorMount}
                   height="100%"
                   language={currentLanguage}
                   value={activeBuffer}

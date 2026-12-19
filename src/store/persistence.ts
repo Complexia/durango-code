@@ -1,5 +1,5 @@
 import { getStorageHealth, markThreadLoadFailed, resetStorageHealth, updateStorageHealth } from './storageHealth';
-import { measureDesktop, perfStart } from '../app/desktopPerformance';
+import { perfStart, recordDesktopMetric } from '../app/desktopPerformance';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { PersistStorage, StorageValue } from 'zustand/middleware';
 import {
@@ -105,9 +105,9 @@ export const flushOrionStoreSave = async (): Promise<boolean> => {
       if (typeof window === 'undefined' || !window.orion?.saveStore) return false;
 
       const snapshot = pendingStoreValue;
-      const value = serializePendingStore(snapshot);
       let saved = false;
       try {
+        const value = serializePendingStore(snapshot);
         saved = await window.orion.saveStore(value);
       } catch (error) {
         updateStorageHealth({ settingsSaveFailed: true });
@@ -1158,7 +1158,9 @@ export const flushOrionThreadsSave = async (): Promise<boolean> => {
     try {
       const saved = await window.orion.saveThreads(patch);
       if (saveStart >= 0) {
-        measureDesktop('save-threads', saveStart, patch.upserts.length ? retainedBytes(patch.upserts) : 0);
+        const elapsedMs = performance.now() - saveStart;
+        const approxBytes = estimatePatchWireBytes(patch);
+        recordDesktopMetric('save-threads', elapsedMs, approxBytes);
       }
       if (generation !== storageGeneration) return false;
       if (!saved) throw new Error('Thread patch was not acknowledged.');
@@ -1172,6 +1174,9 @@ export const flushOrionThreadsSave = async (): Promise<boolean> => {
       }
       return saved;
     } catch (error) {
+      if (saveStart >= 0) {
+        recordDesktopMetric('save-threads', performance.now() - saveStart, estimatePatchWireBytes(patch));
+      }
       if (generation !== storageGeneration) return false;
       updateStorageHealth({ threadSaveFailed: true });
       console.warn('Failed to persist Orion threads; retrying', error);
@@ -1369,6 +1374,32 @@ const RECENT_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 // Estimate retained memory for the optional cache, including tool results,
 // attachments and asides. Avoid allocating JSON and only visit each immutable
 // message once, even as the transcript grows. Conservatively count UTF-16.
+// Lightweight non-caching wire-size estimator for opt-in `save-threads`
+// telemetry (never mutates the eviction cache WeakMap).
+const estimatePatchWireBytes = (patch: ThreadsPatch): number => {
+  let bytes = 64 + patch.deletes.length * 40 + (patch.order?.length ?? 0) * 40;
+  for (const shell of patch.shells) {
+    bytes += 256 + (shell.title?.length ?? 0);
+  }
+  for (const record of patch.upserts) {
+    bytes += 384 + (record.title?.length ?? 0);
+    for (const msg of record.messages ?? []) {
+      bytes += 128 + (msg.content?.length ?? 0);
+      for (const act of msg.activities ?? []) {
+        bytes +=
+          128 +
+          (act.detail?.length ?? 0) +
+          (act.input?.length ?? 0) +
+          (act.output?.length ?? 0) +
+          (act.diff?.patch?.length ?? 0) +
+          (act.visual?.html?.length ?? 0) +
+          (act.mcpApp?.inlineHtml?.length ?? 0);
+      }
+    }
+  }
+  return bytes;
+};
+
 const sizeOfObject = new WeakMap<object, number>();
 const retainedBytes = (value: unknown): number => {
   if (typeof value === 'string') return value.length * 2 + 16;

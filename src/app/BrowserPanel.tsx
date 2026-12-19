@@ -28,7 +28,6 @@ const MINIMIZED_WIDTH = 260;
 const MINI_MARGIN = 16;
 // Thumbnail refresh: faster while the page is moving.
 const THUMB_BUSY_MS = 1000;
-const THUMB_IDLE_MS = 2500;
 const THUMB_HIDDEN_MS = 4000;
 
 // Anything drawn above the panel's area: the native view would cover it, so

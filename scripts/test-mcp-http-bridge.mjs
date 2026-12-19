@@ -27,6 +27,7 @@ import {
   orionAcpMcpServers,
   pendingSubagentSpawns,
   pendingSubagentStops,
+  registerBotToolsBridge,
   registerMcpBridgeForRun,
   requestSubagentSpawn,
   requestSubagentStop,
@@ -587,6 +588,53 @@ try {
   });
   assert.equal(hostNoPort.status, 403, 'Host header missing expected port is rejected with 403');
   warmReg.release();
+
+  // --- Bot tools HTTP bridge (registerBotToolsBridge) authenticates & revokes cleanly --
+  {
+    const botCalls = [];
+    const botReg = await registerBotToolsBridge({
+      tools: [
+        {
+          name: 'bot_ping',
+          description: 'Echoes a message',
+          inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'] },
+        },
+      ],
+      call: async (name, args) => {
+        botCalls.push({ name, args });
+        return { ok: true, text: `pong:${args.msg}` };
+      },
+    });
+    assert.ok(botReg?.httpUrl && botReg?.token, 'registerBotToolsBridge exposes loopback HTTP endpoint + token');
+    const botInit = await postRpc(botReg.httpUrl, botReg.token, {
+      jsonrpc: '2.0',
+      id: 200,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+    });
+    assert.equal(botInit.status, 200, 'bot HTTP bridge initialize succeeds (session.token present)');
+    const botList = await postRpc(botReg.httpUrl, botReg.token, {
+      jsonrpc: '2.0',
+      id: 201,
+      method: 'tools/list',
+    });
+    assert.equal(botList.status, 200);
+    assert.ok(botList.json.result.tools.some((t) => t.name === 'bot_ping'), 'bot tool listed over HTTP');
+    const botCall = await postRpc(botReg.httpUrl, botReg.token, {
+      jsonrpc: '2.0',
+      id: 202,
+      method: 'tools/call',
+      params: { name: 'bot_ping', arguments: { msg: 'hello' } },
+    });
+    assert.equal(botCall.status, 200);
+    assert.equal(botCall.json.result.content[0].text, 'pong:hello');
+    assert.equal(botCalls.length, 1);
+    const botToken = botReg.token;
+    const botUrl = botReg.httpUrl;
+    botReg.release();
+    const botAfterRelease = await postRpc(botUrl, botToken, { jsonrpc: '2.0', id: 203, method: 'ping' });
+    assert.equal(botAfterRelease.status, 401, 'released bot bridge token returns 401');
+  }
 
   // --- Session release revokes token immediately ---------------------------------------
   const revokedToken = antigravityReg.token;

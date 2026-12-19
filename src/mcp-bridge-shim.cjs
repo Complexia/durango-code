@@ -932,7 +932,11 @@ const createOrionMcpBridgeHandler = ({
     return replyError(message.id, -32601, `Method not found: ${method}`);
   };
 
-  return { handleMessage, cancelRequest };
+  const resetExtraToolsCache = () => {
+    extraTools = null;
+  };
+
+  return { handleMessage, cancelRequest, resetExtraToolsCache };
 };
 
 const startStdioShim = () => {

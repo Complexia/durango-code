@@ -65,7 +65,7 @@ import { readAntigravityOrchestratorConfig, writeAntigravityOrchestratorConfig }
 import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
 import { guardVisualFrames } from './main/visual-tools.js';
 import { attachTextContextMenu } from './main/text-context-menu.js';
-import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBridge, listMcpToolsFromBridgeSession, mcpBridgeSessions, readMcpResourceFromBridgeSession, startLegacyMcpCleanup } from './main/mcp-bridge.js';
+import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBridge, invalidateMcpBridgeExtraTools, listMcpToolsFromBridgeSession, mcpBridgeSessions, readMcpResourceFromBridgeSession, startLegacyMcpCleanup } from './main/mcp-bridge.js';
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
@@ -1662,7 +1662,7 @@ ipcMain.handle('browser:installChromeHost', async () => {
       ? null
       : installed.error ?? 'Could not install the Native Messaging host.';
     const status = await currentChromeStatus();
-    codexBrowserIntegrationProbe = { checkedAt: 0, result: null, promise: null };
+    invalidateCodexBrowserIntegrationProbe();
     sendToAllWindows('browser:chromeState', bridge.status());
     if (!installed.ok) {
       return { ok: false, error: lastChromeNativeHostError, status };
@@ -3432,18 +3432,29 @@ const getChromeDebugStatus = async () => {
 };
 
 const CODEX_BROWSER_INTEGRATION_TTL_MS = 5 * 60 * 1000;
+const CODEX_BROWSER_INTEGRATION_UNAVAILABLE_TTL_MS = 15 * 1000;
+let codexBrowserIntegrationEpoch = 0;
 let codexBrowserIntegrationProbe = { checkedAt: 0, result: null, promise: null };
+const invalidateCodexBrowserIntegrationProbe = () => {
+  codexBrowserIntegrationEpoch += 1;
+  codexBrowserIntegrationProbe = { checkedAt: 0, result: null, promise: null };
+};
 const getCodexBrowserIntegrationStatus = async () => {
-  if (
-    codexBrowserIntegrationProbe.result &&
-    Date.now() - codexBrowserIntegrationProbe.checkedAt < CODEX_BROWSER_INTEGRATION_TTL_MS
-  ) {
-    return codexBrowserIntegrationProbe.result;
+  const cachedResult = codexBrowserIntegrationProbe.result;
+  const ttlMs =
+    cachedResult?.status === 'unavailable'
+      ? CODEX_BROWSER_INTEGRATION_UNAVAILABLE_TTL_MS
+      : CODEX_BROWSER_INTEGRATION_TTL_MS;
+  if (cachedResult && Date.now() - codexBrowserIntegrationProbe.checkedAt < ttlMs) {
+    return cachedResult;
   }
   if (codexBrowserIntegrationProbe.promise) return codexBrowserIntegrationProbe.promise;
+  const epoch = codexBrowserIntegrationEpoch;
   const promise = probeCodexBrowserIntegration(runShellCommand)
     .then((result) => {
-      codexBrowserIntegrationProbe = { checkedAt: Date.now(), result, promise: null };
+      if (codexBrowserIntegrationEpoch === epoch) {
+        codexBrowserIntegrationProbe = { checkedAt: Date.now(), result, promise: null };
+      }
       return result;
     })
     .catch(() => {
@@ -3460,7 +3471,9 @@ const getCodexBrowserIntegrationStatus = async () => {
         detail:
           'Could not inspect this Codex installation. Use the dedicated MCP browser until Codex browser support is available.',
       };
-      codexBrowserIntegrationProbe = { checkedAt: Date.now(), result, promise: null };
+      if (codexBrowserIntegrationEpoch === epoch) {
+        codexBrowserIntegrationProbe = { checkedAt: Date.now(), result, promise: null };
+      }
       return result;
     });
   codexBrowserIntegrationProbe.promise = promise;
@@ -3619,6 +3632,7 @@ ipcMain.handle('computer:setSettings', async (_event, raw) => {
     ...(raw && typeof raw === 'object' ? raw : {}),
   });
   computerManager.configure(merged);
+  invalidateMcpBridgeExtraTools();
   try {
     await writeComputerUseStatePatch({ desktopControl: merged });
   } catch (error) {
@@ -3666,6 +3680,7 @@ ipcMain.handle('providers:cancelUpdate', (_event, operationId) => {
 });
 
 ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
+  invalidateCodexBrowserIntegrationProbe();
   if (activeProviderUpdate) {
     return {
       ok: false,

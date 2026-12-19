@@ -202,12 +202,15 @@ export const createTranscriptSlice: OrionSliceCreator<TranscriptSlice> = (set) =
       transcriptChange(
         state,
         threadId,
-        (transcript) => ({
-          ...transcript,
-          btwExchanges: (transcript.btwExchanges ?? []).map((exchange) =>
-            exchange.id === exchangeId ? { ...exchange, answer: `${exchange.answer}${chunk}` } : exchange
-          ),
-        }),
+        (transcript) => {
+          const exchanges = transcript.btwExchanges;
+          if (!exchanges?.length) return transcript;
+          const idx = exchanges.findIndex((exchange) => exchange.id === exchangeId);
+          if (idx === -1) return transcript;
+          const next = exchanges.slice();
+          next[idx] = { ...exchanges[idx], answer: `${exchanges[idx].answer}${chunk}` };
+          return { ...transcript, btwExchanges: next };
+        },
         { summary: false }
       )
     );

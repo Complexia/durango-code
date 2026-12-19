@@ -679,14 +679,37 @@ export function registerTerminalManager({
         }
         // Exit is itself the terminal status signal; hook signals are moot now.
         disposeTerminalHookSignals(session);
-        // Evict exited PTY scrollback and map entry after a short grace window
-        // so finished sessions do not accumulate indefinitely in main memory.
+        // Shrink exited PTY session to a lightweight bounded stub after the
+        // grace window: drops PTY/buffers/watchers while preserving exited
+        // status + claudeSessionId so revisiting an old terminal thread shows
+        // the exited overlay instead of silently auto-respawning a PTY.
         session.exitedScrollbackTimer = setTimeout(() => {
           session.exitedScrollbackTimer = null;
           clearTerminalScrollback(session);
           if (terminalSessions.get(threadId) === session && session.exited) {
             terminalSessions.delete(threadId);
-            terminalSessionEpochs.delete(threadId);
+            terminalSessions.set(threadId, {
+              exited: true,
+              exitCode: session.exitCode ?? null,
+              claudeSessionId: session.claudeSessionId ?? null,
+              accessMode: session.accessMode,
+              projectPath: session.projectPath,
+              seq: session.seq,
+              scrollbackChunks: [],
+              scrollbackChars: 0,
+              pendingDataChunks: [],
+              pendingDataChars: 0,
+            });
+            // Cap retained exited stubs so multi-day sessions stay bounded.
+            let exitedCount = 0;
+            for (const [id, entry] of terminalSessions) {
+              if (!entry.exited) continue;
+              exitedCount += 1;
+              if (exitedCount > 64) {
+                terminalSessions.delete(id);
+                terminalSessionEpochs.delete(id);
+              }
+            }
           }
         }, TERMINAL_EXITED_SCROLLBACK_TTL_MS);
         session.exitedScrollbackTimer.unref?.();

@@ -739,7 +739,11 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = React.memo(({
     lastSentThemeKeyRef.current = JSON.stringify({ appearance: seed.appearance, vars: seedVars });
     setHostAppearance(seed.appearance);
 
-    return subscribeMcpHostThemeChange(scheduleSync);
+    const unsubscribe = subscribeMcpHostThemeChange(scheduleSync);
+    return () => {
+      if (timerId !== null) clearTimeout(timerId);
+      unsubscribe();
+    };
   }, [channelToken, postToApp]);
 
   // Fullscreen <dialog> management (keeps the exact same iframe DOM node alive

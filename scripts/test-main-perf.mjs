@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -360,19 +361,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   let clock = 100;
   const fakeHandlers = new Map();
-  const fakeOns = new Map();
-  const fakeIpc = {
-    handle(channel, fn) { fakeHandlers.set(channel, fn); },
-    on(channel, fn) { fakeOns.set(channel, fn); },
-  };
-  const fakeListeners = new Map();
-  function FakeChildProcess() {}
-  FakeChildProcess.prototype.once = function (event, fn) {
-    fakeListeners.set(event, fn);
-  };
-  FakeChildProcess.prototype.spawn = function () {
-    return 0;
-  };
+  const fakeIpc = new EventEmitter();
+  fakeIpc.handle = (channel, fn) => { fakeHandlers.set(channel, fn); };
+  class FakeChildProcess extends EventEmitter {
+    spawn() {
+      return 0;
+    }
+  }
   const fakeCp = { ChildProcess: FakeChildProcess };
 
   const monitor = createDesktopPerfMonitor({
@@ -398,19 +393,32 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     clock += 5;
     throw new Error('boom');
   });
-  fakeIpc.on('terminal:input', () => {
+  let onCalls = 0;
+  const onListener = () => {
+    onCalls += 1;
     clock += 2;
-  });
+  };
+  fakeIpc.on('terminal:input', onListener);
 
   await fakeHandlers.get('storage:load')({});
   await fakeHandlers.get('git:getState')({});
   await assert.rejects(() => fakeHandlers.get('broken:channel')({}), /boom/);
-  fakeOns.get('terminal:input')({});
+  fakeIpc.emit('terminal:input', {});
+  assert.equal(onCalls, 1);
+  // off() must detach the wrapped listener cleanly.
+  fakeIpc.off('terminal:input', onListener);
+  fakeIpc.emit('terminal:input', {});
+  assert.equal(onCalls, 1, 'ipcMain.off detaches wrapped listener');
 
   const proc = new FakeChildProcess();
   proc.spawn({ file: '/usr/local/bin/git', args: ['git', 'status', '/secret/user/path'] });
   clock += 65;
-  fakeListeners.get('exit')(0);
+  proc.emit('exit', 0);
+
+  // errorMonitor must NOT swallow unhandled error events on ChildProcess.
+  const errProc = new FakeChildProcess();
+  errProc.spawn({ file: '/usr/local/bin/missing-bin', args: [] });
+  assert.throws(() => errProc.emit('error', new Error('ENOENT')), /ENOENT/, 'unhandled child error still throws');
 
   const snap = monitor.snapshot({ topN: 5 });
   assert.equal(snap.boot['main-eval'], 100);
@@ -423,12 +431,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const broken = snap.ipc.topByTotalMs.find((item) => item.name === 'broken:channel');
   assert.equal(broken?.errors, 1);
 
-  assert.equal(snap.spawns.totalSpawns, 1);
-  assert.equal(snap.spawns.topByCount[0].name, 'git', 'spawn tracker records command basename only');
-  assert.equal(snap.spawns.topByCount[0].maxMs, 65);
+  assert.equal(snap.spawns.totalSpawns, 2);
+  const gitSpawn = snap.spawns.topByCount.find((item) => item.name === 'git');
+  assert.equal(gitSpawn?.maxMs, 65, 'spawn tracker records command basename only');
   assert.ok(!JSON.stringify(snap).includes('/secret/user/path'), 'snapshot must never contain paths or args');
 
-  assert.equal(snap.stalls.count, 2, 'tracks IPC and spawn stalls >= 50ms');
+  assert.equal(snap.stalls.count, 1, 'tracks IPC stalls >= 50ms without counting async child lifetimes as stalls');
   monitor.resetIntervalCounters();
   const afterReset = monitor.snapshot();
   assert.equal(afterReset.ipc.totalCalls, 0);
@@ -436,7 +444,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   assert.equal(afterReset.stalls.count, 0);
 
   monitor.dispose();
-  assert.equal(FakeChildProcess.prototype.spawn.name, '', 'dispose restores original ChildProcess.prototype.spawn');
+  assert.equal(FakeChildProcess.prototype.spawn.name, 'spawn', 'dispose restores original ChildProcess.prototype.spawn');
 }
 
 // 8. compile-cache: resolves packaged, dev, custom ORION_DEV_USER_DATA, and opt-out paths cleanly.

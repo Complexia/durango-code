@@ -490,7 +490,7 @@
   border-radius: var(--radius-lg);
   font-size: 14px;
   line-height: 1.55;
-  contain: layout style;
+  contain: style;
   animation: message-in 320ms var(--ease-out) both;
 }
 

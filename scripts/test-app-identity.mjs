@@ -75,8 +75,11 @@ assert.ok(!/orion/i.test(forgeConfig.packagerConfig.extendInfo.NSAppleEventsUsag
 const dmg = forgeConfig.makers.find((maker) => maker.name === '@electron-forge/maker-dmg');
 assert.equal(dmg.config.title, 'Durango Code Installer');
 
-// The pin must be the first module main.js evaluates so no other module's
-// top-level code can resolve userData (or touch safeStorage) before it.
+// The pin must be the first module main-boot.js and main.js evaluate so no
+// other module's top-level code can resolve userData (or touch safeStorage) before it.
+const mainBootSource = read('src/main-boot.js');
+const firstBootImport = mainBootSource.match(/^import\s[^;]*?from\s+'([^']+)'|^import\s+'([^']+)'/m);
+assert.equal(firstBootImport?.[2] ?? firstBootImport?.[1], './main/pin-app-identity.js');
 const mainSource = read('src/main.js');
 const firstImport = mainSource.match(/^import\s[^;]*?from\s+'([^']+)'|^import\s+'([^']+)'/m);
 assert.equal(firstImport?.[2] ?? firstImport?.[1], './main/pin-app-identity.js');
