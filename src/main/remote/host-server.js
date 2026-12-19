@@ -1554,8 +1554,20 @@ const storedThreadVersion = async (threadId) => {
   }
 };
 
-export const threadResponseFitsFrame = (reqId, directPayload, { maxBytes = MAX_FRAME_BYTES } = {}) => {
-  const envelopeBytes = Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...directPayload }), 'utf8');
+export const threadResponseFitsFrame = (
+  reqId,
+  directPayload,
+  { maxBytes = MAX_FRAME_BYTES, threadBytes } = {},
+) => {
+  let envelopeBytes;
+  if (typeof threadBytes === 'number' && Number.isFinite(threadBytes)) {
+    const { thread: _thread, ...rest } = directPayload ?? {};
+    const restBytes = Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...rest }), 'utf8');
+    // Account for `,"thread":` key overhead plus exact UTF-8 serialized thread size.
+    envelopeBytes = restBytes + threadBytes + 12;
+  } else {
+    envelopeBytes = Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...directPayload }), 'utf8');
+  }
   return envelopeBytes + ENCRYPTED_FRAME_OVERHEAD_BYTES + FRAME_SAFETY_MARGIN_BYTES <= maxBytes;
 };
 
@@ -2194,7 +2206,10 @@ const handleHostRequest = async (session, message) => {
         // controllers. Oversized transcripts use a pull-based byte transfer:
         // the controller requests the next chunk only after receiving this
         // one, so the host never queues the entire transcript to a slow peer.
-        if (serialized.length < MAX_FRAME_BYTES && threadResponseFitsFrame(reqId, directPayload)) {
+        if (
+          serialized.length < MAX_FRAME_BYTES &&
+          threadResponseFitsFrame(reqId, directPayload, { threadBytes: serialized.length })
+        ) {
           respond(directPayload);
           return;
         }

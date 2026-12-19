@@ -557,8 +557,11 @@ export const BrowserPanel = ({
           setThumb({ tabId, src: result.dataUrl });
         }
       }
-      // A page that has not painted yet is retried soon.
-      const delay = document.hidden ? THUMB_HIDDEN_MS : !captured ? 400 : pageBusy ? THUMB_BUSY_MS : THUMB_IDLE_MS;
+      // Once an idle tab has a captured preview, stop polling so background
+      // throttling (sleepTab) and idle auto-close are not defeated. Activity
+      // changes (pageBusy, url, lastAgentActionAt) re-trigger this effect.
+      if (captured && !pageBusy) return;
+      const delay = document.hidden ? THUMB_HIDDEN_MS : !captured ? 400 : THUMB_BUSY_MS;
       timer = window.setTimeout(run, delay);
     };
     timer = window.setTimeout(run, 150);

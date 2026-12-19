@@ -1303,33 +1303,39 @@ export const resolveOrionMcpsForRun = async (attachedIds = [], { signal } = {}) 
   if (servers.length === 0) return { servers: [], needsSignIn: [] };
   const credentials = await readCredentials();
   signal?.throwIfAborted();
+  const outcomes = await Promise.all(
+    servers.map(async (savedServer) => {
+      signal?.throwIfAborted();
+      const entry = credentials[savedServer.id] ?? {};
+      const server = withPrivateConnection(savedServer, entry);
+      let headers = serverHeaders(entry);
+      if (server.auth === 'oauth') {
+        const { token, needsSignIn: signIn } = await waitForRunRefresh(accessTokenForRun(server), signal);
+        if (signIn || !token) {
+          return { needsSignIn: server.nickname };
+        }
+        headers = withMcpBearerToken(headers, token);
+      }
+      return {
+        resolved:
+          server.transport === 'http'
+            ? { name: server.nickname, transport: 'http', url: server.url, headers }
+            : {
+                name: server.nickname,
+                transport: 'stdio',
+                command: server.command,
+                args: serverArgs(entry),
+                env: serverEnv(entry),
+                ...(server.cwd ? { cwd: server.cwd } : {}),
+              },
+      };
+    })
+  );
   const needsSignIn = [];
   const resolved = [];
-  for (const savedServer of servers) {
-    signal?.throwIfAborted();
-    const entry = credentials[savedServer.id] ?? {};
-    const server = withPrivateConnection(savedServer, entry);
-    let headers = serverHeaders(entry);
-    if (server.auth === 'oauth') {
-      const { token, needsSignIn: signIn } = await waitForRunRefresh(accessTokenForRun(server), signal);
-      if (signIn || !token) {
-        needsSignIn.push(server.nickname);
-        continue;
-      }
-      headers = withMcpBearerToken(headers, token);
-    }
-    resolved.push(
-      server.transport === 'http'
-        ? { name: server.nickname, transport: 'http', url: server.url, headers }
-        : {
-            name: server.nickname,
-            transport: 'stdio',
-            command: server.command,
-            args: serverArgs(entry),
-            env: serverEnv(entry),
-            ...(server.cwd ? { cwd: server.cwd } : {}),
-          }
-    );
+  for (const outcome of outcomes) {
+    if (outcome.needsSignIn) needsSignIn.push(outcome.needsSignIn);
+    else if (outcome.resolved) resolved.push(outcome.resolved);
   }
   return { servers: resolved, needsSignIn };
 };

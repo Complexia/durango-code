@@ -37,7 +37,7 @@ import {
   createOnDemandMcps,
   onDemandMcpToolDefinitions,
 } from './mcp-on-demand.js';
-import { agentDeviceAccessAllowed, readDeviceSettings } from './devices/device-settings.js';
+import { agentDeviceAccessAllowed, readDeviceSettingsCached } from './devices/device-settings.js';
 import {
   acpOrionMcpServers,
   museOrionMcpServers,
@@ -915,13 +915,9 @@ const authenticateMcpHttpSession = (authHeader) => {
   const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
   if (!match) return null;
   const presented = match[1];
-  let matchedSession = null;
-  for (const [candidateToken, candidateSession] of mcpBridgeSessions.entries()) {
-    if (constantTimeTokenEqual(presented, candidateToken)) {
-      matchedSession = candidateSession;
-    }
-  }
-  return matchedSession;
+  const candidateSession = mcpBridgeSessions.get(presented);
+  if (!candidateSession) return null;
+  return constantTimeTokenEqual(presented, candidateSession.token) ? candidateSession : null;
 };
 
 const getHttpMcpHandler = (session) => {
@@ -941,7 +937,7 @@ const getHttpMcpHandler = (session) => {
         session.backgroundSubagents !== undefined
           ? session.backgroundSubagents === true
           : spawnsSubagentsInBackground(session.providerId),
-      cacheExtraTools: false,
+      cacheExtraTools: true,
       callOrion: (tool, args, { signal } = {}) => {
         if (session.released || session.abortController?.signal?.aborted) {
           return Promise.resolve({ ok: false, text: 'This agent turn has already ended.' });
@@ -1036,7 +1032,7 @@ const handleMcpHttpRequest = async (req, res, expectedPort) => {
     const expectedGeneration = session.turnGeneration ?? 0;
     const isSessionStillValid = () =>
       !session.released &&
-      authenticateMcpHttpSession(req.headers.authorization) === session &&
+      mcpBridgeSessions.get(session.token) === session &&
       (session.turnGeneration ?? 0) === expectedGeneration &&
       !session.abortController?.signal?.aborted;
     const method = (req.method || '').toUpperCase();
@@ -1364,7 +1360,7 @@ export const registerMcpBridgeForRun = async ({
     const command = process.execPath;
     // --devices: the shim lists the device_* tools (the user let agents use
     // simulators). The tools re-check the setting on every call.
-    const devicesEnabled = agentDeviceAccessAllowed(await readDeviceSettings());
+    const devicesEnabled = agentDeviceAccessAllowed(await readDeviceSettingsCached());
     // --compact-tools: the provider would put every tool's full definition
     // in each request, so the shim lists summaries and load_tools serves the
     // rest. Providers that defer MCP tools themselves get the full list.
@@ -1464,7 +1460,10 @@ export const registerMcpBridgeForRun = async ({
       // Settled browser mode after provider-specific fallbacks (Codex's
       // extension check runs after registration).
       setBrowserMode: (mode) => {
-        session.browserMode = mode;
+        if (session.browserMode !== mode) {
+          session.browserMode = mode;
+          session.httpMcpHandler = null;
+        }
       },
       // Persistent ACP sessions (Antigravity) reuse one MCP bridge lease across
       // turns so the registered server stays connected; each turn refreshes the
@@ -1485,6 +1484,7 @@ export const registerMcpBridgeForRun = async ({
         if (nextModelId) session.modelId = nextModelId;
         if (nextAccessMode) session.accessMode = nextAccessMode;
         if (nextBrowserMode !== undefined) session.browserMode = nextBrowserMode;
+        session.httpMcpHandler = null;
         session.hopDepth =
           Number.isFinite(Number(nextHopDepth)) && Number(nextHopDepth) > 0
             ? Math.floor(Number(nextHopDepth))

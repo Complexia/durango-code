@@ -262,7 +262,8 @@ export const readMcpRuntimeConfig = async (options = {}) => {
   const overrides = await readMcpOverrides();
   if (Object.keys(overrides).length === 0) return {};
   try {
-    return mcpRuntimeConfig(await readConfiguredMcps(options), overrides);
+    const readConfigured = typeof options.readConfigured === 'function' ? options.readConfigured : readConfiguredMcps;
+    return mcpRuntimeConfig(await readConfigured(options), overrides);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Could not apply Durango Code's MCP settings: ${detail}`);

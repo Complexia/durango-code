@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { readConfiguredMcps, readMcpOverrides } from './mcps.js';
 import { addOrionMcpForOperation, nicknamePattern, readOrionMcpRegistryForMatching, reservedNicknames, withMcpBearerToken, withOrionMcpConnection } from './orion-mcps.js';
-import { execFileAsync, guardShellCommandForMise, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
+import { execFileAsync, guardShellCommandForMise, loginShell, resolveCommandPath, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
 import { withClaudeEnv } from './claude-env.js';
 import { parseExtraArgs } from './models.js';
 
@@ -269,22 +269,61 @@ const codexSources = (configured, overrides = {}) =>
       };
     });
 
-// `codex mcp list` spawns the CLI, so runs reuse a recent answer.
+// `codex mcp list` spawns the CLI, so runs reuse a recent answer unless the
+// codex binary or config.toml files changed on disk.
 const CODEX_LIST_CACHE_MS = 60_000;
 const codexListCache = new Map();
-const readCodexConfigured = async (options = {}) => {
+
+const statSignature = async (filePath) => {
+  if (!filePath) return 'none';
+  try {
+    const info = await fs.stat(filePath, { bigint: true });
+    return `${info.ino}:${info.size}:${info.mtimeNs}`;
+  } catch {
+    return 'missing';
+  }
+};
+
+const codexConfigStamp = async (options = {}) => {
+  const codexBin = options.codexPath || (await resolveCommandPath('codex').catch(() => null));
+  const defaultCodexConfig = path.join(homeDir(), '.codex', 'config.toml');
+  const codexHomeConfig = process.env.CODEX_HOME
+    ? path.join(process.env.CODEX_HOME, 'config.toml')
+    : null;
+  const projectCodexConfig = options.cwd ? path.join(options.cwd, '.codex', 'config.toml') : null;
+  const paths = [codexBin, defaultCodexConfig, codexHomeConfig, projectCodexConfig];
+  const sigs = await Promise.all(paths.map(statSignature));
+  return sigs.join('|');
+};
+
+export const readCachedCodexConfigured = async (options = {}) => {
   options = { ...options, shellCwd: options.shellCwd ?? options.cwd ?? homeDir() };
-  const key = JSON.stringify([options.cwd ?? null, options.shellCwd ?? null, options.configArgs ?? []]);
+  const hasCustomRunner = typeof options.run === 'function';
+  const key = JSON.stringify([
+    options.cwd ?? null,
+    options.shellCwd ?? null,
+    options.configArgs ?? [],
+    options.codexPath ?? null,
+  ]);
   const cached = codexListCache.get(key);
-  if (!options.fresh && cached && Date.now() - cached.at < CODEX_LIST_CACHE_MS) return cached.promise;
+  const stamp = !hasCustomRunner && (options.verifyStamp || !options.fresh)
+    ? await codexConfigStamp(options)
+    : null;
+  const withinTtl = Boolean(cached && Date.now() - cached.at < CODEX_LIST_CACHE_MS);
+  const stampMatches = stamp === null || cached?.stamp === stamp;
+  if (!hasCustomRunner && !options.fresh && withinTtl && stampMatches) return cached.promise;
   const promise = readConfiguredMcps(options);
-  codexListCache.set(key, { at: Date.now(), promise });
-  promise.catch(() => codexListCache.delete(key));
+  if (!hasCustomRunner) {
+    codexListCache.set(key, { at: Date.now(), stamp, promise });
+    promise.catch(() => {
+      if (codexListCache.get(key)?.promise === promise) codexListCache.delete(key);
+    });
+  }
   return promise;
 };
 
 export const readCodexMcpSources = async (options = {}) => {
-  const [configured, overrides] = await Promise.all([readCodexConfigured(options), readMcpOverrides()]);
+  const [configured, overrides] = await Promise.all([readCachedCodexConfigured(options), readMcpOverrides()]);
   return codexSources(configured, overrides);
 };
 
@@ -702,24 +741,41 @@ export const withoutNativeMcps = (servers, sources, providerId, defaultCwd) => {
 // What a Claude run in projectPath loads by itself: user scope, that
 // project's local scope and .mcp.json, and enabled plugins.
 export const claudeNativeMcpSources = async (projectPath) => {
-  const [sources, global, plugins] = await Promise.all([
-    readClaudeCodeMcpSources({ projectPaths: projectPath ? [projectPath] : [] }),
+  const [globalRaw, projectData, plugins] = await Promise.all([
     readJson(claudeGlobalConfigPath()),
+    projectPath
+      ? Promise.all([
+          readProjectMcpPolicy(projectPath),
+          readJson(path.join(projectPath, '.mcp.json')),
+        ])
+      : Promise.resolve(null),
     readClaudePluginSources(projectPath),
   ]);
+  const global = globalRaw ?? {};
+  const projectRecord =
+    projectPath && isPlainRecord(global.projects) ? global.projects[projectPath] : null;
   // /mcp disable applies per project, including to user-scope servers. It
   // must not mark the same user server disabled in every other project.
-  const disabled = new Set(stringList(global?.projects?.[projectPath]?.disabledMcpServers));
+  const disabled = new Set(stringList(projectRecord?.disabledMcpServers));
   // Claude loads one definition per name: local > approved project > user.
   // Unapproved/excluded .mcp.json definitions do not override user entries.
   // /mcp disable applies to the resulting name after choosing its scope.
-  const precedence = { user: 0, project: 1, local: 2 };
   const effective = new Map();
-  for (const source of sources.filter((entry) => entry.scope !== 'plugin' &&
-    (entry.scope !== 'project' || entry.enabled) &&
-    (entry.scope === 'user' || entry.projectPath === projectPath))
-    .sort((a, b) => precedence[a.scope] - precedence[b.scope])) {
+  for (const source of sourcesFromMap(global.mcpServers, { scope: 'user' })) {
     effective.set(source.name, source);
+  }
+  if (projectPath && projectData) {
+    const [policy, mcpJson] = projectData;
+    const servers = mcpJsonServers(mcpJson);
+    for (const source of sourcesFromMap(servers, { scope: 'project', projectPath })) {
+      const enabled = !policy.disabled.has(source.name) && (policy.enableAll || policy.enabled.has(source.name));
+      if (enabled) effective.set(source.name, { ...source, enabled: true });
+    }
+  }
+  if (projectPath && isPlainRecord(projectRecord)) {
+    for (const source of sourcesFromMap(projectRecord.mcpServers, { scope: 'local', projectPath })) {
+      effective.set(source.name, { ...source, enabled: !disabled.has(source.name) });
+    }
   }
   return [...effective.values(), ...plugins].map((source) => {
     const nativeName = source.scope === 'plugin' ? `plugin:${source.plugin}:${source.name}` : source.name;
@@ -758,8 +814,13 @@ export const withoutCodexNativeMcps = async (servers, options = {}) => {
   if (servers.length === 1 && servers[0].builtinDurango) return servers;
   let sources;
   try {
-    // A cached list or failed discovery cannot establish that names are safe.
-    sources = await resolveProviderConnections(await readCodexMcpSources({ ...options, fresh: true }), options);
+    // Verify config.toml + codex binary stat signatures before reusing cache so
+    // any config or binary change invalidates immediately without spawning
+    // `codex mcp list` on every turn when nothing changed.
+    sources = await resolveProviderConnections(
+      await readCodexMcpSources({ ...options, fresh: options.fresh === true, verifyStamp: true }),
+      options,
+    );
   } catch (error) {
     throw new Error(codexDiscoveryErrorMessage(error), { cause: error });
   }

@@ -36,6 +36,10 @@ let cachedSettings = null;
 /** Last settings read or written by this process; defaults before the first read. */
 export const getCachedDeviceSettings = () => cachedSettings ?? { ...DEFAULT_DEVICE_SETTINGS };
 
+/** Returns cached settings when already loaded, reading disk only on first access. */
+export const readDeviceSettingsCached = async () =>
+  cachedSettings ? { ...cachedSettings } : readDeviceSettings();
+
 /** Reads devices.json (missing or invalid → defaults, both off). Never throws. */
 export const readDeviceSettings = async () => {
   let raw = null;

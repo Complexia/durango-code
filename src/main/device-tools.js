@@ -144,7 +144,9 @@ export const DEVICE_TOOLS_PROMPT_HINT = [
 export const AGENT_SCREENSHOT_MAX_EDGE = 1568;
 /** Long edge of the copy shown on the device card (it polls, so keep it small). */
 export const CARD_SCREENSHOT_MAX_EDGE = 900;
+const CARD_SCREENSHOT_JPEG_QUALITY = 75;
 const pngDataUrl = (png) => `data:image/png;base64,${png.toString('base64')}`;
+const jpegDataUrl = (jpeg) => `data:image/jpeg;base64,${jpeg.toString('base64')}`;
 const SCREENSHOTS_KEPT = 10;
 
 export const quickStartText = ({ device, command, session }) => {
@@ -342,17 +344,33 @@ const loadNativeImage = async () => {
 };
 
 /** `{ png, width, height, originalWidth, originalHeight }` with the long edge <= maxEdge. */
-export const scaleScreenshot = async (png, maxEdge = AGENT_SCREENSHOT_MAX_EDGE) => {
+export const scaleScreenshot = async (
+  png,
+  maxEdge = AGENT_SCREENSHOT_MAX_EDGE,
+  { format = 'png', quality = CARD_SCREENSHOT_JPEG_QUALITY } = {},
+) => {
   const nativeImage = await loadNativeImage();
-  if (!nativeImage?.createFromBuffer) return { png, width: null, height: null, originalWidth: null, originalHeight: null };
+  if (!nativeImage?.createFromBuffer) return { png, jpeg: null, width: null, height: null, originalWidth: null, originalHeight: null };
   const image = nativeImage.createFromBuffer(png);
   const { width, height } = image.getSize();
-  if (!width || !height) return { png, width: null, height: null, originalWidth: null, originalHeight: null };
+  if (!width || !height) return { png, jpeg: null, width: null, height: null, originalWidth: null, originalHeight: null };
   const scale = Math.min(1, maxEdge / Math.max(width, height));
-  if (scale === 1) return { png, width, height, originalWidth: width, originalHeight: height };
-  const resized = image.resize({ width: Math.round(width * scale), height: Math.round(height * scale), quality: 'good' });
-  const size = resized.getSize();
-  return { png: resized.toPNG(), width: size.width, height: size.height, originalWidth: width, originalHeight: height };
+  const target =
+    scale === 1
+      ? image
+      : image.resize({ width: Math.round(width * scale), height: Math.round(height * scale), quality: 'good' });
+  const size = scale === 1 ? { width, height } : target.getSize();
+  if (format === 'jpeg' && typeof target.toJPEG === 'function') {
+    return { png, jpeg: target.toJPEG(quality), width: size.width, height: size.height, originalWidth: width, originalHeight: height };
+  }
+  return {
+    png: scale === 1 ? png : target.toPNG(),
+    jpeg: null,
+    width: size.width,
+    height: size.height,
+    originalWidth: width,
+    originalHeight: height,
+  };
 };
 
 /** Screenshot of any device (user or agent): `{ png, file }`. */
@@ -783,8 +801,11 @@ export const screenshotForUser = async ({ threadId, deviceId }) => {
   const entry = openDevicesForThread(threadId).find((candidate) => candidate.device.id === deviceId);
   if (!entry) return { ok: false, error: 'That device is not open in this thread.' };
   try {
-    const { png } = await scaleScreenshot(await deps.screenshotDevice(entry.device), CARD_SCREENSHOT_MAX_EDGE);
-    return { ok: true, dataUrl: pngDataUrl(png), takenAt: Date.now() };
+    const { png, jpeg } = await scaleScreenshot(await deps.screenshotDevice(entry.device), CARD_SCREENSHOT_MAX_EDGE, {
+      format: 'jpeg',
+      quality: CARD_SCREENSHOT_JPEG_QUALITY,
+    });
+    return { ok: true, dataUrl: jpeg?.length ? jpegDataUrl(jpeg) : pngDataUrl(png), takenAt: Date.now() };
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
   }

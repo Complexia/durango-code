@@ -53,7 +53,7 @@ import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvi
 import { recordCodexLimitUpdate } from '../provider-usage-limits.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
 import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js';
-import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
+import { readCachedCodexConfigured, withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
 import { issueMcpAppResourceHandle } from '../mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from '../session-fork.js';
 import { clearRunInitialActivities, emitAgentEvent, flushRunInitialActivities, registerRunInitialActivities, getAppWindows } from '../events.js';
@@ -605,6 +605,7 @@ export function registerAgentTurnIpc({
                 cwd: input.projectPath,
                 shellCwd: codexShellCwd,
                 configArgs: splitCodexConfigContextArgs(input.providerOptions).configArgs,
+                readConfigured: readCachedCodexConfigured,
               }),
             }
           : input;
@@ -2029,11 +2030,17 @@ export function registerAgentTurnIpc({
           return;
         }
 
+        const searchStart = jsonBuffer.length;
         jsonBuffer += raw;
-        const lines = jsonBuffer.split(/\r?\n/);
-        jsonBuffer = lines.pop() ?? '';
-        for (const line of lines) {
-          const trimmed = line.trim();
+        let lineStart = 0;
+        let newlineIdx = jsonBuffer.indexOf('\n', searchStart);
+        while (newlineIdx !== -1) {
+          const lineEnd = newlineIdx > lineStart && jsonBuffer.charCodeAt(newlineIdx - 1) === 13
+            ? newlineIdx - 1
+            : newlineIdx;
+          const trimmed = jsonBuffer.slice(lineStart, lineEnd).trim();
+          lineStart = newlineIdx + 1;
+          newlineIdx = jsonBuffer.indexOf('\n', lineStart);
           if (!trimmed) continue;
           try {
             const parsed = JSON.parse(trimmed);
@@ -2057,6 +2064,9 @@ export function registerAgentTurnIpc({
               });
             }
           }
+        }
+        if (lineStart > 0) {
+          jsonBuffer = jsonBuffer.slice(lineStart);
         }
       });
 

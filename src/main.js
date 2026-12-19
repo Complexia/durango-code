@@ -1662,6 +1662,7 @@ ipcMain.handle('browser:installChromeHost', async () => {
       ? null
       : installed.error ?? 'Could not install the Native Messaging host.';
     const status = await currentChromeStatus();
+    codexBrowserIntegrationProbe = { checkedAt: 0, result: null, promise: null };
     sendToAllWindows('browser:chromeState', bridge.status());
     if (!installed.ok) {
       return { ok: false, error: lastChromeNativeHostError, status };
@@ -3430,11 +3431,12 @@ const getChromeDebugStatus = async () => {
   return result;
 };
 
+const CODEX_BROWSER_INTEGRATION_TTL_MS = 5 * 60 * 1000;
 let codexBrowserIntegrationProbe = { checkedAt: 0, result: null, promise: null };
 const getCodexBrowserIntegrationStatus = async () => {
   if (
     codexBrowserIntegrationProbe.result &&
-    Date.now() - codexBrowserIntegrationProbe.checkedAt < 15000
+    Date.now() - codexBrowserIntegrationProbe.checkedAt < CODEX_BROWSER_INTEGRATION_TTL_MS
   ) {
     return codexBrowserIntegrationProbe.result;
   }

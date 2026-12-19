@@ -5305,7 +5305,10 @@ export const captureScreenshot = async (tab, { directory, annotate = false, regi
           }
         } else {
           const targetWidth = vw ? Math.min(SCREENSHOT_MAX_WIDTH, vw) : SCREENSHOT_MAX_WIDTH;
-          if (image.getSize().width > targetWidth) {
+          const scaleFactors = typeof image.getScaleFactors === 'function' ? image.getScaleFactors() : [];
+          const maxScale = scaleFactors.length > 0 ? Math.max(1, ...scaleFactors) : 1;
+          const physicalWidth = Math.round(image.getSize().width * maxScale);
+          if (physicalWidth > targetWidth && typeof image.resize === 'function') {
             image = image.resize({ width: targetWidth, quality: 'good' });
           }
         }
