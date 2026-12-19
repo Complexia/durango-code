@@ -67,7 +67,15 @@ export const prepareTranscript = async (transcript, previousBytes = 0) => {
       size += message?.content?.length ?? 0;
       for (const activity of message?.activities ?? []) {
         if (size >= limit) break;
-        size += (activity?.detail?.length ?? 0) + (activity?.output?.length ?? 0) + 128;
+        size +=
+          (activity?.detail?.length ?? 0) +
+          (activity?.input?.length ?? 0) +
+          (activity?.output?.length ?? 0) +
+          (activity?.diff?.patch?.length ?? 0) +
+          (activity?.visual?.html?.length ?? 0) +
+          (activity?.mcpApp?.inlineHtml?.length ?? 0) +
+          128;
+        if (activity?.mcpApp?.toolResult) size += 32 * 1024;
       }
     }
   }

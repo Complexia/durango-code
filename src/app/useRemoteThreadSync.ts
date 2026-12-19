@@ -720,12 +720,18 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   const anyRunning = watched.some((thread) => thread.status === 'running');
   React.useEffect(() => {
     if (!enabled || !anyRunning) return undefined;
-    const timer = window.setInterval(() => {
+    const tick = () => {
+      if (document.hidden) return;
       for (const thread of watchedRef.current) {
         if (thread.status === 'running') schedule(thread.id);
       }
-    }, RUNNING_POLL_MS);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(tick, RUNNING_POLL_MS);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [anyRunning, enabled, schedule]);
 
   // --- Reading ahead ---------------------------------------------------
@@ -917,10 +923,16 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     if (!enabled || !connectedKey) return undefined;
     const ids = connectedKey.split('|');
     for (const machineId of ids) scheduleList(machineId);
-    const timer = window.setInterval(() => {
+    const tick = () => {
+      if (document.hidden) return;
       for (const machineId of ids) scheduleList(machineId);
-    }, LIST_POLL_MS);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(tick, LIST_POLL_MS);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [connectedKey, enabled, scheduleList]);
 
   // A machine's threads changed there: list it again.
@@ -941,13 +953,18 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   React.useEffect(() => {
     if (!enabled) return undefined;
     const connectAll = () => {
+      if (document.hidden) return;
       for (const machine of machines) {
         if (machine.status === 'offline' || machine.status === 'error') connectThrottled(machine.id);
       }
     };
     connectAll();
     const timer = window.setInterval(connectAll, RECONNECT_MS);
-    return () => window.clearInterval(timer);
+    document.addEventListener('visibilitychange', connectAll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', connectAll);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, pairedKey]);
 

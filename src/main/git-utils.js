@@ -232,7 +232,16 @@ export const readNumstatMap = async (gitRoot) => {
 // turn's window and would show up in each of their summaries. The first run
 // to finalize claims that content version; later runs skip it unless they
 // wrote the file themselves (`toolWrittenPaths`).
+const ATTRIBUTED_SIGNATURES_MAX_ROOTS = 64;
 const attributedSignatures = new Map();
+const setBoundedMapEntry = (map, key, value, maxSize) => {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+};
 
 export const summarizeChangedFilesWithSnapshot = async (
   dirPath,
@@ -298,7 +307,7 @@ export const summarizeChangedFilesWithSnapshot = async (
       });
     }
 
-    attributedSignatures.set(gitRoot, nextClaimed);
+    setBoundedMapEntry(attributedSignatures, gitRoot, nextClaimed, ATTRIBUTED_SIGNATURES_MAX_ROOTS);
     summaries.sort((a, b) => a.path.localeCompare(b.path));
     return {
       summaries,
@@ -374,6 +383,8 @@ export const buildGitStatusMaps = (entries, gitRoot, pathApi = path) => {
 // local to the tree path — change-snapshot and diff logic keep their
 // uncached reads.
 export const GIT_TREE_CACHE_TTL_MS = 250;
+const TREE_GIT_ROOT_CACHE_MAX = 256;
+const TREE_GIT_STATUS_CACHE_MAX = 64;
 export const treeGitRootCache = new Map(); // dirPath → { at, promise }
 export const treeGitStatusCache = new Map(); // gitRoot → { at, settled, promise }
 
@@ -394,7 +405,7 @@ export const getGitStatusMap = async (dirPath) => {
       root.promise.catch(() => {
         if (treeGitRootCache.get(dirPath) === root) treeGitRootCache.delete(dirPath);
       });
-      treeGitRootCache.set(dirPath, root);
+      setBoundedMapEntry(treeGitRootCache, dirPath, root, TREE_GIT_ROOT_CACHE_MAX);
     }
     const gitRoot = await root.promise;
 
@@ -420,7 +431,7 @@ export const getGitStatusMap = async (dirPath) => {
           if (treeGitStatusCache.get(gitRoot) === entry) treeGitStatusCache.delete(gitRoot);
         }
       );
-      treeGitStatusCache.set(gitRoot, entry);
+      setBoundedMapEntry(treeGitStatusCache, gitRoot, entry, TREE_GIT_STATUS_CACHE_MAX);
       status = entry;
     }
     return await status.promise;

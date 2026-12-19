@@ -1,8 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import { Folder } from 'lucide-react';
 
+const PROJECT_ICON_CACHE_MAX = 64;
 export const projectIconCache = new Map<string, string | null>();
 export const projectIconRequestCache = new Map<string, Promise<string | null>>();
+const setProjectIconCache = (projectPath: string, url: string | null) => {
+  if (projectIconCache.has(projectPath)) projectIconCache.delete(projectPath);
+  projectIconCache.set(projectPath, url);
+  while (projectIconCache.size > PROJECT_ICON_CACHE_MAX) {
+    const oldest = projectIconCache.keys().next().value;
+    if (oldest !== undefined) projectIconCache.delete(oldest);
+    else break;
+  }
+};
 export const ProjectIcon: React.FC<{
   projectPath: string;
   size?: number;
@@ -35,7 +45,7 @@ export const ProjectIcon: React.FC<{
     let request = projectIconRequestCache.get(projectPath);
     if (!request) {
       const iconRequest = window.orion.findProjectIcon(projectPath).then((url) => {
-        projectIconCache.set(projectPath, url);
+        setProjectIconCache(projectPath, url);
         return url;
       });
       const sharedRequest = iconRequest.finally(() => {

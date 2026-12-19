@@ -1159,14 +1159,18 @@ export function registerFsIpc({
     if (process.platform !== 'darwin') return [];
     if (openWithAppsCache) return openWithAppsCache;
 
-    const apps = [];
-    for (const candidate of OPEN_WITH_CANDIDATES) {
-      const appPath = resolveOpenWithAppPath(candidate);
-      if (!appPath) continue;
-      // Icon is optional; the renderer falls back to a generic glyph.
-      const icon = await extractMacAppIcon(appPath);
-      apps.push({ id: candidate.id, name: candidate.name, icon });
-    }
+    const installed = OPEN_WITH_CANDIDATES.map((candidate) => ({
+      candidate,
+      appPath: resolveOpenWithAppPath(candidate),
+    })).filter((entry) => Boolean(entry.appPath));
+    const apps = await Promise.all(
+      installed.map(async ({ candidate, appPath }) => ({
+        id: candidate.id,
+        name: candidate.name,
+        // Icon is optional; the renderer falls back to a generic glyph.
+        icon: await extractMacAppIcon(appPath),
+      }))
+    );
     openWithAppsCache = apps;
     return apps;
   });

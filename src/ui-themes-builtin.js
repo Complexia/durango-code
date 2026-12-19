@@ -198,7 +198,7 @@ const PHOSPHOR_OVERLAY = `<style>
 var D=window.durango,w=document.getElementById("w"),de=document.documentElement;
 function sweep(){if(D.state.reducedMotion)return;w.classList.remove("go");void w.offsetWidth;w.classList.add("go");}
 D.on("celebrate",sweep);D.on("turn-end",function(e){if(e&&e.status==="done")sweep();});
-function rm(){de.classList.toggle("rm",!!D.state.reducedMotion);}rm();setInterval(rm,1000);
+function rm(){de.classList.toggle("rm",!!D.state.reducedMotion);}rm();D.on("state",rm);
 </script>`;
 
 // --- Starfield ----------------------------------------------------------------------

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { sendToAllWindows } from '../events.js';
 import { bundledCliBinDir, bundledCliEntry, bundledCliVersion, ensureCliSignedIn, installBundledCliShims, readCliCredential } from '../bundled-cli.js';
 import { installGitCredentialHelper } from '../git-credential-helper.js';
-import { cleanDurangoBinaryCache, cleanDurangoWorkspaceDebris, cleanDurangoWorkspaceSeed, createDurangoWorkspace, diffDurangoWorkspace, durangoWorkspaceStatus, durangoWorkspaceStatuses, findDurangoWorkspace, inspectDurangoWorkspaceCaches, inspectDurangoWorkspaceDebris, inspectDurangoWorkspaceProject, landDurangoWorkspace, listDurangoWorkspaces, listThreadDurangoWorkspaces, missingDurangoWorkspaces, pruneDurangoWorkspaces, refreshDurangoWorkspaceSeed, removeDurangoWorkspace, resolveOpenableWorkspaceDir, serveDurangoWorkspace, stopDurangoWorkspaceServer, syncDurangoWorkspace } from '../durango-workspaces.js';
+import { cleanDurangoBinaryCache, cleanDurangoWorkspaceDebris, cleanDurangoWorkspaceSeed, createDurangoWorkspace, diffDurangoWorkspace, durangoWorkspaceStatus, durangoWorkspaceStatuses, findDurangoWorkspace, inspectDurangoWorkspaceCaches, inspectDurangoWorkspaceDebris, inspectDurangoWorkspaceProject, landDurangoWorkspace, listDurangoWorkspaces, listThreadDurangoWorkspaces, missingDurangoWorkspacesAsync, pruneDurangoWorkspaces, refreshDurangoWorkspaceSeed, removeDurangoWorkspace, resolveOpenableWorkspaceDir, serveDurangoWorkspace, stopDurangoWorkspaceServer, syncDurangoWorkspace } from '../durango-workspaces.js';
 
 export function registerWorkspacesIpc({
   getDurangoWebUrl,
@@ -208,9 +208,9 @@ export function registerWorkspacesIpc({
     }
   });
 
-  ipcMain.handle('durangoWorkspace:missing', (_event, input) => {
+  ipcMain.handle('durangoWorkspace:missing', async (_event, input) => {
     const paths = Array.isArray(input?.paths) ? input.paths.filter(isPathInput).slice(0, 500) : [];
-    return missingDurangoWorkspaces(paths);
+    return missingDurangoWorkspacesAsync(paths);
   });
 
   ipcMain.handle('durangoWorkspace:land', async (_event, input) => {

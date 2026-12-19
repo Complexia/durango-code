@@ -84,6 +84,9 @@ let lastSyncStartedAt = 0;
 // stay skipped. A server-side zero-token row is deliberately left unchecked
 // once so older Codex threads can be backfilled from their provider rollout.
 let knownThreadStates = new Map();
+// One unreadable thread must not stop the others: it is skipped (and
+// reported once per stored version) and the pass syncs the rest.
+const reportedUnreadable = new Set();
 let serverStateSeeded = false;
 // Threads the server has marked removed. This machine's local ones among them
 // are restored (an older client on another machine reconciled them away).
@@ -204,6 +207,7 @@ const resetAccountScopedState = (ownerId) => {
   failedUploadPasses = 0;
   serverStateSeeded = false;
   knownThreadStates = new Map();
+  reportedUnreadable.clear();
   serverRemovedThreadIds = new Set();
   ledger = null;
   ledgerDirty = false;
@@ -762,11 +766,17 @@ const readThreadsToSync = async (threadIndex, ids) => {
   }));
 };
 
-// One unreadable thread must not stop the others: it is skipped (and
-// reported once per stored version) and the pass syncs the rest.
-const reportedUnreadable = new Set();
+// (reportedUnreadable declared alongside knownThreadStates above)
 
 const syncThreads = async (token, threadIndex, { generation, signal }) => {
+  // Prune deleted thread ids from knownThreadStates so multi-day sessions
+  // do not retain stale sync metadata indefinitely.
+  if (knownThreadStates.size > threadIndex.entries.length) {
+    const liveIds = new Set(threadIndex.entries.map((entry) => entry?.id).filter((id) => typeof id === 'string'));
+    for (const id of knownThreadStates.keys()) {
+      if (!liveIds.has(id)) knownThreadStates.delete(id);
+    }
+  }
   // Threads whose version the server already has are never read or
   // serialized: only changed threads cost anything per pass.
   const changed = threadIndex.entries.filter((entry) => {
@@ -793,7 +803,7 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
         }
         continue;
       }
-      const serialized = JSON.stringify(result.thread);
+      const serialized = typeof result.raw === 'string' ? result.raw : JSON.stringify(result.thread);
       batch.push({ thread: result.thread, serialized, hash: result.version });
     }
     if (batch.length === 0) continue;
@@ -1319,6 +1329,7 @@ export const notifyAccountChanged = () => {
   stopCodePoll();
   serverStateSeeded = false;
   knownThreadStates = new Map();
+  reportedUnreadable.clear();
   if (!settings.enabled) return;
   setStatus({ syncing: false });
   scheduleSync(1_000);

@@ -52,11 +52,18 @@ const RemoteBranchPill = React.memo(function RemoteBranchPill({ machineId, machi
     const unsubscribe = window.orion?.onRemoteEvent?.((event: RemoteEvent) => {
       if (event.machineId === machineId && event.kind === 'workspaceChanged') schedule();
     });
-    const poll = window.setInterval(schedule, POLL_MS);
+    const poll = window.setInterval(() => {
+      if (!document.hidden) schedule();
+    }, POLL_MS);
+    const onVisibility = () => {
+      if (!document.hidden) schedule();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
       unsubscribe?.();
       window.clearInterval(poll);
+      document.removeEventListener('visibilitychange', onVisibility);
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = null;
     };

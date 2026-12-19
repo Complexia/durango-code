@@ -488,6 +488,8 @@ const useThrottledThreads = () => {
 };
 
 let lastWarmup = 0;
+let lastWarmThreadsRef: unknown = null;
+let lastWarmTranscriptsRef: unknown = null;
 
 /**
  * Get transcript search ready before the first keystroke (hover, focus):
@@ -498,9 +500,15 @@ export const warmSearchIndex = () => {
   // Hover and focus can arrive together; main keeps the texts a while anyway.
   if (now - lastWarmup < REMOTE_SCORES_TTL_MS) return;
   lastWarmup = now;
-  // Transcript text may have changed since the last search.
-  remoteBodyScores.clear();
-  remoteExcerpts.clear();
+  // Only drop cached remote scores/excerpts when thread or transcript state
+  // actually changed since the last warmup.
+  const state = useOrionStore.getState();
+  if (state.threads !== lastWarmThreadsRef || state.transcripts !== lastWarmTranscriptsRef) {
+    lastWarmThreadsRef = state.threads;
+    lastWarmTranscriptsRef = state.transcripts;
+    remoteBodyScores.clear();
+    remoteExcerpts.clear();
+  }
   void window.orion?.warmThreadSearch?.().catch(() => {});
 };
 

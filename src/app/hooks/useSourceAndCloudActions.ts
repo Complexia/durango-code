@@ -310,12 +310,15 @@ export function useSourceAndCloudActions({
     cloudDeployPollStartRef.current[projectPath] = startedAt;
 
     let cancelled = false;
-    const timer = window.setInterval(() => {
+    let inFlight = false;
+    const poll = () => {
       if (Date.now() - startedAt > CLOUD_DEPLOY_POLL_TIMEOUT_MS) {
         window.clearInterval(timer);
         cloudDeployWatchRef.current.delete(projectPath);
         return;
       }
+      if (document.hidden || inFlight) return;
+      inFlight = true;
       void window.orion
         ?.getCloudAppState?.(projectPath)
         .then((result) => {
@@ -324,12 +327,18 @@ export function useSourceAndCloudActions({
         })
         .catch(() => {
           // A single failed poll is not worth surfacing; the next tick retries.
+        })
+        .finally(() => {
+          inFlight = false;
         });
-    }, CLOUD_DEPLOY_POLL_INTERVAL_MS);
+    };
+    const timer = window.setInterval(poll, CLOUD_DEPLOY_POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', poll);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
     };
   }, [activeWorkingDir, cloudApp?.status, recordCloudApp]);
 

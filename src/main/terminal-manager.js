@@ -679,11 +679,15 @@ export function registerTerminalManager({
         }
         // Exit is itself the terminal status signal; hook signals are moot now.
         disposeTerminalHookSignals(session);
-        // Evict exited PTY scrollback after a short grace window so finished
-        // sessions do not retain up to 400KB indefinitely in main-process memory.
+        // Evict exited PTY scrollback and map entry after a short grace window
+        // so finished sessions do not accumulate indefinitely in main memory.
         session.exitedScrollbackTimer = setTimeout(() => {
           session.exitedScrollbackTimer = null;
           clearTerminalScrollback(session);
+          if (terminalSessions.get(threadId) === session && session.exited) {
+            terminalSessions.delete(threadId);
+            terminalSessionEpochs.delete(threadId);
+          }
         }, TERMINAL_EXITED_SCROLLBACK_TTL_MS);
         session.exitedScrollbackTimer.unref?.();
         sendToAllWindows('terminal:exit', { threadId, exitCode: exitCode ?? null });

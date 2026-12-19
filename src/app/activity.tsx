@@ -1490,7 +1490,14 @@ export const useRunTicker = (enabled: boolean) => {
   const [, setTick] = useState(0);
   useEffect(() => {
     if (!enabled) return undefined;
-    const id = window.setInterval(() => setTick((value) => value + 1), 1000);
-    return () => window.clearInterval(id);
+    const tick = () => {
+      if (!document.hidden) setTick((value) => value + 1);
+    };
+    const id = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [enabled]);
 };

@@ -7,7 +7,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeFileAtomicSync } from './atomic-write.js';
+import { writeFileAtomic } from './atomic-write.js';
 
 let resolveDir = null;
 let filePath = null;
@@ -72,11 +72,9 @@ export const recordClaudeRateLimit = (message, now = Date.now()) => {
   if (!filePath || saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    try {
-      writeFileAtomicSync(filePath, JSON.stringify(limits));
-    } catch {
+    void writeFileAtomic(filePath, JSON.stringify(limits)).catch(() => {
       // Best effort: the next event writes again.
-    }
+    });
   }, 1000);
   saveTimer.unref?.();
 };

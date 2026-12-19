@@ -491,7 +491,12 @@ export const CodexQuestions = memo(({
           if (['user-input', 'done', 'error'].includes(event.payload?.type ?? '')) void refresh();
         })
       );
-      poll = window.setInterval(() => void refresh(), REMOTE_QUESTION_POLL_MS);
+      const pollTick = () => {
+        if (!document.hidden) void refresh();
+      };
+      poll = window.setInterval(pollTick, REMOTE_QUESTION_POLL_MS);
+      document.addEventListener('visibilitychange', pollTick);
+      unsubscribers.push(() => document.removeEventListener('visibilitychange', pollTick));
     }
     if (localIds.size > 0) {
       unsubscribers.push(

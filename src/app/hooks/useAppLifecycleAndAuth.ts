@@ -588,21 +588,29 @@ export function useAppLifecycleAndAuth({
   useEffect(() => {
     if (!settingsOpen || settingsTab !== 'computer-use') return undefined;
     let cancelled = false;
+    let inFlight = false;
     const refresh = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const state = await window.orion.getComputerUsePermissions();
         if (!cancelled) setComputerUsePerms(state);
       } catch {
         // main process unavailable; leave the last known state in place
+      } finally {
+        inFlight = false;
       }
     };
     void refresh();
-    const interval = window.setInterval(() => {
-      void refresh();
-    }, 3000);
+    const tick = () => {
+      if (!document.hidden) void refresh();
+    };
+    const interval = window.setInterval(tick, 3000);
+    document.addEventListener('visibilitychange', tick);
     return () => {
       cancelled = true;
       window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', tick);
     };
   }, [settingsOpen, settingsTab]);
 

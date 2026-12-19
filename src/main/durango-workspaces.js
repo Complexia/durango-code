@@ -964,6 +964,28 @@ export const pruneDurangoWorkspaces = ({ keep = [], only = [], dryRun = false, i
  */
 export const missingDurangoWorkspaces = (paths) => paths.filter((workspacePath) => !existsSync(workspacePath));
 
+/** Async variant for IPC polling so up to 500 path checks never block the main loop. */
+export const missingDurangoWorkspacesAsync = async (paths) => {
+  if (!Array.isArray(paths) || paths.length === 0) return [];
+  const missing = [];
+  const concurrency = 16;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < paths.length) {
+      const idx = cursor++;
+      const workspacePath = paths[idx];
+      try {
+        await fs.access(workspacePath);
+      } catch {
+        missing.push({ idx, workspacePath });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, paths.length) }, worker));
+  missing.sort((a, b) => a.idx - b.idx);
+  return missing.map((item) => item.workspacePath);
+};
+
 const mtimeMs = (filePath) => {
   try {
     return statSync(filePath).mtimeMs;

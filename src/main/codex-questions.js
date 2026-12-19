@@ -5,14 +5,36 @@ export const validQuestionAnswers = (questions, answers) =>
       values.every((value) => typeof value === 'string' && value.trim());
   });
 
+const COMPLETED_QUESTIONS_MAX_RUNS = 128;
+const COMPLETED_QUESTIONS_TTL_MS = 24 * 60 * 60 * 1000;
+
 // Keep only question data after a run ends, never its driver or transport.
 export const createCompletedCodexQuestions = () => {
   const runs = new Map();
+  const retainedAt = new Map();
   const sending = new Set();
+  const prune = (now = Date.now()) => {
+    for (const [runId, at] of retainedAt) {
+      if (now - at > COMPLETED_QUESTIONS_TTL_MS) {
+        runs.delete(runId);
+        retainedAt.delete(runId);
+      }
+    }
+    while (runs.size > COMPLETED_QUESTIONS_MAX_RUNS) {
+      const oldest = runs.keys().next().value;
+      runs.delete(oldest);
+      retainedAt.delete(oldest);
+    }
+  };
   return {
     retain(runId, requests) {
       const pending = requests.filter((request) => request.async);
-      if (pending.length) runs.set(runId, pending.map((request) => ({ ...request, runId })));
+      if (pending.length) {
+        runs.delete(runId);
+        runs.set(runId, pending.map((request) => ({ ...request, runId })));
+        retainedAt.set(runId, Date.now());
+        prune();
+      }
     },
     list(threadId) {
       return [...runs.values()].flat().filter((request) => threadId === undefined || request.threadId === threadId);
@@ -23,7 +45,10 @@ export const createCompletedCodexQuestions = () => {
       if (!request || !validQuestionAnswers(request.questions, answers)) return null;
       const remaining = requests.filter((entry) => entry !== request);
       if (remaining.length) runs.set(runId, remaining);
-      else runs.delete(runId);
+      else {
+        runs.delete(runId);
+        retainedAt.delete(runId);
+      }
       return request;
     },
     async deliver(runId, requestId, answers, text, driver) {
@@ -45,6 +70,9 @@ export const createCompletedCodexQuestions = () => {
         sending.delete(key);
       }
     },
-    clear() { runs.clear(); },
+    clear() {
+      runs.clear();
+      retainedAt.clear();
+    },
   };
 };

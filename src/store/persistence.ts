@@ -77,17 +77,20 @@ const getStore = (): OrionBoundStore => {
   return boundStore;
 };
 
-const memoryStorage = new Map<string, string>();
+const memoryStorage = new Map<string, string | StorageValue<unknown>>();
 export const ORION_STORE_NAME = 'orion-storage';
 
 // Streaming agent runs update the store many times per second, and zustand's
-// persist middleware serializes the whole store on every update. Debounce the
-// IPC/file write so tokens don't each trigger a full-store disk write; the
-// in-memory copy is always current.
+// persist middleware calls setItem on every update. Debounce BOTH the
+// JSON.stringify serialization and the IPC/file write so rapid state changes
+// don't repeatedly stringify the whole store synchronously on the renderer thread.
 const STORE_SAVE_DEBOUNCE_MS = 400;
-let pendingStoreValue: string | null = null;
+let pendingStoreValue: string | StorageValue<unknown> | null = null;
 let storeSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let storeSaveFlush: Promise<boolean> | null = null;
+
+const serializePendingStore = (value: string | StorageValue<unknown>): string =>
+  typeof value === 'string' ? value : JSON.stringify(value);
 
 export const flushOrionStoreSave = async (): Promise<boolean> => {
   if (storeSaveTimer !== null) {
@@ -101,7 +104,8 @@ export const flushOrionStoreSave = async (): Promise<boolean> => {
     while (pendingStoreValue !== null) {
       if (typeof window === 'undefined' || !window.orion?.saveStore) return false;
 
-      const value = pendingStoreValue;
+      const snapshot = pendingStoreValue;
+      const value = serializePendingStore(snapshot);
       let saved = false;
       try {
         saved = await window.orion.saveStore(value);
@@ -120,7 +124,7 @@ export const flushOrionStoreSave = async (): Promise<boolean> => {
       // A newer snapshot may have arrived while this one was being written.
       // Only clear the value that was actually persisted; the loop will drain
       // a replacement before reporting success.
-      if (pendingStoreValue === value) pendingStoreValue = null;
+      if (pendingStoreValue === snapshot) pendingStoreValue = null;
     }
     return true;
   })();
@@ -167,7 +171,7 @@ if (typeof window !== 'undefined') {
         storeSaveTimer = null;
       }
       try {
-        if (window.orion.saveStoreSync(latest)) {
+        if (window.orion.saveStoreSync(serializePendingStore(latest))) {
           pendingStoreValue = null;
           return;
         }
@@ -377,7 +381,11 @@ let lastPersistedState: unknown = null;
 export const orionStorage: PersistStorage<unknown> = {
   getItem: async (name) => {
     if (typeof window === 'undefined' || !window.orion?.loadStore) {
-      return parseStorageValue(memoryStorage.get(name) ?? null);
+      const cached = memoryStorage.get(name);
+      if (cached === undefined) return null;
+      return typeof cached === 'string'
+        ? parseStorageValue(cached)
+        : (cached as StorageValue<Partial<OrionState>>);
     }
 
     let stored: string | null = null;
@@ -405,9 +413,8 @@ export const orionStorage: PersistStorage<unknown> = {
     // partialize returns the same object while nothing it reads changed.
     if (storageValue.state === lastPersistedState) return;
     lastPersistedState = storageValue.state;
-    const value = JSON.stringify(storageValue);
-    memoryStorage.set(name, value);
-    pendingStoreValue = value;
+    memoryStorage.set(name, storageValue);
+    pendingStoreValue = storageValue;
 
     if (typeof window === 'undefined' || !window.orion?.saveStore) {
       return;

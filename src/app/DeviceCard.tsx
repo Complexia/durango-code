@@ -104,8 +104,15 @@ export const DeviceCard: React.FC<{ threadId: string }> = ({ threadId }) => {
 
   React.useEffect(() => {
     if (!deviceId || collapsed) return undefined;
-    const timer = window.setInterval(() => setNow(Date.now()), 5000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (!document.hidden) setNow(Date.now());
+    };
+    const timer = window.setInterval(tick, 5000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [deviceId, collapsed]);
 
   if (!active) return null;

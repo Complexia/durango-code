@@ -105,8 +105,15 @@ const DevServersSettings = React.memo(function DevServersSettings({ formatBytes 
 
   React.useEffect(() => {
     void refresh();
-    const interval = window.setInterval(() => void refresh(), POLL_INTERVAL_MS);
-    return () => window.clearInterval(interval);
+    const tick = () => {
+      if (!document.hidden) void refresh();
+    };
+    const interval = window.setInterval(tick, POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [refresh]);
 
   React.useEffect(() => {

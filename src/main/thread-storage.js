@@ -1972,7 +1972,7 @@ export const readThreadsForSync = async (ids) => {
         entry = current;
         raw = await readThreadRawOf(entry);
       }
-      results.push({ thread: assertThread(JSON.parse(raw)), version: syncVersionOf(entry) });
+      results.push({ thread: assertThread(JSON.parse(raw)), raw, version: syncVersionOf(entry) });
     } catch (error) {
       results.push({ id, version: syncVersionOf(entry), error: error instanceof Error ? error.message : String(error) });
     }

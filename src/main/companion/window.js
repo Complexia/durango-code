@@ -37,7 +37,6 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
   let preferencesQueue = Promise.resolve();
   let savedSettings = companionSettings();
   let publishTimer;
-  let hiddenCheck;
   const speechSupported = supported && Number(process.getSystemVersion().split('.')[0]) >= 26;
   const status = () => ({
     visible: Boolean(panel),
@@ -65,12 +64,8 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
     if (JSON.stringify(next) === lastStatus) return;
     lastStatus = JSON.stringify(next);
     sendToAllWindows('companion:status', next);
-    clearInterval(hiddenCheck);
-    if (next.phase === 'live' || next.phase === 'starting') {
-      hiddenCheck = setInterval(() => {
-        if (app.isHidden() || !panel?.isVisible()) session?.stop();
-      }, 500);
-      hiddenCheck.unref();
+    if ((next.phase === 'live' || next.phase === 'starting') && (app.isHidden() || !panel?.isVisible())) {
+      session?.stop();
     }
   };
   const changed = () => {
@@ -338,6 +333,7 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
       if (!speechSupported) savedSettings = { ...savedSettings, screen: true, audio: false, mic: false };
       if (Number.isFinite(saved?.anchor?.x) && Number.isFinite(saved?.anchor?.y)) anchor = saved.anchor;
       app.on('before-quit', () => { quitting = true; });
+      app.on('hide', () => { session?.stop(); });
       for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(event, displaysChanged);
       for (const event of ['lock-screen', 'suspend', 'user-did-resign-active']) powerMonitor.on(event, reset);
       if (saved?.visible === true) show(true);

@@ -1477,22 +1477,46 @@ export const claudeModelsFromCatalog = (cacheFile) => {
   });
 };
 
+let claudeModelsCatalogCache = { dir: null, stamp: null, at: 0, models: [] };
+
 // The catalog file most recently fetched belongs to the account Claude Code
 // is signed in to now. The embedded-terminal pseudo-model rides along.
 export const listClaudeModels = async () => {
   if (!(await checkCommandAvailable('claude'))) return [];
   try {
     const catalogDir = claudeModelCatalogDir();
-    const files = (await fs.readdir(catalogDir)).filter((name) => name.endsWith('.json'));
+    const files = (await fs.readdir(catalogDir)).filter((name) => name.endsWith('.json')).sort();
+    const stats = await Promise.all(
+      files.map(async (name) => {
+        try {
+          const info = await fs.stat(path.join(catalogDir, name));
+          return `${name}:${info.size}:${info.mtimeMs}`;
+        } catch {
+          return `${name}:missing`;
+        }
+      })
+    );
+    const stamp = stats.join('|');
+    if (
+      claudeModelsCatalogCache.dir === catalogDir &&
+      claudeModelsCatalogCache.stamp === stamp &&
+      Date.now() - claudeModelsCatalogCache.at < 60_000
+    ) {
+      return claudeModelsCatalogCache.models;
+    }
     let latest = null;
-    for (const name of files) {
-      try {
-        const parsed = await readJsonFile(path.join(catalogDir, name));
-        if (!latest || (Number(parsed?.fetchedAt) || 0) > (Number(latest?.fetchedAt) || 0)) latest = parsed;
-      } catch {}
+    const parsedFiles = await Promise.all(
+      files.map((name) => readJsonFile(path.join(catalogDir, name)).catch(() => null))
+    );
+    for (const parsed of parsedFiles) {
+      if (parsed && (!latest || (Number(parsed?.fetchedAt) || 0) > (Number(latest?.fetchedAt) || 0))) {
+        latest = parsed;
+      }
     }
     const models = claudeModelsFromCatalog(latest);
-    return models.length > 0 ? [...models, claudeCodeCliModel] : [];
+    const result = models.length > 0 ? [...models, claudeCodeCliModel] : [];
+    claudeModelsCatalogCache = { dir: catalogDir, stamp, at: Date.now(), models: result };
+    return result;
   } catch {
     return [];
   }
@@ -1807,6 +1831,7 @@ export const configureAgentModelsCache = (filePath, { discoverers = agentModelDi
 // it: the next request still answers from it while a fresh discovery runs,
 // and a discovery already in flight is not committed.
 export const invalidateAgentModelsCache = () => {
+  claudeModelsCatalogCache = { dir: null, stamp: null, at: 0, models: [] };
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
   agentModelsDiscoveryIsFresh = false;

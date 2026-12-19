@@ -332,11 +332,13 @@ export function registerBotsIpc({
   const botProjectsWithKeys = async ({ local }) =>
     Promise.all(botProjects().map(async (project) => ({ ...project, ...(await botProjectIdentity(project, { local })) })));
   const botProjectKeys = async ({ local }) => {
+    const projects = getConfiguredProjects().filter((project) => typeof project?.id === 'string');
+    const resolved = await Promise.all(
+      projects.map(async (project) => [project.id, (await botProjectIdentity(project, { local })).key])
+    );
     const out = {};
-    for (const project of getConfiguredProjects()) {
-      if (typeof project?.id !== 'string') continue;
-      const identity = await botProjectIdentity(project, { local });
-      if (identity.key) out[project.id] = identity.key;
+    for (const [id, key] of resolved) {
+      if (key) out[id] = key;
     }
     return out;
   };
