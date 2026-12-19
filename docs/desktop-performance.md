@@ -28,12 +28,13 @@ Set these environment variables before launching the app. Values outside the sup
 | --- | --- | --- |
 | `DURANGO_BOT_LANES` | 3 | Concurrent bot replies, from 1 to 8. Higher values can increase provider usage. |
 | `DURANGO_TERMINAL_REPLAY_CHARS` | 400000 | Characters kept per terminal for reattachment, from 32000 to 4000000. |
-| `DURANGO_PERF` | off | Set to `1` for main-process RSS and event loop p99 and maximum delay every 30 seconds. The sampler resolution is 20 ms. |
+| `DURANGO_PERF` | off | Set to `1` for 30-second main-process telemetry: RSS and heap/external/ArrayBuffer MiB, event loop p99 and max delay (20 ms resolution), boot milestones, top IPC channels and subprocess spawns (command basename only), and stalls ≥50 ms. |
 
 For renderer timings, set `localStorage.setItem('durango.performance', '1')` in the desktop developer console and reload. Inspect the Performance timeline or run the following in the console.
 
 ```js
+window.__durangoPerf?.summary()
 performance.getEntriesByType('measure').filter(entry => entry.name.startsWith('durango.'))
 ```
 
-The measurements cover navigation to the hydrated frame, local turn preparation to dispatch and first text, grouping visible runs, and Find. Turn timings start after transcript loading. Each series resets after 100 samples and contains no prompts or file paths. Use `localStorage.removeItem('durango.performance')` and reload to turn it off.
+The measurements cover navigation to the hydrated frame, local turn preparation to dispatch and first text, grouping visible runs, Find, markdown parsing, chunk flushes, scroll anchor capture, thread saves (with estimated payload bytes), and Chromium long tasks (`longtask`). Turn timings start after transcript loading. Each series keeps a bounded ring of 100 samples and contains no prompts, CLI arguments, or file paths. Use `localStorage.removeItem('durango.performance')` and reload to turn it off.

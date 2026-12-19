@@ -24,6 +24,7 @@ import {
   inspectDeployProject,
 } from '../src/main/durango-deploy-watcher.js';
 import { createUsageStore } from '../src/main/usage-stats.js';
+import { createDesktopPerfMonitor } from '../src/main/desktop-performance.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -338,6 +339,103 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
+}
+
+// 7. desktop-performance: zero-overhead when disabled; tracks boot milestones,
+// IPC handle/on latency + stalls, and ChildProcess spawn basenames without
+// leaking file paths or CLI arguments when enabled.
+{
+  const disabledHandlers = new Map();
+  const disabledIpc = {
+    handle(channel, fn) { disabledHandlers.set(channel, fn); },
+    on(channel, fn) { disabledHandlers.set(`on:${channel}`, fn); },
+  };
+  const origHandle = disabledIpc.handle;
+  const origOn = disabledIpc.on;
+  const disabledMonitor = createDesktopPerfMonitor({ enabled: false });
+  disabledMonitor.instrumentIpcMain(disabledIpc);
+  assert.strictEqual(disabledIpc.handle, origHandle, 'disabled monitor must not wrap ipcMain.handle');
+  assert.strictEqual(disabledIpc.on, origOn, 'disabled monitor must not wrap ipcMain.on');
+
+  let clock = 100;
+  const fakeHandlers = new Map();
+  const fakeOns = new Map();
+  const fakeIpc = {
+    handle(channel, fn) { fakeHandlers.set(channel, fn); },
+    on(channel, fn) { fakeOns.set(channel, fn); },
+  };
+  const fakeListeners = new Map();
+  function FakeChildProcess() {}
+  FakeChildProcess.prototype.once = function (event, fn) {
+    fakeListeners.set(event, fn);
+  };
+  FakeChildProcess.prototype.spawn = function () {
+    return 0;
+  };
+  const fakeCp = { ChildProcess: FakeChildProcess };
+
+  const monitor = createDesktopPerfMonitor({
+    enabled: true,
+    stallThresholdMs: 50,
+    now: () => clock,
+  });
+  monitor.instrumentIpcMain(fakeIpc);
+  monitor.instrumentChildProcess(fakeCp);
+  monitor.markBoot('main-eval');
+  clock += 42;
+  monitor.markBoot('app-ready');
+
+  fakeIpc.handle('storage:load', async () => {
+    clock += 12;
+    return { ok: true };
+  });
+  fakeIpc.handle('git:getState', async () => {
+    clock += 75;
+    return { ok: true };
+  });
+  fakeIpc.handle('broken:channel', async () => {
+    clock += 5;
+    throw new Error('boom');
+  });
+  fakeIpc.on('terminal:input', () => {
+    clock += 2;
+  });
+
+  await fakeHandlers.get('storage:load')({});
+  await fakeHandlers.get('git:getState')({});
+  await assert.rejects(() => fakeHandlers.get('broken:channel')({}), /boom/);
+  fakeOns.get('terminal:input')({});
+
+  const proc = new FakeChildProcess();
+  proc.spawn({ file: '/usr/local/bin/git', args: ['git', 'status', '/secret/user/path'] });
+  clock += 65;
+  fakeListeners.get('exit')(0);
+
+  const snap = monitor.snapshot({ topN: 5 });
+  assert.equal(snap.boot['main-eval'], 100);
+  assert.equal(snap.boot['app-ready'], 142);
+  assert.equal(typeof snap.memory.heapUsedMiB, 'number');
+  assert.equal(typeof snap.memory.externalMiB, 'number');
+  assert.equal(snap.ipc.totalCalls, 4);
+  assert.equal(snap.ipc.topByTotalMs[0].name, 'git:getState');
+  assert.equal(snap.ipc.topByTotalMs[0].maxMs, 75);
+  const broken = snap.ipc.topByTotalMs.find((item) => item.name === 'broken:channel');
+  assert.equal(broken?.errors, 1);
+
+  assert.equal(snap.spawns.totalSpawns, 1);
+  assert.equal(snap.spawns.topByCount[0].name, 'git', 'spawn tracker records command basename only');
+  assert.equal(snap.spawns.topByCount[0].maxMs, 65);
+  assert.ok(!JSON.stringify(snap).includes('/secret/user/path'), 'snapshot must never contain paths or args');
+
+  assert.equal(snap.stalls.count, 2, 'tracks IPC and spawn stalls >= 50ms');
+  monitor.resetIntervalCounters();
+  const afterReset = monitor.snapshot();
+  assert.equal(afterReset.ipc.totalCalls, 0);
+  assert.equal(afterReset.spawns.totalSpawns, 0);
+  assert.equal(afterReset.stalls.count, 0);
+
+  monitor.dispose();
+  assert.equal(FakeChildProcess.prototype.spawn.name, '', 'dispose restores original ChildProcess.prototype.spawn');
 }
 
 console.log('test-main-perf: ok');

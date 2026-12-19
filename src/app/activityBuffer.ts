@@ -1,4 +1,5 @@
 import type { AgentActivity } from '../store';
+import { measureDesktop, perfStart } from './desktopPerformance';
 
 export type ActivityInput = Omit<AgentActivity, 'id' | 'ts'>;
 
@@ -181,7 +182,9 @@ export class MessageChunkBuffer {
       if (entry?.deliver !== deliver) return;
       this.pending.delete(key);
       window.clearTimeout(entry.timer);
+      const flushStart = perfStart();
       this.append(threadId, messageId, entry.text);
+      measureDesktop('chunk-flush', flushStart);
     };
     this.pending.set(key, { text: chunk, timer: window.setTimeout(deliver, delay), deliver });
   }

@@ -1769,11 +1769,18 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       nextStartId = earlierPageStart();
     }
 
+    let anchor: ReturnType<typeof captureScrollAnchor> = null;
+    if (!chatPinnedRef.current) {
+      const anchorStart = perfStart();
+      anchor = captureScrollAnchor(element);
+      measureDesktop('scroll-anchor', anchorStart);
+    }
+
     chatScrollPositionsRef.current.set(threadId, {
       top: element.scrollTop,
       pinned: chatPinnedRef.current,
       windowStartId: nextStartId,
-      anchor: chatPinnedRef.current ? null : captureScrollAnchor(element),
+      anchor,
     });
     setWindowStartId(nextStartId);
   }, [

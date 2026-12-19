@@ -1,7 +1,7 @@
 // Must stay the first import: pins the internal app name and legacy userData
 // path before any other module evaluates (see docs/durango-rebrand.md).
 import './main/pin-app-identity.js';
-import { monitorDesktop } from './main/desktop-performance.js';
+import { installDesktopPerfHooks, markMainBoot, monitorDesktop } from './main/desktop-performance.js';
 // Then: a launch that is really a `durango-code` CLI call (/usr/bin/durango-code
 // on Linux is this app) runs the bundled CLI and exits.
 import './main/run-cli-from-argv.js';
@@ -1490,6 +1490,8 @@ const getBrowserManagerInstance = () => {
   return browserManager;
 };
 setBrowserReplWorkerSource(browserReplWorkerSource);
+installDesktopPerfHooks({ ipcMain });
+markMainBoot('main-eval');
 const handleBrowserIpc = (channel, action) => {
   ipcMain.handle(channel, async (_event, input) => {
     try {
@@ -1801,6 +1803,7 @@ let unsubscribeAntigravityPlanTier = null;
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(async () => {
+  markMainBoot('app-ready');
   monitorDesktop();
   // Reinforce the internal app name (helps in some dev launch scenarios). It
   // must stay "Orion": see ./main/app-identity.js.
@@ -2090,6 +2093,7 @@ app.whenReady().then(async () => {
 
   // Open the window as early as possible right after protocol registration.
   createWindow();
+  markMainBoot('window-created');
 
   if (process.platform === 'darwin') {
     companion.start();
@@ -2860,6 +2864,7 @@ ipcMain.handle('storage:loadThreadShells', async (_event, input) => {
         return false;
       }),
     ]);
+    markMainBoot('first-hydrate');
     return { ok: true, value, recovery };
   } catch (error) {
     console.error('storage:loadThreadShells error', error);

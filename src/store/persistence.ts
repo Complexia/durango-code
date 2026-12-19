@@ -1,4 +1,5 @@
 import { getStorageHealth, markThreadLoadFailed, resetStorageHealth, updateStorageHealth } from './storageHealth';
+import { measureDesktop, perfStart } from '../app/desktopPerformance';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { PersistStorage, StorageValue } from 'zustand/middleware';
 import {
@@ -1146,8 +1147,12 @@ export const flushOrionThreadsSave = async (): Promise<boolean> => {
   const generation = storageGeneration;
   const journalAtStart = journalRevision;
   const save = (async () => {
+    const saveStart = perfStart();
     try {
       const saved = await window.orion.saveThreads(patch);
+      if (saveStart >= 0) {
+        measureDesktop('save-threads', saveStart, patch.upserts.length ? retainedBytes(patch.upserts) : 0);
+      }
       if (generation !== storageGeneration) return false;
       if (!saved) throw new Error('Thread patch was not acknowledged.');
       if (journalAtStart === journalRevision) writeRecovery(null);

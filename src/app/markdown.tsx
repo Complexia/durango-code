@@ -22,6 +22,7 @@ import { MermaidBlock } from './MermaidBlock';
 import { chatIdFromReference, chatReferencePattern, knownDurangoChat, knownDurangoChats, knownDurangoChatUrl } from './durangoChats';
 import { BotRefLink, BotRefsContext, parseBotRefHref, remarkBotRefs } from './botRefs';
 import { openRemoteLinkedFileInCode, type RemoteLinkedFileTarget } from './remoteLinkedFiles';
+import { measureDesktop, perfStart } from './desktopPerformance';
 
 // Candidate base directories (in priority order) used to resolve relative
 // media paths that agents emit in markdown — the thread's project path, plus
@@ -945,9 +946,15 @@ export const normalizeMarkdownLocalTargets = (content: string): string => {
   return changed ? result : content;
 };
 
+const MarkdownParseMeasureEnd: React.FC<{ start: number }> = ({ start }) => {
+  measureDesktop('markdown-parse', start);
+  return null;
+};
+
 // The rendered blocks of one markdown document, without a container, so the
 // segments of a streaming message can share one `.markdown-content`.
 const MarkdownBlocks: React.FC<{ content: string; pathPreviews?: boolean; refLinks?: boolean }> = React.memo(({ content, pathPreviews = true, refLinks = false }) => {
+  const parseStart = perfStart();
   const normalized = normalizeMarkdownLocalTargets(content);
   return (
     <MarkdownSourceContext.Provider value={normalized}>
@@ -967,6 +974,7 @@ const MarkdownBlocks: React.FC<{ content: string; pathPreviews?: boolean; refLin
       >
         {normalized}
       </ReactMarkdown>
+      {parseStart >= 0 ? <MarkdownParseMeasureEnd start={parseStart} /> : null}
     </MarkdownSourceContext.Provider>
   );
 });
