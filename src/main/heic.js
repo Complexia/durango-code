@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -50,11 +51,15 @@ const convertWithSips = async (inputPath, outputPath) => {
 };
 
 // Everywhere else: libheif compiled to WebAssembly. It is loaded at run time
-// (not bundled into the main bundle) and forge.config.js copies it into the
-// packaged app as its own module, because it is LGPL-licensed.
+// (not bundled into the main bundle) and forge.config.js copies the raw .wasm
+// + JS loader into the packaged app as its own module, because it is LGPL.
 let libheifModule = null;
 const loadLibheif = () => {
-  libheifModule ??= require('libheif-js/wasm-bundle');
+  if (!libheifModule) {
+    const libheifFactory = require('libheif-js/libheif-wasm/libheif.js');
+    const wasmPath = require.resolve('libheif-js/libheif-wasm/libheif.wasm');
+    libheifModule = libheifFactory({ wasmBinary: fsSync.readFileSync(wasmPath) });
+  }
   return libheifModule;
 };
 

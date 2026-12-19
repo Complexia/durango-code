@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const {
+  pruneElectronLocales,
   prunePackagedBuild,
   restoreSpawnHelperPermissions,
   shouldCopyNodePtyEntry,
@@ -245,6 +246,46 @@ try {
       assetsIcon.equals(publicIcon),
       'assets/icon.png (dev/deb) and public/icon.png (packaged/renderer) must stay identical',
     );
+    assert.ok(
+      publicIcon.length < 150 * 1024,
+      `public/icon.png should stay optimized (<150 KiB), got ${publicIcon.length} bytes`,
+    );
+    assert.ok(
+      Array.isArray(forgeConfig.packagerConfig.afterExtract) && forgeConfig.packagerConfig.afterExtract.length > 0,
+      'packagerConfig.afterExtract must prune unused Electron locales',
+    );
+  }
+
+  // 6. Electron Chromium locale pruning across Linux/Windows and macOS.
+  {
+    const linuxExtract = path.join(tmpRoot, 'electron-linux');
+    writeFiles(linuxExtract, {
+      'locales/en-US.pak': 'keep',
+      'locales/en-US.pak.info': 'keep-info',
+      'locales/fr.pak': 'drop',
+      'locales/de.pak': 'drop',
+      'locales/ja.pak': 'drop',
+    });
+    assert.equal(pruneElectronLocales(linuxExtract, 'linux'), 3);
+    assert.deepEqual(listRelativeFiles(linuxExtract), [
+      'locales/en-US.pak',
+      'locales/en-US.pak.info',
+    ]);
+
+    const macExtract = path.join(tmpRoot, 'electron-darwin');
+    writeFiles(macExtract, {
+      'Electron.app/Contents/Resources/en.lproj/InfoPlist.strings': 'keep',
+      'Electron.app/Contents/Resources/Base.lproj/MainMenu.nib': 'keep',
+      'Electron.app/Contents/Resources/fr.lproj/InfoPlist.strings': 'drop',
+      'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj/locale.pak': 'keep',
+      'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/zh_CN.lproj/locale.pak': 'drop',
+    });
+    assert.equal(pruneElectronLocales(macExtract, 'darwin'), 2);
+    assert.deepEqual(listRelativeFiles(macExtract), [
+      'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj/locale.pak',
+      'Electron.app/Contents/Resources/Base.lproj/MainMenu.nib',
+      'Electron.app/Contents/Resources/en.lproj/InfoPlist.strings',
+    ]);
   }
 
   console.log('Packaging prune tests passed.');

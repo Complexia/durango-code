@@ -1339,7 +1339,7 @@ const createWindow = ({ show = true } = {}) => {
         }
       : {};
 
-  const appIcon = getCachedAppIcon();
+  const appIcon = process.platform === 'darwin' ? undefined : getCachedAppIcon();
 
   // Create the browser window.
   const mainWindow = new BrowserWindow({
@@ -1350,7 +1350,7 @@ const createWindow = ({ show = true } = {}) => {
     show,
     ...(show ? {} : { paintWhenInitiallyHidden: true }),
     title: PRODUCT_DISPLAY_NAME,
-    icon: appIcon,
+    ...(appIcon ? { icon: appIcon } : {}),
     backgroundColor: '#101012',
     ...macWindowChrome,
     webPreferences: {
@@ -2163,9 +2163,11 @@ app.whenReady().then(async () => {
         { role: 'help', submenu: [] },
       ])
     );
-    const dockIcon = getCachedAppIcon();
-    if (!dockIcon.isEmpty()) {
-      app.dock.setIcon(dockIcon);
+    if (!app.isPackaged) {
+      const dockIcon = getCachedAppIcon();
+      if (!dockIcon.isEmpty()) {
+        app.dock.setIcon(dockIcon);
+      }
     }
   }
 

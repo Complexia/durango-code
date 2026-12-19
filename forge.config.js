@@ -4,6 +4,7 @@ const path = require('node:path');
 const { FusesPlugin } = require('@electron-forge/plugin-fuses');
 const { FuseV1Options, FuseVersion } = require('@electron/fuses');
 const {
+  pruneElectronLocales,
   prunePackagedBuild,
   restoreSpawnHelperPermissions,
   shouldCopyNodePtyEntry,
@@ -67,6 +68,18 @@ module.exports = {
       NSSpeechRecognitionUsageDescription:
         'Companion uses on-device speech recognition to follow your conversation.',
     },
+    // Drop unused Chromium locales from the extracted Electron distribution
+    // before ASAR packaging and code signing (~40-45 MB unpacked savings).
+    afterExtract: [
+      (extractPath, _electronVersion, platform, _arch, callback) => {
+        try {
+          pruneElectronLocales(extractPath, platform);
+          callback();
+        } catch (error) {
+          callback(error);
+        }
+      },
+    ],
     osxSign: {
       identity: macSigningIdentity,
       hardenedRuntime: true,
@@ -132,8 +145,8 @@ module.exports = {
         for (const file of [
           'package.json',
           'LICENSE',
-          'wasm-bundle.js',
-          'libheif-wasm/libheif-bundle.js',
+          'libheif-wasm/libheif.js',
+          'libheif-wasm/libheif.wasm',
           'libheif-wasm/LICENSE',
         ]) {
           fs.mkdirSync(path.dirname(path.join(libheifTarget, file)), { recursive: true });
@@ -244,6 +257,11 @@ module.exports = {
         // `build` can specify multiple entry builds, which can be Main process, Preload scripts, Worker process, etc.
         // If you are familiar with Vite configuration, it will look really familiar.
         build: [
+          {
+            entry: 'src/main-boot.js',
+            config: 'vite.main.config.mjs',
+            target: 'main',
+          },
           {
             // `entry` is just an alias for `build.lib.entry` in the corresponding file of `config`.
             entry: 'src/main.js',

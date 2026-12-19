@@ -25,6 +25,7 @@ import {
 } from '../src/main/durango-deploy-watcher.js';
 import { createUsageStore } from '../src/main/usage-stats.js';
 import { createDesktopPerfMonitor } from '../src/main/desktop-performance.js';
+import { enableMainCompileCache, resolveCompileCacheDir } from '../src/main/compile-cache.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -436,6 +437,38 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   monitor.dispose();
   assert.equal(FakeChildProcess.prototype.spawn.name, '', 'dispose restores original ChildProcess.prototype.spawn');
+}
+
+// 8. compile-cache: resolves packaged, dev, custom ORION_DEV_USER_DATA, and opt-out paths cleanly.
+{
+  const liveDir = '/Users/me/Library/Application Support/Orion';
+  assert.equal(
+    resolveCompileCacheDir({ isPackaged: true, userData: liveDir, env: {} }),
+    path.join(liveDir, 'v8-compile-cache'),
+  );
+  assert.equal(
+    resolveCompileCacheDir({ isPackaged: false, userData: liveDir, env: {} }),
+    path.join('/Users/me/Library/Application Support/Orion (dev)', 'v8-compile-cache'),
+  );
+  assert.equal(
+    resolveCompileCacheDir({ isPackaged: false, userData: liveDir, env: { ORION_DEV_USER_DATA: '/tmp/custom-dev' } }),
+    path.join(path.resolve('/tmp/custom-dev'), 'v8-compile-cache'),
+  );
+  assert.equal(
+    resolveCompileCacheDir({ isPackaged: true, userData: liveDir, env: { ORION_DISABLE_COMPILE_CACHE: '1' } }),
+    null,
+  );
+  const calls = [];
+  enableMainCompileCache({
+    isPackaged: true,
+    userData: liveDir,
+    env: {},
+    enableCompileCache: (dir) => {
+      calls.push(dir);
+      return { status: 1 };
+    },
+  });
+  assert.deepEqual(calls, [path.join(liveDir, 'v8-compile-cache')]);
 }
 
 console.log('test-main-perf: ok');

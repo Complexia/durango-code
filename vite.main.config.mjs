@@ -8,6 +8,7 @@ export default defineConfig({
     __DURANGO_RELEASE_NOTES__: JSON.stringify(process.env.DURANGO_RELEASE_NOTES ?? '[]'),
   },
   build: {
+    target: 'node24',
     rollupOptions: {
       // node-pty is a native module (prebuilt .node + spawn-helper binary);
       // it must stay external so it resolves from node_modules at runtime
@@ -18,7 +19,14 @@ export default defineConfig({
       // external rather than inlining it into main.js.
       // node:sqlite is a builtin the forge vite plugin's externals list
       // predates; without this the dev build stubs it out and fails.
-      external: ['node-pty', 'node:sqlite', 'libheif-js', 'libheif-js/wasm-bundle'],
+      external: [
+        'node-pty',
+        'node:sqlite',
+        'libheif-js',
+        'libheif-js/wasm-bundle',
+        'libheif-js/libheif-wasm/libheif.js',
+        'libheif-js/libheif-wasm/libheif.wasm',
+      ],
     },
   },
 });

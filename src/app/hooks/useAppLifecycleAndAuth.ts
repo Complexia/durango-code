@@ -321,13 +321,10 @@ export function useAppLifecycleAndAuth({
       setAppUpdateBusy(false);
     });
 
-    // Automatic checks stay silent when they fail: right after login Orion is
-    // usually running before the network is, and a failed check is not an
-    // update failure. The main process retries on its own schedule.
-    void window.orion?.checkForAppUpdate?.({ background: true }).catch(() => {});
-
-    // Connectivity returning is the earliest moment a startup check can
-    // succeed; re-check right away instead of waiting out the retry delay.
+    // Startup update checks are deferred by scheduleAppUpdateChecks() in the
+    // main process so electron-updater does not contend with boot hydration.
+    // Connectivity returning is the earliest moment a previously offline check
+    // can succeed; re-check right away instead of waiting out the retry delay.
     const handleOnline = () => {
       void window.orion?.checkForAppUpdate?.({ background: true }).catch(() => {});
     };

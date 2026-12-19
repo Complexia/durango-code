@@ -191,8 +191,57 @@ const prunePackagedBuild = (buildPath, platform, arch) => {
   restoreSpawnHelperPermissions(ptyDir, platform);
 };
 
+const KEPT_CHROMIUM_PAK_LOCALES = new Set(['en-US.pak', 'en-US.pak.info']);
+const KEPT_MAC_LPROJ_DIRS = new Set(['en.lproj', 'en_US.lproj', 'Base.lproj']);
+
+/**
+ * Removes unused Electron/Chromium locale resources from the extracted
+ * Electron distribution before app packaging/signing (Durango Code is
+ * English-only; drops ~40-45 MB of unused .pak / .lproj files).
+ */
+const pruneElectronLocales = (extractPath, platform) => {
+  if (!extractPath || !fs.existsSync(extractPath)) return 0;
+  let removed = 0;
+
+  if (platform === 'darwin') {
+    const resourceDirs = [
+      path.join(extractPath, 'Electron.app', 'Contents', 'Resources'),
+      path.join(
+        extractPath,
+        'Electron.app',
+        'Contents',
+        'Frameworks',
+        'Electron Framework.framework',
+        'Versions',
+        'A',
+        'Resources',
+      ),
+    ];
+    for (const dir of resourceDirs) {
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.name.endsWith('.lproj') || KEPT_MAC_LPROJ_DIRS.has(entry.name)) continue;
+        fs.rmSync(path.join(dir, entry.name), { recursive: true, force: true });
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  const localesDir = path.join(extractPath, 'locales');
+  if (!fs.existsSync(localesDir)) return 0;
+  for (const entry of fs.readdirSync(localesDir, { withFileTypes: true })) {
+    if (!entry.name.endsWith('.pak') && !entry.name.endsWith('.pak.info')) continue;
+    if (KEPT_CHROMIUM_PAK_LOCALES.has(entry.name)) continue;
+    fs.rmSync(path.join(localesDir, entry.name), { recursive: true, force: true });
+    removed += 1;
+  }
+  return removed;
+};
+
 module.exports = {
   isTargetPrebuildDir,
+  pruneElectronLocales,
   prunePackagedBuild,
   restoreSpawnHelperPermissions,
   shouldCopyNodePtyEntry,

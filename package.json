@@ -3,7 +3,7 @@
   "productName": "Durango Code",
   "version": "1.0.307",
   "description": "Durango Code - Agentic IDE",
-  "main": ".vite/build/main.js",
+  "main": ".vite/build/main-boot.js",
   "desktopName": "durango-code.desktop",
   "private": true,
   "engines": {

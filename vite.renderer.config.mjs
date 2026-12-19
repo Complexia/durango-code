@@ -38,7 +38,10 @@ export const rendererDevCspPlugin = () => ({
 // https://vitejs.dev/config
 export default defineConfig({
   plugins: [react(), rendererDevCspPlugin()],
-  build: { rollupOptions: { input: ['index.html', 'companion.html'] } },
+  build: {
+    target: 'chrome136',
+    rollupOptions: { input: ['index.html', 'companion.html'] },
+  },
   optimizeDeps: {
     exclude: ['monaco-editor'],
   },
