@@ -63,25 +63,30 @@ durango-code pr reopen <number> --json
 ```
 
 `pr update-branch` may intentionally leave a conflicted merge in progress.
-Resolve it, test, commit, and use `pr push` before rechecking mergeability.
+Resolve and test the merge. Commit and use `pr push` only when authorized, then recheck mergeability.
 
 ## Parallel workspaces, changes, and landing (Durango Source)
 
 ```sh
-durango-code ws new <name> [--from <rev>] [--repo <dir>] [--copy-env] --json   # default: main on Source
+durango-code ws new <name> [--target <target>…] [--from <rev>] [--repo <dir>] [--copy-env | --no-copy-env] --json   # starts from main on Source and copies ignored local env files by default
 durango-code ws new <name> --change <changeId> --json   # pick up an open change
 durango-code ws list --json
 durango-code ws path <name>
+durango-code ws deps --target <target>
+durango-code ws check [name] [--verify | --full] [--target <target>…]
+durango-code ws sync [name]
+durango-code ws serve <name>
+durango-code ws stop <name>
 durango-code ws run <name> -- <command…>
 durango-code ws rm <name> [--force] --json
-durango-code change create --title <title> --description-file <path|-> [--public-description <text>] [--base <rev>] [--no-checks] --json
+durango-code change create --title <title> --description-file <path|-> [--public-description <text>] [--base <rev>] --json
 durango-code change create --title <title> --description <text> --json   # a one-line description instead of a file
 durango-code change create --snapshot --json
-durango-code change amend [changeId] [--title <title>] [--description-file <path|->] [--public-description <text>] [--no-checks] --json   # .publicDescriptionReminder: new edits touch a public prefix, public description left as is
+durango-code change amend [changeId] [--title <title>] [--description-file <path|->] [--public-description <text>] --json   # .publicDescriptionReminder: new edits touch a public prefix, public description left as is
 durango-code change show [changeId] --json
 durango-code change attach <image…> --json        # screenshots for the description: .attachments[].markdown
 durango-code change list --status open|queued|landed|abandoned [--kind change|snapshot] [--limit 50] --json
-durango-code change revert <changeId> --json       # opens a revert change; land it
+durango-code change revert <changeId> --json       # opens a revert change
 durango-code change log [changeId] --json          # .revisions[]: rev, op, oid, baseOid, actor, checks, title
 durango-code change diff [changeId] [--from N] [--to M] --json   # interdiff: .files, .diff, .baseChanged
 durango-code change restore [changeId] --rev N --json            # rev N's content again, as a new revision
@@ -92,11 +97,11 @@ durango-code blame <path> [--rev <branch|oid|r123>] --json      # .ranges[]: sta
 durango-code revert <r123|oid|chg_…> --json        # change revert, by commit
 durango-code commit -m "<subject>" [-m "<body>"] [--amend] --json   # local commit + private draft change (stacks)
 durango-code sl [--all] --json                     # .main, .base, .commits[] (bottom up): changeId, kind, status, rev, inSync
-durango-code change create --stack [--description-file <path|->] [--title <t>] [--no-checks] --json   # .changes[] bottom up
+durango-code change create --stack [--description-file <path|->] [--title <t>] --json   # .changes[] bottom up
 durango-code change approve [changeId] --json      # alias: durango-code approve <changeId>
 durango-code change unqueue <changeId> --json      # alias: durango-code land --cancel <changeId>
 durango-code change abandon [changeId] --json
-durango-code land [changeIds…] [--no-checks] [--no-wait] [--title <title>] --json
+durango-code land [changeIds…] [--no-wait] [--title <title>] --json
 durango-code land --cancel <changeId> --json
 durango-code train status --json
 durango-code train --once [--dry-run] --json
@@ -109,54 +114,24 @@ durango-code projection attach <prefix> --repo <name-or-id> --seed-source <oid> 
 durango-code projection sync [<prefix>|--all] --json
 ```
 
-Workspaces live in `~/.durango/ws/<repo>/<name>` (`DURANGO_WS_ROOT`), get a
-port block and `.durango/ws.env`, and clone dependencies copy-on-write from the
-base checkout. Changes are built from the working tree relative to its base
-commit, so there is nothing to commit first. Finish a task with `change create`:
-when `[approval].auto_land` is enabled in `durango.toml`, eligible changes
-auto-land to `main` automatically (don't pass `--no-auto-land` unless the user
-asked to keep changes open); otherwise run `land` when the user asks. Production
-deploys follow each target's `deploy_gate` (`"none"`, `"green"`, or `"manual"`);
-promote manual targets (`deploys promote`) or ship prod hotfixes (`deploys
-hotfix`) only when the user asks.
-`deploys [--watch]` shows each target's live commit and the recent deploys
-from main for repositories that merge on the server (`[train] runner =
-"server"`); `--watch` follows them until nothing runs or waits.
-`deploys retry [target…]` redeploys targets whose last deploy failed (none
-named: all of them) at the newest main, with every change not live yet, and
-starts the runner in the background like `land` (`--no-deploy` skips that); a
-named target that is live, waiting or deploying exits `1` (`not_retryable`).
-Every commit Durango Source makes for a change is kept as a numbered revision
-(`change log`, `change diff`, `change restore`), and every landed commit gets
-a number per branch, `r<seq>` (`log`, `show`, `history`, `blame`, `revert`
-take it, an oid, or a change id). Stacks: in a workspace, `commit -m` commits
-the working tree locally and saves it as a private `draft` change stacked on
-the previous commit's draft; the commit carries a `Durango-Change-Id: chg_…`
-trailer, so `commit --amend` (or a plain `git commit --amend` that keeps the
-trailer, synced by the next `commit`) amends the same change. `change create
---stack` opens each commit base..HEAD as its own change, bottom up (needs a
-clean tree; adds trailers to plain git commits; checks every commit first and
-records each change in `.durango/stack.json` as it opens, so running it again
-after a failure resumes instead of opening a commit twice); land them with
-`land <id…>`. `commit`, `commit --amend` and `change create --stack` refuse
-(`unsupported_paths`) commits holding paths a change can't (submodules,
-nested repositories) before sending anything.
-`land` with no id refuses (`stacked_commits`) to squash a stack into one change.
-`land` puts the change on the train and waits until it is merged and live
-(exit `0`), rejected (exit `1`, `code: "rejected"` with `rejection.code`
-`checks_failed`/`deploy_failed`/`already_applied`/`parent_not_landed`), merged
-but a `deploy_from = "main"` target failed afterwards (exit `1`,
-`deploy_failed_after_merge`), or conflicting (exit `3`:
-the tree is merged onto the new tip; resolve `conflictFiles` and run it
-again). Refusals before queueing exit `1` with a JSON `code`
-(`checks_failed`, `needs_approval`, `leak_detected`, `public_dependency`,
-`public_description_required`, `parent_not_landed`, `wrong_branch`, `not_open`,
-`snapshot_not_landable`, `no_changes`). `train` is run by the repository owner;
-`train --dry-run` checks and prints the deploy plan without deploying,
-landing, or rejecting. `train status` shows the departure, queue, and last
-result without driving the train. A train stopped by SIGINT/SIGTERM records
-the check or deploy it killed as `skipped` ("interrupted") and rejects nothing;
-its changes stay on the train. `run` passes vault values to the child process only.
+See `durango-workspaces` for setup, approval and landing rules. A change
+uses the working tree relative to its base commit. Check the change status
+after creation because eligible changes can auto-land.
+
+- `deploys --changes` shows what is ahead of production.
+- `deploys --watch` follows deployments and reports each target's live commit.
+- `deploys retry [target…]` retries failed targets. Omitting targets selects
+  all failed deployments, so name the intended ones.
+
+Use `change log`, `change diff` and `change restore` for numbered revisions.
+Use `r<seq>`, an object ID or a change ID for landed history. For stacks,
+`commit -m` saves a private draft and `change create --stack` opens one change
+per commit, bottom up. Check `sl` and specify the intended IDs when landing.
+
+`land` normally waits for the merge. Check the change status on failure.
+Exit 3 indicates a conflict. Resolve the listed files and repeat affected
+checks. A post-merge deployment failure can leave the change merged.
+Check each target's live revision separately. Manual targets require promotion.
 
 ## Deployments and configuration
 
@@ -179,14 +154,12 @@ files into the vault only with `--env-sync` or `--env-file`.
 durango-code environment list --json
 durango-code environment create <name> --slug <slug> --json
 durango-code preview configure --enable --pull-request-previews --ttl 72 --json
-durango-code env list --environment production --json
-durango-code env push <file> --environment production --json
-printf '%s' "$VALUE" | durango-code env set NAME --stdin --environment production --json
-durango-code env reveal NAME --environment production
+durango-code env list --environment <slug> --json
+durango-code env push <file> --environment <slug> --json
+printf '%s' "$VALUE" | durango-code env set NAME --stdin --environment <slug> --json
 ```
 
-Prefer `env push` or `env set --stdin`; keep secret values out of argv and
-output. Preview environments should normally be limited to open pull requests.
+Use `env set --stdin` for individual secrets. Keep secret values out of arguments and output. Do not copy local env files into production. Preview environments should normally be limited to open pull requests.
 
 ## Services, domains, and storage
 
@@ -197,6 +170,7 @@ durango-code service configure <name> --no-deploy-on-push --json
 durango-code service deploy <name> --json
 durango-code domain list --json
 durango-code domain add <hostname> --json
+durango-code domain verify <hostname> --json
 durango-code domain primary <hostname> --json
 durango-code domain add <hostname> --service <name> --json
 durango-code bucket list --json
@@ -233,6 +207,16 @@ records a D1 Time Travel bookmark first and returns `.bookmark` and
 `.restoreCommand`. File downloads and uploads use 15-minute storage links.
 Reads need write access to the project (token scope `cloud:read`).
 
+## Notes
+
+Use `durango-code notes --help` for hierarchy, imports, archiving and restore options.
+
+```sh
+durango-code notes list --query "<query>" --json
+durango-code notes get <id-or-url> --json
+durango-code notes update <id-or-url> --section "<heading>" --body "<text>" --append --json
+```
+
 ## Plans
 
 ```sh
@@ -241,8 +225,7 @@ durango-code plan update <id-or-link> <plan.html> --json
 ```
 
 The plan must be non-empty HTML no larger than 5 MB. The result contains the
-opaque plan `id`, unlisted public `url`, and `revision`. Upload only for an
-explicit user request for a plan, and always return the URL to that user.
+opaque plan `id`, unlisted public `url`, and `revision`. Upload only when the user requests a shareable link. Return the exact URL.
 
 `plan update` replaces the HTML behind an existing link and keeps the link.
 It accepts the share link or the bare id, requires the account that published

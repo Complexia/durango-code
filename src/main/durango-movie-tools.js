@@ -182,7 +182,7 @@ export const movieMcpToolDefinitions = (accessModeOrOptions) => {
 /** System-prompt hint for Claude runs (claude-driver.js). */
 export const MOVIE_PROMPT_HINT = [
   '# Creator Studio Movie Editor',
-  'You have direct access to the user\'s Creator Studio Movie Editor canvases through `mcp__orion__list_movie_canvases`, `mcp__orion__get_movie_canvas`, `mcp__orion__create_movie_canvas`, `mcp__orion__pull_movie_canvas`, `mcp__orion__apply_movie_canvas_ops`, and `mcp__orion__publish_movie_render`. When the user pastes a `durango.sh/studio/movie-editor/<id>` link (private to their account), pass it directly as `canvasId` to `get_movie_canvas` or `pull_movie_canvas` instead of opening it in a browser. Use `pull_movie_canvas` to sync a canvas and its media into a local Remotion 4 workspace, edit and render locally (inspecting stills or launching Remotion Studio to verify), and call `publish_movie_render` to push finished renders straight back onto the live canvas (large/slow uploads continue in the background and return a `jobId` with live progress — call `publish_movie_render({ jobId })` again until finished rather than downscaling the video).',
+  'Pass a Movie Editor URL or canvas ID to `get_movie_canvas` for inspection or `pull_movie_canvas` for local Remotion edits. Verify the render locally. Use `publish_movie_render` only for a requested upload to the intended canvas. If it returns a `jobId`, poll with that ID and preserve the original quality.',
 ].join('\n');
 
 const MAX_RESULT_CHARS = 80_000;
@@ -1048,13 +1048,7 @@ export const runMovieTool = async (name, rawArgs = {}, { accessMode, clientOverr
         lines.push(
           `Template files: ${scaffolded.length} written${preserved.length ? `, ${preserved.length} existing preserved` : ''}.`,
           '',
-          'Next steps:',
-          `  cd ${JSON.stringify(workspaceDir)}`,
-          '  npm install   # (or bun install)',
-          '  npx remotion studio',
-          '  npx remotion still src/index.ts Cut out/frame.png --frame=0',
-          '  npx remotion render src/index.ts Cut out/render.mp4',
-          `  # Then publish back with publish_movie_render { filePath: ${JSON.stringify(path.join(workspaceDir, 'out', 'render.mp4'))} }`
+          'For local editing, check canvas.json and the composition in src/. Use the project package manager and the scripts in package.json to preview or render. Verify the final video before any requested upload.'
         );
         return { ok: true, text: clip(lines.join('\n'), MAX_RESULT_CHARS) };
       }
