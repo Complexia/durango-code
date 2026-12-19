@@ -456,6 +456,7 @@ try {
     const replCalls = [];
     const timelineEvents = [];
     const synthRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Bulk archive 5 rows',
       tab: 't1',
       savePlaybook: true,
@@ -509,6 +510,7 @@ try {
     // 4a-bis. synthesize_repl rejected on turn 1 when NO repetitive loop exists
     let prematureReplRan = false;
     const prematureSynthRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Bulk archive rows',
       tab: 't1',
       playbookStore,
@@ -541,6 +543,7 @@ try {
     let gatedReplRan = false;
     let approvalPreviewSeen = null;
     const gatedCancelRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Bulk archive rows',
       tab: 't1',
       previewMutations: true,
@@ -588,6 +591,7 @@ try {
     // Clamp runRepl timeout_ms to remaining deadline (< 20_000) & escalate immediately on Take Over
     let observedClampedTimeout = 0;
     const takeOverReplRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Bulk archive rows',
       tab: 't1',
       timeoutMs: 3_000,
@@ -633,6 +637,7 @@ try {
     // 4b. synthesize_repl is blocked in readOnly mode (never invokes runRepl)
     let replRanInReadOnly = false;
     const roSynthRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Read items',
       tab: 't1',
       readOnly: true,
@@ -680,6 +685,7 @@ try {
     };
 
     const autoResumeRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Read account plan status',
       tab: 'c1',
       target: 'chrome',
@@ -718,6 +724,7 @@ try {
     // 5b. Mutation Blast-Radius Approval: cancelling blocks runStep and returns user_cancelled_mutation
     let destructiveStepRan = false;
     const cancelMutationPromise = runBrowserGoal({
+      model: 'test/planner',
       goal: 'Delete the staging project',
       tab: 't1',
       previewMutations: true,
@@ -757,6 +764,7 @@ try {
     // 5c. Mutation Blast-Radius Approval: approving executes runStep and succeeds
     let approvedStepRan = false;
     const approveMutationPromise = runBrowserGoal({
+      model: 'test/planner',
       goal: 'Delete the staging project',
       tab: 't1',
       previewMutations: true,

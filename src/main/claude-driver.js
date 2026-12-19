@@ -310,9 +310,9 @@ export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, sessio
     tools: [
       tool(
         'spawn_subagent',
-        'Spawn a Durango Code subagent on a specific model to perform a task. Blocks until the subagent finishes and returns its final report. Safe to call multiple times in one message — parallel calls run their subagents concurrently. Use for delegating work to another model or to a model the user asks for, whether by @-mention or by name ("review this with gpt-6.1-sol"). Prefer it to running that model\'s CLI yourself.',
+        'Spawn a Durango Code subagent on a specific model to perform a task. Blocks until the subagent finishes and returns its final report. Safe to call multiple times in one message — parallel calls run their subagents concurrently. Use for delegating work to another model or to a model the user asks for, whether by @-mention or by name. Prefer it to running that model\'s CLI yourself.',
         {
-          model: z.string().describe('Target model: model id (e.g. "codex:gpt-5.6-sol"), slug, or label'),
+          model: z.string().describe('Target model ID, slug, or label'),
           prompt: z
             .string()
             .describe('Complete, self-contained task for the subagent, including all context it needs and what to report back'),

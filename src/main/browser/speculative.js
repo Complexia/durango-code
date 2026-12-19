@@ -254,6 +254,8 @@ const normalizeGuards = (raw) => {
 };
 
 export const normalizeBatchStepArgs = (actionName, stepArgs) => {
+  // Saved and model-generated steps cannot opt into screenshot inference.
+  if (actionName === 'click') delete stepArgs.spatial_model;
   if (actionName === 'wait_for') {
     applyAlias(stepArgs, 'url_includes', ['url', 'urlIncludes']);
     applyAlias(stepArgs, 'text_gone', ['textGone']);

@@ -35,6 +35,7 @@ import {
   BROWSER_TOOL_NAMES,
   READ_ONLY_BROWSER_TOOL_NAMES,
   browserMcpToolDefinitions,
+  builtinBrowserTips,
   runBrowserTool,
   setBrowserManager,
 } from '../src/main/browser-tools.js';
@@ -53,6 +54,7 @@ try {
       {
         action: 'click',
         query: 'Accept cookies',
+        spatial_model: 'test/vision',
         if_text: 'Cookie Policy|Privacy Banner',
         if_not_text: 'Preferences Saved',
         if_url_includes: 'example.com',
@@ -64,6 +66,7 @@ try {
     );
     assert.equal(stepNorm.actionName, 'click');
     assert.equal(stepNorm.stepArgs.if_text, undefined, 'control keys stripped from downstream stepArgs');
+    assert.equal(stepNorm.stepArgs.spatial_model, undefined);
     assert.equal(stepNorm.stepArgs.expect, undefined);
     assert.equal(stepNorm.stepArgs.optional, undefined);
     assert.equal(stepNorm.optional, true);
@@ -472,6 +475,7 @@ try {
     // 4a. CAPTCHA escalates immediately with 0 LLM calls
     let llmCalledOnCaptcha = 0;
     const captchaRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Read dashboard',
       tab: 't1',
       inspectState: async () => ({
@@ -495,6 +499,7 @@ try {
     // 4b. Read-only mode blocks mutating steps emitted by the model synchronously
     let mutatingToolReached = false;
     const roRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Inspect current page',
       tab: 't1',
       readOnly: true,
@@ -539,6 +544,7 @@ try {
     // 4c. Take Over / Revoke propagates immediately without retrying
     let turnCount = 0;
     const takeOverRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Click save',
       tab: 't1',
       inspectState: async () => ({ url: 'https://app.example.com', outline: '- button "Save" [ref=e1]', refs: [] }),
@@ -557,6 +563,7 @@ try {
     // 4d. Duplicate-step stall detection
     let stallTurns = 0;
     const stallRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Click stubborn button',
       tab: 't1',
       maxTurns: 6,
@@ -608,6 +615,7 @@ try {
     };
 
     const firstRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Open workspace settings and read plan tier',
       url: 'https://app.example.com/home',
       playbook: 'read-plan-tier',
@@ -615,7 +623,8 @@ try {
       playbookStore: store,
       inspectState: async () => simState,
       runStep: simRunStep,
-      complete: async ({ turn }) => {
+      complete: async ({ turn, model }) => {
+        assert.equal(model, 'test/planner');
         cortexCalls += 1;
         if (turn === 1) {
           return JSON.stringify({
@@ -664,6 +673,7 @@ try {
     });
     const actions = [];
     const runGoal = (goal, playbook) => runBrowserGoal({
+      model: 'test/planner',
       goal, playbook, tab: 't1', playbookStore: store,
       inspectState: async () => simState,
       runStep: async (tool) => { actions.push(tool); return { ok: true }; },
@@ -685,6 +695,10 @@ try {
   // PART 5: End-to-End Wiring via browser-tools.js (`browser_batch`, `browser_run`, `browser_playbook`)
   // =========================================================================
   {
+    const skill = await fs.readFile(new URL('../assets/bundled-skills/durango-browser-use/SKILL.md', import.meta.url), 'utf8');
+    for (const instructions of [skill, builtinBrowserTips()]) {
+      assert.doesNotMatch(instructions, /spawn_subagent|fast subagent/i);
+    }
     assert.ok(BROWSER_TOOL_NAMES.includes('browser_run'), 'browser_run registered');
     assert.ok(BROWSER_TOOL_NAMES.includes('browser_playbook'), 'browser_playbook registered');
     assert.deepEqual(
@@ -795,6 +809,61 @@ try {
       browserMode: 'builtin',
       playbookStore: store,
     };
+
+    // No model means no planning, navigation, repair, or visual inference.
+    {
+      const requests = [];
+      const observe = { ...ctx, cortexComplete: async ({ model }) => {
+        requests.push(model);
+        return '{"unhealable":true}';
+      } };
+      for (const model of [undefined, '   ']) {
+        const result = await runBrowserTool('browser_run', {
+          goal: 'Inspect', url: 'https://demo.example.com/done', model,
+        }, observe);
+        assert.equal(result.data.reason, 'model_required');
+        assert.equal(result.data.llmCalls, 0);
+        assert.equal(currentUrl, 'https://demo.example.com/start');
+      }
+
+      const broken = await store.save({
+        origin: currentUrl, name: 'Broken workflow',
+        steps: [{ action: 'click', name: 'Missing control' }],
+      });
+      const replay = { action: 'run', id: broken.id, tab: 't1' };
+      const send = mockTab.cdp.send;
+      let captures = 0;
+      mockTab.hasCanvas = true;
+      mockTab.cdp.send = async (method, params) => {
+        if (method === 'Page.captureScreenshot') captures++;
+        return send(method, params);
+      };
+      try {
+        const click = await runBrowserTool('browser_click', {
+          tab: 't1', name: 'Missing control', spatial_fallback: true,
+        }, observe);
+        assert.match(click.text, /No element matched/);
+        assert.equal(captures, 0);
+        for (const model of [undefined, 'test/planner']) {
+          const result = await runBrowserTool('browser_run', {
+            goal: 'Inspect', playbook: broken.id, tab: 't1', model,
+          }, observe);
+          assert.equal(result.ok, false);
+          assert.equal(result.data.usedPlaybook, true);
+          assert.equal(result.data.llmCalls, 0);
+        }
+        assert.equal((await runBrowserTool('browser_playbook', replay, observe)).ok, false);
+        const missing = await runBrowserTool('browser_playbook', { ...replay, heal: true }, observe);
+        assert.match(missing.text, /explicit model/);
+        assert.deepEqual(requests, []);
+        await runBrowserTool('browser_playbook', { ...replay, heal: true, model: 'test/repair' }, observe);
+        assert.deepEqual(requests, ['test/repair']);
+      } finally {
+        mockTab.cdp.send = send;
+        delete mockTab.hasCanvas;
+        await runBrowserTool('browser_playbook', { action: 'delete', id: broken.id }, ctx);
+      }
+    }
 
     // Three semantic actions with intermediate guards & assertions. Private
     // snapshots must not hide earlier mutations from the final returned diff.
@@ -911,6 +980,7 @@ try {
     const roGoalRun = await runBrowserTool(
       'browser_run',
       {
+        model: 'test/planner',
         url: 'https://demo.example.com/start',
         goal: 'Read the welcome heading',
         read_only: true,
@@ -943,6 +1013,7 @@ try {
     const roZeroStepRun = await runBrowserTool(
       'browser_run',
       {
+        model: 'test/planner',
         tab: 't1',
         goal: 'Report the top 3 items on this page',
         read_only: true,
@@ -987,6 +1058,7 @@ try {
     const roAutoTopRun = await runBrowserTool(
       'browser_run',
       {
+        model: 'test/planner',
         url: 'https://demo.example.com/start',
         goal: 'Report the top 3 story titles',
         read_only: true,
@@ -1009,6 +1081,7 @@ try {
 
     // Non-secret failed playbook save (no valid URL and 0 steps) explicitly reports playbook_not_saved=<reason>
     const unsavedRun = await runBrowserGoal({
+      model: 'test/planner',
       goal: 'Answer from blank state',
       savePlaybook: true,
       playbookStore: store,
@@ -1028,6 +1101,7 @@ try {
     const e2eRun = await runBrowserTool(
       'browser_run',
       {
+        model: 'test/planner',
         tab: 't1',
         goal: 'Click Continue to reach Done Page',
         playbook: 'demo-continue',
@@ -1130,6 +1204,7 @@ try {
     const pivotRun = await runBrowserTool(
       'browser_run',
       {
+        model: 'test/planner',
         tab: 't1',
         target: 'builtin',
         goal: 'Try pivoting to Chrome',

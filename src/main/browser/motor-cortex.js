@@ -3,7 +3,7 @@
 // - Provider resolution (Durango inference -> Vercel AI Gateway -> env overrides)
 // - Tiny sliding context window (~2k–4k tokens) with strict untrusted-content framing
 // - Speculative 2–6 step batches with inline guards & expect assertions
-// - 0-LLM playbook replay first + surgical single-step auto-healing
+// - Deterministic playbook replay, with opt-in repair via browser_playbook
 // - Deterministic CAPTCHA / 2FA / login-wall escalation & Take Over / Read-Only enforcement
 //
 // Pure Node ESM using standard global `fetch` (zero Electron / zero `bun` dependency).
@@ -1011,7 +1011,7 @@ const resolveBatchMutationPreview = ({ rawSteps, refMetaMap, origin = '', fallba
 /**
  * Executes a high-level browser goal end-to-end:
  * 1. Replays a saved playbook only when the caller supplies its exact ID
- * 2. Runs the fast Browser Motor Cortex speculative loop (2-6 steps per LLM turn)
+ * 2. Plans new goals only with an explicitly selected inference model
  * 3. Compiles & saves a clean playbook when requested (never if secrets were touched)
  */
 export const runBrowserGoal = async ({
@@ -1024,7 +1024,6 @@ export const runBrowserGoal = async ({
   extract = null,
   savePlaybook = false,
   usePlaybook = true,
-  heal = true,
   readOnly = false,
   model = null,
   maxTurns = CORTEX_DEFAULT_MAX_TURNS,
@@ -1193,7 +1192,9 @@ export const runBrowserGoal = async ({
     return { resumed: false, handoff };
   };
 
-  // --- Phase 1: Try 0-LLM deterministic playbook replay first ----------------
+  // Replaying a saved workflow does not authorize inference or a new plan.
+  model = typeof model === 'string' ? model.trim() : '';
+
   let existingPlaybook = null;
   // A custom name on a save request names the new recording. A saved
   // workflow is selected only by its explicit host::slug ID.
@@ -1275,19 +1276,6 @@ export const runBrowserGoal = async ({
       runStep,
       inspectState,
       pollIntervalMs,
-      persistPlaybook: (updated) => store.save(updated),
-      healStep:
-        heal !== false && !readOnly
-          ? (healArgs) =>
-              healPlaybookStep({
-                ...healArgs,
-                model,
-                complete,
-                env,
-                sources,
-                fetchImpl,
-              })
-          : null,
     });
     totalStepsExecuted += replayRes.stepsRun ?? 0;
     totalLlmCalls += replayRes.llmCalls ?? 0;
@@ -1309,37 +1297,28 @@ export const runBrowserGoal = async ({
       });
     }
 
-    if (replayRes.status === 'blocked') {
-      return finalize({
-        ok: false,
-        status: 'escalate',
-        reason: 'blocked',
-        message: replayRes.reason,
-        usedPlaybook: true,
-        playbookId: existingPlaybook.id,
-        stepsExecuted: totalStepsExecuted,
-        llmCalls: totalLlmCalls,
-        turns: 0,
-        activeTab,
-        latencyMs: Date.now() - startedAt,
-      });
-    }
-    // If an explicitly requested playbook had a validation error (missing required params), surface it directly.
-    if (playbook && replayRes.status === 'validation_error') {
-      return finalize({
-        ok: false,
-        status: 'validation_error',
-        reason: replayRes.reason,
-        message: replayRes.reason,
-        usedPlaybook: true,
-        playbookId: existingPlaybook.id,
-        stepsExecuted: totalStepsExecuted,
-        llmCalls: totalLlmCalls,
-        turns: 0,
-        activeTab,
-        latencyMs: Date.now() - startedAt,
-      });
-    }
+    const blocked = replayRes.status === 'blocked';
+    return finalize({
+      ok: false,
+      status: blocked ? 'escalate' : replayRes.status || 'failed',
+      reason: blocked ? 'blocked' : replayRes.reason,
+      message: replayRes.reason || 'Playbook replay failed.',
+      usedPlaybook: true,
+      playbookId: existingPlaybook.id,
+      stepsExecuted: totalStepsExecuted,
+      llmCalls: totalLlmCalls,
+      turns: 0,
+      activeTab,
+      latencyMs: Date.now() - startedAt,
+    });
+  }
+
+  if (!model) {
+    return finalize({
+      ok: false, status: 'invalid', reason: 'model_required',
+      message: 'Use browser_batch or browser_repl for this goal. Separate inference requires a user-requested model.',
+      stepsExecuted: 0, llmCalls: 0, turns: 0, activeTab, latencyMs: Date.now() - startedAt,
+    });
   }
 
   // --- Phase 2: Initial URL navigation if provided ---------------------------

@@ -29,8 +29,8 @@
 const buildSpawnSubagentTool = (backgroundSubagents) => ({
   name: 'spawn_subagent',
   description: backgroundSubagents
-    ? 'Spawn a Durango Code subagent on a specific model to perform a task. Returns as soon as the subagent has started; it keeps running in the background, and wait_subagents collects its final report (never spawn it again to get the report). To run several, spawn them all first, then call wait_subagents. Use for delegating work to another model or to a model the user asks for, whether by @-mention or by name ("review this with gpt-6.1-sol"). Prefer it to running that model\'s CLI yourself.'
-    : 'Spawn a Durango Code subagent on a specific model to perform a task. Blocks until the subagent finishes and returns its final report. Safe to call multiple times in one message — parallel calls run their subagents concurrently. Use for delegating work to another model or to a model the user asks for, whether by @-mention or by name ("review this with gpt-6.1-sol"). Prefer it to running that model\'s CLI yourself.',
+    ? 'Spawn a Durango Code subagent on a specific model to perform a task. Returns as soon as the subagent has started; it keeps running in the background, and wait_subagents collects its final report (never spawn it again to get the report). To run several, spawn them all first, then call wait_subagents. Use for delegating work to another model or to a model the user asks for, whether by @-mention or by name. Prefer it to running that model\'s CLI yourself.'
+    : 'Spawn a Durango Code subagent on a specific model to perform a task. Blocks until the subagent finishes and returns its final report. Safe to call multiple times in one message — parallel calls run their subagents concurrently. Use for delegating work to another model or to a model the user asks for, whether by @-mention or by name. Prefer it to running that model\'s CLI yourself.',
   // INTENTIONAL, NOT A BUG — do not remove this annotation; it has been
   // wrongly "fixed" by automated review before. Claude-Code-derived clients
   // (grok) only run MCP tool calls from one assistant message concurrently
@@ -47,7 +47,7 @@ const buildSpawnSubagentTool = (backgroundSubagents) => ({
     properties: {
       model: {
         type: 'string',
-        description: 'Target model: model id (e.g. "codex:gpt-5.6-sol"), slug, or label',
+        description: 'Target model ID, slug, or label',
       },
       prompt: {
         type: 'string',

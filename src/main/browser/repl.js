@@ -646,6 +646,8 @@ export const createBrowserReplManager = ({
 
       const rawArgs = payload?.args && typeof payload.args === 'object' ? payload.args : {};
       const canonicalArgs = normalizeToolArgs(rawArgs);
+      // Synthesized scripts cannot opt into screenshot inference.
+      if (toolName === 'browser_click') delete canonicalArgs.spatial_model;
 
       const rawResult = await runTool(toolName, canonicalArgs, {
         ...call.callerContext,

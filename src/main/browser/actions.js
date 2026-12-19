@@ -2331,7 +2331,9 @@ export const clickAction = async (tab, args, { signal, requiresDomChange } = {})
       resolved = await resolveRefOrSemantic(tab, args, { kind: 'click', semanticContext });
     } catch (semanticErr) {
       const targetQuery = String(args.query || args.name || '').trim();
+      const spatialModel = typeof args.spatial_model === 'string' ? args.spatial_model.trim() : '';
       const canSpatial =
+        spatialModel &&
         semanticErr.code === 'NO_SEMANTIC_MATCH' &&
         args.within === undefined && args.nth === undefined && args.strict !== true &&
         Boolean(targetQuery) &&
@@ -2345,6 +2347,7 @@ export const clickAction = async (tab, args, { signal, requiresDomChange } = {})
           }));
       if (!canSpatial) throw semanticErr;
       const grounded = await groundSpatialTarget({
+        model: spatialModel,
         tab,
         target: targetQuery,
         signal,

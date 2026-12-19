@@ -362,7 +362,11 @@ export const BROWSER_TOOLS = [
         },
         spatial_fallback: {
           type: 'boolean',
-          description: 'Use fast multimodal spatial GUI grounding if semantic DOM targeting finds no match (ideal for <canvas>, WebGL, maps, or unlabelled icons; auto-enabled on canvas pages unless false).',
+          description: 'Allow visual targeting on any page if semantic targeting fails. Requires spatial_model.',
+        },
+        spatial_model: {
+          type: 'string',
+          description: 'Only set for user-requested vision inference. Sends a screenshot to this model on a visual page when semantic targeting fails. Direct browser_click only.',
         },
         capture_clipboard: {
           type: 'boolean',
@@ -634,7 +638,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_run',
-    description: `Execute a multi-step browser goal fast using saved playbooks, speculative pipelines, and the Browser Motor Cortex. Use browser_playbook list/get to inspect workflows. Supply an exact ID to replay one. Without an ID, the model chooses steps from the goal. Escalates immediately on CAPTCHA, 2FA, login walls, or user Take Over. Pass save_playbook: true to record a clean flow. ${UNTRUSTED_NOTE}`,
+    description: `Replay an exact playbook ID locally. For new goals use browser_batch or browser_repl unless the user requested a separate inference model. Supplying model sends browser context to that model for planning. Escalates immediately on CAPTCHA, 2FA, login walls, or user Take Over. Pass save_playbook: true to record a clean flow. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -655,7 +659,7 @@ export const BROWSER_TOOLS = [
         save_playbook: { type: 'boolean', description: 'Compile and save a clean non-secret trajectory as a reusable playbook on success.' },
         use_playbook: { type: 'boolean', description: 'Allow replay of an explicitly specified playbook ID (default true).' },
         read_only: { type: 'boolean', description: 'Restrict execution strictly to read-only inspection steps (blocks all mutating actions).' },
-        model: { type: 'string', description: 'Optional inference model override for the Motor Cortex.' },
+        model: { type: 'string', description: 'Only set for user-requested inference. Required for goals without a playbook ID.' },
         max_turns: {
           type: 'integer',
           minimum: 1,
@@ -683,7 +687,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_playbook',
-    description: `Manage and replay deterministic browser playbooks and built-in developer dashboard route maps (0-LLM replay + auto-heal). Actions: "list" saved playbooks, "get" full details, "run" a playbook with \`params\` (optionally healing broken steps), "delete" a playbook, or "routes" to look up curated deep-link URLs for GitHub, Stripe, Cloudflare, Railway, Vercel, Linear, AWS, and App Store Connect. ${UNTRUSTED_NOTE}`,
+    description: `Manage and replay deterministic browser playbooks and built-in developer dashboard route maps. Actions: "list" saved playbooks, "get" full details, "run" a playbook with \`params\` (optionally healing broken steps), "delete" a playbook, or "routes" to look up curated deep-link URLs for GitHub, Stripe, Cloudflare, Railway, Vercel, Linear, AWS, and App Store Connect. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -718,7 +722,8 @@ export const BROWSER_TOOLS = [
           enum: ['builtin', 'chrome'],
           description: 'Which browser target to use when a playbook opens a tab.',
         },
-        heal: { type: 'boolean', description: 'Enable surgical single-step auto-healing via Motor Cortex if a replay step breaks (default true).' },
+        heal: { type: 'boolean', description: 'Allow model-assisted repair of a broken step (default false). Requires model.' },
+        model: { type: 'string', description: 'User-requested model for repair. Repair sends browser context to this model.' },
         read_only: { type: 'boolean', description: 'Enforce read-only execution when running a playbook.' },
       },
       required: ['action'],
@@ -1012,9 +1017,8 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref (prefer semantic targets + `waitFor({ textGone: ... })` across async React re-renders). Scope repeated controls with `within: { role: "row", text: "Beta" }` or pass an explicit zero-based `nth`. Pass `capture_clipboard: true` to `browser_click` (or use `browser_clipboard` / `page.clipboard()`) for SPA "Copy JSON"/"Copy CSV" buttons. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps, pack them into a speculative `browser_batch` (with `if_present`/`if_text`/`if_url_includes` guards, `optional: true`, and `expect` assertions); use `browser_run` for fast goal-level execution (0-LLM saved playbook replay + Motor Cortex speculative loop), `browser_playbook` for curated developer dashboard route maps and saved playbooks, `browser_fill` for multi-field forms, and `browser_repl` for JS loops or complex branching.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref (prefer semantic targets + `waitFor({ textGone: ... })` across async React re-renders). Scope repeated controls with `within: { role: "row", text: "Beta" }` or pass an explicit zero-based `nth`. Pass `capture_clipboard: true` to `browser_click` (or use `browser_clipboard` / `page.clipboard()`) for SPA "Copy JSON"/"Copy CSV" buttons. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps, pack them into a speculative `browser_batch` (with `if_present`/`if_text`/`if_url_includes` guards, `optional: true`, and `expect` assertions); use `browser_playbook` for curated developer dashboard route maps and saved playbooks, `browser_fill` for multi-field forms, and `browser_repl` for JS loops or complex branching.',
     '- Network-First Read for SPAs & dashboards: JSON/GraphQL responses (including direct JSON document navigations) are captured passively and scoped to the current page by default (`all_pages: true` for history)—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
-    '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (built-in tabs also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use; Chrome tabs stay open across turns so the user can finish CAPTCHAs, logins, or forms).`,
   ].join('\n');
 
@@ -2452,6 +2456,8 @@ const runBrowserToolUnscrubbed = async (
         if (action === 'run') {
           const lookup = typeof args.id === 'string' ? args.id.trim() : '';
           if (!lookup) return fail('browser_playbook action "run" requires an exact playbook ID from list.');
+          const repairModel = typeof args.model === 'string' ? args.model.trim() : '';
+          if (args.heal === true && !repairModel) return fail('Playbook repair requires an explicit model.');
           const found = await store.get(lookup, { origin: typeof args.origin === 'string' ? args.origin : '', exactId: true });
           if (!found) return fail('No matching playbook ID for this origin. Use browser_playbook list.');
           const effectiveReadOnly = args.read_only === true || accessMode === 'read-only';
@@ -2506,8 +2512,8 @@ const runBrowserToolUnscrubbed = async (
             inspectState: (request) => inspectTabState({ ...request, caller, resolveOpts }),
             persistPlaybook: (updated) => store.save(updated),
             healStep:
-              args.heal !== false && !effectiveReadOnly
-                ? (healArgs) => healPlaybookStep({ ...healArgs, complete: cortexComplete })
+              args.heal === true && repairModel && !effectiveReadOnly
+                ? (healArgs) => healPlaybookStep({ ...healArgs, model: repairModel, complete: cortexComplete })
                 : null,
           });
           if (!replayRes.ok) {
