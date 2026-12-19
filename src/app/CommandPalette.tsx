@@ -87,7 +87,7 @@ export const scoreCommandAction = (
   return total;
 };
 
-export const CommandPalette: React.FC<CommandPaletteProps> = ({
+export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(({
   open,
   onClose,
   projects,
@@ -396,7 +396,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Command Palette"
-        className="flex max-h-[68vh] w-full max-w-[560px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[color-mix(in_srgb,var(--bg-elevated)_95%,var(--bg-base))] text-[var(--text-primary)] shadow-[var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)] backdrop-blur-xl"
+        className="flex max-h-[68vh] w-full max-w-[560px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[color-mix(in_srgb,var(--bg-elevated)_96%,var(--bg-base))] text-[var(--text-primary)] shadow-[var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)]"
       >
         <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
           <Search size={15} className="shrink-0 text-[var(--text-muted)]" />
@@ -534,7 +534,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   );
 
   return typeof document !== 'undefined' && document.body ? createPortal(content, document.body) : content;
-};
+});
 
 const EMPTY_THREADS: ReturnType<typeof useOrionStore.getState>['threads'] = [];
 const EMPTY_TRANSCRIPTS: ReturnType<typeof useOrionStore.getState>['transcripts'] = {};

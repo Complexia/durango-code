@@ -671,7 +671,15 @@ export const mapMessage = (
   messageId: string,
   update: (message: Message) => Message
 ): ThreadTranscript => {
-  const index = transcript.messages.findIndex((message) => message.id === messageId);
+  // Streaming chunks and live tool updates target the tail message almost always;
+  // scanning backwards makes the hot path O(1).
+  let index = -1;
+  for (let i = transcript.messages.length - 1; i >= 0; i -= 1) {
+    if (transcript.messages[i].id === messageId) {
+      index = i;
+      break;
+    }
+  }
   if (index === -1) return transcript;
   const current = transcript.messages[index];
   const next = update(current);

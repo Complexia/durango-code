@@ -209,7 +209,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         aria-describedby={hasBody ? descriptionId : undefined}
         data-testid={testId}
         style={customBody ? { maxWidth: 'min(1080px, 94vw)' } : undefined}
-        className="w-full max-w-[440px] rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[color-mix(in_srgb,var(--bg-elevated)_92%,var(--bg-base))] px-[22px] pb-[18px] pt-[22px] text-[var(--text-primary)] [box-shadow:var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)] backdrop-blur-xl animate-[modal-in_200ms_var(--ease-out)_both]"
+        className="w-full max-w-[440px] rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[color-mix(in_srgb,var(--bg-elevated)_96%,var(--bg-base))] px-[22px] pb-[18px] pt-[22px] text-[var(--text-primary)] [box-shadow:var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)] animate-[modal-in_200ms_var(--ease-out)_both]"
       >
         <h2
           id={titleId}

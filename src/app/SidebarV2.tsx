@@ -1244,6 +1244,10 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     [selectProject, setActiveTab, setThreadSearchOpen]
   );
 
+  const handleToggleAttentionOnly = useCallback(() => {
+    setAttentionOnly((value) => !value);
+  }, []);
+
   return (
     <div className="sidebar agents-sidebar" ref={sidebarRef}>
       <SidebarModeHeader
@@ -1300,7 +1304,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
           counts={counts}
           setViewVisible={setViewVisible}
           attentionOnly={attentionOnly}
-          onToggleAttentionOnly={() => setAttentionOnly((value) => !value)}
+          onToggleAttentionOnly={handleToggleAttentionOnly}
           attentionCount={threadStatusCounts.attentionCount}
           projects={searchProjects}
           projectFilterId={effectiveProjectFilterId}

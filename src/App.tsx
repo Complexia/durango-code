@@ -182,6 +182,7 @@ import {
   countSidebarThreadsStatus,
   mergeAttentionSince,
   pendingUserActions,
+  remoteThreadsNeedingInput,
   sidebarRootThread,
   sidebarV2ThreadLists,
   subagentQuestionSources,
@@ -1130,22 +1131,31 @@ const App: React.FC = () => {
   const composerMenuPopoverRef = useRef<HTMLDivElement>(null);
   const [composerMenuOpen, setComposerMenuOpen] = useState(false);
   const [composerMenuSection, setComposerMenuSection] = useState<ComposerMenuSection>(null);
-  const [composerControlsWidth, setComposerControlsWidth] = useState<number | null>(null);
+  const [composerControlsCompact, setComposerControlsCompact] = useState(false);
+  const composerControlsWidthRef = useRef<number | null>(null);
+  const composerControlsNeededWidthRef = useRef(0);
   const composerControlsObserverRef = useRef<ResizeObserver | null>(null);
   // A callback ref, not useEffect: the composer unmounts and remounts as panes
-  // take focus, and the row has to be re-measured each time.
+  // take focus, and the row has to be re-measured each time. Only update React
+  // state when the compact boolean actually flips so dragging the sidebar or
+  // split dividers does not re-render App.tsx on every pixel.
   const composerControlsRef = useCallback((node: HTMLDivElement | null) => {
     composerControlsObserverRef.current?.disconnect();
     composerControlsObserverRef.current = null;
     if (!node) {
       // Unmeasured means "assume there is room", so the full-width composer
       // never flashes the compact menu on mount.
-      setComposerControlsWidth(null);
+      composerControlsWidthRef.current = null;
+      setComposerControlsCompact(false);
       return;
     }
     const observer = new ResizeObserver((entries) => {
       const width = entries[entries.length - 1]?.contentRect.width;
-      if (typeof width === 'number') setComposerControlsWidth(width);
+      if (typeof width === 'number') {
+        composerControlsWidthRef.current = width;
+        const nextCompact = width < composerControlsNeededWidthRef.current;
+        setComposerControlsCompact((prev) => (prev === nextCompact ? prev : nextCompact));
+      }
     });
     observer.observe(node);
     composerControlsObserverRef.current = observer;
@@ -2016,19 +2026,18 @@ const App: React.FC = () => {
   // Threads with an action pending on the user (request_user_action) need
   // them too, running or not, until the action is resolved. Keyed by content
   // so streaming output doesn't hand the sidebar a new map every token.
-  const awaitingUserAction = threadsAwaitingUserAction(threads);
-  const awaitingUserActionKey = [...awaitingUserAction].map(([id, since]) => `${id}:${since}`).join(',');
-  // Threads on another machine whose agent waits there on a question, on
-  // the row the sidebar shows for them (a parent here, for one an agent of
-  // it started there).
-  const remoteNeedingInput = new Map<string, number>();
-  for (const thread of threads) {
-    const since = thread.remote?.needsInputSince;
-    if (!since) continue;
-    const rootId = sidebarRootThread(threads, thread).id;
-    remoteNeedingInput.set(rootId, Math.max(remoteNeedingInput.get(rootId) ?? 0, Date.parse(since) || 0));
-  }
-  const remoteNeedingInputKey = [...remoteNeedingInput].map(([id, since]) => `${id}:${since}`).join(',');
+  const { awaitingUserAction, awaitingUserActionKey, remoteNeedingInput, remoteNeedingInputKey } = useMemo(() => {
+    const awaiting = threadsAwaitingUserAction(threads);
+    const awaitingKey = [...awaiting].map(([id, since]) => `${id}:${since}`).join(',');
+    const remote = remoteThreadsNeedingInput(threads);
+    const remoteKey = [...remote].map(([id, since]) => `${id}:${since}`).join(',');
+    return {
+      awaitingUserAction: awaiting,
+      awaitingUserActionKey: awaitingKey,
+      remoteNeedingInput: remote,
+      remoteNeedingInputKey: remoteKey,
+    };
+  }, [threads]);
   const attentionThreadIds = useMemo(
     () => mergeAttentionSince(threadsNeedingInput, awaitingUserAction, remoteNeedingInput),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4032,6 +4041,15 @@ const App: React.FC = () => {
     (threadId, messageId) => loadedMessages(threadId)?.find((message) => message.id === messageId)?.content.length ?? 0,
     (threadId) => useOrionStore.getState().paneThreadIds.includes(threadId)
   ));
+  const [btwChunkBuffers] = useState(() => new MessageChunkBuffer(
+    appendToBtwExchange,
+    (threadId, exchangeId) =>
+      useOrionStore
+        .getState()
+        .transcripts[threadId]?.btwExchanges?.find((exchange) => exchange.id === exchangeId)
+        ?.answer.length ?? 0,
+    (threadId) => useOrionStore.getState().paneThreadIds.includes(threadId)
+  ));
   const activityBuffer = useRef(new ActivityStreamBuffer());
   const activityTimer = useRef<number | null>(null);
 
@@ -4240,9 +4258,10 @@ const App: React.FC = () => {
       const btwRun = btwRuns.current.get(event.runId);
       if (btwRun) {
         if (event.type === 'chunk' && event.chunk) {
-          appendToBtwExchange(btwRun.threadId, btwRun.exchangeId, event.chunk);
+          btwChunkBuffers.push(btwRun.threadId, btwRun.exchangeId, event.chunk);
         }
         if (event.type === 'done') {
+          btwChunkBuffers.flushMessage(btwRun.threadId, btwRun.exchangeId);
           updateBtwExchange(btwRun.threadId, btwRun.exchangeId, {
             status: 'done',
             completedAt: new Date().toISOString(),
@@ -4250,6 +4269,7 @@ const App: React.FC = () => {
           btwRuns.current.delete(event.runId);
         }
         if (event.type === 'error') {
+          btwChunkBuffers.flushMessage(btwRun.threadId, btwRun.exchangeId);
           // Same logged-out detection as transcript turns: the aside's answer
           // tail carries the CLI's stderr text.
           const asideAnswerTail =
@@ -11757,10 +11777,14 @@ const App: React.FC = () => {
     return widths.reduce((total, width) => total + width, 0) + (widths.length - 1) * 8;
   })();
 
-  // Only a narrow pane ever trips this; a full-width composer has room to
-  // spare, so it keeps every control as its own chip exactly as before.
-  const composerControlsCompact =
-    composerControlsWidth !== null && composerControlsWidth < composerControlsNeededWidth;
+  // Keep the latest needed-width threshold in sync with the ResizeObserver ref
+  // and recompute compact mode only when the threshold itself changes.
+  composerControlsNeededWidthRef.current = composerControlsNeededWidth;
+  useEffect(() => {
+    const width = composerControlsWidthRef.current;
+    const nextCompact = width !== null && width < composerControlsNeededWidth;
+    setComposerControlsCompact((prev) => (prev === nextCompact ? prev : nextCompact));
+  }, [composerControlsNeededWidth]);
 
   useEffect(() => {
     // The chips and the overflow menu own separate open state; whichever form
@@ -13188,7 +13212,7 @@ const App: React.FC = () => {
                           onEditQueuedMessage={editQueuedMessage}
                           onEditMessage={beginEditMessage}
                           onSendMcpAppMessage={handleSendMcpAppMessage}
-                          onOpenFileInCode={(filePath) => void handleOpenFileInCode(filePath, pane.thread.remote)}
+                          onOpenFileInCode={handleOpenFileInCode}
                         />
                       </PaneErrorBoundary>
                     )}
@@ -13210,11 +13234,7 @@ const App: React.FC = () => {
                         remoteTitle={remoteThreadTitle}
                         remote={
                           pane.thread.remote?.threadId
-                            ? {
-                                machineId: pane.thread.remote.machineId,
-                                machineName: pane.thread.remote.machineName,
-                                threadId: pane.thread.remote.threadId,
-                              }
+                            ? (pane.thread.remote as { machineId: string; machineName: string; threadId: string })
                             : undefined
                         }
                       />
@@ -13381,46 +13401,48 @@ const App: React.FC = () => {
       <Toaster position="top-center" richColors closeButton />
       <ThemeLayer />
       <CommunityInstallDialog />
-      <CommandPalette
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        projects={sortedProjects}
-        activeTab={activeTab}
-        settingsOpen={settingsOpen}
-        botsTabOpen={botsTabOpen}
-        sidebarCollapsed={sidebarCollapsed}
-        splitActive={paneThreadIds.length > 1}
-        canToggleSplit={threads.length > 1}
-        onSelectThread={(threadId) => {
-          setSettingsOpen(false);
-          if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
-          if (useOrionStore.getState().sidebarTab === 'bots') {
-            useOrionStore.getState().setSidebarTab('threads');
-          }
-          selectThread(threadId);
-        }}
-        onSelectProject={(projectId) => {
-          setSettingsOpen(false);
-          if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
-          if (useOrionStore.getState().sidebarTab === 'bots') {
-            useOrionStore.getState().setSidebarTab('threads');
-          }
-          stableAgentsSidebarActions.handleCreateThread(projectId);
-        }}
-        onNewThread={handleNewThreadGlobal}
-        onOpenProjectPicker={() => {
-          setSettingsOpen(false);
-          openProjectPicker();
-        }}
-        onToggleSettings={() => setSettingsOpen(!useOrionStore.getState().settingsOpen)}
-        onToggleSidebar={handleToggleSidebar}
-        onToggleAgentsCode={() => {
-          setSettingsOpen(false);
-          void handleSetActiveTab(activeTab === 'code' ? 'agents' : 'code');
-        }}
-        onToggleBotsThreads={handleToggleBotsThreads}
-        onToggleSplitView={handleToggleSplitView}
-      />
+      {commandPaletteOpen && (
+        <CommandPalette
+          open={commandPaletteOpen}
+          onClose={() => setCommandPaletteOpen(false)}
+          projects={sortedProjects}
+          activeTab={activeTab}
+          settingsOpen={settingsOpen}
+          botsTabOpen={botsTabOpen}
+          sidebarCollapsed={sidebarCollapsed}
+          splitActive={paneThreadIds.length > 1}
+          canToggleSplit={threads.length > 1}
+          onSelectThread={(threadId) => {
+            setSettingsOpen(false);
+            if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+            if (useOrionStore.getState().sidebarTab === 'bots') {
+              useOrionStore.getState().setSidebarTab('threads');
+            }
+            selectThread(threadId);
+          }}
+          onSelectProject={(projectId) => {
+            setSettingsOpen(false);
+            if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+            if (useOrionStore.getState().sidebarTab === 'bots') {
+              useOrionStore.getState().setSidebarTab('threads');
+            }
+            stableAgentsSidebarActions.handleCreateThread(projectId);
+          }}
+          onNewThread={handleNewThreadGlobal}
+          onOpenProjectPicker={() => {
+            setSettingsOpen(false);
+            openProjectPicker();
+          }}
+          onToggleSettings={() => setSettingsOpen(!useOrionStore.getState().settingsOpen)}
+          onToggleSidebar={handleToggleSidebar}
+          onToggleAgentsCode={() => {
+            setSettingsOpen(false);
+            void handleSetActiveTab(activeTab === 'code' ? 'agents' : 'code');
+          }}
+          onToggleBotsThreads={handleToggleBotsThreads}
+          onToggleSplitView={handleToggleSplitView}
+        />
+      )}
       {projectPickerMounted && (
         <React.Suspense fallback={null}>
           <ProjectPickerModal

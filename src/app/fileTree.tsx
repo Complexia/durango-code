@@ -144,9 +144,11 @@ export const FileTreeNode: React.FC<{
   // resurrect deleted entries or stale badges (mirrors loadRoot's guard).
   const childrenSeqRef = useRef(0);
   const childrenReadPendingRef = useRef(false);
+  const staleWhileCollapsedRef = useRef(false);
   const reloadChildren = useCallback(async () => {
     const seq = ++childrenSeqRef.current;
     childrenReadPendingRef.current = true;
+    staleWhileCollapsedRef.current = false;
     try {
       const kids = await loadChildren(item.path);
       if (childrenSeqRef.current === seq) setChildren(kids);
@@ -156,13 +158,15 @@ export const FileTreeNode: React.FC<{
   }, [loadChildren, item.path]);
 
   // Re-fetch already-loaded children when the tree is refreshed after a
-  // create/rename/delete elsewhere, without collapsing expanded folders. A
-  // pending first read counts too: children is still null while an expand's
-  // read is in flight, and skipping would let that pre-refresh listing land
-  // unsuperseded.
+  // create/rename/delete elsewhere, without collapsing expanded folders.
+  // Skip IPC refreshes for collapsed folders and mark them stale until next expand.
   useEffect(() => {
     if (refreshToken > 0 && (children !== null || childrenReadPendingRef.current)) {
-      reloadChildren();
+      if (expanded || childrenReadPendingRef.current) {
+        reloadChildren();
+      } else {
+        staleWhileCollapsedRef.current = true;
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshToken]);
@@ -170,7 +174,7 @@ export const FileTreeNode: React.FC<{
   const handleClick = async () => {
     if (renaming) return;
     if (item.isDirectory) {
-      if (!expanded && !children) {
+      if (!expanded && (!children || staleWhileCollapsedRef.current)) {
         setLoading(true);
         await reloadChildren();
         setLoading(false);

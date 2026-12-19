@@ -178,19 +178,35 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       void window.orion.terminalInput?.({ threadId, data });
     });
 
-    const observer = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch {
-        return;
-      }
+    let lastSentCols = 0;
+    let lastSentRows = 0;
+    let resizeRaf = 0;
+    const sendResizeIfChanged = () => {
+      if (term.cols === lastSentCols && term.rows === lastSentRows) return;
+      lastSentCols = term.cols;
+      lastSentRows = term.rows;
       void window.orion.terminalResize?.({ threadId, cols: term.cols, rows: term.rows });
+    };
+
+    const observer = new ResizeObserver(() => {
+      if (resizeRaf) return;
+      resizeRaf = window.requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (disposed) return;
+        try {
+          fit.fit();
+        } catch {
+          return;
+        }
+        sendResizeIfChanged();
+      });
     });
     observer.observe(host);
 
     return () => {
       disposed = true;
       ensureRef.current = null;
+      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
       observer.disconnect();
       inputDisposable.dispose();
       offData?.();

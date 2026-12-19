@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Check, ChevronDown, MessageCircleQuestion } from 'lucide-react';
 import { useOrionStore } from '../store';
 import { ApprovalCard, type ExplainApproval } from './ApprovalCard';
@@ -390,7 +390,7 @@ type Pending = { request: CodexQuestionRequest; remote?: RemoteQuestionSource; f
 const sourceKey = (source: Source) =>
   source.remote ? `${source.remote.machineId}:${source.remote.threadId}` : `local:${source.threadId}`;
 
-export const CodexQuestions = ({
+export const CodexQuestions = memo(({
   threadId,
   onAsyncAnswer,
   remote,
@@ -524,4 +524,4 @@ export const CodexQuestions = ({
       ))}
     </div>
   );
-};
+});

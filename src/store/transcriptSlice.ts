@@ -74,19 +74,7 @@ export const createTranscriptSlice: OrionSliceCreator<TranscriptSlice> = (set) =
   addActivityToThreadMessage: (threadId, messageId, activity) =>
     set((state) => {
       const { detailDelta, ...activityFields } = activity;
-      const nextActivity: AgentActivity = {
-        ...activityFields,
-        ...(detailDelta ? { detail: `${activity.detail ?? ''}${detailDelta}` } : {}),
-        id: crypto.randomUUID(),
-        ts: new Date().toISOString(),
-      };
-      // Providers re-emit a keyed step as it progresses, and an update can
-      // omit a field it reported earlier (a tool's input is only in the
-      // call, its output only in the result). An explicit undefined must
-      // not erase what the row already knows.
-      const patch = Object.fromEntries(
-        Object.entries(activityFields).filter(([, value]) => value !== undefined)
-      ) as Partial<AgentActivity>;
+      const nowIso = new Date().toISOString();
 
       return transcriptChange(
         state,
@@ -94,30 +82,49 @@ export const createTranscriptSlice: OrionSliceCreator<TranscriptSlice> = (set) =
         (transcript) =>
           mapMessage(transcript, messageId, (message) => {
             const existingActivities = message.activities ?? [];
-            const existingIndex = activity.key
-              ? existingActivities.findIndex((existing) => existing.key === activity.key)
-              : -1;
-
-            if (existingIndex >= 0) {
-              return {
-                ...message,
-                activities: existingActivities.map((existing, index) =>
-                  index === existingIndex
-                    ? {
-                        ...existing,
-                        ...patch,
-                        ...(detailDelta ? { detail: `${existing.detail ?? ''}${detailDelta}` } : {}),
-                        ts: nextActivity.ts,
-                        contentOffset: existing.contentOffset,
-                      }
-                    : existing
-                ),
-              };
+            let existingIndex = -1;
+            if (activity.key) {
+              // Live tool steps are appended at the tail; reverse-scan for O(1) hit.
+              for (let i = existingActivities.length - 1; i >= 0; i -= 1) {
+                if (existingActivities[i].key === activity.key) {
+                  existingIndex = i;
+                  break;
+                }
+              }
             }
 
+            if (existingIndex >= 0) {
+              const existing = existingActivities[existingIndex];
+              // Providers re-emit a keyed step as it progresses, and an update can
+              // omit a field it reported earlier (a tool's input is only in the
+              // call, its output only in the result). An explicit undefined must
+              // not erase what the row already knows.
+              const updated: AgentActivity = { ...existing };
+              for (const [fieldKey, value] of Object.entries(activityFields)) {
+                if (value !== undefined) {
+                  (updated as unknown as Record<string, unknown>)[fieldKey] = value;
+                }
+              }
+              if (detailDelta) {
+                updated.detail = `${existing.detail ?? ''}${detailDelta}`;
+              }
+              updated.ts = nowIso;
+              updated.contentOffset = existing.contentOffset;
+              const nextActivities = existingActivities.slice();
+              nextActivities[existingIndex] = updated;
+              return { ...message, activities: nextActivities };
+            }
+
+            const nextActivity: AgentActivity = {
+              ...activityFields,
+              ...(detailDelta ? { detail: `${activity.detail ?? ''}${detailDelta}` } : {}),
+              id: crypto.randomUUID(),
+              ts: nowIso,
+              contentOffset: message.content.length,
+            };
             return {
               ...message,
-              activities: [...existingActivities, { ...nextActivity, contentOffset: message.content.length }],
+              activities: [...existingActivities, nextActivity],
             };
           }),
         // Tool activity changes nothing the shell shows.

@@ -4,8 +4,8 @@ body.bots-dragging {
   -webkit-user-select: none !important;
   cursor: grabbing !important;
 }
-body.bots-dragging * {
-  cursor: grabbing !important;
+body.bots-dragging .panel {
+  pointer-events: none;
 }
 body.bots-dragging .agents-sidebar-content {
   scroll-behavior: auto;

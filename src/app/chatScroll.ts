@@ -71,8 +71,28 @@ export const elementTopInScrollContent = (
 /** Captures the topmost visible `[data-message-id]` inside the scroll container. */
 export const captureScrollAnchor = (container: HTMLElement): ChatScrollAnchor | null => {
   const nodes = container.querySelectorAll<HTMLElement>('[data-message-id]');
+  if (nodes.length === 0) return null;
   const scrollTop = container.scrollTop;
-  for (const node of nodes) {
+  // Message nodes are ordered monotonically down the scroll container; binary
+  // search cuts offsetTop/offsetHeight layout reads from O(N) to O(log N).
+  let low = 0;
+  let high = nodes.length - 1;
+  let firstVisibleIndex = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const node = nodes[mid];
+    const height = elementHeight(node);
+    const topInContent = elementTopInScrollContent(node, container);
+    if (topInContent + height - scrollTop > 1) {
+      firstVisibleIndex = mid;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
+  }
+  if (firstVisibleIndex < 0) return null;
+  for (let i = firstVisibleIndex; i < nodes.length; i += 1) {
+    const node = nodes[i];
     const messageId = node.dataset.messageId;
     if (!messageId) continue;
     const height = elementHeight(node);

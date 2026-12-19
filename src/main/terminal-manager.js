@@ -233,6 +233,7 @@ export function registerTerminalManager({
   // same transcript marker as the GUI composer. Exact cursor editing is not
   // required for attribution: a distinctive unchanged slice is enough to match
   // the prompt in Claude's JSONL session file.
+  const csiPattern = /\x1b\[[0-?]*[ -/]*[@-~]/y;
   const trackTerminalPromptInput = (session, rawData) => {
     const data = String(rawData ?? '');
     let submittedPrompt = false;
@@ -243,7 +244,8 @@ export function registerTerminalManager({
         // Ignore terminal control sequences (arrows, bracketed-paste markers,
         // function keys). A bare Meta prefix leaves the following character to
         // be processed normally.
-        const csi = data.slice(index).match(/^\x1b\[[0-?]*[ -/]*[@-~]/);
+        csiPattern.lastIndex = index;
+        const csi = csiPattern.exec(data);
         if (csi) {
           index += csi[0].length - 1;
           continue;
@@ -262,7 +264,12 @@ export function registerTerminalManager({
         continue;
       }
       if (char === '\x7f' || char === '\b') {
-        session.inputBuffer = [...session.inputBuffer].slice(0, -1).join('');
+        const buf = session.inputBuffer;
+        if (buf.length > 0) {
+          const last = buf.charCodeAt(buf.length - 1);
+          const trimCount = last >= 0xdc00 && last <= 0xdfff && buf.length >= 2 ? 2 : 1;
+          session.inputBuffer = buf.slice(0, buf.length - trimCount);
+        }
         continue;
       }
       if (char === '\x03' || char === '\x15') {

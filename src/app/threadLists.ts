@@ -237,12 +237,17 @@ export const useThreadsNeedingInput = (
  * The thread the sidebar lists for `thread`: itself, or for a subagent the
  * driver thread it runs under (subagent rows are hidden).
  */
-export const sidebarRootThread = (threads: Thread[], thread: Thread) => {
-  const byId = new Map(threads.map((candidate) => [candidate.id, candidate]));
+export const sidebarRootThread = (
+  threads: Thread[],
+  thread: Thread,
+  byId?: ReadonlyMap<string, Thread>
+) => {
+  if (!thread.parentThreadId) return thread;
+  const lookup = byId ?? new Map(threads.map((candidate) => [candidate.id, candidate]));
   let root = thread;
   const seen = new Set([root.id]);
   while (root.parentThreadId) {
-    const parent = byId.get(root.parentThreadId);
+    const parent = lookup.get(root.parentThreadId);
     if (!parent || seen.has(parent.id)) break;
     seen.add(parent.id);
     root = parent;
@@ -257,13 +262,39 @@ export const sidebarRootThread = (threads: Thread[], thread: Thread) => {
  */
 export const threadsAwaitingUserAction = (threads: Thread[]): Map<string, number> => {
   const awaiting = new Map<string, number>();
+  let byId: Map<string, Thread> | undefined;
   for (const thread of threads) {
     if (!thread.userActions?.length) continue;
-    const since = Math.max(...thread.userActions.map((action) => Date.parse(action.requestedAt) || 0));
-    const rootId = sidebarRootThread(threads, thread).id;
+    let since = Number.NEGATIVE_INFINITY;
+    for (const action of thread.userActions) {
+      const parsed = Date.parse(action.requestedAt) || 0;
+      if (parsed > since) since = parsed;
+    }
+    if (thread.parentThreadId && !byId) {
+      byId = new Map(threads.map((candidate) => [candidate.id, candidate]));
+    }
+    const rootId = sidebarRootThread(threads, thread, byId).id;
     awaiting.set(rootId, Math.max(awaiting.get(rootId) ?? Number.NEGATIVE_INFINITY, since));
   }
   return awaiting;
+};
+
+/**
+ * Remote threads waiting on user input, mapped to their sidebar root thread.
+ */
+export const remoteThreadsNeedingInput = (threads: Thread[]): Map<string, number> => {
+  const remoteNeedingInput = new Map<string, number>();
+  let byId: Map<string, Thread> | undefined;
+  for (const thread of threads) {
+    const since = thread.remote?.needsInputSince;
+    if (!since) continue;
+    if (thread.parentThreadId && !byId) {
+      byId = new Map(threads.map((candidate) => [candidate.id, candidate]));
+    }
+    const rootId = sidebarRootThread(threads, thread, byId).id;
+    remoteNeedingInput.set(rootId, Math.max(remoteNeedingInput.get(rootId) ?? 0, Date.parse(since) || 0));
+  }
+  return remoteNeedingInput;
 };
 
 /** Both "needs the user" sources in one map, keeping the later time per thread. */

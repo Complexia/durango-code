@@ -545,7 +545,7 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
         role="dialog"
         aria-modal="true"
         aria-label={browsing ? 'Add a project' : 'Choose a project'}
-        className={`flex h-fit max-h-[min(420px,80vh)] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[rgb(20_20_23_/_0.86)] text-neutral-200 shadow-[inset_0_1px_rgb(255_255_255_/_0.04),0_24px_72px_-20px_rgb(0_0_0_/_0.9)] backdrop-blur-xl backdrop-saturate-[1.14] ${
+        className={`flex h-fit max-h-[min(420px,80vh)] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[rgb(20_20_23_/_0.94)] text-neutral-200 shadow-[inset_0_1px_rgb(255_255_255_/_0.04),0_24px_72px_-20px_rgb(0_0_0_/_0.9)] ${
           closing ? 'picker-panel-out' : 'picker-panel-in'
         }`}
         onKeyDown={handleKeyDown}

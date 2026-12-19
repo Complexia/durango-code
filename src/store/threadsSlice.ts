@@ -65,20 +65,33 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
   activeSavedViewId: null,
 
   setThreadAgentSession: (threadId, providerId, sessionId) =>
-    set((state) => ({
-      threads: state.threads.map((thread) =>
-        thread.id === threadId
-          ? {
-              ...thread,
-              agentSessionIds: { ...thread.agentSessionIds, [providerId]: sessionId },
-              // A branched thread's first turn forks the inherited session
-              // and reports the fork's id; from here on resume in place.
-              pendingForkProviders: thread.pendingForkProviders?.filter((p) => p !== providerId),
-              ...(providerId === 'codex' ? { codexForkPoint: undefined } : {}),
-            }
-          : thread
-      ),
-    })),
+    set((state) => {
+      const index = threadIndexById(state.threads).get(threadId);
+      if (index === undefined) return {};
+      const thread = state.threads[index];
+      const nextPending = thread.pendingForkProviders?.filter((p) => p !== providerId);
+      const pendingUnchanged =
+        nextPending === thread.pendingForkProviders ||
+        (Array.isArray(nextPending) &&
+          Array.isArray(thread.pendingForkProviders) &&
+          nextPending.length === thread.pendingForkProviders.length);
+      if (
+        thread.agentSessionIds?.[providerId] === sessionId &&
+        pendingUnchanged &&
+        (providerId !== 'codex' || thread.codexForkPoint === undefined)
+      ) {
+        return {};
+      }
+      const nextThread: Thread = {
+        ...thread,
+        agentSessionIds: { ...thread.agentSessionIds, [providerId]: sessionId },
+        // A branched thread's first turn forks the inherited session
+        // and reports the fork's id; from here on resume in place.
+        pendingForkProviders: nextPending,
+        ...(providerId === 'codex' ? { codexForkPoint: undefined } : {}),
+      };
+      return { threads: replaceThreadAt(state.threads, index, nextThread) };
+    }),
 
   importThreads: ({ projects, threads }) => {
     if (projects.length === 0 && threads.length === 0) return;

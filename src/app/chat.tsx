@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, CircleCheck, Copy, List, Pencil, Search, Sparkles, Terminal, X, Zap } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { findThread, isNoProjectId, STEERED_RUN_CAPTION, threadRecordOf, type AgentActivity, type BtwExchange, type Message, type Thread, useOrionStore } from '../store';
@@ -529,20 +529,83 @@ const AgentRunPart = React.memo(function AgentRunPart({
   const reply = useMemo(() => ({ id: message.id, running: isRunning }), [message.id, isRunning]);
   const hasContent = message.content.trim().length > 0;
   // A long run carries hundreds of activities; sorting them into segments is
-  // only redone when the run itself (or its /btw asides) changed. A steered
-  // message's "Read" note shows on the message itself (SteeredMessageReceipt).
-  // Reusing unchanged `segment.activities` references keeps memoized
-  // AgentActivityCard subtrees from re-rendering while later text/steps stream.
-  const previousSegmentsRef = useRef<AgentRunSegment[]>([]);
+  // only redone when the run's activities or /btw asides actually changed.
+  // While streaming text appends after all activities, update only the
+  // trailing text segment in O(1) instead of re-sorting every step on each chunk.
+  const previousSegmentsStateRef = useRef<{
+    activities: typeof message.activities;
+    btwExchanges: typeof btwExchanges | undefined;
+    contentLength: number;
+    maxMarkerOffset: number;
+    segments: AgentRunSegment[];
+  }>({
+    activities: undefined,
+    btwExchanges: undefined,
+    contentLength: 0,
+    maxMarkerOffset: 0,
+    segments: [],
+  });
   const segments = useMemo(() => {
+    const prev = previousSegmentsStateRef.current;
     const activities = message.activities ?? [];
+    if (
+      prev.activities === message.activities &&
+      prev.btwExchanges === btwExchanges &&
+      prev.segments.length > 0 &&
+      message.content.length >= prev.contentLength &&
+      prev.contentLength >= prev.maxMarkerOffset
+    ) {
+      const last = prev.segments[prev.segments.length - 1];
+      let next: AgentRunSegment[];
+      if (last?.kind === 'text') {
+        next = prev.segments.slice();
+        next[next.length - 1] = {
+          kind: 'text',
+          text: message.content.slice(last.startOffset),
+          startOffset: last.startOffset,
+        };
+      } else if (message.content.length > prev.maxMarkerOffset) {
+        next = [
+          ...prev.segments,
+          { kind: 'text', text: message.content.slice(prev.maxMarkerOffset), startOffset: prev.maxMarkerOffset },
+        ];
+      } else {
+        next = prev.segments;
+      }
+      previousSegmentsStateRef.current = { ...prev, contentLength: message.content.length, segments: next };
+      return next;
+    }
+
+    const filteredActivities = activities.some(isSteerReadActivity)
+      ? activities.filter((activity) => !isSteerReadActivity(activity))
+      : activities;
     const next = buildAgentRunSegments(
       message.content,
-      activities.some(isSteerReadActivity) ? activities.filter((activity) => !isSteerReadActivity(activity)) : activities,
+      filteredActivities,
       btwExchanges,
-      previousSegmentsRef.current
+      prev.segments
     );
-    previousSegmentsRef.current = next;
+    let maxMarkerOffset = 0;
+    for (const activity of filteredActivities) {
+      const offset = activity.contentOffset ?? 0;
+      if (offset > maxMarkerOffset) maxMarkerOffset = offset;
+    }
+    if (btwExchanges?.length) {
+      for (const exchange of btwExchanges) {
+        if (exchange.contentOffset === undefined) {
+          maxMarkerOffset = Number.POSITIVE_INFINITY;
+          break;
+        }
+        if (exchange.contentOffset > maxMarkerOffset) maxMarkerOffset = exchange.contentOffset;
+      }
+    }
+    previousSegmentsStateRef.current = {
+      activities: message.activities,
+      btwExchanges,
+      contentLength: message.content.length,
+      maxMarkerOffset,
+      segments: next,
+    };
     return next;
   }, [message.content, message.activities, btwExchanges]);
   // A run that changes one theme several times shows its full card (with Save)
@@ -1166,7 +1229,12 @@ export type ChatTranscriptProps = {
   /** Send a user-confirmed follow-up message proposed by an inline MCP App (`ui/message`). */
   onSendMcpAppMessage?: (threadId: string, text: string) => Promise<McpAppSendMessageResult>;
   /** Open a file path referenced in a tool call or diff in the Code tab. */
-  onOpenFileInCode?: (filePath: string) => void;
+  onOpenFileInCode?: (filePath: string, remote?: Thread['remote']) => void;
+};
+
+const EMPTY_REMOTE_STEER_VIEW: ReturnType<typeof reconcileRemoteSteers> = {
+  visible: [],
+  echoes: new Map(),
 };
 
 /**
@@ -1323,6 +1391,11 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         : null,
     [shell?.remote?.machineId, shell?.remote?.machineName, shell?.remote?.threadId, shell?.remote?.projectId]
   );
+  const openFileInCodeForThread = useMemo(
+    () => (onOpenFileInCode ? (filePath: string) => onOpenFileInCode(filePath, shell?.remote) : null),
+    [onOpenFileInCode, shell?.remote]
+  );
+  const anchorTimerRef = useRef<number | null>(null);
   // A turn sent from the composer shows its prompt and a working run at once,
   // while its start is still preparing (they become the real messages).
   const pendingTurn = usePendingTurn(threadId);
@@ -1341,12 +1414,14 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   // place in this same render (never both, never neither).
   const remoteSteers = usePendingRemoteSteers(threadId);
   const remoteSteerView = useMemo(() => {
+    if (remoteSteers.length === 0) return EMPTY_REMOTE_STEER_VIEW;
     const view = reconcileRemoteSteers(remoteSteers, storedMessages);
     // Before the transcript draws them: the echoes don't rise in again.
     pendingRemoteSteers.adopt(view.echoes.values());
     return view;
   }, [remoteSteers, storedMessages]);
   useEffect(() => {
+    if (remoteSteerView.echoes.size === 0) return;
     pendingRemoteSteers.settle(threadId, remoteSteerView.echoes);
   }, [remoteSteerView, threadId]);
   useEffect(() => {
@@ -1531,11 +1606,38 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     }
   }, []);
 
+  const deferredFindQuery = useDeferredValue(findQuery);
   const transcriptSearch = useMemo(
-    () => (findOpen && findQuery.trim() ? findTranscriptMatches(messages, findQuery) : { matches: [], totalOccurrences: 0 }),
-    [findOpen, findQuery, messages]
+    () => (findOpen && deferredFindQuery.trim() ? findTranscriptMatches(messages, deferredFindQuery) : { matches: [], totalOccurrences: 0 }),
+    [findOpen, deferredFindQuery, messages]
   );
-  const turnOutline = useMemo(() => extractTurnOutline(messages), [messages]);
+  // extractTurnOutline only inspects user messages; keep the previous outline
+  // array reference across agent streaming chunks so outline components skip work.
+  const turnOutlineCacheRef = useRef<{ userMessages: Message[]; entries: ReturnType<typeof extractTurnOutline> }>({
+    userMessages: [],
+    entries: [],
+  });
+  const turnOutline = useMemo(() => {
+    const prev = turnOutlineCacheRef.current;
+    let userCount = 0;
+    let same = true;
+    for (let i = 0; i < messages.length; i += 1) {
+      const msg = messages[i];
+      if (msg.role !== 'user') continue;
+      if (same && prev.userMessages[userCount] !== msg) same = false;
+      userCount += 1;
+    }
+    if (same && userCount === prev.userMessages.length) {
+      return prev.entries;
+    }
+    const userMessages: Message[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      if (messages[i].role === 'user') userMessages.push(messages[i]);
+    }
+    const entries = extractTurnOutline(messages);
+    turnOutlineCacheRef.current = { userMessages, entries };
+    return entries;
+  }, [messages]);
 
   // Reset find/outline/unread indicators when switching threads.
   useEffect(() => {
@@ -1769,19 +1871,38 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       nextStartId = earlierPageStart();
     }
 
-    let anchor: ReturnType<typeof captureScrollAnchor> = null;
-    if (!chatPinnedRef.current) {
-      const anchorStart = perfStart();
-      anchor = captureScrollAnchor(element);
-      measureDesktop('scroll-anchor', anchorStart);
+    // Debounce anchor layout reads off hot 60-120 Hz onScroll events; unmount
+    // already snapshots captureScrollAnchor synchronously.
+    if (anchorTimerRef.current !== null) {
+      window.clearTimeout(anchorTimerRef.current);
+      anchorTimerRef.current = null;
     }
-
     chatScrollPositionsRef.current.set(threadId, {
       top: element.scrollTop,
       pinned: chatPinnedRef.current,
       windowStartId: nextStartId,
-      anchor,
+      anchor: null,
     });
+    if (!chatPinnedRef.current) {
+      const captureThreadId = threadId;
+      const captureStartId = nextStartId;
+      anchorTimerRef.current = window.setTimeout(() => {
+        anchorTimerRef.current = null;
+        const el = chatScrollRef.current;
+        if (!el || chatPinnedRef.current) return;
+        const anchorStart = perfStart();
+        const anchor = captureScrollAnchor(el);
+        measureDesktop('scroll-anchor', anchorStart);
+        const current = chatScrollPositionsRef.current.get(captureThreadId);
+        if (!current || current.pinned) return;
+        chatScrollPositionsRef.current.set(captureThreadId, {
+          ...current,
+          top: el.scrollTop,
+          windowStartId: captureStartId,
+          anchor,
+        });
+      }, 150);
+    }
     setWindowStartId(nextStartId);
   }, [
     chatPinnedRef,
@@ -1890,6 +2011,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     }
 
     return () => {
+      if (anchorTimerRef.current !== null) {
+        window.clearTimeout(anchorTimerRef.current);
+        anchorTimerRef.current = null;
+      }
       const wasRestoring = restoreActiveRef.current;
       stopRestore();
       if (cancelRestoreRef.current === stopRestore) {
@@ -2267,7 +2392,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         onScroll={handleChatScroll}
         data-lightbox-scope=""
       >
-        <OpenFileInCodeContext.Provider value={onOpenFileInCode ?? null}>
+        <OpenFileInCodeContext.Provider value={openFileInCodeForThread}>
         <MarkdownRemoteContext.Provider value={remoteLinkedFileTarget}>
         <MarkdownBaseDirContext.Provider value={mediaBaseDirs}>
           <div ref={chatContentRef} className="chat-container">

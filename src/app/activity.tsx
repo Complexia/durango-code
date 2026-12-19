@@ -1395,6 +1395,14 @@ export const buildAgentRunSegments = (
   btwExchanges: BtwExchange[] = [],
   previousSegments?: readonly AgentRunSegment[]
 ): AgentRunSegment[] => {
+  if (activities.length === 0 && btwExchanges.length === 0) {
+    if (!content) return [];
+    const prev = previousSegments?.[0];
+    if (previousSegments?.length === 1 && prev?.kind === 'text' && prev.startOffset === 0 && prev.text === content) {
+      return previousSegments as AgentRunSegment[];
+    }
+    return [{ kind: 'text', text: content, startOffset: 0 }];
+  }
   const segments: AgentRunSegment[] = [];
   let cursor = 0;
 

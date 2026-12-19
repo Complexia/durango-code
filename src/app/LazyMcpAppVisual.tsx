@@ -21,7 +21,7 @@ export const preloadMcpAppVisual = async () => {
   await loadMcpAppVisual();
 };
 
-export const LazyMcpAppVisual: React.FC<McpAppVisualProps> = (props) => {
+export const LazyMcpAppVisual: React.FC<McpAppVisualProps> = React.memo((props) => {
   if (loadedMcpAppVisual) {
     const Component = loadedMcpAppVisual;
     return <Component {...props} />;
@@ -31,4 +31,4 @@ export const LazyMcpAppVisual: React.FC<McpAppVisualProps> = (props) => {
       <LazyMcpAppVisualImpl {...props} />
     </React.Suspense>
   );
-};
+});

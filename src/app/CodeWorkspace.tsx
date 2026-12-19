@@ -708,7 +708,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
         )}
 
         <CodeEditorPane
-          onRequestCloseFile={(filePath) => void requestCloseFile(filePath)}
+          onRequestCloseFile={requestCloseFile}
         />
       </div>
 
@@ -727,7 +727,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
               role="dialog"
               aria-modal="true"
               aria-label="Quick open file"
-              className="flex max-h-[64vh] w-full max-w-[520px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[color-mix(in_srgb,var(--bg-elevated)_95%,var(--bg-base))] text-[var(--text-primary)] shadow-[var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)] backdrop-blur-xl"
+              className="flex max-h-[64vh] w-full max-w-[520px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[color-mix(in_srgb,var(--bg-elevated)_95%,var(--bg-base))] text-[var(--text-primary)] shadow-[var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)]"
             >
               <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
                 <Search size={15} className="shrink-0 text-[var(--text-muted)]" />

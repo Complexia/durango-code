@@ -1,5 +1,5 @@
 import { editFile, editorText, flushEditorBuffers, saveEditorFile } from './editorSession';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Eye, FileText, Monitor, RefreshCw } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useOrionStore } from '../store';
@@ -90,16 +90,42 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
     const editorContainer = editorContainerRef.current;
     if (!editorContainer) return undefined;
 
+    let rafId = 0;
     const updatePadding = () => {
-      const nextPadding = Math.round(editorContainer.clientHeight * 0.5);
-      if (nextPadding > 0) setEditorBottomPadding(nextPadding);
+      // Quantize to 16px steps so resizing does not re-render CodeEditorPane
+      // on every single pixel change.
+      const nextPadding = Math.round((editorContainer.clientHeight * 0.5) / 16) * 16;
+      if (nextPadding > 0) setEditorBottomPadding((prev) => (prev === nextPadding ? prev : nextPadding));
     };
 
     updatePadding();
-    const resizeObserver = new ResizeObserver(updatePadding);
+    const resizeObserver = new ResizeObserver(() => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        updatePadding();
+      });
+    });
     resizeObserver.observe(editorContainer);
-    return () => resizeObserver.disconnect();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      resizeObserver.disconnect();
+    };
   }, []);
+
+  const monacoOptions = useMemo(
+    () => ({
+      fontSize: 13,
+      minimap: { enabled: true },
+      scrollBeyondLastLine: false,
+      padding: { bottom: editorBottomPadding },
+      automaticLayout: true,
+      tabSize: 2,
+      wordWrap: 'on' as const,
+      readOnly: Boolean(activeFile?.remote),
+    }),
+    [editorBottomPadding, activeFile?.remote]
+  );
 
   const handleEditorChange = useCallback((value: string | undefined) => {
     if (activeFilePath && value !== undefined) editFile(activeFilePath, value);
@@ -267,22 +293,14 @@ export const CodeEditorPane = React.memo(function CodeEditorPane({ onRequestClos
             ) : (
               <React.Suspense fallback={<div className="editor-loading" />}>
                 <MonacoEditor
-                  key={activeFilePath}
+                  path={activeFilePath ?? undefined}
+                  keepCurrentModel={false}
                   height="100%"
                   language={currentLanguage}
                   value={activeBuffer}
                   onChange={handleEditorChange}
                   theme="vs-dark"
-                  options={{
-                    fontSize: 13,
-                    minimap: { enabled: true },
-                    scrollBeyondLastLine: false,
-                    padding: { bottom: editorBottomPadding },
-                    automaticLayout: true,
-                    tabSize: 2,
-                    wordWrap: 'on',
-                    readOnly: isRemoteFile,
-                  }}
+                  options={monacoOptions}
                 />
               </React.Suspense>
             )}

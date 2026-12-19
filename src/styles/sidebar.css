@@ -51,10 +51,13 @@
   opacity: 0.9;
 }
 
-.sidebar-resizing,
-.sidebar-resizing * {
+.sidebar-resizing {
   cursor: col-resize !important;
   user-select: none !important;
+}
+.sidebar-resizing .panel,
+.sidebar-resizing .sidebar {
+  pointer-events: none;
 }
 
 .bots-font {

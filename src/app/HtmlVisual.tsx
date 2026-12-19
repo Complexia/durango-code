@@ -247,7 +247,7 @@ const linkLabel = (href: string) => {
   }
 };
 
-export const HtmlVisual: React.FC<{ visual: AgentVisual }> = ({ visual }) => {
+export const HtmlVisual: React.FC<{ visual: AgentVisual }> = React.memo(({ visual }) => {
   const [runKey, setRunKey] = useState(0);
   const [errors, setErrors] = useState<{ shown: string[]; more: number }>({ shown: [], more: 0 });
   const [sourceOpen, setSourceOpen] = useState(false);
@@ -347,4 +347,4 @@ export const HtmlVisual: React.FC<{ visual: AgentVisual }> = ({ visual }) => {
       ) : null}
     </div>
   );
-};
+});

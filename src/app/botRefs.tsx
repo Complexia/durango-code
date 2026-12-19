@@ -41,8 +41,10 @@ export const BotRefsContext = createContext(false);
 const REF_PATTERN =
   /(?:(?<![A-Za-z0-9._/\\-])@thread:([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)|(?<![\w./\\:@-])(chg_[a-z0-9]{8,40})|(?<![\w./\\:@-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))(?![\w/\\-]|\.\w)/g;
 
+const UUID_PREFIX_HINT = /[0-9a-fA-F]{8}-/;
+
 export const findBotRefs = (text: string): BotRefMatch[] => {
-  if (!text.includes('@thread:') && !text.includes('chg_') && !text.includes('-')) return [];
+  if (!text.includes('@thread:') && !text.includes('chg_') && !UUID_PREFIX_HINT.test(text)) return [];
   const matches: BotRefMatch[] = [];
   for (const match of text.matchAll(REF_PATTERN)) {
     const start = match.index ?? 0;

@@ -20,6 +20,7 @@ import {
 import type { AgentActivity, McpAppDescriptor, McpAppToolResult } from '../store';
 import type { McpAppToolAnnotations } from '../types';
 import { resolveVisualTheme } from './visualDocument';
+import { useNearViewport } from './useNearViewport';
 import {
   buildMcpAppDocument,
   buildMcpAppHostContextChangedNotification,
@@ -41,6 +42,49 @@ import {
   type JsonRpcId,
   type McpAppDisplayMode,
 } from './mcpAppDocument';
+
+// Single shared ref-counted observer for all mounted MCP App cards so N cards
+// don't attach 2N MutationObservers (including document.head subtree watches).
+const mcpThemeListeners = new Set<() => void>();
+let mcpThemeObserverCleanup: (() => void) | null = null;
+const subscribeMcpHostThemeChange = (listener: () => void): (() => void) => {
+  mcpThemeListeners.add(listener);
+  if (!mcpThemeObserverCleanup && typeof document !== 'undefined') {
+    const notify = () => {
+      for (const cb of mcpThemeListeners) cb();
+    };
+    const rootObserver = typeof MutationObserver !== 'undefined' ? new MutationObserver(notify) : null;
+    rootObserver?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-theme', 'data-appearance'],
+    });
+    const headObserver = typeof MutationObserver !== 'undefined' ? new MutationObserver(notify) : null;
+    if (document.head) {
+      headObserver?.observe(document.head, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: light)')
+        : null;
+    mediaQuery?.addEventListener?.('change', notify);
+    mcpThemeObserverCleanup = () => {
+      rootObserver?.disconnect();
+      headObserver?.disconnect();
+      mediaQuery?.removeEventListener?.('change', notify);
+    };
+  }
+  return () => {
+    mcpThemeListeners.delete(listener);
+    if (mcpThemeListeners.size === 0 && mcpThemeObserverCleanup) {
+      mcpThemeObserverCleanup();
+      mcpThemeObserverCleanup = null;
+    }
+  };
+};
 
 const readHostTheme = (): { appearance: 'dark' | 'light'; vars: Record<string, string> } => {
   if (typeof document === 'undefined') return { appearance: 'dark', vars: {} };
@@ -196,7 +240,7 @@ export type McpAppVisualProps = {
  *   modes without unmounting the iframe, live light/dark theme syncing, and
  *   handle-bound confirmation-gated `tools/call` actions.
  */
-export const McpAppVisual: React.FC<McpAppVisualProps> = ({
+export const McpAppVisual: React.FC<McpAppVisualProps> = React.memo(({
   mcpApp,
   rawInput,
   rawOutput,
@@ -243,6 +287,13 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const holderRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  // Defer off-screen MCP App resource fetches until near viewport (SSR /
+  // explicit initialResource / no IntersectionObserver mount immediately).
+  const nearViewportObserved = useNearViewport(dialogRef, 400, true);
+  const nearViewport =
+    Boolean(inlineInitial) ||
+    typeof IntersectionObserver === 'undefined' ||
+    nearViewportObserved;
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const loadsRef = useRef(0);
   const initializedRef = useRef(false);
@@ -391,7 +442,8 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [displayMode, instanceId, setDisplayModeSafe]);
 
-  // Fetch `ui://` HTML resource from main process strictly via the bound handle.
+  // Fetch `ui://` HTML resource from main process strictly via the bound handle
+  // once the card approaches the viewport.
   useEffect(() => {
     if (inlineInitial) {
       setResource(inlineInitial);
@@ -399,6 +451,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
       setLoadError(null);
       return undefined;
     }
+    if (!nearViewport) return undefined;
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
@@ -450,7 +503,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [inlineInitial, mcpApp.resourceHandle, mcpApp.resourceUri, mcpApp.permissions, mcpApp.title, reloadNonce]);
+  }, [inlineInitial, nearViewport, mcpApp.resourceHandle, mcpApp.resourceUri, mcpApp.permissions, mcpApp.title, reloadNonce]);
 
   // Restrictive zero-network default whenever the loaded resource omits CSP.
   const effectiveCsp = resource?.csp ?? null;
@@ -681,39 +734,12 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
       timerId = setTimeout(syncTheme, 0);
     };
 
-    // Seed initial fingerprint so no spurious notification fires before a real change.
     const seed = readHostTheme();
     const seedVars = buildMcpAppStyleVariables(seed.vars, seed.appearance);
     lastSentThemeKeyRef.current = JSON.stringify({ appearance: seed.appearance, vars: seedVars });
     setHostAppearance(seed.appearance);
 
-    const rootObserver = new MutationObserver(scheduleSync);
-    rootObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class', 'style', 'data-theme', 'data-appearance'],
-    });
-
-    const headObserver = new MutationObserver(scheduleSync);
-    if (document.head) {
-      headObserver.observe(document.head, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-      });
-    }
-
-    const mediaQuery =
-      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-color-scheme: light)')
-        : null;
-    mediaQuery?.addEventListener?.('change', scheduleSync);
-
-    return () => {
-      if (timerId !== null) clearTimeout(timerId);
-      rootObserver.disconnect();
-      headObserver.disconnect();
-      mediaQuery?.removeEventListener?.('change', scheduleSync);
-    };
+    return subscribeMcpHostThemeChange(scheduleSync);
   }, [channelToken, postToApp]);
 
   // Fullscreen <dialog> management (keeps the exact same iframe DOM node alive
@@ -1601,6 +1627,6 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
       </dialog>
     </div>
   );
-};
+});
 
 export default McpAppVisual;
