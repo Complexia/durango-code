@@ -12,4 +12,4 @@ enableMainCompileCache({ app });
 
 const entryFile = typeof __filename === 'string' ? __filename : fileURLToPath(import.meta.url);
 const mainRequire = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
-mainRequire(path.join(path.dirname(entryFile), 'main.js'));
+mainRequire(path.join(path.dirname(entryFile), 'main.cjs'));

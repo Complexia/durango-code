@@ -777,7 +777,7 @@ contextBridge.exposeInMainWorld('__testIpc', {
     const cspPagePath = path.join(tempDir, 'csp-index.html');
     await fs.writeFile(
       cspPagePath,
-      `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${RENDERER_CSP_PROD}"><style>:root{--bg-base:#101012;--text-primary:#ececef;--bg-surface:#1d1d21;}html.theme-light{--bg-base:#ffffff;--text-primary:#18181b;--bg-surface:#f4f4f5;}</style></head><body><div id="root"></div><script src="./harness.js"></script></body></html>`
+      `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${RENDERER_CSP_PROD}"><style>.block{display:block;}:root{--bg-base:#101012;--text-primary:#ececef;--bg-surface:#1d1d21;}html.theme-light{--bg-base:#ffffff;--text-primary:#18181b;--bg-surface:#f4f4f5;}</style></head><body><div id="root"></div><script src="./harness.js"></script></body></html>`
     );
     await winV2.loadFile(cspPagePath);
 

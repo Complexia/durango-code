@@ -1,4 +1,5 @@
-@tailwind utilities;
+@import "tailwindcss/theme" layer(theme);
+@import "tailwindcss/utilities" layer(utilities);
 
 :root {
   color-scheme: dark;
@@ -13,17 +14,19 @@
   --line: rgb(225 233 255 / 10%);
   --raised: rgb(224 233 255 / 6%);
 }
-*, *::before, *::after { box-sizing: border-box; }
-html, body, #root { margin: 0; overflow: hidden; background: transparent; }
-body { user-select: none; }
-button, textarea, input { font: inherit; color: inherit; border: none; margin: 0; padding: 0; background: transparent; }
-button { cursor: pointer; transition: background-color .15s, color .15s; }
-button:disabled { cursor: default; opacity: .45; }
-button:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
-svg { flex-shrink: 0; }
-h2, strong, p { margin: 0; }
-h2, strong { font-size: 14px; font-weight: 630; letter-spacing: -.025em; }
-p { line-height: 1.5; overflow-wrap: anywhere; }
+@layer base {
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body, #root { margin: 0; overflow: hidden; background: transparent; }
+  body { user-select: none; }
+  button, textarea, input { font: inherit; color: inherit; border: none; margin: 0; padding: 0; background: transparent; }
+  button { cursor: pointer; transition: background-color .15s, color .15s; }
+  button:disabled { cursor: default; opacity: .45; }
+  button:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
+  svg { flex-shrink: 0; }
+  h2, strong, p { margin: 0; }
+  h2, strong { font-size: 14px; font-weight: 630; letter-spacing: -.025em; }
+  p { line-height: 1.5; overflow-wrap: anywhere; }
+}
 ::-webkit-scrollbar { width: 4px; }
 ::-webkit-scrollbar-thumb { background: #4e5460; border-radius: 5px; }
 .shell { position: fixed; bottom: 0; right: 0; width: max-content; height: max-content; }

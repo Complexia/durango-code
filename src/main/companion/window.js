@@ -180,7 +180,7 @@ export const registerCompanion = ({ resolveHelper, runTurn, isMain, isQuitting, 
       minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true,
       acceptFirstMouse: true, backgroundColor: '#00000000',
       webPreferences: {
-        preload: path.join(__dirname, 'companion-preload.js'),
+        preload: path.join(__dirname, 'companion-preload.cjs'),
         sandbox: true, nodeIntegration: false, contextIsolation: true,
         partition: 'companion', spellcheck: false,
       },

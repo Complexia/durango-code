@@ -1356,7 +1356,7 @@ const createWindow = ({ show = true } = {}) => {
     backgroundColor: '#101012',
     ...macWindowChrome,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, 'preload.cjs'),
       // Start at the rebased 100% zoom factor so the first paint matches
       // defaultAppearanceSettings without a post-mount zoom jump.
       zoomFactor: BASE_UI_ZOOM_FACTOR,

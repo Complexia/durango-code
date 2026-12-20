@@ -228,7 +228,7 @@ try {
       [
         '--input-type=module',
         '-e',
-        `import { URI } from 'monaco-editor/esm/vs/base/common/uri.js';
+        `import { URI } from 'monaco-editor/base/common/uri.js';
          const inputs = JSON.parse(process.argv[1]);
          console.log(JSON.stringify(inputs.map((raw) => URI.parse(raw).toString())));`,
         JSON.stringify(monacoUriCases.map((p) => monacoModelUriForPath(p))),

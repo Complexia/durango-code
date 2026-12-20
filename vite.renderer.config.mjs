@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 import { buildRendererCsp, rewriteIndexHtmlCsp } from './src/renderer-csp.js';
 
 const devServerUrlsFromContext = (ctx) => {
@@ -37,9 +38,9 @@ export const rendererDevCspPlugin = () => ({
 
 // https://vitejs.dev/config
 export default defineConfig({
-  plugins: [react(), rendererDevCspPlugin()],
+  plugins: [tailwindcss(), react(), rendererDevCspPlugin()],
   build: {
-    target: 'chrome136',
+    target: 'chrome156',
     rollupOptions: { input: ['index.html', 'companion.html'] },
   },
   optimizeDeps: {
