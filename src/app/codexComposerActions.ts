@@ -117,6 +117,7 @@ export const newCodexWorkspace = async (
   const id = state.createThread(source.projectId, undefined, {
     select: false, modelId: source.modelId, accessMode: source.accessMode,
   });
+  if (!source.durangoWorkspace && source.sourceTarget) state.updateThread(id, { sourceTarget: source.sourceTarget });
   const result = await withThreadStartReservation(reservations, id, () => ensure(id, seed, true));
   const current = useOrionStore.getState();
   const created = current.threads.find((thread) => thread.id === id);

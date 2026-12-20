@@ -202,6 +202,7 @@ import { tabsForThread, useBrowserTabs, useCloseTabsOfFinishedThreads, useThread
 import { DeviceCard } from './app/DeviceCard';
 import { ImageLightbox } from './app/imageLightbox';
 import { ProjectBadge } from './app/ProjectBadge';
+import { SourceTargetControl } from './app/SourceTarget';
 import DurangoWorkspaceControl from './app/DurangoWorkspaceControl';
 import { createFocusCooldown, isSameGitState } from './app/focusCooldown';
 import { ActiveSkillsPopover } from './app/ActiveSkillsPopover';
@@ -250,6 +251,7 @@ import {
   remoteTurnSettingsToSend,
 } from './app/remoteThreads';
 import {
+  hasThreadHandoverState,
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
   buildHandoverSystemNote,
@@ -304,6 +306,9 @@ import {
   buildDetachedWorkspaceThreadPatch,
   detachThreadDurangoWorkspace,
   durangoWorkspaceName,
+  canChooseSourceTarget,
+  canClearSourceTarget,
+  handoverSourceTargetPatch,
   managedThreadDurangoWorkspace,
   mergeThreadDurangoWorkspaces,
   normalizeWorkspacePath,
@@ -5673,7 +5678,7 @@ const App: React.FC = () => {
       }
       addAgentContext(extraContext?.trim() ? extraContext : null);
       // A fresh session in a Durango workspace is told it is already in one.
-      if (thread.durangoWorkspace && !thread.agentSessionIds?.[providerId]) {
+      if (thread.durangoWorkspace && (thread.durangoWorkspace.targetBranch || !thread.agentSessionIds?.[providerId])) {
         addAgentContext(buildDurangoWorkspaceContext(thread.durangoWorkspace));
       }
       const scopedInstructions = resolveScopedInstructions(state.instructionsSettings, model);
@@ -8194,6 +8199,7 @@ const App: React.FC = () => {
           sourceThreadId: threadId,
           projectPath: projectRef?.path ?? null,
           workingDir,
+          sourceTarget: freshThread.sourceTarget,
           durangoWorkspace: freshThread.durangoWorkspace ?? null,
           durangoWorkspaces: freshThread.durangoWorkspaces ?? null,
           autoContinue: shouldContinue,
@@ -8329,6 +8335,9 @@ const App: React.FC = () => {
           agentSessionIds: {},
           pendingForkProviders: undefined,
           pendingResumeContext: resumeContext,
+          ...handoverSourceTargetPatch(
+            pulled.thread.sourceTarget, pulled.durangoWorkspace, findThread(useOrionStore.getState().threads, threadId)
+          ),
           durangoWorkspace: pulled.durangoWorkspace ?? undefined,
           durangoWorkspaces: importedWorkspaces,
         });
@@ -8584,7 +8593,7 @@ const App: React.FC = () => {
       selectedThread.remote?.machineId ?? null,
       pendingHandoverByThread[selectedThreadId],
       {
-        isStarted: selectedThread.summary.messageCount > 0 || Boolean(selectedThread.remote?.threadId),
+        isStarted: hasThreadHandoverState(selectedThread) || Boolean(selectedThread.remote?.threadId),
         isRunning: threadCurrentlyRunning,
       }
     );
@@ -10972,6 +10981,9 @@ const App: React.FC = () => {
             ? { antigravityReasoningEffort: incoming.antigravityReasoningEffort }
             : {}),
           ...(incoming.openCodeReasoningEffort ? { openCodeReasoningEffort: incoming.openCodeReasoningEffort } : {}),
+          ...handoverSourceTargetPatch(
+            incoming.sourceTarget, command.durangoWorkspace, findThread(useOrionStore.getState().threads, newThreadId)
+          ),
           ...(command.durangoWorkspace
             ? {
                 durangoWorkspace: command.durangoWorkspace,
@@ -12282,7 +12294,7 @@ const App: React.FC = () => {
               null
             }
             value={selectedThread.remote ?? null}
-            hasMessages={selectedThread.summary.messageCount > 0}
+            hasMessages={hasThreadHandoverState(selectedThread)}
             isRunning={composerIsSending}
             locked={
               Boolean(selectedThread.parentThreadId) ||
@@ -12313,8 +12325,40 @@ const App: React.FC = () => {
             threadId={selectedThread.remote.threadId}
           />
         )}
+        {showLocalGitControls && !activeDurangoWorkspace && selectedThreadProject && !isTerminalThread && !selectedThread.subagent && (
+          <SourceTargetControl
+            key={JSON.stringify([selectedThread.id, selectedThread.projectId, selectedThreadProject.path])}
+            projectPath={selectedThreadProject.path}
+            pending={selectedThread.sourceTarget}
+            automatic={durangoWorkspaceSettings.enabled}
+            canStart={canChooseSourceTarget(selectedThread)}
+            disabled={repositoryOperationBusy || selectedThreadWorkspacePending || composerIsSending || activeWorkspaceUnavailable}
+            onSelect={async (sourceTarget, createNow) => {
+              const id = selectedThread.id;
+              const reservation = await withThreadStartReservation(pendingTurnStartsRef.current, id, async () => {
+                const live = useOrionStore.getState();
+                const current = findThread(live.threads, id);
+                if (!current || current.projectId !== selectedThread.projectId ||
+                    findProjectById(live, current.projectId)?.path !== selectedThreadProject.path ||
+                    !(sourceTarget ? canChooseSourceTarget(current) : canClearSourceTarget(current)) ||
+                    workspaceRemovalThreadIdsRef.current.has(id)) {
+                  throw new Error('The thread changed. Choose its target again.');
+                }
+                updateThread(id, { sourceTarget });
+                if (!createNow) return;
+                const created = await ensureThreadDurangoWorkspace(id, sourceTarget?.branch ?? '', true);
+                if (!created.ok) throw new Error(created.error);
+                if (!findThread(useOrionStore.getState().threads, id)?.durangoWorkspace) {
+                  throw new Error('Start a new thread to create a workspace.');
+                }
+              });
+              if (!reservation.acquired) throw new Error('The thread is starting. Retry when it finishes.');
+            }}
+          />
+        )}
         {showLocalGitControls && activeDurangoWorkspace && (
           <DurangoWorkspaceControl
+            key={JSON.stringify([selectedThread.id, activeDurangoWorkspace.path])}
             workspace={primaryDurangoWorkspace ?? activeDurangoWorkspace}
             workspaces={activeDurangoWorkspaces}
             selectedPath={activeDurangoWorkspace.path}
@@ -12330,6 +12374,25 @@ const App: React.FC = () => {
             onMissing={() => void releaseMissingDurangoWorkspaces([activeDurangoWorkspace.path])}
             onMissingWorkspace={(ws) => void releaseMissingDurangoWorkspaces([ws.path])}
             onOpenInCode={(ws) => void handleOpenWorkspaceInCode(ws)}
+            onTargetObserved={(ws, branch, repoId) => {
+              // A change created from a previously unbound workspace pins it
+              // in the CLI registry. Keep every thread sharing that cwd aligned.
+              const state = useOrionStore.getState();
+              for (const thread of state.threads) {
+                const matches = (item?: ThreadDurangoWorkspace | null) =>
+                  item?.path === ws.path && item.createdAt === ws.createdAt && !item.targetBranch;
+                const primary = matches(thread.durangoWorkspace);
+                if (!primary && !thread.durangoWorkspaces?.some(matches)) continue;
+                const project = findProjectById(state, thread.projectId);
+                state.updateThread(thread.id, {
+                  ...(primary ? { durangoWorkspace: { ...thread.durangoWorkspace!, targetBranch: branch } } : {}),
+                  ...(primary && project && repoId && !thread.sourceTarget && !thread.durangoWorkspace?.adopted &&
+                    !thread.parentThreadId && !thread.branchedFromThreadId
+                    ? { sourceTarget: { projectPath: project.path, branch, repoId } } : {}),
+                  durangoWorkspaces: thread.durangoWorkspaces?.map((item) => matches(item) ? { ...item, targetBranch: branch } : item),
+                });
+              }
+            }}
             onChangeObserved={(observed) => {
               const live = useOrionStore.getState();
               const current = live.threads.find((t) => t.id === selectedThread.id);

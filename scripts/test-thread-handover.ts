@@ -23,6 +23,7 @@ import {
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
   buildHandoverSystemNote,
+  hasThreadHandoverState,
   handoverSummary,
   extractAnsweredQuestions,
   nextPendingHandoverState,
@@ -587,6 +588,151 @@ const run = async () => {
     assert.equal(appliedAdopted.gitSummary?.sourceWorkspacePath, adoptedWs);
     assert.equal(appliedAdopted.gitSummary?.depsPending, undefined);
 
+    // Source branch pins require a newer receiver. Keep the original base
+    // separate from the working HEAD, including unpushed commits.
+    const baseOid = capturedAdopted.git.headSha;
+    await git(adoptedWs, ['add', 'app.ts']);
+    await git(adoptedWs, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'local edit']);
+    const targetBranch = 'release/v1';
+    const repoId = 'repo-test';
+    const branchCapture = await captureHandoverGitBundle({
+      projectPath: adoptedBase,
+      durangoWorkspace: { ...capturedAdopted.primaryWorkspace, targetBranch },
+      inspectDurangoProject: async () => ({ eligible: true, baseRoot: adoptedBase }),
+      workspaceHandoverDestination: async () => ({ repoId, targetBranch, baseOid }),
+    });
+    const branchBundle = await decodeHandoverBundle(await encodeHandoverBundle({
+      version: 1, thread: { title: 'Release' }, git: branchCapture.git,
+    }));
+    assert.equal(decoded.version, 1);
+    assert.equal(branchBundle.version, 2);
+    assert.notEqual(baseOid, branchBundle.git.headSha);
+    assert.equal(branchBundle.git.sourceWorkspaceBaseOid, baseOid);
+    assert.deepEqual(branchBundle.git.sourceTarget, { branch: targetBranch, repoId });
+    assert.equal((await applyHandoverGitBundle(targetDir, branchBundle)).ok, false, 'refuse a regular checkout');
+    assert.equal((await applyHandoverGitBundle(targetDir, {
+      ...branchBundle, git: { ...branchBundle.git, sourceTarget: undefined },
+    })).ok, false, 'refuse missing target metadata');
+    const inspectBranchProject = async () => ({ eligible: true, baseRoot: targetAdoptedBase });
+    const unsupported = await applyHandoverGitBundle(targetAdoptedBase, branchBundle, {
+      inspectDurangoProject: inspectBranchProject,
+      createDurangoWorkspace: async () => ({ ok: true, workspace: { name: 'legacy', path: targetAdoptedBase } }),
+    });
+    assert.equal(unsupported.ok, false, 'an older CLI ignored the target');
+    const branchWs = path.join(tmpRoot, 'branch-ws');
+    const appliedBranch = await applyHandoverGitBundle(targetAdoptedBase, branchBundle, {
+      inspectDurangoProject: inspectBranchProject,
+      createDurangoWorkspace: async (input) => {
+        assert.equal(input.targetBranch, targetBranch);
+        assert.equal(input.expectedRepoId, repoId);
+        assert.equal(input.targetBaseOid, baseOid);
+        assert.equal(input.from, undefined);
+        assert.deepEqual(input.targets, ['api', 'web', 'mobile']);
+        await git(targetAdoptedBase, ['worktree', 'add', '--detach', branchWs, baseOid]);
+        return { ok: true, workspace: { name: input.name, path: branchWs, baseOid, targetBranch } };
+      },
+    });
+    assert.equal(appliedBranch.ok, true, appliedBranch.error);
+    assert.equal(appliedBranch.gitSummary?.targetBranch, targetBranch);
+    assert.equal((await git(branchWs, ['rev-parse', 'HEAD'])).stdout.trim(), branchBundle.git.headSha);
+    assert.equal(await fs.readFile(path.join(branchWs, 'iap.swift'), 'utf8'), 'import StoreKit\n');
+
+    assert.deepEqual(appliedBranch.sourceTarget, { projectPath: targetAdoptedBase, branch: targetBranch, repoId });
+
+    // A pre-turn selection also requires a v2 receiver. It carries neither
+    // the sender's absolute project path nor edits from the shared checkout.
+    const pendingTarget = { branch: targetBranch, repoId, isDefault: false };
+    const hostThread = {
+      threadId: 'thread-iap', projectPath: adoptedBase,
+      sourceTarget: { ...pendingTarget, projectPath: adoptedBase },
+      inspectDurangoProject: async () => ({ eligible: true, baseRoot: adoptedBase }),
+      workspaceHandoverDestination: async () => ({ repoId, targetBranch, baseOid }),
+      messages: [{ activities: [{ input: 'durango-code ws new feat-iap' }] }],
+    };
+    const registered = { ...capturedAdopted.primaryWorkspace, targetBranch, adopted: true };
+    for (const byName of [false, true]) {
+      const recovered = await captureHandoverGitBundle({
+        ...hostThread,
+        listThreadWorkspaces: () => ({ ok: true, workspaces: byName ? [] : [registered] }),
+        findWorkspace: async ({ name }) => ({ ok: true, workspace: byName && name === registered.name ? registered : null }),
+      });
+      assert.equal(recovered.primaryWorkspace.path, adoptedWs);
+      assert.equal(recovered.git.sourceWorkspaceBaseOid, baseOid);
+      assert.equal(recovered.git.headSha, branchBundle.git.headSha);
+      assert.deepEqual(recovered.git.sourceTarget, branchBundle.git.sourceTarget);
+    }
+    await assert.rejects(captureHandoverGitBundle({
+      ...hostThread, listThreadWorkspaces: () => ({ ok: false }),
+    }), /Could not check/);
+    await assert.rejects(captureHandoverGitBundle({
+      ...hostThread, listThreadWorkspaces: () => ({ ok: true, workspaces: [registered] }),
+      sourceTarget: { ...hostThread.sourceTarget, branch: 'other' },
+    }), /no longer matches/);
+    const pendingCapture = await captureHandoverGitBundle({
+      ...hostThread,
+      listThreadWorkspaces: () => ({ ok: true, workspaces: [] }),
+      findWorkspace: async () => ({ ok: true, workspace: null }),
+    });
+    assert.deepEqual(pendingCapture.git, { pendingSourceTarget: pendingTarget });
+    const pendingArchive = await decodeHandoverBundle(await encodeHandoverBundle({
+      version: 1, thread: { title: 'Pending' }, git: pendingCapture.git,
+    }));
+    assert.equal(pendingArchive.version, 2);
+    assert.equal((await applyHandoverGitBundle(targetAdoptedBase, pendingArchive)).ok, false);
+    const imported = await applyHandoverGitBundle(targetAdoptedBase, pendingArchive, {
+      verifyPendingSourceTarget: async (dir, pending) => {
+        assert.equal(dir, targetAdoptedBase);
+        assert.deepEqual(pending, pendingTarget);
+      },
+    });
+    assert.equal(imported.ok, true);
+    assert.deepEqual(imported.sourceTarget, { projectPath: targetAdoptedBase, ...pendingTarget });
+    assert.equal(imported.durangoWorkspace, null);
+    // Names that resemble serialized values must stay literal in both
+    // the pending-target archive and an active workspace's CLI arguments.
+    for (const [index, branch] of ['1.0', '"main"', '12345678901234567890'].entries()) {
+      const pending = await captureHandoverGitBundle({
+        ...hostThread, sourceTarget: { ...hostThread.sourceTarget, branch },
+      });
+      const pendingBundle = await decodeHandoverBundle(await encodeHandoverBundle({
+        version: 1, thread: {}, git: pending.git,
+      }));
+      const selection = await applyHandoverGitBundle(targetAdoptedBase, pendingBundle, {
+        verifyPendingSourceTarget: async (_dir, target) => assert.equal(target.branch, branch),
+      });
+      assert.equal(selection.ok, true, selection.error);
+      assert.equal(selection.sourceTarget.branch, branch);
+
+      const captured = await captureHandoverGitBundle({
+        ...hostThread, sourceTarget: { ...hostThread.sourceTarget, branch },
+        durangoWorkspace: { ...registered, targetBranch: branch },
+        workspaceHandoverDestination: async () => ({ repoId, targetBranch: branch, baseOid }),
+      });
+      const archive = await decodeHandoverBundle(await encodeHandoverBundle({
+        version: 1, thread: {}, git: captured.git,
+      }));
+      const restored = await applyHandoverGitBundle(targetAdoptedBase, archive, {
+        inspectDurangoProject: inspectBranchProject,
+        createDurangoWorkspace: async (input) => {
+          assert.equal(input.targetBranch, branch);
+          assert.equal(input.targetBaseOid, baseOid);
+          const dir = path.join(tmpRoot, `literal-${index}`);
+          await git(targetAdoptedBase, ['worktree', 'add', '--detach', dir, baseOid]);
+          return { ok: true, workspace: { name: input.name, path: dir, baseOid, targetBranch: input.targetBranch } };
+        },
+      });
+      assert.equal(restored.ok, true, restored.error);
+      assert.equal(restored.sourceTarget.branch, branch);
+      assert.equal(restored.durangoWorkspace.targetBranch, branch);
+      assert.equal(restored.gitSummary.targetBranch, branch);
+    }
+
+    const stale = await applyHandoverGitBundle(targetAdoptedBase, pendingArchive, {
+      verifyPendingSourceTarget: async () => { throw new Error('Changed project'); },
+    });
+    assert.equal(stale.ok, false);
+    await assert.rejects(encodeHandoverBundle({ git: { ...pendingCapture.git, dirty: true } }), /pending branch/);
+
     // Explicit clean Durango workspace (fromDurangoWorkspace: true) still cuts a workspace on target
     assert.equal(
       needsDurangoHandoverWorkspace(
@@ -751,6 +897,94 @@ const run = async () => {
       gitSummary: { workspaceName: 'feat-iap', dirty: true, changedFileCount: 2, depsPending: true },
     });
     assert.ok(lazyDepsCtx.includes('Dependencies are being cloned into this workspace in the background'));
+
+    // An empty transcript with a selected branch must take the handover
+    // path. Exercise the actual Zustand store and workspace startup controller.
+    const { useOrionStore } = await import('../src/store');
+    const { createEnsureThreadDurangoWorkspace } = await import('../src/app/turnController');
+    const { canChooseSourceTarget, canClearSourceTarget, handoverSourceTargetPatch } = await import('../src/app/durangoWorkspace');
+    const project = { id: 'p', path: targetAdoptedBase, name: 'target' };
+    useOrionStore.setState({ projects: [project] });
+    const store = useOrionStore.getState;
+    const id = store().createThread(project.id);
+    const current = () => store().threads.find((thread) => thread.id === id)!;
+    assert.equal(hasThreadHandoverState(current()), false);
+    const update = (patch) => store().updateThread(id, patch);
+    update(handoverSourceTargetPatch(imported.sourceTarget, null, current()));
+    assert.equal(current().durangoWorkspaceRemovedAt, undefined);
+    assert.equal(hasThreadHandoverState(current()), true);
+    assert.equal(canChooseSourceTarget(current()), true);
+    assert.equal(canChooseSourceTarget({ ...current(), agentSessionIds: { codex: 'session' } }), false);
+    assert.equal(canChooseSourceTarget({ ...current(), summary: { ...current().summary, lastAgentRun: {} } }), false);
+    let setup = false;
+    let creates = 0;
+    let removals = 0;
+    let mode = 'inspect';
+    const workspace = { name: 'pending', path: branchWs, workingDir: branchWs, repo: targetAdoptedBase,
+      createdAt: '2026-01-01T00:01:00.000Z', targetBranch, baseOid, portBase: 3000, portBlock: 10 };
+    const bridge = {
+      saveThreads: async () => true,
+      saveStore: async () => true,
+      inspectDurangoWorkspaceProject: async () => {
+        assert.equal(setup, true);
+        if (mode === 'inspect') update({ projectId: 'other' });
+        return { eligible: true };
+      },
+      createDurangoWorkspace: async (input) => {
+        creates++;
+        assert.equal(input.targetBranch, targetBranch);
+        assert.equal(input.expectedRepoId, repoId);
+        if (mode === 'create') update({ projectId: 'other' });
+        return { ok: true, workspace };
+      },
+      removeDurangoWorkspace: async (input) => {
+        assert.equal(input.expectedPath, workspace.path);
+        assert.equal(input.expectedCreatedAt, workspace.createdAt);
+        assert.ok(!input.force);
+        removals++;
+        return { ok: true };
+      },
+    };
+    Object.assign(globalThis, { window: { orion: bridge } });
+    const ensure = createEnsureThreadDurangoWorkspace({
+      markWorkspaceThreads: (_kind, _ids, pending) => { setup = pending; },
+      updateThread: store().updateThread,
+    });
+    assert.equal((await ensure(id, 'swap')).ok, false);
+    assert.equal(setup, false);
+    assert.equal(creates, 0);
+    assert.equal(current().sourceTarget, undefined);
+    mode = 'create';
+    update({ projectId: project.id });
+    update({ sourceTarget: imported.sourceTarget });
+    assert.equal((await ensure(id, 'swap')).ok, false);
+    assert.equal(removals, 1);
+    assert.equal(current().durangoWorkspace, undefined);
+    mode = 'success';
+    update({ projectId: project.id });
+    update({ sourceTarget: { ...imported.sourceTarget, isDefault: true } });
+    assert.deepEqual(await ensure(id, 'moved default'), { ok: true });
+    assert.equal(current().sourceTarget?.branch, targetBranch, 'the former default is now a secondary branch');
+    assert.equal(current().sourceTarget?.isDefault, false);
+    assert.equal(current().durangoWorkspace?.targetBranch, targetBranch);
+    assert.equal(setup, false);
+
+    assert.equal(canClearSourceTarget(current()), false);
+    store().updateThreadTranscript(id, () => ({
+      messages: [{ id: 'run', role: 'agent', kind: 'agent-run', status: 'done', content: 'Previous work' }],
+    }));
+    assert.ok(current().summary.lastAgentRun);
+    update({ durangoWorkspace: undefined, agentSessionIds: {} });
+    assert.equal(canChooseSourceTarget(current()), false);
+    assert.equal(canClearSourceTarget(current()), true, 'stale imported target can be cleared');
+    assert.equal(canClearSourceTarget({ ...current(), status: 'running' }), false);
+    update(handoverSourceTargetPatch(imported.sourceTarget, imported.durangoWorkspace, current()));
+    assert.ok(current().durangoWorkspaceRemovedAt);
+    assert.equal(canChooseSourceTarget(current()), true);
+    const beforeRestart = creates;
+    assert.deepEqual(await ensure(id, 'continue'), { ok: true });
+    assert.equal(creates, beforeRestart + 1);
+    assert.equal(current().durangoWorkspace?.targetBranch, targetBranch);
 
     console.log('test-thread-handover: all assertions passed');
   } finally {

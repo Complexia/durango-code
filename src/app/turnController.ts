@@ -20,6 +20,7 @@ import type { ExplainApproval } from './ApprovalCard';
 import { asyncAnswerText, type CodexQuestionRequest } from './CodexQuestions';
 import { botThreadOwner, stampNextBotThreadTurn } from './durangoDispatch';
 import {
+  canStartSourceWorkspace,
   durangoWorkspaceName,
   managedThreadDurangoWorkspace,
   mergeThreadDurangoWorkspaces,
@@ -248,55 +249,79 @@ export function createEnsureThreadDurangoWorkspace(deps: {
     const state = useOrionStore.getState();
     const thread = state.threads.find((candidate) => candidate.id === threadId);
     if (!thread) return { ok: false, error: 'Thread no longer exists' };
-    if (
-      managedThreadDurangoWorkspace(thread) !== undefined ||
-      (!explicit && state.durangoWorkspaceSettings?.enabled === false) ||
-      thread.parentThreadId ||
-      thread.branchedFromThreadId ||
-      Object.values(thread.agentSessionIds ?? {}).some(Boolean) ||
-      // A thread whose workspace was removed starts over in a new one.
-      (!thread.durangoWorkspaceRemovedAt && Boolean(thread.summary.lastAgentRun))
-    ) {
-      return { ok: true };
-    }
     const project = findProjectById(state, thread.projectId);
-    if (!project || isNoProjectId(project.id) || !window.orion?.createDurangoWorkspace) return { ok: true };
-    const inspection = await window.orion
-      .inspectDurangoWorkspaceProject?.({ projectPath: project.path })
-      .catch(() => null);
-    if (!inspection?.eligible) return { ok: true };
-
+    const target = thread.sourceTarget;
+    const managed = managedThreadDurangoWorkspace(thread);
+    if (managed) {
+      const branch = managed.targetBranch ?? (target?.isDefault ? undefined : target?.branch);
+      if (!branch) return { ok: true };
+      const verified = await window.orion?.durangoSourceCheckout?.({
+        projectPath: managed.path, expectedBranch: branch, expectedRepoId: target?.repoId, createdAt: managed.createdAt,
+      }).catch(() => null);
+      return verified?.ok ? { ok: true } : { ok: false, error: verified?.error ?? 'Could not verify the Source workspace target.' };
+    }
+    const unavailable = (): { ok: true } | { ok: false; error: string } => target
+      ? { ok: false, error: 'Could not start the selected Source workspace. Choose the target again or reset to default.' }
+      : { ok: true };
+    if (
+      (!explicit && !target && state.durangoWorkspaceSettings?.enabled === false) ||
+      !canStartSourceWorkspace(thread) ||
+      !project || isNoProjectId(project.id) || !window.orion?.createDurangoWorkspace ||
+      (target && (target.projectPath !== project.path || !target.repoId || !target.branch))
+    ) return unavailable();
+    const currentThread = () => {
+      const live = useOrionStore.getState();
+      const current = live.threads.find((candidate) => candidate.id === threadId);
+      if (!current || !canStartSourceWorkspace(current) || current.projectId !== thread.projectId ||
+          findProjectById(live, current.projectId)?.path !== project.path ||
+          current.sourceTarget?.branch !== target?.branch || current.sourceTarget?.repoId !== target?.repoId ||
+          current.sourceTarget?.projectPath !== target?.projectPath) return null;
+      return current;
+    };
+    const changedError = 'The thread, project or branch changed during setup. Choose the target again.';
     deps.markWorkspaceThreads('setup', [threadId], true);
     try {
+      const inspection = await window.orion.inspectDurangoWorkspaceProject?.({ projectPath: project.path }).catch(() => null);
+      if (!currentThread()) return { ok: false, error: changedError };
+      if (!inspection?.eligible) return unavailable();
       const name = durangoWorkspaceName(seed || (isDefaultTitle(thread.title) ? '' : thread.title));
-      const result = await window.orion.createDurangoWorkspace({ projectPath: project.path, name, threadId });
+      const result = await window.orion.createDurangoWorkspace({
+        projectPath: project.path, name, threadId,
+        ...(target ? { targetBranch: target.branch, expectedRepoId: target.repoId, defaultTarget: target.isDefault } : {}),
+      });
       if (!result.ok || !result.workspace) {
         return {
           ok: false,
           error:
             `Could not create a Durango workspace: ${result.error ?? 'unknown error'}. ` +
-            'Turn off automatic workspaces in Settings → Workspaces to work in the project directory.',
+            (target ? 'Choose another Source target or reset to default.' :
+              'Turn off automatic workspaces in Settings → Workspaces to work in the project directory.'),
         };
       }
       const workspace = result.workspace;
-      const liveThread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-      if (!liveThread) {
-        // Deleted while the workspace was being made: nothing can use it.
-        void window.orion.removeDurangoWorkspace?.({
-          name: workspace.name,
-          repo: workspace.repo,
-          path: workspace.path,
-          force: true,
-          expectedPath: workspace.path,
-          expectedCreatedAt: workspace.createdAt || undefined,
-        });
-        return { ok: false, error: 'Thread no longer exists' };
+      const liveThread = currentThread();
+      if (!liveThread || (target && workspace.targetBranch !== target.branch && !(target.isDefault && !workspace.targetBranch))) {
+        // The new directory never became this thread's working directory.
+        // Only remove the exact registration we created and never discard edits.
+        if (!useOrionStore.getState().threads.some((candidate) =>
+          threadDurangoWorkspaces(candidate).some((ws) => ws.path === workspace.path)
+        )) {
+          const removed = await window.orion.removeDurangoWorkspace?.({
+            name: workspace.name, repo: workspace.repo, path: workspace.path,
+            expectedPath: workspace.path, expectedCreatedAt: workspace.createdAt,
+          });
+          if (!removed?.ok) {
+            return { ok: false, error: `${changedError} Check ${workspace.path} in Settings. ${removed?.error ?? ''}` };
+          }
+        }
+        return { ok: false, error: changedError };
       }
       const existingWorkspaces = threadDurangoWorkspaces(liveThread);
       const mergedWorkspaces =
         existingWorkspaces.length > 0 ? mergeThreadDurangoWorkspaces([workspace], existingWorkspaces) : undefined;
       deps.updateThread(threadId, {
         durangoWorkspace: workspace,
+        ...(target?.isDefault ? { sourceTarget: workspace.targetBranch ? { ...target, isDefault: false } : undefined } : {}),
         ...(mergedWorkspaces ? { durangoWorkspaces: mergedWorkspaces } : {}),
       });
       // Record it before the agent starts, so a crash can never leave a

@@ -128,8 +128,10 @@ import {
   inspectDurangoWorkspaceProject,
   listThreadDurangoWorkspaces,
   lookupDurangoWorkspaceTargets,
+  workspaceHandoverDestination,
   warmDurangoWorkspaceSpare,
 } from './main/durango-workspaces.js';
+import { verifyPendingSourceTarget } from './main/source-branches.js';
 import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
@@ -2059,6 +2061,8 @@ app.whenReady().then(async () => {
       createDurangoWorkspace: (input) => createDurangoWorkspace(input),
       listThreadDurangoWorkspaces: (input) => listThreadDurangoWorkspaces(input),
       findDurangoWorkspace: (input) => findDurangoWorkspace(input),
+      workspaceHandoverDestination,
+      verifyPendingSourceTarget,
       lookupDurangoWorkspaceTargets: (workspacePath) => lookupDurangoWorkspaceTargets(workspacePath),
       getAppVersion: () => app.getVersion(),
     }).catch((error) => console.error('Could not start remote control', error));

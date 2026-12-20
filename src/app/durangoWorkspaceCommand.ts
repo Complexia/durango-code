@@ -12,7 +12,7 @@ const VALUE_WRAPPER_FLAGS: Record<string, Set<string>> = {
 };
 
 /** Options accepted before or after `ws <action>` that consume the next token as a value. */
-const WS_VALUE_FLAGS = new Set(['--from', '--repo', '--change', '--thread', '--project', '--token', '--path', '--target']);
+const WS_VALUE_FLAGS = new Set(['--from', '--repo', '--change', '--thread', '--project', '--token', '--path', '--target', '--target-branch', '--base', '--from-ref']);
 
 function baseName(token: string): string {
   const idx = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));

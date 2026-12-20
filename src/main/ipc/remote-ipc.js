@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron';
 import path from 'node:path';
+import { verifyPendingSourceTarget } from '../source-branches.js';
 import { getCloudRepoLink } from '../../cloud-sync.js';
 import { getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
 import { readThreadsIndex } from '../thread-storage.js';
@@ -9,6 +10,7 @@ import {
   inspectDurangoWorkspaceProject,
   listThreadDurangoWorkspaces,
   lookupDurangoWorkspaceTargets,
+  workspaceHandoverDestination,
 } from '../durango-workspaces.js';
 import {
   applyHandoverGitBundle,
@@ -301,6 +303,8 @@ export function registerRemoteIpc({
         listThreadWorkspaces: listThreadDurangoWorkspaces,
         findWorkspace: findDurangoWorkspace,
         lookupWorkspaceTargets: lookupDurangoWorkspaceTargets,
+        workspaceHandoverDestination,
+        sourceTarget: input.sourceTarget,
       });
       const ownName = getRemoteControlState()?.machineName ?? 'This machine';
       const enrichedThread = captured.primaryWorkspace?.name
@@ -368,6 +372,7 @@ export function registerRemoteIpc({
         applied = await applyHandoverGitBundle(localProjectPath, bundle, {
           inspectDurangoProject: inspectDurangoWorkspaceProject,
           createDurangoWorkspace,
+          verifyPendingSourceTarget,
           threadId: typeof input.localThreadId === 'string' ? input.localThreadId : undefined,
         });
         if (!applied.ok) return applied;
@@ -376,7 +381,7 @@ export function registerRemoteIpc({
         ok: true,
         wasRunning: exported.wasRunning === true,
         sourceMachineName: bundle.sourceMachineName ?? 'Remote',
-        thread: bundle.thread,
+        thread: { ...bundle.thread, sourceTarget: applied.sourceTarget },
         gitSummary: applied.gitSummary,
         durangoWorkspace: applied.durangoWorkspace ?? null,
         durangoWorkspaces: applied.durangoWorkspaces ?? [],

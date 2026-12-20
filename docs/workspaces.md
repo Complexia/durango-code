@@ -66,12 +66,49 @@ the Deploy button acted (the selected thread's workspace, or the project).
 Claude Code CLI (terminal) threads and No project chats work in the project
 directory.
 
+## Choosing a Source branch
+
+In a new local thread linked to Durango Source, open **Source workspace**
+beside the local Git branch. Choose a destination or create a branch from the
+displayed commit. **Create workspace** makes an isolated checkout immediately.
+With automatic workspaces enabled, use **Target** to choose the branch before
+your first message. This choice belongs to this thread and clears when changing
+projects. The local Git picker continues to manage the checkout’s local branch.
+
+**Create change from checkout** opens a change from the project’s working tree.
+The workspace menu has its own **Create change** action. Both use the bundled
+CLI, run fast checks and keep the change open for review. A workspace pinned
+to a secondary branch keeps that destination when synced or handed over.
+Updating both machines may be necessary for handover. A missing branch or
+unsupported CLI stops a targeted operation.
+
+## Compare branches and review landings
+
+Open **Source branches** from a workspace menu or the project's **Changes**
+tab. From the thread's workspace target or change dialog, use **Branches**.
+Choose a source branch to see its changes, train queue and landed history.
+A revision number belongs to one branch. Open a row to view it on Source.
+
+Choose a second branch as the target. **Propose merge** and **Propose sync**
+both bring commits from the displayed source into that target. Swap the branches
+to reverse the direction. For example, to sync a release branch with the
+default branch, select the default branch as source and the release branch as
+target. Review both commit IDs and supply a public description for published
+paths. If a branch moves, refresh and review the new comparison.
+
+These proposals stay open. Review the code before using the copyable
+`durango-code branch check <change-id>` command in a trusted checkout.
+The command runs the required fast checks against the exact proposed commit.
+Landing is separate. A landing on a secondary branch does not deploy.
+Browsing stays available while writes are disabled or the bundled CLI needs
+an update.
+
 ## In the thread
 
 The thread header shows the workspace instead of the branch picker: its path
 and ports, the change it holds (`.durango/change.json`, with its status and
 Source link), **Run dev server** (`ws serve`, waiting for a server slot like the
-CLI), **Land** (`land`, which waits until the change is merged and live), and
+CLI), **Land** (`land`, which waits for the merge on the target branch), and
 **Remove workspace** (`ws rm`). Removing it asks first, and asks again before
 discarding work that has not landed; the threads that worked in it keep their
 transcripts, and their next message starts a fresh session in a new workspace.

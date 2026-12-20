@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
+import { checkedTarget, isCommitOid, isSourceBranch } from './source-target.js';
 import { execFileAsync } from './shell-env.js';
 import { getCurrentGitBranch, getGitRoot, readGitStatusEntries } from './git-utils.js';
 
@@ -22,7 +23,7 @@ const MAX_HANDOVER_CHANGED_FILES_SUMMARY = 50;
 const MAX_HANDOVER_EXTRA_WORKSPACES = 4;
 
 const WS_CLI_EXECUTABLES = new Set(['durango-code', 'ds', 'durango-source', 'orion-cli']);
-const WS_VALUE_FLAGS = new Set(['--from', '--repo', '--change', '--thread', '--project', '--token', '--path', '--target']);
+const WS_VALUE_FLAGS = new Set(['--from', '--repo', '--change', '--thread', '--project', '--token', '--path', '--target', '--target-branch', '--base', '--from-ref']);
 const WS_WRAPPER_EXECUTABLES = new Set(['env', 'nohup', 'nice', 'command', 'exec', 'time']);
 const WS_WRAPPER_VALUE_FLAGS = {
   env: new Set(['-u', '-C', '--chdir', '--unset']),
@@ -546,11 +547,18 @@ export const captureHandoverGitBundle = async ({
   listThreadWorkspaces = null,
   findWorkspace = null,
   lookupWorkspaceTargets = null,
+  workspaceHandoverDestination,
+  sourceTarget,
 } = {}) => {
   const inspection =
     projectPath && typeof inspectDurangoProject === 'function'
       ? await inspectDurangoProject(projectPath).catch(() => null)
       : null;
+
+  if (sourceTarget && (!inspection?.eligible || !inspection.baseRoot ||
+      sourceTarget.projectPath !== projectPath || !validTarget(sourceTarget))) {
+    throw new Error('The project or workspace target changed. Choose the Source branch again before moving.');
+  }
 
   if (inspection?.eligible && inspection.baseRoot) {
     const canonicalBase = await canonicalExistingDir(inspection.baseRoot);
@@ -562,13 +570,16 @@ export const captureHandoverGitBundle = async ({
       const rawPath = ws.workingDir || ws.path;
       const canonical = await canonicalExistingDir(rawPath);
       if (!canonical) {
-        if (active) throw new Error(`Could not read the active workspace ${ws.name || rawPath}. Check the path and retry.`);
+        if (active || ws.targetBranch) throw new Error(`Could not read the active workspace ${ws.name || rawPath}. Check the path and retry.`);
         return;
       }
       if (canonicalBase && canonical === canonicalBase) return;
       if (ws.repo && canonicalBase) {
         const wsRepo = await canonicalExistingDir(ws.repo);
-        if (wsRepo && wsRepo !== canonicalBase) return;
+        if (wsRepo && wsRepo !== canonicalBase) {
+          if (active || ws.targetBranch) throw new Error('Workspace belongs to another project. Check the project before handover.');
+          return;
+        }
       }
       if (seenPaths.has(canonical)) {
         // Never downgrade a primary managed (!adopted) workspace to adopted.
@@ -603,12 +614,12 @@ export const captureHandoverGitBundle = async ({
       for (const ws of durangoWorkspaces) await addCandidate(ws);
     }
     if (threadId && typeof listThreadWorkspaces === 'function') {
-      try {
-        const listed = await listThreadWorkspaces({ threadId, projectPath });
-        if (listed?.ok && Array.isArray(listed.workspaces)) {
-          for (const ws of listed.workspaces) await addCandidate(ws);
-        }
-      } catch {}
+      const listed = await Promise.resolve().then(() => listThreadWorkspaces({ threadId, projectPath })).catch(() => null);
+      if (listed?.ok && Array.isArray(listed.workspaces)) {
+        for (const ws of listed.workspaces) await addCandidate(ws);
+      } else if (sourceTarget) {
+        throw new Error('Could not check the thread’s workspaces. Retry the handover.');
+      }
     }
     if (typeof findWorkspace === 'function' && Array.isArray(messages) && messages.length > 0) {
       const names = extractWorkspaceNamesFromMessages(messages);
@@ -619,6 +630,7 @@ export const captureHandoverGitBundle = async ({
           toLookup.map((name) => Promise.resolve(findWorkspace({ projectPath, name })).catch(() => null))
         );
         for (const found of foundList) {
+          if (sourceTarget && !found?.ok) throw new Error('Could not check the thread’s workspaces. Retry the handover.');
           if (found?.ok && found.workspace) {
             await addCandidate({ ...found.workspace, adopted: true });
           }
@@ -636,9 +648,14 @@ export const captureHandoverGitBundle = async ({
               unreadable.push(ws.name || ws.path || ws.workingDir);
               return null;
             }
+            const metadata = await workspaceHandoverDestination?.(ws);
+            const branch = checkedTarget(metadata?.targetBranch, ws.targetBranch);
+            const baseOid = metadata?.baseOid ?? ws.baseOid;
             const enriched = {
               ...gitState,
               fromDurangoWorkspace: true,
+              ...(baseOid ? { sourceWorkspaceBaseOid: baseOid } : {}),
+              ...(branch ? { sourceTarget: { branch, repoId: metadata?.repoId } } : {}),
               sourceWorkspaceName: ws.name ?? null,
               sourceWorkspacePath: ws.workingDir || ws.path,
               ...(Array.isArray(ws.targets) && ws.targets.length > 0 ? { sourceWorkspaceTargets: ws.targets } : {}),
@@ -652,12 +669,17 @@ export const captureHandoverGitBundle = async ({
 
       if (captured.length > 0) {
         captured.sort((a, b) => {
+          if (sourceTarget && a.managed !== b.managed) return a.managed ? -1 : 1;
           if (a.hasEdits !== b.hasEdits) return a.hasEdits ? -1 : 1;
           if (a.managed !== b.managed) return a.managed ? -1 : 1;
           if (a.createdMs !== b.createdMs) return b.createdMs - a.createdMs;
           return b.order - a.order;
         });
         const [primary, ...rest] = captured;
+        if (sourceTarget && (sourceTarget.branch !== primary.git.sourceTarget?.branch ||
+            sourceTarget.repoId !== primary.git.sourceTarget?.repoId)) {
+          throw new Error('The Source target no longer matches the primary workspace. Check the workspace before moving.');
+        }
         const omitted = rest.slice(MAX_HANDOVER_EXTRA_WORKSPACES);
         if (omitted.length || unreadable.length) {
           const names = [...omitted.map(({ ws }) => ws.name || ws.path || ws.workingDir), ...unreadable];
@@ -688,8 +710,28 @@ export const captureHandoverGitBundle = async ({
   if (durangoWorkspace?.workingDir || durangoWorkspace?.path) {
     throw new Error('Could not inspect the active workspace. Check the project and retry.');
   }
+  if (sourceTarget) {
+    if (durangoWorkspace || durangoWorkspaces?.length) {
+      throw new Error('Could not locate the targeted workspace. Check the project before moving.');
+    }
+    // A new or detached thread has no workspace yet. Only after checking
+    // host registrations and commands can we safely omit the shared checkout.
+    const { branch, repoId, isDefault } = sourceTarget;
+    return {
+      git: { pendingSourceTarget: { branch, repoId, isDefault: isDefault === true } },
+      extraWorkspaces: [], primaryWorkspace: null,
+    };
+  }
   const fallbackDir = workingDir || projectPath || null;
   const gitState = fallbackDir ? await captureGitHandoverState(fallbackDir) : null;
+  if (gitState && inspection?.gitRoot && workspaceHandoverDestination) {
+    const metadata = await workspaceHandoverDestination({ path: inspection.gitRoot });
+    if (metadata?.targetBranch) {
+      gitState.fromDurangoWorkspace = true;
+      gitState.sourceWorkspaceBaseOid = metadata.baseOid;
+      gitState.sourceTarget = { branch: metadata.targetBranch, repoId: metadata.repoId };
+    }
+  }
   return {
     git: gitState,
     extraWorkspaces: [],
@@ -755,6 +797,11 @@ export const applyGitHandoverState = async (
     threadId = undefined,
   } = {}
 ) => {
+  const target = gitState?.sourceTarget;
+  const baseOid = gitState?.sourceWorkspaceBaseOid;
+  if (target && (!projectPath || !validWorkspaceTarget(gitState))) {
+    return { ok: false, error: 'Invalid Source workspace target or base. Update both machines and retry.' };
+  }
   const warnings = [...(Array.isArray(gitState?.warnings) ? gitState.warnings : [])];
   if (!gitState || typeof projectPath !== 'string' || !projectPath.trim()) {
     return {
@@ -811,13 +858,15 @@ export const applyGitHandoverState = async (
         : Array.isArray(gitState.sourceWorkspaceTargets) && gitState.sourceWorkspaceTargets.length > 0
           ? gitState.sourceWorkspaceTargets
           : undefined;
-      // Pass `--from <headSha>` (when local) or `--from HEAD` so `ws new` skips
-      // the redundant network `syncBaseToMain` round-trip, and `fast: true` so
-      // it claims a pre-warmed spare (<1s) or falls back to lazy background deps.
+      // HEAD may include unsubmitted commits. Cut at the original base,
+      // then restore HEAD and patches below. Never substitute a local git
+      // branch or dependency target for the Source destination.
       const created = await createDurangoWorkspace({
         projectPath,
         name: wsName,
-        from: headExistsInBase && gitState.headSha ? gitState.headSha : 'HEAD',
+        ...(target
+          ? { targetBranch: target.branch, expectedRepoId: target.repoId, targetBaseOid: baseOid }
+          : { from: baseOid ?? (headExistsInBase && gitState.headSha ? gitState.headSha : 'HEAD') }),
         fast: true,
         ...(effectiveTargets ? { targets: effectiveTargets } : {}),
         ...(threadId ? { threadId } : {}),
@@ -828,6 +877,9 @@ export const applyGitHandoverState = async (
           error: created?.error ?? 'Could not create an isolated Durango workspace on the target machine.',
         };
       }
+      if ((target && created.workspace.targetBranch !== target.branch) || (baseOid && created.workspace.baseOid !== baseOid)) {
+        return { ok: false, error: 'The destination did not preserve the Source branch and base. Update both machines and retry.' };
+      }
       durangoWorkspace = created.workspace;
       claimedFromSpare = Boolean(created.claimedFromSpare);
       depsPending = Boolean(created.depsPending);
@@ -835,6 +887,9 @@ export const applyGitHandoverState = async (
     }
   }
 
+  if (target && !durangoWorkspace) {
+    return { ok: false, error: 'Choose a workspace-enabled checkout of the same Source repository.' };
+  }
   if (requireWorkspace && !durangoWorkspace) {
     return { ok: false, error: 'Multiple workspaces require a workspace-enabled destination project.' };
   }
@@ -904,7 +959,7 @@ export const applyGitHandoverState = async (
   if (headAvailable && gitState.headSha) {
     const desiredBranch =
       typeof gitState.branch === 'string' && gitState.branch.trim() ? gitState.branch.trim() : null;
-    if (desiredBranch) {
+    if (desiredBranch && !target) {
       let targetBranch = desiredBranch;
       // Avoid force-moving a pre-existing local branch with divergent commits.
       if (!durangoWorkspace && (await gitBranchExists(gitRoot, desiredBranch))) {
@@ -1046,12 +1101,27 @@ export const applyHandoverGitBundle = async (
   {
     inspectDurangoProject = null,
     createDurangoWorkspace = null,
+    verifyPendingSourceTarget,
     threadId = undefined,
   } = {}
 ) => {
   const issue = handoverCaptureIssue(bundle, Boolean(projectPath));
   if (issue) return { ok: false, error: issue };
   const primaryGit = bundle?.git ?? null;
+  const pending = primaryGit?.pendingSourceTarget;
+  if (pending) {
+    if (!verifyPendingSourceTarget) return { ok: false, error: 'Update Durango Code to transfer the Source target.' };
+    try {
+      await verifyPendingSourceTarget(projectPath, pending);
+    } catch (error) {
+      return { ok: false, error: error?.message ?? 'Could not verify the Source target.' };
+    }
+    return {
+      ok: true, workingDir: projectPath, branch: null, durangoWorkspace: null, durangoWorkspaces: [],
+      sourceTarget: { projectPath, branch: pending.branch, repoId: pending.repoId, isDefault: pending.isDefault },
+      gitSummary: { targetBranch: pending.branch }, warnings: [],
+    };
+  }
   const primaryResult = await applyGitHandoverState(projectPath, primaryGit, {
     inspectDurangoProject,
     createDurangoWorkspace,
@@ -1113,6 +1183,7 @@ export const applyHandoverGitBundle = async (
           : {}),
         dirty: Boolean(primaryGit.dirty),
         workspaceName: primaryResult.durangoWorkspace?.name ?? null,
+        targetBranch: primaryResult.durangoWorkspace?.targetBranch,
         workspacePath: primaryResult.durangoWorkspace
           ? primaryResult.durangoWorkspace.workingDir || primaryResult.durangoWorkspace.path
           : null,
@@ -1126,12 +1197,23 @@ export const applyHandoverGitBundle = async (
     ok: true,
     workingDir: primaryResult.workingDir,
     branch: primaryResult.branch,
+    ...(primaryGit?.sourceTarget ? {
+      sourceTarget: { projectPath, branch: primaryGit.sourceTarget.branch, repoId: primaryGit.sourceTarget.repoId },
+    } : {}),
     durangoWorkspace: primaryResult.durangoWorkspace ?? null,
     durangoWorkspaces,
     gitSummary,
     warnings,
   };
 };
+
+const validTarget = (target) => isSourceBranch(target?.branch) && typeof target.repoId === 'string' && !!target.repoId;
+
+const validWorkspaceTarget = (state) =>
+  state.fromDurangoWorkspace === true && isCommitOid(state.sourceWorkspaceBaseOid) &&
+  validTarget(state.sourceTarget);
+
+const hasSourceTarget = (bundle) => Boolean(bundle.git?.pendingSourceTarget || bundle.git?.sourceTarget || bundle.extraWorkspaces?.some((extra) => extra.git?.sourceTarget));
 
 // Enforce at both ends. Older peers may send archives with capture warnings,
 // and older receivers would otherwise resume even with omitted source changes.
@@ -1142,7 +1224,17 @@ export const handoverCaptureIssue = (bundle, hasProject = true) => {
     return `Incomplete workspace archive. Transfer at most ${MAX_HANDOVER_EXTRA_WORKSPACES + 1} workspaces.`;
   }
   const states = [bundle.git, ...extras.map((extra) => extra.git)].filter(Boolean);
+  if (states.some((state) => state.pendingSourceTarget !== undefined)) {
+    const pending = bundle.git?.pendingSourceTarget;
+    if (!hasProject || extras.length || !validTarget(pending) || typeof pending.isDefault !== 'boolean' ||
+        Object.keys(bundle.git).length !== 1) return 'Choose the same Source repository for the pending branch.';
+  }
+  if (bundle.version === 2 && !hasSourceTarget(bundle)) return 'Missing Source target. Re-export the workspace.';
   for (const state of states) {
+    if ((state.sourceTarget != null && !validWorkspaceTarget(state)) ||
+        (state.sourceWorkspaceBaseOid !== undefined && !isCommitOid(state.sourceWorkspaceBaseOid))) {
+      return 'Invalid Source workspace target or base. Update both machines and retry.';
+    }
     const label = state.sourceWorkspaceName ? `${state.sourceWorkspaceName} — ` : '';
     if (state.warnings?.length) {
       return `Handover stopped. ${label}${state.warnings.slice(0, 4).join(' ')} Resolve the omissions on the source and retry.`;
@@ -1162,7 +1254,8 @@ export const handoverCaptureIssue = (bundle, hasProject = true) => {
 export const encodeHandoverBundle = async (bundle) => {
   const issue = handoverCaptureIssue(bundle);
   if (issue) throw new Error(issue);
-  const json = Buffer.from(JSON.stringify(bundle), 'utf8');
+  // Legacy decoders accept only v1 and would silently lose a branch pin.
+  const json = Buffer.from(JSON.stringify(hasSourceTarget(bundle) ? { ...bundle, version: 2 } : bundle), 'utf8');
   if (json.length > MAX_HANDOVER_UNCOMPRESSED_BYTES) {
     throw new Error(`Handover exceeds ${MAX_HANDOVER_UNCOMPRESSED_BYTES / 1024 ** 2} MiB. Push changes or shorten the thread and retry.`);
   }
@@ -1181,7 +1274,7 @@ export const decodeHandoverBundle = async (compressed) => {
   }
   const json = await gunzipAsync(buf, { maxOutputLength: MAX_HANDOVER_UNCOMPRESSED_BYTES });
   const parsed = JSON.parse(json.toString('utf8'));
-  if (!parsed || typeof parsed !== 'object' || parsed.version !== 1 || !parsed.thread) {
+  if (!parsed || typeof parsed !== 'object' || ![1, 2].includes(parsed.version) || !parsed.thread) {
     throw new Error('Invalid thread handover bundle.');
   }
   return parsed;

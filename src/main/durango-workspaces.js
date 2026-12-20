@@ -13,6 +13,7 @@ import {
   CLI_EQUIVALENT_ORIGINS,
   runBundledCli,
 } from './bundled-cli.js';
+import { checkedTarget, isCommitOid, isSourceBranch, sourceCapabilities, targetCliError } from './source-target.js';
 import { execFileAsync } from './shell-env.js';
 
 // Durango workspaces (docs/workspaces.md): an isolated checkout per thread,
@@ -234,6 +235,8 @@ const workspaceFromCli = (workspace, relativeDir) => {
     : [];
   return {
     name: workspace.name,
+    ...(workspace.targetBranch != null ? { targetBranch: workspace.targetBranch } : {}),
+    ...(workspace.baseOid ? { baseOid: workspace.baseOid } : {}),
     path: workspace.path,
     workingDir: relativeDir ? path.join(workspace.path, relativeDir) : workspace.path,
     repo: workspace.repo,
@@ -550,6 +553,10 @@ export const createDurangoWorkspace = async ({
   threadId,
   targets: explicitTargets,
   from,
+  targetBranch,
+  expectedRepoId,
+  defaultTarget = false,
+  targetBaseOid,
   fast = false,
   replenishSpare,
   env,
@@ -559,6 +566,19 @@ export const createDurangoWorkspace = async ({
   const project = await inspectDurangoWorkspaceProject(projectPath);
   if (!project.eligible) {
     return { ok: false, error: 'This project is not in a Durango repository (no durango.toml at its root).' };
+  }
+  if (targetBranch !== undefined || targetBaseOid !== undefined || expectedRepoId !== undefined) {
+    if (!isSourceBranch(targetBranch) || from != null || (targetBaseOid !== undefined && !isCommitOid(targetBaseOid))) {
+      return { ok: false, error: 'Invalid Source workspace target or base.' };
+    }
+    if (expectedRepoId !== undefined && (!expectedRepoId ||
+        expectedRepoId !== await resolveCloudRepoId({ repoPath: project.baseRoot, bypassCache: true }))) {
+      return { ok: false, error: 'Source repository changed. Choose the correct project and branch again.' };
+    }
+    const caps = await sourceCapabilities(cliRunner, { cwd: project.baseRoot, env });
+    if (caps.targetBranch !== true || (targetBaseOid && caps.workspaceTargetBase !== true)) {
+      return { ok: false, error: targetCliError };
+    }
   }
   const normalizedExplicitTargets = Array.isArray(explicitTargets)
     ? [...new Set(explicitTargets.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()))]
@@ -593,6 +613,8 @@ export const createDurangoWorkspace = async ({
       '--repo',
       project.baseRoot,
       ...(fromRev ? ['--from', fromRev] : []),
+      ...(targetBranch ? ['--target-branch', targetBranch] : []),
+      ...(targetBaseOid ? ['--base', targetBaseOid] : []),
       ...(withTargets && targets.length > 0 ? ['--target', targets.join(',')] : []),
       ...(withLazyDeps ? ['--lazy-deps'] : []),
       '--json',
@@ -619,6 +641,15 @@ export const createDurangoWorkspace = async ({
     }
     if (result.json?.ok && result.json.workspace) {
       const workspace = workspaceFromCli(result.json.workspace, project.relativeDir);
+      if ((targetBranch && workspace.targetBranch !== targetBranch && !(defaultTarget && !workspace.targetBranch)) ||
+          (targetBaseOid && workspace.baseOid !== targetBaseOid)) {
+        const cleanup = await removeDurangoWorkspace({
+          name: workspace.name, repo: workspace.repo, path: workspace.path,
+          expectedPath: workspace.path, expectedCreatedAt: workspace.createdAt, cliRunner,
+        });
+        return { ok: false, error: 'The CLI did not preserve the requested branch or base. Choose the target again.' +
+          (cleanup.ok ? '' : ` Check ${workspace.path}. ${cleanup.error}`) };
+      }
       const depsPending = result.json.depsPending === true;
       const claimedFromSpare = result.json.claimedFromSpare === true;
       if (depsPending) {
@@ -712,7 +743,7 @@ export const lookupDurangoWorkspaceTargets = (workspacePath) => {
 };
 
 /**
- * `ws sync <name> --json`: rebases or fast-forwards a workspace onto latest main.
+ * `ws sync <name> --json`: rebases or fast-forwards onto the workspace target.
  * Deduplicates in-flight syncs per canonical workspace path, refuses while a
  * `land` run is active on the same workspace, and gracefully reports
  * `{ ok: false, unsupported: true }` when an older bundled CLI predates `ws sync`.
@@ -721,7 +752,9 @@ export const syncDurangoWorkspace = async ({
   path: workspacePath,
   name,
   repo,
+  targetBranch,
   env,
+  fetchImpl,
   cliRunner = runBundledCli,
   cliVersion,
 } = {}) => {
@@ -780,6 +813,21 @@ export const syncDurangoWorkspace = async ({
   const args = ['ws', 'sync', name, ...(typeof repo === 'string' && repo ? ['--repo', repo] : []), '--json'];
   const promise = Promise.resolve()
     .then(async () => {
+      const destination = lookupWorkspaceDestination(canonicalPath);
+      const branch = checkedTarget(targetBranch, destination.targetBranch);
+      if (!destination.targetBranch && destination.local?.changeId) {
+        const change = await showSourceChange({ cwd, changeId: destination.local.changeId, env, fetchImpl, cliRunner });
+        checkedTarget(targetBranch, change?.branch);
+        await verifyDefaultBranch({ cwd, branch: change?.branch, repoId: change?.repoId, env, fetchImpl });
+      } else if (branch) {
+        if (branch !== destination.targetBranch || destination.entry?.name !== name ||
+            (repo && realpath(destination.entry.repo) !== realpath(repo))) {
+          throw new Error('The workspace target changed. Refresh before syncing.');
+        }
+        const caps = await sourceCapabilities(cliRunner, { cwd, env });
+        if (caps.targetBranch !== true || caps.workspaceTargetBase !== true) throw new Error(targetCliError);
+        args.push('--target-branch', branch);
+      }
       const result = await cliRunner(args, { cwd, env, timeout: 120_000 });
       if (result.json?.ok) {
         return {
@@ -827,6 +875,7 @@ export const removeDurangoWorkspace = async ({
   expectedCreatedAt,
   expectedFingerprint,
   stopServer = false,
+  cliRunner = runBundledCli,
 }) => {
   let verifiedPath = workspacePath;
   if (expectedPath || expectedCreatedAt || expectedFingerprint) {
@@ -865,7 +914,7 @@ export const removeDurangoWorkspace = async ({
     '--json',
     ...(force ? ['--force'] : []),
   ];
-  let result = await runBundledCli(buildArgs(Boolean(expectedCreatedAt)), { cwd, timeout: 120_000 });
+  let result = await cliRunner(buildArgs(Boolean(expectedCreatedAt)), { cwd, timeout: 120_000 });
   if (expectedCreatedAt && !result.json?.ok) {
     const errText = bundledCliError(result, '');
     if (/Unknown option '--expected-created-at'/i.test(errText)) {
@@ -880,7 +929,7 @@ export const removeDurangoWorkspace = async ({
       if (latest.createdAt !== expectedCreatedAt || (expectedPath && realpath(latest.path ?? '') !== realpath(expectedPath))) {
         return { ok: false, error: 'Workspace registration changed since the last scan; rescan before removing.' };
       }
-      result = await runBundledCli(buildArgs(false), { cwd, timeout: 120_000 });
+      result = await cliRunner(buildArgs(false), { cwd, timeout: 120_000 });
     }
   }
   if (result.json?.ok) return { ok: true };
@@ -901,13 +950,16 @@ const pruneRuns = new Map(); // args key -> pending result
  * what it would remove. Runs go one at a time; an identical pending one is shared.
  * `unsupported` means the bundled CLI predates `ws prune`.
  */
-export const pruneDurangoWorkspaces = ({ keep = [], only = [], dryRun = false, idleDays, checkMain = false } = {}) => {
+export const pruneDurangoWorkspaces = ({
+  keep = [], only = [], dryRun = false, idleDays, checkMain = false, cliRunner = runBundledCli,
+} = {}) => {
+  const protectedPaths = new Set(keep);
   const buildArgs = (includeCheckMain) => {
     const args = ['ws', 'prune', '--json'];
     if (dryRun) args.push('--dry-run');
     if (includeCheckMain) args.push('--check-main');
     if (Number.isFinite(idleDays) && idleDays >= 0) args.push('--idle-days', String(idleDays));
-    for (const dir of keep) args.push('--keep', dir);
+    for (const dir of protectedPaths) args.push('--keep', dir);
     for (const dir of only) args.push('--only', dir);
     return args;
   };
@@ -917,13 +969,22 @@ export const pruneDurangoWorkspaces = ({ keep = [], only = [], dryRun = false, i
   if (pending) return pending;
   const run = pruneTail
     .then(async () => {
-      let result = await runBundledCli(args, { cwd: os.homedir(), timeout: PRUNE_TIMEOUT_MS });
+      // Older CLIs compare against the default branch even for backports.
+      // Re-read inside the queue, and retain exclusions on every retry.
+      const cwd = os.homedir();
+      const candidates = readWorkspaceRegistry().filter((ws) => ws?.path && (
+        ws.targetBranch != null || readLocalChange(ws.path).targetBranch != null
+      ));
+      if (candidates.length && (await sourceCapabilities(cliRunner, { cwd })).targetBranch !== true) {
+        for (const ws of candidates) protectedPaths.add(ws.path);
+      }
+      let result = await cliRunner(buildArgs(checkMain === true), { cwd, timeout: PRUNE_TIMEOUT_MS });
       let checkMainUnsupported = false;
       if (checkMain && !(result.json && Array.isArray(result.json.removed))) {
         const errText = bundledCliError(result, '');
         if (/Unknown option '--check-main'/i.test(errText)) {
           checkMainUnsupported = true;
-          result = await runBundledCli(buildArgs(false), { cwd: os.homedir(), timeout: PRUNE_TIMEOUT_MS });
+          result = await cliRunner(buildArgs(false), { cwd, timeout: PRUNE_TIMEOUT_MS });
         }
       }
       if (result.json && Array.isArray(result.json.removed)) {
@@ -1026,11 +1087,38 @@ const readLocalChange = (workspacePath) => {
   }
 };
 
+// Read again at action time. A workspace can be synced, attached to a
+// change or removed in a terminal while the thread is still open.
+export const lookupWorkspaceDestination = (workspacePath) => {
+  if (!workspacePath) return {};
+  const canonical = realpath(workspacePath);
+  const entry = readWorkspaceRegistry().find((item) => item?.path && realpath(item.path) === canonical);
+  const local = readLocalChange(canonical);
+  return {
+    entry,
+    local,
+    targetBranch: checkedTarget(entry?.targetBranch, local.targetBranch),
+    baseOid: local.baseOid ?? entry?.baseOid,
+  };
+};
+
+export const workspaceHandoverDestination = async (ws) => {
+  const { entry, local, baseOid, targetBranch } = lookupWorkspaceDestination(ws.path);
+  const branch = checkedTarget(targetBranch, ws.targetBranch);
+  if (!branch) return { baseOid };
+  const repoId = await resolveCloudRepoId({ workspacePath: ws.path, bypassCache: true });
+  if (!repoId || (local?.repoId && local.repoId !== repoId) || !isCommitOid(baseOid) ||
+      entry?.targetBranch !== branch || (ws.createdAt && entry.createdAt !== ws.createdAt)) {
+    throw new Error('The Source workspace target or base is missing or changed. Check the workspace before handover.');
+  }
+  return { baseOid, targetBranch: branch, repoId };
+};
+
 const CHANGE_ID = /^chg_[a-z0-9]{8,40}$/;
 const VALID_CHANGE_STATUSES = new Set(['open', 'queued', 'landed', 'archived', 'abandoned']);
 const BATCH_CONCURRENCY = 16;
 
-const validChangeId = (value) => (typeof value === 'string' && CHANGE_ID.test(value.trim()) ? value.trim() : null);
+export const validChangeId = (value) => (typeof value === 'string' && CHANGE_ID.test(value.trim()) ? value.trim() : null);
 const validChangeStatus = (value) => (typeof value === 'string' && VALID_CHANGE_STATUSES.has(value) ? value : null);
 
 const localChangeSummary = (local) => {
@@ -1192,7 +1280,7 @@ const runBounded = async (inputs, concurrency, worker) => {
   await Promise.all(workers);
 };
 
-const readDirectCliCredentials = (env) => {
+export const readDirectCliCredentials = (env) => {
   const originRaw =
     env?.DURANGO_CODE_ORIGIN ||
     env?.ORION_ORIGIN ||
@@ -1239,7 +1327,7 @@ const invalidateCloudRepoIdCache = ({ workspacePath, repoPath } = {}) => {
  * last-value-wins precedence, worktree config, and `include`/`includeIf`),
  * cached per canonical path with a 60s TTL.
  */
-const resolveCloudRepoId = async ({ workspacePath, repoPath, bypassCache = false } = {}) => {
+export const resolveCloudRepoId = async ({ workspacePath, repoPath, bypassCache = false } = {}) => {
   const candidates = [workspacePath, repoPath].filter((value) => typeof value === 'string' && value && existsSync(value));
   const now = Date.now();
   for (const dir of candidates) {
@@ -1263,7 +1351,7 @@ const resolveCloudRepoId = async ({ workspacePath, repoPath, bypassCache = false
   return null;
 };
 
-const resolveRepoWebPageUrl = async ({ origin, repoId, token, fetchImpl }) => {
+export const resolveRepoWebPageUrl = async ({ origin, repoId, token, fetchImpl }) => {
   const key = `${origin}\0${repoId}`;
   const cached = repoWebUrlCache.get(key);
   if (cached) return cached;
@@ -1396,6 +1484,8 @@ const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, regist
     ok: true,
     exists,
     registered: Boolean(entry),
+    targetBranch: entry?.targetBranch ?? local.targetBranch,
+    sourceRepoId: local.repoId,
     server,
     change,
     landing: Boolean((workspacePath && landRuns.has(workspacePath)) || (canonicalPath && landRuns.has(canonicalPath))),
@@ -1437,6 +1527,7 @@ export const durangoWorkspaceStatus = async ({
     if (direct.ok && direct.change) {
       change = {
         ...change,
+        branch: direct.change.branch,
         status: validChangeStatus(direct.change.status) ?? change.status,
         url: typeof direct.url === 'string' ? direct.url : null,
         title: typeof direct.change.title === 'string' ? direct.change.title : null,
@@ -1451,6 +1542,7 @@ export const durangoWorkspaceStatus = async ({
       if (shown?.json?.ok && shown.json.change) {
         change = {
           ...change,
+          branch: shown.json.change.branch,
           status: validChangeStatus(shown.json.change.status) ?? change.status,
           url: typeof shown.json.url === 'string' ? shown.json.url : null,
           title: typeof shown.json.change.title === 'string' ? shown.json.change.title : null,
@@ -1500,7 +1592,7 @@ export const durangoWorkspaceStatuses = async (items) => {
     let probe = probeByCanonical.get(canonicalPath);
     if (!probe) {
       const local = exists ? await readLocalChangeAsync(canonicalPath) : {};
-      probe = { exists, canonicalPath, change: localChangeSummary(local) };
+      probe = { exists, canonicalPath, change: localChangeSummary(local), targetBranch: local.targetBranch };
       probeByCanonical.set(canonicalPath, probe);
     }
     diskByRawPath.set(rawPath, probe);
@@ -1537,6 +1629,7 @@ export const durangoWorkspaceStatuses = async (items) => {
       ok: true,
       exists: probe.exists,
       registered: Boolean(entry),
+      targetBranch: entry?.targetBranch ?? probe.targetBranch,
       server,
       change: probe.change,
       landing: landRuns.has(item.path) || landRuns.has(probe.canonicalPath),
@@ -1642,6 +1735,7 @@ export const listDurangoWorkspaces = async ({ includeSizes = false, sizeRunner }
         name: entry.name,
         repo,
         repoName,
+        targetBranch: entry.targetBranch ?? local.targetBranch,
         path: entry.path,
         exists,
         status,
@@ -1686,16 +1780,64 @@ export const listDurangoWorkspaces = async ({ includeSizes = false, sizeRunner }
   return { ok: true, workspaces };
 };
 
+const showSourceChange = async ({ cwd, repoPath, changeId, env, fetchImpl, cliRunner }) => {
+  const direct = await fetchDurangoChangeDirect({ workspacePath: cwd, repoPath, changeId, env, fetchImpl });
+  const detail = direct.fallback
+    ? (await cliRunner(['change', 'show', changeId, '--json'], { cwd, env, timeout: 30_000 }).catch(() => null))?.json
+    : direct;
+  if (!detail?.ok || detail.change?.changeId !== changeId) return null;
+  return {
+    repoId: detail.repoId, url: detail.url ?? null, status: detail.change.status ?? null, branch: detail.change.branch,
+  };
+};
+
+const verifyDefaultBranch = async ({ cwd, branch, repoId, env, fetchImpl = globalThis.fetch }) => {
+  const creds = readDirectCliCredentials(env);
+  if (!creds || !repoId || !isSourceBranch(branch) ||
+      repoId !== await resolveCloudRepoId({ workspacePath: cwd, bypassCache: true })) {
+    throw new Error('Could not verify the default Source branch. Sign in and refresh before continuing.');
+  }
+  const response = await fetchImpl(`${creds.origin}/api/git/repos/${encodeURIComponent(repoId)}`, {
+    headers: { authorization: `Bearer ${creds.token}`, accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok || (await response.json())?.repo?.defaultBranch !== branch) throw new Error(targetCliError);
+};
+
+// Unpinned trees can hold a secondary change picked up by a legacy CLI.
+// Only trust the server for those. A capable CLI verifies the explicit
+// destination again before amending or queueing the immutable change ID.
+const runSourceLand = async ({ cwd, changeId, expected, pinned, known, env, fetchImpl, cliRunner }) => {
+  if (!validChangeId(changeId)) throw new Error('Refresh before landing an open change.');
+  const capable = (await sourceCapabilities(cliRunner, { cwd, env })).targetBranch === true;
+  if (pinned && !capable) throw new Error(targetCliError);
+  const detail = known ?? (!pinned ? await showSourceChange({ cwd, changeId, env, fetchImpl, cliRunner }) : null);
+  if (!pinned && !isSourceBranch(detail?.branch)) throw new Error('Could not verify the change’s Source target. Refresh before landing.');
+  const branch = checkedTarget(expected, pinned, detail?.branch);
+  if (!capable) await verifyDefaultBranch({ cwd, branch, repoId: detail.repoId, env, fetchImpl });
+  return cliRunner(['land', changeId, ...(capable ? ['--target-branch', branch] : []), '--json'],
+    { cwd, env, timeout: LAND_TIMEOUT_MS });
+};
+
 /**
  * `land`, waiting until the change is merged and live (or sent back), exactly
  * as the CLI does for an agent. Killing it would change nothing on the server,
  * so a run that outlives the window is simply forgotten on quit.
  */
-export const landDurangoWorkspace = ({ path: workspacePath, env, cliRunner = runBundledCli }) => {
+export const landDurangoWorkspace = ({ path: workspacePath, targetBranch, changeId, env, fetchImpl, cliRunner = runBundledCli }) => {
   const canonicalPath = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : workspacePath;
   const existing = landRuns.get(canonicalPath);
   if (existing) return existing.promise;
-  const promise = cliRunner(['land', '--json'], { cwd: workspacePath, env, timeout: LAND_TIMEOUT_MS })
+  const promise = Promise.resolve().then(async () => {
+      const destination = lookupWorkspaceDestination(workspacePath);
+      if (changeId !== undefined && (!validChangeId(changeId) || destination.local?.changeId !== changeId)) {
+        throw new Error('The workspace change has changed. Refresh before landing.');
+      }
+      return runSourceLand({
+        cwd: workspacePath, changeId: changeId ?? destination.local?.changeId, expected: targetBranch,
+        pinned: destination.targetBranch, env, fetchImpl, cliRunner,
+      });
+    })
     .then((result) => {
       if (result.json?.ok) {
         return { ok: true, changeId: result.json.changeId ?? null, url: result.json.url ?? null };
@@ -1729,15 +1871,7 @@ export const locateDurangoChange = async (changeId, { env, fetchImpl, cliRunner 
     (entry) => typeof entry?.path === 'string' && existsSync(entry.path)
   );
   const holder = workspaces.find((entry) => readLocalChange(entry.path).changeId === changeId);
-  const show = async (cwd, repoPath) => {
-    const direct = await fetchDurangoChangeDirect({ workspacePath: cwd, repoPath, changeId, env, fetchImpl });
-    if (direct.ok && direct.change) {
-      return { url: direct.url ?? null, status: direct.change.status ?? null };
-    }
-    if (!direct.fallback) return null;
-    const shown = await cliRunner(['change', 'show', changeId, '--json'], { cwd, env, timeout: 30_000 }).catch(() => null);
-    return shown?.json?.ok ? { url: shown.json.url ?? null, status: shown.json.change?.status ?? null } : null;
-  };
+  const show = (cwd, repoPath) => showSourceChange({ cwd, repoPath, changeId, env, fetchImpl, cliRunner });
   if (holder) {
     return {
       workspace: holder.path,
@@ -1758,17 +1892,17 @@ export const locateDurangoChange = async (changeId, { env, fetchImpl, cliRunner 
  * the workspace holding it (`land` there, which checks and amends the tree
  * first), else `land <id>` in a checkout of its repository. Waits like the CLI.
  */
-export const landDurangoChange = async ({ changeId, env }) => {
-  const found = await locateDurangoChange(changeId);
+export const landDurangoChange = async ({ changeId, env, fetchImpl, cliRunner = runBundledCli }) => {
+  const found = await locateDurangoChange(changeId, { env, fetchImpl, cliRunner });
   if (!found) return { ok: false, error: `Couldn't find ${changeId} in a Durango Source checkout on this computer.` };
   if (found.status && found.status !== 'open' && found.status !== 'queued') {
     return { ok: false, error: `${changeId} is ${found.status}, so there is nothing to land.`, url: found.url };
   }
-  if (found.workspace) return landDurangoWorkspace({ path: found.workspace, env });
+  if (found.workspace) return landDurangoWorkspace({ path: found.workspace, changeId, targetBranch: found.branch, env, fetchImpl, cliRunner });
   const key = `change:${changeId}`;
   const existing = landRuns.get(key);
   if (existing) return existing.promise;
-  const promise = runBundledCli(['land', changeId, '--json'], { cwd: found.repo, env, timeout: LAND_TIMEOUT_MS })
+  const promise = runSourceLand({ cwd: found.repo, changeId, known: found, env, fetchImpl, cliRunner })
     .then((result) =>
       result.json?.ok
         ? { ok: true, changeId: result.json.changeId ?? changeId, url: result.json.url ?? found.url ?? null }

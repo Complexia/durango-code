@@ -6,6 +6,7 @@ import {
   Bot,
   Columns3,
   Crown,
+  GitBranch,
   GitMerge,
   Layers,
   Library,
@@ -39,6 +40,7 @@ import {
 } from './CommandCenterPrimitives';
 import type { SidebarV2Actions } from './SidebarV2';
 import type { RemoteSyncBatchResult } from './useWorkspaceStatuses';
+import { SourceBranchesDialog } from './SourceBranchesDialog';
 import { formatShortTime } from './time';
 
 export type ProjectPageTab = 'work' | 'changes' | 'bots' | 'library';
@@ -90,6 +92,7 @@ export const ProjectDeliveryTabs: React.FC<{
   const [stageFilter, setStageFilter] = useState<ThreadPipelineStage | null>(null);
   const [starterFilter, setStarterFilter] = useState<string>('all');
   const [groupByBot, setGroupByBot] = useState(false);
+  const [branchProject, setBranchProject] = useState<string>();
   const [refreshingChanges, setRefreshingChanges] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
 
@@ -668,12 +671,20 @@ export const ProjectDeliveryTabs: React.FC<{
 
       {tab === 'changes' && (
         <div className="mt-5">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <div className="text-[12.5px] text-[var(--text-secondary)]">
+          {project.local && project.path && branchProject === project.id && <SourceBranchesDialog
+            key={project.path} projectPath={project.path} repoId={project.repoId ?? undefined}
+            onClose={() => setBranchProject(undefined)} />}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="mr-auto text-[12.5px] text-[var(--text-secondary)]">
               {openChangeCount > 0
                 ? `${openChangeCount} open change${openChangeCount === 1 ? '' : 's'} in this project`
                 : 'Changes tracked across this project’s workspaces'}
             </div>
+            {project.local && project.path && <button type="button" aria-haspopup="dialog"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--bg-raised)] px-2.5 text-[12px] ring-1 ring-[var(--border-default)] hover:bg-[var(--bg-hover)]"
+              onClick={() => setBranchProject(project.id)}>
+              <GitBranch size={13} /> Source branches
+            </button>}
             <button
               type="button"
               disabled={refreshingChanges || projectChanges.length === 0}

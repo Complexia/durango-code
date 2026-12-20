@@ -5,7 +5,9 @@ import {
   Code2,
   Copy,
   FolderGit2,
+  GitBranch,
   GitMerge,
+  GitPullRequest,
   Play,
   RefreshCw,
   Square,
@@ -15,11 +17,13 @@ import {
 import { toast } from 'sonner';
 import type { ThreadDurangoWorkspace } from '../store';
 import type { DurangoWorkspaceStatus } from '../types';
+import { SourceBranchesDialog } from './SourceBranchesDialog';
+import { SourceTargetDialog } from './SourceTarget';
 import { confirmDialog } from './ConfirmDialog';
 import { createFocusCooldown } from './focusCooldown';
 
 // Thread header pill for the thread's Durango workspace(s) (docs/workspaces.md):
-// where they are, the change held, dev server, sync with main, landing, and
+// where they are, the change held, dev server, sync with its target, landing, and
 // removal. Local status refreshes instantaneously on main-process
 // `~/.durango/` watch events (with a 60s fallback while visible and immediate
 // refresh on focus/visibility return), and asks Durango Source for the
@@ -57,6 +61,7 @@ type Props = {
   /** Specific workspace directory is gone when a thread owns multiple workspaces. */
   onMissingWorkspace?: (ws: ThreadDurangoWorkspace) => void;
   /** Observed change status (e.g. from Source lookup or successful land) so the owning thread retains terminal status after workspace cleanup. */
+  onTargetObserved?: (workspace: ThreadDurangoWorkspace, branch: string, repoId?: string) => void;
   onChangeObserved?: (change: {
     changeId: string;
     status: NonNullable<DurangoWorkspaceStatus['change']>['status'];
@@ -81,6 +86,7 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   onMissing,
   onMissingWorkspace,
   onChangeObserved,
+  onTargetObserved,
   onOpenInCode,
 }: Props) {
   const workspaceList = React.useMemo(() => {
@@ -115,6 +121,8 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   };
 
   const [open, setOpen] = React.useState(false);
+  const [creatingChange, setCreatingChange] = React.useState(false);
+  const [browsing, setBrowsing] = React.useState(false);
   const [copiedPath, setCopiedPath] = React.useState(false);
   const copiedPathTimerRef = React.useRef<number | null>(null);
   const [status, setStatus] = React.useState<DurangoWorkspaceStatus | null>(null);
@@ -127,6 +135,8 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   onMissingWorkspaceRef.current = onMissingWorkspace;
   const onChangeObservedRef = React.useRef(onChangeObserved);
   onChangeObservedRef.current = onChangeObserved;
+  const onTargetObservedRef = React.useRef(onTargetObserved);
+  onTargetObservedRef.current = onTargetObserved;
   const activeWorkspaceRef = React.useRef(activeWorkspace);
   activeWorkspaceRef.current = activeWorkspace;
   const focusCooldownRef = React.useRef(createFocusCooldown(FOCUS_REFRESH_COOLDOWN_MS));
@@ -148,6 +158,9 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
         else onMissingRef.current();
       }
       if (next?.ok) {
+        if (next.targetBranch && !target.targetBranch) {
+          onTargetObservedRef.current?.(target, next.targetBranch, next.sourceRepoId);
+        }
         if (next.change) {
           onChangeObservedRef.current?.({
             changeId: next.change.changeId,
@@ -164,6 +177,7 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
                 ...next,
                 change: {
                   ...next.change,
+                  branch: current.change.branch,
                   url: current.change.url,
                   title: current.change.title,
                   status:
@@ -263,6 +277,11 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   };
 
   const change = status?.change ?? null;
+  const targetBranch = activeWorkspace.targetBranch ?? status?.targetBranch;
+  const destination = targetBranch ?? change?.branch ?? (change ? 'the change’s target' : 'the default branch');
+  const targetMismatch = Boolean(targetBranch && (
+    (change?.branch && targetBranch !== change.branch) || (status && targetBranch !== status.targetBranch)
+  ));
   const landing = busy === 'land' || status?.landing === true;
   const syncing = busy === 'sync';
   const serverRunning = status?.server === 'running';
@@ -272,16 +291,17 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
     if (!change || !window.orion?.landDurangoWorkspace) return;
     setOpen(false);
     const confirmed = await confirmDialog({
-      title: `Land ${change.changeId}?`,
+      title: `Land ${change.changeId} on ${destination}?`,
       description:
-        'It goes on the train, which runs the checks, deploys the affected targets, and only then moves main.',
+        `This checks the workspace’s current edits and queues them for ${destination}. ` +
+        (targetBranch ? 'Landing here does not deploy.' : 'Only the default branch can deploy, according to repository settings.'),
       confirmLabel: 'Land',
     });
     if (!confirmed) return;
     setBusy('land');
     toast.info(`Landing ${change.changeId} — it is on the train`);
     try {
-      const result = await window.orion.landDurangoWorkspace({ path: activeWorkspace.path });
+      const result = await window.orion.landDurangoWorkspace({ path: activeWorkspace.path, targetBranch: targetBranch ?? change.branch, changeId: change.changeId });
       if (result.ok) {
         onChangeObservedRef.current?.({
           changeId: result.changeId ?? change.changeId,
@@ -290,14 +310,14 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
           title: change.title ?? null,
           sourceConfirmed: true,
         });
-        toast.success(`${result.changeId ?? change.changeId} is merged and live`, {
+        toast.success(`${result.changeId ?? change.changeId} merged into ${destination}`, {
           ...(result.url
             ? { action: { label: 'Open', onClick: () => void window.orion?.openExternalUrl(result.url!) } }
             : {}),
         });
       } else {
         toast.error(
-          result.exitCode === 3 ? 'The change conflicts with main' : `Could not land ${change.changeId}`,
+          result.exitCode === 3 ? `The change conflicts with ${destination}` : `Could not land ${change.changeId}`,
           { description: result.error }
         );
       }
@@ -307,22 +327,23 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
     }
   };
 
-  const syncWithMain = async () => {
+  const syncWithTarget = async () => {
     if (disabled || busy !== null || landing || syncInFlightRef.current || !window.orion?.syncDurangoWorkspace) return;
     syncInFlightRef.current = true;
     setOpen(false);
     setBusy('sync');
     try {
       const result = await window.orion.syncDurangoWorkspace({
+        targetBranch: targetBranch ?? change?.branch,
         path: activeWorkspace.path,
         name: activeWorkspace.name,
         repo: activeWorkspace.repo,
       });
       if (result.ok) {
         if (result.upToDate) {
-          toast.info(`${activeWorkspace.name} is already up to date with main`);
+          toast.info(`${activeWorkspace.name} is already up to date with ${result.branch ?? destination}`);
         } else {
-          toast.success(`Synced ${activeWorkspace.name} with main`, {
+          toast.success(`Synced ${activeWorkspace.name} with ${result.branch ?? destination}`, {
             description: result.hints?.length ? result.hints[0] : undefined,
           });
         }
@@ -373,6 +394,14 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
 
   return (
     <div className="shell-branch-control" ref={rootRef}>
+      {browsing && <SourceBranchesDialog key={activeWorkspace.path} projectPath={activeWorkspace.path}
+        initialBranch={targetBranch ?? change?.branch} repoId={status?.sourceRepoId} onClose={() => setBrowsing(false)} />}
+      {creatingChange && <SourceTargetDialog
+        projectPath={activeWorkspace.path}
+        initialBranch={targetBranch}
+        onClose={() => setCreatingChange(false)}
+        onCreated={() => void refresh(true)}
+      />}
       <button
         type="button"
         className="shell-branch-trigger"
@@ -388,6 +417,7 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
       >
         <FolderGit2 size={14} />
         <span className="truncate">{activeWorkspace.name}</span>
+        {targetBranch && <span title={targetBranch} className="truncate text-[var(--text-secondary)]">→ {targetBranch}</span>}
         {extraCount > 0 && (
           <span
             className="shrink-0 rounded bg-[var(--bg-hover)] px-1 py-px text-[10px] font-medium leading-none text-[var(--text-secondary)]"
@@ -454,6 +484,8 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
                 <Copy size={11} className="shrink-0 opacity-50 transition-opacity group-hover:opacity-100" />
               )}
             </button>
+            <div className="break-all">Target · {destination}</div>
+            {targetMismatch && <div role="alert" className="text-[var(--danger)]">Source targets disagree. Check this workspace before continuing.</div>}
             <div>
               Ports {activeWorkspace.portBase}–{lastPorts} · <code>.durango/ws.env</code>
             </div>
@@ -496,18 +528,27 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
                   type="button"
                   className="branch-picker-item"
                   role="menuitem"
-                  disabled={landing}
+                  disabled={landing || targetMismatch || busy !== null || !status?.registered}
                   onClick={() => void land()}
-                  title="durango-code land: put the change on the train and wait until it is merged and live"
+                  title={`Land the current workspace edits on ${destination}`}
                 >
                   <GitMerge size={13} /> {landing ? 'Landing…' : 'Land'}
                 </button>
               )}
             </>
           ) : (
-            <div className="branch-picker-note">No change yet — the agent opens one with durango-code change create.</div>
+            <button type="button" className="branch-picker-item" role="menuitem"
+              disabled={!status?.registered || !status.exists || busy !== null}
+              onClick={() => { setOpen(false); setCreatingChange(true); }}>
+              <GitPullRequest size={13} /> Create change
+            </button>
           )}
           <div className="project-picker-divider" />
+          <button type="button" className="branch-picker-item" role="menuitem" aria-haspopup="dialog"
+            disabled={busy !== null || status?.exists === false}
+            onClick={() => { setOpen(false); setBrowsing(true); }}>
+            <GitBranch size={13} /> Source branches
+          </button>
           {onOpenInCode && (
             <button
               type="button"
@@ -528,12 +569,12 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
               type="button"
               className="branch-picker-item"
               role="menuitem"
-              disabled={disabled || busy !== null || landing || status?.exists === false}
-              onClick={() => void syncWithMain()}
-              title="durango-code ws sync: update this workspace onto latest main"
+              disabled={disabled || busy !== null || landing || targetMismatch || !status?.exists || !status.registered}
+              onClick={() => void syncWithTarget()}
+              title={`Rebase this workspace onto ${destination}`}
             >
               <RefreshCw size={13} className={syncing ? 'animate-spin' : ''} />
-              {syncing ? 'Syncing with main…' : 'Sync with main'}
+              <span className="truncate">{syncing ? `Syncing with ${destination}…` : `Sync with ${destination}`}</span>
             </button>
           )}
           <button

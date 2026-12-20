@@ -781,6 +781,9 @@ export type ThreadRemote = {
 };
 
 export type ThreadDurangoWorkspace = {
+  /** A non-default Source destination. Independent of local git and dependency targets. */
+  targetBranch?: string;
+  baseOid?: string;
   /** `durango-code ws` name, unique per repository. */
   name: string;
   /** Workspace root (a git worktree of `repo`). */
@@ -981,6 +984,8 @@ export type Thread = {
   };
   /** Codex goal (/goal) this thread is pursuing, if any. Null after /goal clear. */
   goal?: ThreadGoal | null;
+  /** Source target for a fresh workspace, retained when this thread needs to recreate it. */
+  sourceTarget?: { repoId: string; projectPath: string; branch: string; isDefault?: boolean };
   /**
    * Durango workspace this thread's agents run in, created before its first
    * turn. Branches and subagents share their source thread's workspace, so a

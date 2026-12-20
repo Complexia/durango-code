@@ -2,6 +2,8 @@ import { app, ipcMain, shell } from 'electron';
 import path from 'node:path';
 import { sendToAllWindows } from '../events.js';
 import { bundledCliBinDir, bundledCliEntry, bundledCliVersion, ensureCliSignedIn, installBundledCliShims, readCliCredential } from '../bundled-cli.js';
+import { compareSourceBranches, integrateSourceBranches, sourceActivity } from '../source-activity.js';
+import { createSourceBranch, createSourceChange, sourceBranches, inspectSourceCheckout } from '../source-branches.js';
 import { installGitCredentialHelper } from '../git-credential-helper.js';
 import { cleanDurangoBinaryCache, cleanDurangoWorkspaceDebris, cleanDurangoWorkspaceSeed, createDurangoWorkspace, diffDurangoWorkspace, durangoWorkspaceStatus, durangoWorkspaceStatuses, findDurangoWorkspace, inspectDurangoWorkspaceCaches, inspectDurangoWorkspaceDebris, inspectDurangoWorkspaceProject, landDurangoWorkspace, listDurangoWorkspaces, listThreadDurangoWorkspaces, missingDurangoWorkspacesAsync, pruneDurangoWorkspaces, refreshDurangoWorkspaceSeed, removeDurangoWorkspace, resolveOpenableWorkspaceDir, serveDurangoWorkspace, stopDurangoWorkspaceServer, syncDurangoWorkspace } from '../durango-workspaces.js';
 
@@ -47,12 +49,14 @@ export function registerWorkspacesIpc({
     await signInBundledCli();
   };
 
-  const signInBundledCli = () =>
-    ensureCliSignedIn({ readSession: () => readAccountSession(), origin: getDurangoWebUrl().toString() }).catch((error) => ({
+  const signInBundledCli = async () => {
+    await installBundledCli();
+    return ensureCliSignedIn({ readSession: () => readAccountSession(), origin: getDurangoWebUrl().toString() }).catch((error) => ({
       ok: false,
       signedIn: false,
       error: error?.message || String(error),
     }));
+  };
 
   const isPathInput = (value) => typeof value === 'string' && value.length > 0 && value.length < 4096 && path.isAbsolute(value);
   const isWorkspaceNameInput = (value) => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(value);
@@ -81,6 +85,27 @@ export function registerWorkspacesIpc({
     }
   });
 
+  const sourceAction = (action, signIn = true) => async (_event, input) => {
+    if (!isPathInput(input?.projectPath)) return { ok: false, error: 'Missing project path.' };
+    try {
+      // Sign-in waits for the launcher on fresh installs and upgrades.
+      // Checkout inspection can probe the CLI even when fully offline.
+      if (signIn) await signInBundledCli();
+      else await installBundledCli();
+      return await action(input);
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error) };
+    }
+  };
+
+  ipcMain.handle('durangoWorkspace:sourceCheckout', sourceAction(inspectSourceCheckout, false));
+  ipcMain.handle('durangoWorkspace:sourceBranches', sourceAction(sourceBranches));
+  ipcMain.handle('durangoWorkspace:sourceActivity', sourceAction(sourceActivity));
+  ipcMain.handle('durangoWorkspace:compareBranches', sourceAction(compareSourceBranches));
+  ipcMain.handle('durangoWorkspace:integrateBranches', sourceAction(integrateSourceBranches));
+  ipcMain.handle('durangoWorkspace:createBranch', sourceAction(createSourceBranch));
+  ipcMain.handle('durangoWorkspace:createChange', sourceAction(createSourceChange));
+
   ipcMain.handle('durangoWorkspace:find', async (_event, input) => {
     if (!isPathInput(input?.projectPath) || !isWorkspaceNameInput(input?.name)) {
       return { ok: false, error: 'Missing project path or workspace name.' };
@@ -98,12 +123,15 @@ export function registerWorkspacesIpc({
     }
     try {
       await installBundledCli();
-      // `ws new` starts from main on Durango Source, and the agent will open its
+      // `ws new` starts from the target on Durango Source, and the agent will open its
       // change from here, so make sure the CLI is signed in first (best effort).
       const cliSignIn = await signInBundledCli();
       const result = await createDurangoWorkspace({
         projectPath: input.projectPath,
         name: input.name,
+        targetBranch: input.targetBranch,
+        expectedRepoId: input.expectedRepoId,
+        defaultTarget: input.defaultTarget === true,
         threadId: typeof input.threadId === 'string' ? input.threadId : undefined,
       });
       return { ...result, cliSignedIn: cliSignIn.signedIn === true };
@@ -217,7 +245,7 @@ export function registerWorkspacesIpc({
     if (!isPathInput(input?.path)) return { ok: false, error: 'Missing workspace path.' };
     const cliSignIn = await signInBundledCli();
     if (!cliSignIn.signedIn) return { ok: false, error: cliSignIn.error ?? 'Sign in to Durango Code first.' };
-    return landDurangoWorkspace({ path: input.path });
+    return landDurangoWorkspace({ path: input.path, targetBranch: input.targetBranch, changeId: input.changeId });
   });
 
   ipcMain.handle('durangoWorkspace:serve', async (_event, input) => {
@@ -274,6 +302,7 @@ export function registerWorkspacesIpc({
     try {
       await installBundledCli();
       return await syncDurangoWorkspace({
+        targetBranch: input.targetBranch,
         path: isPathInput(input?.path) ? input.path : undefined,
         name: input.name,
         repo: isPathInput(input?.repo) ? input.repo : undefined,

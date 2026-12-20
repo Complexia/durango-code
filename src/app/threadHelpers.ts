@@ -454,6 +454,7 @@ export const threadShellSignature = (thread: Thread): string => {
     (thread.mcpServerIds ?? []).join(','),
     // The header's workspace pill and run directory; an agent can attach its
     // own workspace when a turn ends, after every other field has settled.
+    JSON.stringify(thread.sourceTarget ?? null),
     JSON.stringify(thread.durangoWorkspace ?? null),
     JSON.stringify(thread.durangoWorkspaces ?? null),
     thread.durangoWorkspaceRemovedAt,

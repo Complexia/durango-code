@@ -20,10 +20,12 @@ for (const name of ['DURANGO_CODE_TOKEN', 'ORION_TOKEN', 'DURANGO_CODE_CONFIG_DI
   delete process.env[name];
 }
 
-const { app } = await import('electron');
+const { app, ipcMain } = await import('electron');
 app.setPath('userData', path.join(testRoot, 'userData'));
 const cli = await import('../src/main/bundled-cli.js');
 const workspaces = await import('../src/main/durango-workspaces.js');
+const source = await import('../src/main/source-branches.js');
+const activity = await import('../src/main/source-activity.js');
 
 const childEnv = { ...process.env };
 delete childEnv.ELECTRON_RUN_AS_NODE;
@@ -34,6 +36,27 @@ const git = (cwd, ...args) =>
 
 try {
   // --- Launchers ---------------------------------------------------------------
+  // Source can be opened before the startup task installs the current
+  // launcher. Exercise fresh and stale profiles through the real handlers.
+  const { registerWorkspacesIpc } = await import('../src/main/ipc/workspaces-ipc.js');
+  const wrapper = cli.bundledCliCommand().args[0];
+  for (const action of ['sourceCheckout', 'sourceBranches']) {
+    const handlers = new Map();
+    const handle = ipcMain.handle;
+    try {
+      ipcMain.handle = (channel, handler) => handlers.set(channel, handler);
+      registerWorkspacesIpc({
+        getDurangoWebUrl: () => new URL('http://127.0.0.1'),
+        readAccountSession: async () => null,
+      });
+    } finally {
+      ipcMain.handle = handle;
+    }
+    if (action === 'sourceBranches') await fs.writeFile(wrapper, '// previous build');
+    const response = await handlers.get(`durangoWorkspace:${action}`)(null, { projectPath: testRoot });
+    assert.equal(response.ok, false, 'testRoot is not a linked checkout');
+    assert.ok((await fs.readFile(wrapper, 'utf8')).includes(JSON.stringify(cli.bundledCliEntry())));
+  }
   const binDir = await cli.installBundledCliShims();
   assert.equal(binDir, path.join(testRoot, 'userData', 'bin'));
   for (const alias of cli.CLI_ALIASES) assert.ok(existsSync(path.join(binDir, alias)), `${alias} launcher`);
@@ -826,6 +849,290 @@ try {
 
   // --- M8: Direct Durango Source HTTP fetch (zero CLI spawns + fallback) ----------
   git(repo, 'config', 'orion.cloudrepoid', 'repo_direct_test_1');
+  // Source destinations are separate from local Git branches and dependency
+  // targets. Older CLIs that ignore arguments must never receive a write.
+  {
+    const repoId = 'repo_direct_test_1';
+    const targetBranch = 'release/2026';
+    const baseOid = git(repo, 'rev-parse', 'HEAD');
+    const calls = [];
+    const oldRunner = async (args) => {
+      calls.push(args);
+      return { code: 0, json: { ok: true } };
+    };
+    const wsRequest = {
+      projectPath: repo, expectedRepoId: repoId, name: 'source-target', targetBranch, targets: ['app-web'],
+      threadId: 'thread-1', targetBaseOid: baseOid,
+    };
+    const changeRequest = { projectPath: repo, repoId, targetBranch, title: '--snapshot', description: 'Release changes' };
+    assert.equal((await workspaces.createDurangoWorkspace({ ...wsRequest, cliRunner: oldRunner })).ok, false);
+    await assert.rejects(source.createSourceChange(changeRequest, { cliRunner: oldRunner }), /Update Durango Code/);
+    assert.equal((await workspaces.createDurangoWorkspace({ ...wsRequest, expectedRepoId: 'other', cliRunner: oldRunner })).ok, false);
+    assert.deepEqual(calls, Array(2).fill(['branch', 'capabilities', '--json']));
+    const cliRunner = async (args, opts) => {
+      if (args[0] === 'branch') return { code: 0, json: { ok: true, targetBranch: true, workspaceTargetBase: true } };
+      assert.equal(args[args.indexOf('--target-branch') + 1], targetBranch);
+      assert.ok(!args.includes('--branch'));
+      if (args[0] === 'ws' && args[1] === 'new') {
+        assert.equal(opts.env.DURANGO_THREAD_ID, 'thread-1');
+        assert.equal(args[args.indexOf('--target') + 1], 'app-web');
+        assert.equal(args[args.indexOf('--base') + 1], baseOid);
+        assert.ok(!args.includes('--from'));
+        return { code: 0, json: { ok: true, workspace: { ...workspace, targetBranch, baseOid } } };
+      }
+      if (args[0] === 'change') {
+        assert.equal(opts.cwd, repo);
+        assert.ok(args.includes('--no-auto-land') && args.includes('--title=--snapshot'));
+        assert.ok(!args.includes('--no-checks') && !args.includes('--snapshot'));
+        return { code: 0, json: { ok: true, repoId, change: { branch: targetBranch, changeId: 'chg_release0001' } } };
+      }
+      return { code: 0, json: { ok: true, branch: targetBranch } };
+    };
+    const result = await workspaces.createDurangoWorkspace({ ...wsRequest, cliRunner });
+    assert.equal(result.workspace.targetBranch, targetBranch);
+    assert.equal(result.workspace.baseOid, baseOid);
+    const env = { DURANGO_CODE_TOKEN: 'fixture' };
+    const refs = { canWrite: true, branchOperations: true, defaultBranch: 'trunk', branches: [{ name: 'trunk', oid: baseOid }] };
+    const fetchImpl = async (url, init) => {
+      assert.ok(url.endsWith('/api/repos/repo_direct_test_1/branches'));
+      if (init.method === 'GET') return { ok: true, json: async () => refs };
+      assert.deepEqual(JSON.parse(init.body), { name: targetBranch, from: 'trunk', expectedFromOid: baseOid });
+      return { ok: true, json: async () => ({ branch: { name: targetBranch, oid: baseOid } }) };
+    };
+    const checkout = { projectPath: repo, repoId };
+    const branches = await source.sourceBranches(checkout, { env, fetchImpl, cliRunner });
+    assert.equal(branches.canTarget, true);
+    assert.equal(branches.defaultBranch, 'trunk');
+    const request = { ...checkout, name: targetBranch, from: 'trunk', expectedFromOid: baseOid };
+    assert.equal((await source.createSourceBranch(request, { env, fetchImpl, cliRunner })).branch.name, targetBranch);
+    await assert.rejects(source.createSourceBranch({ ...request, name: '--help' }, { env, fetchImpl }), /valid short/);
+    await assert.rejects(source.createSourceBranch({ ...request, repoId: 'stale' }, { env, fetchImpl }), /checkout changed/);
+    assert.equal((await source.createSourceChange(changeRequest, { cliRunner })).branch, targetBranch);
+    for (const policy of [{ canWrite: false }, { branchOperations: false }, { branchOperations: undefined }]) {
+      const readonly = await source.sourceBranches(checkout, {
+        env, cliRunner, fetchImpl: async () => ({ ok: true, json: async () => ({ ...refs, ...policy }) }),
+      });
+      assert.equal(readonly.canTarget, false);
+      assert.equal(readonly.canIntegrate, false);
+      assert.equal(readonly.branches[0].name, 'trunk');
+      assert.ok(readonly.writeNotice);
+    }
+
+    const reg = JSON.parse(origRegSnapshot);
+    const item = reg.workspaces.find((ws) => ws.path === realTargetWs1.workspace.path);
+    item.targetBranch = targetBranch;
+    await writeJsonAtomic(registryFile, reg);
+    const wsInput = { name: item.name, path: item.path, repo, targetBranch };
+    assert.equal((await workspaces.durangoWorkspaceStatus(wsInput)).targetBranch, targetBranch);
+    assert.equal((await workspaces.workspaceHandoverDestination(item)).targetBranch, targetBranch);
+    assert.equal((await workspaces.syncDurangoWorkspace({ ...wsInput, cliRunner })).ok, true);
+    assert.equal((await workspaces.syncDurangoWorkspace({ ...wsInput, cliRunner: oldRunner })).ok, false);
+    const changeId = 'chg_release0001';
+    const localState = path.join(item.path, '.durango', 'change.json');
+    await fs.mkdir(path.dirname(localState), { recursive: true });
+    await writeJsonAtomic(localState, { changeId, repoId, status: 'open' });
+    assert.equal((await workspaces.landDurangoWorkspace({ ...wsInput, cliRunner: oldRunner })).ok, false);
+    assert.equal((await workspaces.landDurangoWorkspace({ ...wsInput, cliRunner, targetBranch: 'trunk' })).ok, false);
+    assert.deepEqual(calls, Array(4).fill(['branch', 'capabilities', '--json']));
+    const pruneCalls = [];
+    const pruneRunner = async (args) => {
+      if (args[0] === 'branch') return { code: 1 };
+      pruneCalls.push(args);
+      if (args.includes('--check-main')) return { code: 1, stderr: "Unknown option '--check-main'" };
+      return { code: 0, json: { ok: true, removed: [] } };
+    };
+    assert.equal((await workspaces.pruneDurangoWorkspaces({
+      keep: [repo], checkMain: true, dryRun: true, cliRunner: pruneRunner,
+    })).ok, true);
+    assert.equal(pruneCalls.length, 2);
+    for (const args of pruneCalls) {
+      assert.ok(args.includes(repo));
+      assert.equal(args[args.indexOf(item.path) - 1], '--keep', 'legacy prune excludes a backport even on retry');
+    }
+    await writeJsonAtomic(registryFile, JSON.parse(origRegSnapshot));
+    const lands = [];
+    let capable = false;
+    let branch = targetBranch;
+    let defaultBranch = 'trunk';
+    const runner = async (args) => {
+      if (args[0] === 'branch') return { code: 0, json: { ok: true, targetBranch: capable } };
+      assert.equal(args[0], 'land');
+      lands.push(args);
+      return { code: 0, json: { ok: true, changeId } };
+    };
+    const sourceOptions = {
+      env, cliRunner: runner,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/changes/' + changeId)) {
+          return { ok: true, json: async () => ({ change: { changeId, branch, status: 'open' }, url: 'https://example.test' }) };
+        }
+        assert.ok(url.endsWith('/api/git/repos/' + repoId));
+        return { ok: true, json: async () => ({ repo: { defaultBranch } }) };
+      },
+    };
+    // No local branch pin, but Source holds a secondary change.
+    const unpinned = { ...sourceOptions, repo, name: item.name, path: item.path, changeId };
+    assert.equal((await workspaces.landDurangoWorkspace(unpinned)).ok, false);
+    assert.equal((await workspaces.syncDurangoWorkspace(unpinned)).ok, false);
+    assert.equal((await workspaces.landDurangoChange({ changeId, ...sourceOptions })).ok, false);
+    assert.deepEqual(lands, []);
+    capable = true;
+    assert.equal((await workspaces.landDurangoWorkspace(unpinned)).ok, true);
+    assert.deepEqual(lands.pop(), ['land', changeId, '--target-branch', targetBranch, '--json']);
+    assert.equal((await workspaces.landDurangoWorkspace({ ...unpinned, targetBranch: 'trunk' })).ok, false);
+    capable = false;
+    branch = 'trunk';
+    assert.equal((await workspaces.landDurangoWorkspace(unpinned)).ok, true);
+    assert.deepEqual(lands.pop(), ['land', changeId, '--json']);
+    await fs.rm(localState);
+    const botLand = () => workspaces.landDurangoChange({ changeId, ...sourceOptions });
+    assert.equal((await botLand()).ok, true);
+    assert.deepEqual(lands.pop(), ['land', changeId, '--json']);
+    defaultBranch = undefined;
+    assert.equal((await botLand()).ok, false);
+    defaultBranch = 'trunk';
+    branch = targetBranch;
+    assert.equal((await botLand()).ok, false, 'secondary change on another machine');
+    capable = true;
+    assert.equal((await botLand()).ok, true);
+    assert.deepEqual(lands.pop(), ['land', changeId, '--target-branch', targetBranch, '--json']);
+    branch = undefined;
+    assert.equal((await botLand()).ok, false);
+    assert.deepEqual(lands, []);
+    await source.verifyPendingSourceTarget(repo, { repoId, branch: 'trunk' }, { env, fetchImpl, cliRunner });
+    await assert.rejects(source.verifyPendingSourceTarget(repo, { repoId, branch: targetBranch }, { env, fetchImpl, cliRunner }), /selected Source branch/);
+    await assert.rejects(source.verifyPendingSourceTarget(repo, { repoId: 'other', branch: 'trunk' }, { env, fetchImpl, cliRunner }), /checkout changed/);
+    await assert.rejects(source.verifyPendingSourceTarget(repo, { repoId, branch: 'trunk' }, { env, fetchImpl, cliRunner: oldRunner }), /Update Durango Code/);
+  }
+
+  // Branch activity and integrations. The sole CLI invocation permitted
+  // for a proposal is the offline feature probe. No silent checks or landing.
+  {
+    const repoId = 'repo_direct_test_1';
+    const projectPath = repo;
+    const env = { DURANGO_CODE_ORIGIN: 'https://example.test', DURANGO_CODE_TOKEN: 'fixture' };
+    const page = 'https://example.test/source/me/project';
+    const branch = 'release/+2026&later';
+    const pair = { projectPath, repoId, source: 'trunk', target: branch };
+    const sourceOid = '1'.repeat(40), baseOid = '2'.repeat(40), commitOid = '3'.repeat(40);
+    const comparison = {
+      source: { name: pair.source, oid: sourceOid }, target: { name: branch, oid: baseOid },
+      ahead: 3, behind: 1, mergeBaseOid: '4'.repeat(40),
+    };
+    const changeId = 'chg_synthetic0001';
+    const change = {
+      kind: 'change', status: 'open', title: 'Integrate', changeId, baseOid, commitOid, branch,
+      integration: { source: pair.source, sourceOid, operation: 'sync', requiredFastTargets: ['web', 'desktop'] },
+    };
+    let body = comparison;
+    let status = 200;
+    const requests = [];
+    const options = {
+      env,
+      cliRunner: async (args) => {
+        assert.deepEqual(args, ['branch', 'capabilities', '--json']);
+        return { code: 0, json: { ok: true, branchIntegrations: true, targetBranch: true } };
+      },
+      fetchImpl: async (raw, init) => {
+        const url = new URL(raw);
+        assert.equal(url.origin, env.DURANGO_CODE_ORIGIN);
+        assert.equal(init.headers.authorization, 'Bearer fixture');
+        if (url.pathname === `/api/git/repos/${repoId}`) return { ok: true, json: async () => ({ repo: { webUrl: page } }) };
+        assert.ok(url.pathname.startsWith(`/api/repos/${repoId}/`));
+        requests.push({ url, ...init });
+        return { ok: status === 200, status, json: async () => body };
+      },
+    };
+    assert.deepEqual((await activity.compareSourceBranches(pair, options)).comparison, comparison);
+    const compare = requests.pop();
+    assert.equal(compare.url.searchParams.get('source'), 'trunk');
+    assert.equal(compare.url.searchParams.get('target'), branch);
+    assert.ok(compare.url.pathname.endsWith('/branches/compare'));
+    body = { ...comparison, source: comparison.target };
+    await assert.rejects(activity.compareSourceBranches(pair, options), /different/);
+    const proposal = { ...pair, expectedSourceOid: sourceOid, expectedTargetOid: baseOid, title: 'Integrate',
+      description: 'Pull updates', publicDescription: 'Public summary', operation: 'sync' };
+    requests.length = 0;
+    const old = { ...options, cliRunner: async () => ({ code: 0, json: { ok: true } }) };
+    await assert.rejects(activity.integrateSourceBranches(proposal, old), /Update Durango Code/);
+    await assert.rejects(source.createSourceBranch({
+      projectPath, repoId, name: 'new', from: 'trunk', expectedFromOid: sourceOid,
+    }, old), /Update Durango Code/);
+    await assert.rejects(activity.integrateSourceBranches({ ...proposal, repoId: 'other' }, options), /checkout changed/);
+    await assert.rejects(activity.integrateSourceBranches({ ...proposal, expectedTargetOid: 'HEAD' }, options), /Compare/);
+    await assert.rejects(activity.integrateSourceBranches({ ...proposal, source: branch }, options), /different/);
+    assert.equal(requests.length, 0);
+    for (const operation of ['merge', 'sync']) {
+      body = { change: { ...change, integration: { ...change.integration, operation } } };
+      const { entry } = await activity.integrateSourceBranches({ ...proposal, operation }, options);
+      assert.equal(entry.url, `${page}/changes/${changeId}?branch=${encodeURIComponent(branch)}`);
+      assert.deepEqual(entry.integration.requiredFastTargets, ['web', 'desktop']);
+      const request = requests.pop();
+      assert.equal(request.method, 'POST');
+      assert.ok(request.url.pathname.endsWith('/branches/integrate'));
+      assert.deepEqual(JSON.parse(request.body), {
+        expectedSourceOid: sourceOid, expectedTargetOid: baseOid, source: 'trunk', target: branch,
+        title: proposal.title, description: proposal.description, publicDescription: proposal.publicDescription, operation,
+      });
+    }
+    assert.equal(requests.length, 0);
+    for (const invalid of [{ branch: 'trunk' }, { baseOid: commitOid }, { status: 'queued' },
+      { integration: { ...change.integration, sourceOid: baseOid } }, { integration: null }]) {
+      body = { change: { ...change, ...invalid } };
+      await assert.rejects(activity.integrateSourceBranches(proposal, options), /Could not verify/);
+    }
+    status = 409;
+    body = { code: 'conflict', error: 'Resolve conflicts.', conflictFiles: ['index.js'] };
+    await assert.rejects(activity.integrateSourceBranches(proposal, options), /index.js/);
+    body = { code: 'branch_moved', error: 'A branch moved. Refresh and try again.' };
+    await assert.rejects(activity.integrateSourceBranches(proposal, options), /branch moved/);
+    status = 503;
+    body = { code: 'branch_operations_unavailable', error: 'Writes disabled.' };
+    await assert.rejects(activity.integrateSourceBranches(proposal, options), { message: 'Writes disabled.' });
+    status = 200;
+    const read = (view, cursor) => activity.sourceActivity({ projectPath, repoId, branch, view, cursor }, old);
+    body = { changes: [{ ...change, checks: [
+      { kind: 'fast', oid: baseOid, target: 'desktop', status: 'passed' },
+      { kind: 'fast', oid: commitOid, changeId: 'chg_other', target: 'desktop', status: 'passed' },
+      { kind: 'fast', oid: commitOid, target: 'web', status: 'passed' },
+    ] }], nextCursor: 'page' };
+    const changes = await read('changes', 'after');
+    assert.equal(changes.next, 'page');
+    assert.deepEqual(changes.entries[0].passed, ['web']);
+    const list = requests.pop();
+    assert.equal(list.url.searchParams.get('branch'), branch);
+    assert.equal(list.url.searchParams.get('cursor'), 'after');
+    body = { branch, train: { active: true, phase: 'checking' }, departure: [change], queued: [change] };
+    const queue = await read('queue');
+    assert.equal(queue.phase, 'checking');
+    assert.equal(queue.entries.length, 1);
+    assert.equal(queue.entries[0].departing, true);
+    const train = requests.pop();
+    assert.equal(train.url.searchParams.get('branch'), branch);
+    assert.equal(train.headers['X-Durango-Train-Integrations'], '1');
+    const emptyTrain = { train: { active: true, phase: 'deploying' }, departure: [], queued: [] };
+    body = { ...emptyTrain, branch: 'trunk' };
+    await assert.rejects(read('queue'), /different branch/);
+    body = { ...emptyTrain, branch, train: { active: true } };
+    await assert.rejects(read('queue'), /invalid train/);
+    body = emptyTrain;
+    const legacyQueue = (name) => activity.sourceActivity({ projectPath, repoId, branch: name, view: 'queue' }, {
+      ...old, fetchImpl: (url, init) => url.endsWith('/branches')
+        ? Promise.resolve({ ok: true, json: async () => ({ defaultBranch: 'trunk' }) })
+        : old.fetchImpl(url, init),
+    });
+    await assert.rejects(legacyQueue(branch), /different branch/);
+    assert.equal((await legacyQueue('trunk')).phase, 'deploying', 'legacy train only for a verified default');
+    body = { commits: [{ branch, title: 'One', oid: commitOid, seq: 1 }], nextBefore: null };
+    assert.equal((await read('history', 2)).entries[0].url, `${page}/commit/r1?branch=${encodeURIComponent(branch)}`);
+    const history = requests.pop();
+    assert.equal(history.url.searchParams.get('branch'), branch);
+    assert.equal(history.url.searchParams.get('before'), '2');
+    const wrong = { ...change, branch: 'trunk' };
+    body = { branch, commits: [wrong], changes: [wrong], train: { active: false }, queued: [wrong], departure: [] };
+    for (const view of ['changes', 'queue', 'history']) await assert.rejects(read(view), /different branch/);
+  }
+
   await fs.mkdir(path.join(realTargetWs1.workspace.path, '.durango'), { recursive: true });
   await fs.writeFile(
     path.join(realTargetWs1.workspace.path, '.durango', 'change.json'),

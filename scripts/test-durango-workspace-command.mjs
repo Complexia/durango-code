@@ -13,6 +13,17 @@ import {
   threadDurangoWorkspaces,
 } from '../src/app/durangoWorkspace.ts';
 
+import { pickComparisonBranch } from '../src/app/sourceComparison.ts';
+
+const mainOnly = [{ name: 'trunk', oid: '1'.repeat(40) }];
+const pair = [...mainOnly, { name: 'feature', oid: '2'.repeat(40) }];
+assert.deepEqual(pickComparisonBranch(pair, 'trunk', 'feature', 'source', 'feature'), ['feature', 'trunk']);
+assert.deepEqual(pickComparisonBranch(pair, 'trunk', 'feature', 'target', 'trunk'), ['feature', 'trunk']);
+for (const side of ['source', 'target']) {
+  assert.deepEqual(pickComparisonBranch(mainOnly, 'trunk', 'feature', side, 'trunk'), ['trunk', undefined]);
+  assert.deepEqual(pickComparisonBranch(mainOnly, 'feature', 'trunk', side, 'trunk'), ['trunk', undefined]);
+}
+
 // Value flags (including --thread, --project, --repo with spaces, and --flag=value).
 assert.equal(workspaceNameFromWsArgs('--thread th_123 fix-bug'), 'fix-bug');
 assert.equal(workspaceNameFromWsArgs('--thread=th_123 fix-bug'), 'fix-bug');
@@ -20,6 +31,7 @@ assert.equal(workspaceNameFromWsArgs('--from main --repo "/Users/me/My Repo" --c
 assert.equal(workspaceNameFromWsArgs('--repo="/Users/me/My Repo" --project proj_1 "quoted-ws"'), 'quoted-ws');
 assert.equal(workspaceNameFromWsArgs('--copy-env --json my-ws -- extra'), 'my-ws');
 assert.equal(workspaceNameFromWsArgs('--thread th_123'), null);
+assert.equal(workspaceNameFromWsArgs('--target-branch release/v1 --target docs task'), 'task');
 
 // Aliases: ws/workspace + new/create/rm/remove + CLI aliases.
 assert.equal(activityRanWorkspaceCommand({ title: 'ds ws create foo', input: '' }), true);

@@ -73,7 +73,7 @@ const isStaleKept = (verdict: DurangoWorkspacePruneVerdict): boolean => {
 const removableLabel: Record<string, string> = {
   merged: 'change merged',
   abandoned: 'change abandoned',
-  'in-main': 'edits already in main',
+  'in-main': 'edits already on the target branch',
   idle: 'idle with no edits',
   interrupted: 'interrupted setup',
   missing: 'directory missing',
@@ -359,15 +359,16 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
     setRowBusy(ws.path, 'sync');
     try {
       const result = await window.orion.syncDurangoWorkspace({
+        targetBranch: ws.targetBranch,
         path: ws.path,
         name: ws.name,
         repo: ws.repo || undefined,
       });
       if (result.ok) {
         if (result.upToDate) {
-          toast.info(`${ws.name} is already up to date with main`);
+          toast.info(`${ws.name} is already up to date with ${result.branch ?? ws.targetBranch ?? 'the default branch'}`);
         } else {
-          toast.success(`Synced ${ws.name} with main`, {
+          toast.success(`Synced ${ws.name} with ${result.branch ?? ws.targetBranch ?? 'the default branch'}`, {
             description: result.hints?.length ? result.hints[0] : undefined,
           });
         }
@@ -955,6 +956,7 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
                   )}
                 </div>
                 <div className="setting-label-desc flex flex-wrap items-center gap-x-2 gap-y-1">
+                  {ws.targetBranch && <span className="break-all">Target · {ws.targetBranch}</span>}
                   {ws.ports && (
                     <span>
                       ports {ws.ports[0]}–{ws.ports[1]}
@@ -1036,7 +1038,7 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
                     title={
                       inUse
                         ? 'Cannot sync while a linked thread is running'
-                        : 'durango-code ws sync: rebase/fast-forward onto latest main'
+                        : `Rebase onto ${ws.targetBranch ?? 'the default branch'}`
                     }
                   >
                     <RefreshCw size={13} className={rowBusy === 'sync' ? 'animate-spin' : ''} />
@@ -1219,13 +1221,13 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
           <div className="setting-label">
             <div className="setting-label-title">Check for stale or already-shipped workspaces</div>
             <div className="setting-label-desc">
-              Checks for merged, idle, or already-in-main workspaces (<code>ws prune --check-main</code>) and flags
+              Checks for merged, idle, or already-merged workspaces (<code>ws prune --check-main</code>) and flags
               dirty workspaces untouched for 3+ days so you can inspect their diff or discard them.
               {scanError && <span className="block text-[var(--danger)]">{scanError}</span>}
               {scanResult?.checkMainUnsupported && (
                 <span className="block text-[var(--warning)]">
                   Bundled CLI{cli?.version ? ` v${cli.version}` : ''} predates <code>--check-main</code>; edits
-                  already shipped to <code>main</code> were not checked.
+                  already on the target branch were not checked.
                 </span>
               )}
               {scanResult && scanResult.removable.length === 0 && scanResult.stale.length === 0 && (

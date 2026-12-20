@@ -293,14 +293,14 @@ const ShipButton: React.FC<{ action: BotAction; handlers: BotActionHandlers; onS
     }
     landedChanges.delete(changeId);
     setState('idle');
-    toast.error(result && 'exitCode' in result && result.exitCode === 3 ? 'The change conflicts with main' : `Could not land ${changeId}`, {
+    toast.error(result && 'exitCode' in result && result.exitCode === 3 ? 'The change conflicts with its target branch' : `Could not land ${changeId}`, {
       description: result?.error ?? 'Durango Code could not run the land.',
     });
   };
   if (state === 'confirm') {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.04] py-0.5 pl-2.5 pr-0.5 text-[12.5px] text-neutral-300 ring-1 ring-sky-400/30">
-        {threadId ? `Ship ${changeId}? The thread that made it ships it its project’s way.` : `Land ${changeId}? It merges into main and deploys.`}
+        {threadId ? `Ship ${changeId}? The thread that made it ships it its project’s way.` : `Land ${changeId}? It merges into its Source target. Only the default branch can deploy.`}
         <button type="button" className={BUTTON_PRIMARY} onClick={() => void ship()} autoFocus>
           <GitMerge size={13} /> {threadId ? 'Ship' : 'Land'}
         </button>

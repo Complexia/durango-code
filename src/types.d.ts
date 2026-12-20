@@ -317,7 +317,48 @@ export type DurangoCliStatus = {
   user: { id?: string; name?: string | null; email?: string | null } | null;
 };
 
+export type SourceBranch = { name: string; oid: string; openChanges?: number };
+export type SourceBranches = {
+  ok: true;
+  repoId: string;
+  gitRoot: string;
+  defaultBranch: string;
+  branches: SourceBranch[];
+  writeNotice?: string;
+  canIntegrate: boolean;
+  canTarget: boolean;
+  targetBranch?: string;
+  changeId?: string;
+};
+export type SourceComparison = {
+  source: SourceBranch;
+  target: SourceBranch;
+  ahead: number;
+  behind: number;
+  mergeBaseOid: string | null;
+};
+export type SourceOperation = 'merge' | 'sync';
+export type SourceActivityView = 'changes' | 'queue' | 'history';
+export type SourceActivityEntry = {
+  id: string;
+  title: string;
+  oid: string;
+  status: string;
+  url: string;
+  landedAt?: string;
+  departing?: boolean;
+  integration?: { source: string; sourceOid: string; operation: SourceOperation; requiredFastTargets: string[] } | null;
+  passed?: string[];
+  failed?: string[];
+  rejection?: string;
+};
+export type SourceActivityPage = { entries: SourceActivityEntry[]; phase?: string; next?: string | number | null };
+type SourceResult<T> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
+type SourceCheckout = { projectPath: string; repoId: string };
+
 export type DurangoWorkspaceStatus = {
+  targetBranch?: string;
+  sourceRepoId?: string;
   ok: boolean;
   /** The workspace directory is still on disk. */
   exists?: boolean;
@@ -327,6 +368,7 @@ export type DurangoWorkspaceStatus = {
   server?: 'running' | 'queued' | 'starting' | null;
   /** The change this workspace holds, if any (`.durango/change.json`). */
   change?: {
+    branch?: string;
     changeId: string;
     status: 'open' | 'queued' | 'landed' | 'archived' | 'abandoned' | null;
     url: string | null;
@@ -382,6 +424,7 @@ export type DurangoWorkspaceCachesResult = {
 };
 
 export type DurangoWorkspaceListItem = {
+  targetBranch?: string;
   name: string;
   repo: string;
   repoName: string;
@@ -1204,6 +1247,7 @@ export type RemoteEvent = {
 };
 
 export type HandoverThreadPayload = {
+  sourceTarget?: import('./store').Thread['sourceTarget'];
   title: string;
   modelId: string;
   accessMode?: import('./store').AccessMode;
@@ -2307,7 +2351,31 @@ type OrionCodexBrowserIntegrationStatus = {
         baseRoot?: string;
         error?: string;
       }>;
-      createDurangoWorkspace: (input: { projectPath: string; name: string; threadId?: string }) => Promise<{
+      durangoSourceCheckout: (input: {
+        projectPath: string; expectedBranch?: string; expectedRepoId?: string; createdAt?: string;
+      }) => SourceResult<{
+        eligible: boolean; repoId: string; gitRoot: string;
+      }>;
+      durangoSourceBranches: (input: SourceCheckout) => SourceResult<SourceBranches>;
+      durangoSourceActivity: (input: SourceCheckout & {
+        branch: string; view: SourceActivityView; cursor?: string | number;
+      }) => SourceResult<SourceActivityPage>;
+      compareDurangoSourceBranches: (input: SourceCheckout & {
+        source: string; target: string;
+      }) => SourceResult<{ comparison: SourceComparison }>;
+      integrateDurangoSourceBranches: (input: SourceCheckout & {
+        source: string; target: string; expectedSourceOid: string; expectedTargetOid: string;
+        operation: SourceOperation; title: string; description: string; publicDescription?: string;
+      }) => SourceResult<{ entry: SourceActivityEntry }>;
+      createDurangoSourceBranch: (input: SourceCheckout & {
+        name: string; from: string; expectedFromOid: string;
+      }) => SourceResult<{ branch: SourceBranch }>;
+      createDurangoSourceChange: (input: SourceCheckout & {
+        targetBranch: string; title: string; description: string; publicDescription?: string;
+      }) => SourceResult<{ changeId: string; branch: string; url?: string }>;
+      createDurangoWorkspace: (input: {
+        projectPath: string; name: string; threadId?: string; targetBranch?: string; expectedRepoId?: string; defaultTarget?: boolean;
+      }) => Promise<{
         ok: boolean;
         workspace?: import('./store').ThreadDurangoWorkspace;
         /** Dependency directories that could not be cloned (run `hints` to install). */
@@ -2414,7 +2482,7 @@ type OrionCodexBrowserIntegrationStatus = {
           }
         | { ok: false; error: string }
       >;
-      landDurangoWorkspace: (input: { path: string }) => Promise<{
+      landDurangoWorkspace: (input: { path: string; changeId: string; targetBranch?: string }) => Promise<{
         ok: boolean;
         changeId?: string | null;
         url?: string | null;
@@ -2424,6 +2492,7 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       syncDurangoWorkspace: (input: {
+        targetBranch?: string;
         path?: string;
         name: string;
         repo?: string;
@@ -3836,6 +3905,7 @@ type OrionCodexBrowserIntegrationStatus = {
         sourceThreadId: string;
         projectPath?: string | null;
         workingDir?: string | null;
+        sourceTarget?: import('./store').Thread['sourceTarget'];
         durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
         durangoWorkspaces?: import('./store').ThreadDurangoWorkspace[] | null;
         thread: HandoverThreadPayload;

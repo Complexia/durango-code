@@ -110,6 +110,31 @@ export const managedThreadDurangoWorkspace = (
   return undefined;
 };
 
+/** A resumed session must keep the directory in which it was recorded. */
+export const canStartSourceWorkspace = (thread: Thread) =>
+  !thread.remote && !thread.parentThreadId && !thread.branchedFromThreadId && !thread.subagent &&
+  !managedThreadDurangoWorkspace(thread) && !Object.values(thread.agentSessionIds ?? {}).some(Boolean) &&
+  (!thread.summary.lastAgentRun || Boolean(thread.durangoWorkspaceRemovedAt));
+
+export const canChooseSourceTarget = (thread: Thread) =>
+  thread.status !== 'running' && !threadDurangoWorkspaces(thread).length && canStartSourceWorkspace(thread);
+
+export const canClearSourceTarget = (thread: Thread) =>
+  Boolean(thread.sourceTarget) && !thread.remote && thread.status !== 'running' && !managedThreadDurangoWorkspace(thread);
+
+// Handover resets sessions and restores the transcript first. A prior run
+// without a transferred workspace needs the same restart as a local removal.
+export const handoverSourceTargetPatch = (
+  sourceTarget: Thread['sourceTarget'],
+  workspace: Thread['durangoWorkspace'],
+  thread: Thread | undefined
+) => ({
+  sourceTarget,
+  durangoWorkspaceRemovedAt: sourceTarget && !workspace && thread?.summary.lastAgentRun
+    ? new Date().toISOString()
+    : undefined,
+});
+
 /**
  * Computes the next `durangoWorkspace` and `durangoWorkspaces` fields after
  * detaching `removedPath`. When detaching the managed (`!adopted`) workspace,

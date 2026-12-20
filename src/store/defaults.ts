@@ -577,6 +577,7 @@ export const withThreadUpdates = (
   updates: Partial<Thread>
 ): Thread => {
   const next = { ...t, ...updates };
+  if (next.projectId !== t.projectId || next.remote) delete next.sourceTarget;
   if (!updates.status || updates.status === t.status) return next;
   const onScreen = isAgentsPanelVisible(state) && state.paneThreadIds.includes(t.id);
   // A run that ends while the user is elsewhere leaves a dot in the sidebar

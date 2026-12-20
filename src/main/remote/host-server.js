@@ -1695,6 +1695,7 @@ const executeHandoverImport = async (session, { projectId, compressed, autoConti
     appliedGit = await applyHandoverGitBundle(project.path, bundle, {
       inspectDurangoProject: remoteState.deps?.inspectDurangoWorkspaceProject ?? null,
       createDurangoWorkspace: remoteState.deps?.createDurangoWorkspace ?? null,
+      verifyPendingSourceTarget: remoteState.deps?.verifyPendingSourceTarget,
     });
     if (!appliedGit.ok) {
       return { ok: false, error: appliedGit.error ?? 'Could not apply git state on the target machine.' };
@@ -1714,7 +1715,7 @@ const executeHandoverImport = async (session, { projectId, compressed, autoConti
     {
       kind: 'importHandoverThread',
       projectId: targetProjectId,
-      thread: bundle.thread,
+      thread: { ...bundle.thread, sourceTarget: appliedGit.sourceTarget },
       autoContinue: Boolean(autoContinue),
       sourceMachineName,
       gitSummary: appliedGit.gitSummary,
@@ -2637,6 +2638,8 @@ const handleHostRequest = async (session, message) => {
           listThreadWorkspaces: remoteState.deps?.listThreadDurangoWorkspaces ?? null,
           findWorkspace: remoteState.deps?.findDurangoWorkspace ?? null,
           lookupWorkspaceTargets: remoteState.deps?.lookupDurangoWorkspaceTargets ?? null,
+          workspaceHandoverDestination: remoteState.deps?.workspaceHandoverDestination,
+          sourceTarget: thread.sourceTarget,
         });
         const repoId =
           project?.path && typeof remoteState.deps?.projectRepoIds === 'function'

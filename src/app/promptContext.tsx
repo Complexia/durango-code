@@ -599,13 +599,17 @@ export const buildDurangoWorkspaceContext = (workspace: ThreadDurangoWorkspace) 
       ? `An earlier turn of this thread created ${where} for its work. Your shell starts in the project's base ` +
         'checkout: do this thread\'s edits, installs, dev servers and tests in the workspace (cd there or use its ' +
         'paths), not in the base checkout, and do not create another one. `durango-code ws sync` rebases onto ' +
-        'latest `main`, `durango-code ws deps` materializes additional target dependencies if scoped, and ' +
+        'the latest target branch, `durango-code ws deps` materializes additional target dependencies if scoped, and ' +
         '`durango-code change create`, `change amend` and `land` work from the workspace directory.'
       : `Durango Code created ${where} for this thread. ` +
         'You are already working in it: do all of this task\'s work here and do not create another workspace ' +
-        'with `durango-code ws new`. Use `durango-code ws sync` to rebase onto latest `main`, `durango-code ws deps` ' +
+        'with `durango-code ws new`. Use `durango-code ws sync` to rebase onto the latest target branch, `durango-code ws deps` ' +
         'if you need additional target dependencies, and `durango-code change create`, `change amend` and `land` ' +
         'from this directory; Durango Code removes the workspace when the user is done with it.',
+    ...(workspace.targetBranch ? [
+      `Source landing target (branch name): ${JSON.stringify(workspace.targetBranch)}. Use the workspace’s recorded target for sync, changes and landing. Landing here does not deploy.`,
+      'Before writing to Source, verify that `durango-code branch capabilities --json` reports targetBranch support. Stop if unsupported or if the target has disappeared.',
+    ] : []),
     '[/Durango workspace]',
   ].join('\n');
 };

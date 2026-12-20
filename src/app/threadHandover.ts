@@ -45,6 +45,12 @@ export const nextPendingHandoverState = (
   };
 };
 
+// Even an empty transcript can carry an explicit destination or workspace.
+// Use the archive path instead of switching its machine in-place.
+export const hasThreadHandoverState = (
+  thread: Pick<import('../store').Thread, 'summary' | 'sourceTarget' | 'durangoWorkspace' | 'durangoWorkspaces'>
+) => Boolean(thread.summary.messageCount || thread.sourceTarget || thread.durangoWorkspace || thread.durangoWorkspaces?.length);
+
 export type HandoverExtraWorkspaceSummary = {
   name: string;
   path: string;
@@ -61,6 +67,7 @@ export type HandoverGitSummary = {
   changedFiles?: string[];
   dirty?: boolean;
   workspaceName?: string | null;
+  targetBranch?: string;
   workspacePath?: string | null;
   sourceWorkspacePath?: string | null;
   depsPending?: boolean;
@@ -211,6 +218,7 @@ export const buildHandoverResumeContext = (
 
   const gitLines: string[] = [];
   if (gitSummary?.branch) gitLines.push(`Branch: ${gitSummary.branch}`);
+  if (gitSummary?.targetBranch) gitLines.push(`Source landing target: ${JSON.stringify(gitSummary.targetBranch)}. Landing here does not deploy.`);
   if (gitSummary?.workspaceName) {
     gitLines.push(
       gitSummary.workspacePath
