@@ -1380,7 +1380,7 @@ export const createCodexAppServerDriver = ({
       const fork = await openThread('thread/fork', {
         ...threadParams, threadId: resumeSessionId, excludeTurns: true,
         ...(input.codexLastTurnId ? { lastTurnId: input.codexLastTurnId } : {}),
-        ...(input.aside ? { ephemeral: true, sandbox: 'read-only', approvalPolicy: 'never' } : {}),
+        ...(input.aside ? { ephemeral: false, sandbox: 'read-only', approvalPolicy: 'never' } : {}),
       });
       if (ended) return;
       resolvedThreadId = fork.result?.thread?.id;
@@ -1426,7 +1426,7 @@ export const createCodexAppServerDriver = ({
       }
     }
     threadId = resolvedThreadId;
-    if (!input.aside) callbacks.onSessionId(threadId);
+    callbacks.onSessionId(threadId);
 
     if (manualCompact) {
       // Like turn/start, compaction can start before its acknowledgement.

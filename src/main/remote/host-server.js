@@ -2460,16 +2460,18 @@ const handleHostRequest = async (session, message) => {
       case 'btw': {
         const { threadId, action, exchangeId } = message;
         const question = typeof message.question === 'string' ? message.question.trim() : '';
-        const asking = action === 'ask' && question && question.length <= 200_000;
-        const dismissing = action === 'dismiss' && typeof exchangeId === 'string' && exchangeId && exchangeId.length <= 128;
-        if (typeof threadId !== 'string' || !threadId || threadId.length > 128 || (!asking && !dismissing)) {
+        const validQuestion = question && question.length <= 200_000;
+        const asking = action === 'ask' && validQuestion;
+        const existing = typeof exchangeId === 'string' && exchangeId && exchangeId.length <= 128 &&
+          (action === 'dismiss' || action === 'branch' || (action === 'reply' && validQuestion));
+        if (typeof threadId !== 'string' || !threadId || threadId.length > 128 || (!asking && !existing)) {
           respond({ ok: false, error: 'Invalid /btw request.' });
           return;
         }
         // The host owns the session, access mode and run id. Dismissal can
         // only address a side exchange on this thread, never the main turn.
-        const btw = dismissing
-          ? { action, exchangeId }
+        const btw = existing
+          ? { action, exchangeId, ...(action === 'reply' ? { question } : {}) }
           : {
               action,
               question,

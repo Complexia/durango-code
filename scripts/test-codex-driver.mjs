@@ -1679,7 +1679,7 @@ await astraDriver.dispose();
     const onFatalStart = mainSource.indexOf('onFatal: (message, meta) => {', finalizeEnd);
     const onFatalEnd = mainSource.indexOf('    // The driver\'s completion signal:', onFatalStart);
     assert.ok(finalizeStart > 0 && finalizeEnd > finalizeStart && onFatalStart > finalizeEnd && onFatalEnd > onFatalStart);
-    const runMainFatalWiring = (invoke) => {
+    const runMainFatalWiring = (invoke, options = {}) => {
       const emitted = [];
       let killed = 0;
       const clearedProviders = [];
@@ -1718,6 +1718,8 @@ await astraDriver.dispose();
         let terminalEventTimer = null;
         let runStats = null;
         let codexCheckpoint;
+        let antigravityAsideSessionId = null;
+        let reportedSessionId = 'side-fork';
         let antigravitySessionBroken = false;
         let jsonMode = false;
         let jsonBuffer = '';
@@ -1740,7 +1742,7 @@ await astraDriver.dispose();
       )(
         { sender: {} },
         'run-1',
-        { threadId: 'thread-1', projectPath: '/tmp/project' },
+        { threadId: 'thread-1', projectPath: '/tmp/project', ...options },
         model,
         {},
         null,
@@ -1776,6 +1778,14 @@ await astraDriver.dispose();
         catalogFreshRefreshes,
       }));
     };
+
+    for (const [aside, resumeSessionId, expected] of [
+      [true, 'parent', 'side-fork'], [true, 'side-fork', undefined], [false, 'parent', undefined],
+    ]) {
+      const result = await runMainFatalWiring(({ finalizeRun }) => finalizeRun(0), { aside, resumeSessionId });
+      assert.deepEqual(result.emitted.map(event => event.type), ['done']);
+      assert.equal(result.emitted[0].sessionId, expected);
+    }
 
     const fromOnFatal = await runMainFatalWiring(async ({ callbacks }) => {
       callbacks.onFatal('Rate limit exceeded', { retryable: true, resumeWith: 'continue' });

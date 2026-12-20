@@ -1276,7 +1276,8 @@ export type RemoteBtwAction =
       codexServiceTier?: 'default' | 'priority';
       claudeContextWindow?: '200k' | '1m';
     }
-  | { action: 'dismiss'; exchangeId: string };
+  | { action: 'reply'; exchangeId: string; question: string }
+  | { action: 'branch' | 'dismiss'; exchangeId: string };
 
 // A paired controller asked this (host) machine to run or stop a turn; the
 // renderer executes it exactly like a local user action and reports back via
@@ -4066,7 +4067,7 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
       }) => Promise<{ ok: boolean; error?: string }>;
       remoteBtw: (input: { machineId: string; threadId: string } & RemoteBtwAction) =>
-        Promise<{ ok: boolean; error?: string }>;
+        Promise<{ ok: boolean; threadId?: string; error?: string }>;
       remoteRetryTurn: (input: {
         machineId: string;
         threadId: string;

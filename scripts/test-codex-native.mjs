@@ -57,9 +57,14 @@ async function test() {
   assert.equal(fork.params('turn/start').threadId, 'fork');
   assert.deepEqual(fork.sessions, ['fork']);
   const aside = await run({ aside: true });
-  assert.equal(aside.params('thread/fork').ephemeral, true);
+  assert.equal(aside.params('thread/fork').ephemeral, false);
   assert.equal(aside.params('thread/fork').sandbox, 'read-only');
-  assert.deepEqual(aside.sessions, []);
+  assert.deepEqual(aside.sessions, ['fork']);
+  assert.equal(aside.params('thread/fork').approvalPolicy, 'never');
+  const reply = await run({ aside: true }, { 'thread/fork': { thread: { id: 'reply' } } }, { resumeSessionId: 'fork' });
+  assert.equal(reply.params('thread/fork').threadId, 'fork');
+  assert.equal(reply.params('turn/start').threadId, 'reply');
+  assert.deepEqual(reply.sessions, ['reply']);
   const invalid = await run({ forkSession: true }, { 'thread/fork': { thread: { id: 'T' } } });
   assert.equal(invalid.params('turn/start'), undefined);
   assert.equal(invalid.errors.length, 1);

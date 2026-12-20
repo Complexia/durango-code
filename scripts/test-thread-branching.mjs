@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   branchFamilyThreadIds,
   createThreadBranchFamily,
+  createBtwBranch,
+  nextBtwTurn,
+  withoutBtwForks,
   INHERITED_SUBAGENT_TRANSCRIPT_MAX_CHARS,
   inheritedSubagentResumeContext,
   prependInheritedSubagentResumeContext,
@@ -240,3 +243,32 @@ assert.equal(
 }
 
 console.log('thread branching regressions passed');
+
+{
+  const first = {
+    id: 'aside', afterMessageId: 'root-message', contentOffset: 4, activityCount: 0,
+    createdAt: root.createdAt, question: 'Why?', answer: 'Because.', status: 'done',
+    fork: { providerId: 'codex', sessionId: 'first', modelId: 'codex:test' },
+  };
+  const pending = { ...first, ...nextBtwTurn(first, 'What next?') };
+  assert.equal(pending.answer, '');
+  assert.equal(pending.createdAt, first.createdAt);
+  assert.equal(pending.fork.sessionId, 'first');
+  const transcript = { messages: [...root.messages, message('later')], btwExchanges: [pending] };
+  assert.equal(createBtwBranch(root, transcript, 'aside'), null);
+  const second = { ...pending, status: 'done', answer: 'Test.', fork: { ...first.fork, sessionId: 'second' } };
+  transcript.btwExchanges = [second];
+  const { threads: [branch] } = createBtwBranch(root, transcript, 'aside');
+  assert.deepEqual(branch.messages.map(m => m.content), ['root', 'Why?', 'Because.', 'What next?', 'Test.']);
+  assert.deepEqual(branch.messages[0].activities, []);
+  assert.equal(root.messages[0].content, 'root-message');
+  assert.equal(branch.modelId, 'codex:test');
+  assert.equal(branch.accessMode, 'full-access');
+  assert.equal(branch.status, 'idle');
+  assert.equal(branch.hiddenFromRecent, undefined);
+  assert.deepEqual(branch.agentSessionIds, { codex: 'second' });
+  assert.deepEqual(branch.pendingForkProviders, ['codex']);
+  assert.equal(createBtwBranch({ ...root, agentSessionIds: { codex: 'second' } }, transcript, 'aside'), null);
+  transcript.btwExchanges = withoutBtwForks([second]);
+  assert.equal(createBtwBranch(root, transcript, 'aside'), null);
+}

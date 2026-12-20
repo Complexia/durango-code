@@ -68,7 +68,8 @@ export const remoteTranscriptChanged = (mirror: ThreadTranscript | undefined, ho
   const incomingAsides = host.btwExchanges ?? [];
   return asides.length !== incomingAsides.length || asides.some((aside, index) => {
     const next = incomingAsides[index];
-    return aside.id !== next.id || aside.status !== next.status || aside.answer !== next.answer;
+    return aside.id !== next.id || aside.status !== next.status || aside.answer !== next.answer ||
+      aside.askedAt !== next.askedAt || aside.fork?.sessionId !== next.fork?.sessionId;
   });
 };
 

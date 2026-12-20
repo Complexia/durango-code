@@ -1167,7 +1167,7 @@ export function registerAgentTurnIpc({
           const killPromise = killAgentChild(child, input.threadId);
           orionMcp?.release();
           if (
-            input.aside &&
+            input.aside && (wasStopped || finalExitCode !== 0) &&
             model.providerId === 'antigravity' &&
             antigravityAsideSessionId &&
             antigravityAsideSessionId !== input.resumeSessionId &&
@@ -1216,9 +1216,14 @@ export function registerAgentTurnIpc({
             });
           }
 
+          // A durable side fork belongs only to its exchange. Never send a
+          // session event that could rebind the parent after dismissal.
+          const asideSessionId = antigravityAsideSessionId ?? reportedSessionId;
           emitAgentEvent(event.sender, {
             runId,
             threadId: input.threadId,
+            ...(input.aside && !wasStopped && finalExitCode === 0 && asideSessionId &&
+              asideSessionId !== input.resumeSessionId ? { sessionId: asideSessionId } : {}),
             type: finalExitCode === 0 ? 'done' : 'error',
             exitCode: finalExitCode,
             changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
@@ -1270,7 +1275,10 @@ export function registerAgentTurnIpc({
         if (sessionIdReported) return;
         const sessionId = extractSessionIdFromJsonEvent(model.providerId, parsed);
         if (!sessionId) return;
+        if (input.aside && sessionId === input.resumeSessionId) return;
         sessionIdReported = true;
+        reportedSessionId = sessionId;
+        if (input.aside) return;
         emitAgentEvent(event.sender, {
           runId,
           threadId: input.threadId,
@@ -1424,6 +1432,10 @@ export function registerAgentTurnIpc({
       // the same emit helpers the adapter path uses.
       const sharedDriverCallbacks = {
         onSessionId: (sessionId) => {
+          if (input.aside && model.providerId === 'codex') {
+            reportedSessionId = sessionId;
+            return;
+          }
           if (persistentCodexAppServer) codexAppServerLease?.rememberSession(sessionId);
           acceptedCodexSessionId = sessionId;
           ensureCodexSpawnWatcher(sessionId);
@@ -2157,6 +2169,7 @@ export function registerAgentTurnIpc({
         if (
           exitCode !== 0 &&
           model.providerId !== 'codex' &&
+          !input.aside &&
           resumeSessionId &&
           !stdoutSeen &&
           !codexActionAccepted &&

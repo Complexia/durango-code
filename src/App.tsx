@@ -108,6 +108,8 @@ import type {
   SkillScope,
 } from './types';
 import {
+  nextBtwTurn,
+  withoutBtwForks,
   inheritedSubagentResumeContext,
 } from './thread-branching';
 import { classifySteerTurnResult, createThreadSteeringCoordinator } from './app/thread-steering';
@@ -955,7 +957,7 @@ const App: React.FC = () => {
   // `/btw` side-question runs, routed to a thread's btwExchanges instead of
   // its transcript. Kept separate from runOutputMessages so aside runs never
   // touch thread status, queued-message dispatch, or the active-run map.
-  const btwRuns = useRef(new Map<string, { threadId: string; exchangeId: string }>());
+  const btwRuns = useRef(new Map<string, { threadId: string; exchangeId: string; providerId: ProviderId; modelId: string }>());
   // Provider-native subagents streamed by main (subagent/subagent-chunk/
   // subagent-activity events): `${parentThreadId}:${providerId}:${subagentId}`
   // → the child thread + agent-run message their transcript streams into.
@@ -4259,8 +4261,7 @@ const App: React.FC = () => {
         });
       }
       // `/btw` aside runs stream into their exchange, not the transcript.
-      // Their `session` events are deliberately dropped: the fork's id must
-      // never replace the thread's real session id.
+      // Only the exchange receives the completed fork id.
       const btwRun = btwRuns.current.get(event.runId);
       if (btwRun) {
         if (event.type === 'chunk' && event.chunk) {
@@ -4269,6 +4270,9 @@ const App: React.FC = () => {
         if (event.type === 'done') {
           btwChunkBuffers.flushMessage(btwRun.threadId, btwRun.exchangeId);
           updateBtwExchange(btwRun.threadId, btwRun.exchangeId, {
+            fork: event.sessionId
+              ? { sessionId: event.sessionId, providerId: btwRun.providerId, modelId: btwRun.modelId }
+              : undefined,
             status: 'done',
             completedAt: new Date().toISOString(),
           });
@@ -6748,7 +6752,8 @@ const App: React.FC = () => {
     (
       threadId: string,
       question: string,
-      requested?: Extract<RemoteBtwAction, { action: 'ask' }>
+      requested?: Extract<RemoteBtwAction, { action: 'ask' }>,
+      replyTo?: string
     ): { ok: boolean; error?: string } => {
       const state = useOrionStore.getState();
       const thread = findThread(state.threads, threadId);
@@ -6761,8 +6766,15 @@ const App: React.FC = () => {
         return { ok: false, error: 'This thread’s Durango workspace is not available' };
       }
       const workingDir = threadWorkingDir(thread, project);
-      const model = requested?.modelId
-        ? agentModels.find((candidate) => candidate.id === requested.modelId)
+      const previous = replyTo
+        ? state.transcripts[threadId]?.btwExchanges?.find(item => item.id === replyTo)
+        : undefined;
+      if (replyTo && (!previous?.fork || previous.status === 'running')) {
+        return { ok: false, error: 'This side conversation isn’t available for replies.' };
+      }
+      const modelId = previous?.fork?.modelId ?? requested?.modelId;
+      const model = modelId
+        ? agentModels.find((candidate) => candidate.id === modelId)
         : findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
       if (!model || model.id === claudeCodeCliModelId) {
         return { ok: false, error: 'The selected model is unavailable for /btw on this machine.' };
@@ -6792,32 +6804,38 @@ const App: React.FC = () => {
         return { ok: false, error: 'Agent runtime is unavailable' };
       }
 
-      const sessionId = thread.agentSessionIds?.[btwProviderId];
-      if (!sessionId || (btwProviderId === 'codex' && thread.pendingForkProviders?.includes('codex'))) {
+      const parentId = thread.agentSessionIds?.[btwProviderId];
+      if (previous?.fork && (previous.fork.providerId !== btwProviderId || previous.fork.sessionId === parentId)) {
+        return { ok: false, error: 'This side conversation no longer has a separate session.' };
+      }
+      const sessionId = previous?.fork?.sessionId ?? parentId;
+      if (!sessionId || (!previous && btwProviderId === 'codex' && thread.pendingForkProviders?.includes('codex'))) {
         return {
           ok: false,
           error: `Wait for ${model.providerLabel} to start this thread before using /btw.`,
         };
       }
-      const activeRunId = activeRunsByThreadRef.current[threadId];
-      const activeTracked = activeRunId ? activeRunMetaRef.current.get(activeRunId) : undefined;
-      const latestRunMessage = loadedMessages(threadId)?.findLast(
-        (message) => message.role === 'agent' && message.kind === 'agent-run'
-      );
-      const sessionCheck = validateBtwSessionContext({
-        providerId: btwProviderId,
-        hasActiveRun: Boolean(activeRunId),
-        activeRunModelId: activeRunId
-          ? resolveActiveRunModelId({
-              trackedRunModelId: activeTracked?.modelId ?? runOutputMessages.current.get(activeRunId)?.modelId,
-              threadModelId: thread.modelId,
-            })
-          : undefined,
-        latestRunModelId: latestRunMessage?.modelId,
-        findModel: (id) => findAgentModel(agentModels, id),
-      });
-      if (!sessionCheck.ok) {
-        return sessionCheck;
+      if (!previous) {
+        const activeRunId = activeRunsByThreadRef.current[threadId];
+        const activeTracked = activeRunId ? activeRunMetaRef.current.get(activeRunId) : undefined;
+        const latestRunMessage = loadedMessages(threadId)?.findLast(
+          (message) => message.role === 'agent' && message.kind === 'agent-run'
+        );
+        const sessionCheck = validateBtwSessionContext({
+          providerId: btwProviderId,
+          hasActiveRun: Boolean(activeRunId),
+          activeRunModelId: activeRunId
+            ? resolveActiveRunModelId({
+                trackedRunModelId: activeTracked?.modelId ?? runOutputMessages.current.get(activeRunId)?.modelId,
+                threadModelId: thread.modelId,
+              })
+            : undefined,
+          latestRunModelId: latestRunMessage?.modelId,
+          findModel: (id) => findAgentModel(agentModels, id),
+        });
+        if (!sessionCheck.ok) {
+          return sessionCheck;
+        }
       }
       const prompt =
         'The user has a quick aside question about this session (asked via /btw). ' +
@@ -6830,10 +6848,11 @@ const App: React.FC = () => {
       // anchor offset. Chunks that arrive after this point then sort below the
       // aside even though the main turn continues in the same message.
       flushChunkBuffers();
-      const exchangeId = addBtwExchange(threadId, question);
+      const exchangeId = previous?.id ?? addBtwExchange(threadId, question);
+      if (previous) updateBtwExchange(threadId, exchangeId, nextBtwTurn(previous, question));
       const runId = crypto.randomUUID();
-      btwRuns.current.set(runId, { threadId, exchangeId });
-      pinThreadToBottom(threadId);
+      btwRuns.current.set(runId, { threadId, exchangeId, providerId: btwProviderId, modelId: model.id });
+      if (!previous) pinThreadToBottom(threadId);
 
       const antigravityReasoningEffort =
         btwProviderId === 'antigravity'
@@ -7282,6 +7301,43 @@ const App: React.FC = () => {
       return { ok: false, error: error instanceof Error ? error.message : 'Remote /btw failed.' };
     }
   }, []);
+
+  const continueBtw = useCallback(async (threadId: string, exchangeId: string, question?: string) => {
+    const thread = findThread(useOrionStore.getState().threads, threadId);
+    if (!thread) return false;
+    try {
+      if (thread.remote) {
+        const result = await sendRemoteBtw(thread, question
+          ? { action: 'reply', exchangeId, question }
+          : { action: 'branch', exchangeId });
+        if (!result.ok) throw new Error(result.error);
+        if (!question && 'threadId' in result && result.threadId) {
+          const machineId = thread.remote.machineId;
+          // The host may still be committing the new transcript to its listing.
+          for (const delay of [0, 350, 1000, 2000]) {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            await remoteThreadSyncRef.current?.listMachine(machineId);
+            const mirror = useOrionStore.getState().threads.find(candidate =>
+              candidate.remote?.machineId === machineId && candidate.remote.threadId === result.threadId);
+            if (mirror) {
+              selectThread(mirror.id);
+              return true;
+            }
+          }
+          toast.info('Thread created on ' + thread.remote.machineName + '. It will appear when the sidebar syncs.');
+        }
+      } else if (question) {
+        const result = askBtwQuestion(threadId, question, undefined, exchangeId);
+        if (!result.ok) throw new Error(result.error);
+      } else if (!(await branchThread(threadId, { btwId: exchangeId }))) {
+        throw new Error('The side conversation is unavailable.');
+      }
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not continue this side conversation.');
+      return false;
+    }
+  }, [askBtwQuestion, branchThread, selectThread, sendRemoteBtw]);
 
   // Dismissing a still-running aside also kills its forked run.
   const dismissBtwExchange = useCallback(
@@ -8218,7 +8274,7 @@ const App: React.FC = () => {
             openCodeReasoningEffort: freshThread.openCodeReasoningEffort,
             createdAt: freshThread.createdAt,
             messages: normalizedMessages,
-            btwExchanges: freshTranscript?.btwExchanges,
+            btwExchanges: withoutBtwForks(freshTranscript?.btwExchanges),
             wasRunning: shouldContinue,
             durangoWorkspaceName: freshThread.durangoWorkspace?.name ?? null,
           },
@@ -8317,7 +8373,7 @@ const App: React.FC = () => {
         clearPendingHandover(threadId);
         useOrionStore.getState().updateThreadTranscript(threadId, () => ({
           messages: [...normalizedMessages, systemNote],
-          ...(pulled.thread?.btwExchanges ? { btwExchanges: pulled.thread.btwExchanges } : {}),
+          ...(pulled.thread?.btwExchanges ? { btwExchanges: withoutBtwForks(pulled.thread.btwExchanges) } : {}),
         }));
         const importedWorkspaces =
           Array.isArray(pulled.durangoWorkspaces) && pulled.durangoWorkspaces.length > 0
@@ -10387,7 +10443,15 @@ const App: React.FC = () => {
             dismissBtwExchange(threadId, btw.exchangeId);
             return { ok: true, threadId };
           }
-          return { ...askBtwQuestion(threadId, btw.question, btw), threadId };
+          if (btw.action === 'branch') {
+            const id = await state.branchThread(threadId, { select: false, btwId: btw.exchangeId });
+            return id ? { ok: true, threadId: id } : { ok: false, error: 'The side conversation is unavailable.' };
+          }
+          if (btw.action === 'reply') {
+            return { ...askBtwQuestion(threadId, btw.question, undefined, btw.exchangeId), threadId };
+          }
+          if (btw.action === 'ask') return { ...askBtwQuestion(threadId, btw.question, btw), threadId };
+          return { ok: false, error: 'Invalid side conversation action.' };
         } finally {
           release();
         }
@@ -10966,7 +11030,7 @@ const App: React.FC = () => {
         });
         useOrionStore.getState().updateThreadTranscript(newThreadId, () => ({
           messages: [...normalizedMessages, systemNote],
-          ...(Array.isArray(incoming.btwExchanges) ? { btwExchanges: incoming.btwExchanges } : {}),
+          ...(Array.isArray(incoming.btwExchanges) ? { btwExchanges: withoutBtwForks(incoming.btwExchanges) } : {}),
         }));
         updateThread(newThreadId, {
           ...(incoming.title ? { title: incoming.title } : {}),
@@ -13268,6 +13332,7 @@ const App: React.FC = () => {
                           onMoveTasksCard={moveTasksCard}
                           onToggleTasksCard={toggleTasksCard}
                           onDismissTasksCard={dismissTasksCard}
+                          onContinueBtw={continueBtw}
                           onDismissBtwExchange={dismissBtwExchange}
                           onAuthenticateProvider={handleAuthenticateProvider}
                           onContinueRetryableError={handleContinueRetryableError}

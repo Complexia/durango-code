@@ -66,6 +66,7 @@ type Options = {
 };
 
 export type RemoteThreadSync = {
+  listMachine: (machineId: string) => Promise<void>;
   /**
    * A turn is being started (or was just started) on the other machine for
    * this thread: copies of it that predate the turn are ignored for a while.
@@ -991,6 +992,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
 
   return React.useMemo(
     () => ({
+      listMachine: (machineId: string) => listMachineRef.current(machineId),
       markStarted: (threadId: string) => {
         stoppingRef.current.delete(threadId);
         startedAtRef.current.set(threadId, Date.now());

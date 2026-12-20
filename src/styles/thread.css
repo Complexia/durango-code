@@ -877,6 +877,90 @@
   color: var(--text-secondary);
 }
 
+.btw-previous {
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-default);
+}
+
+.btw-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 14px;
+}
+
+.btw-reply {
+  display: flex;
+  flex: 1 1 235px;
+  min-width: 0;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 13px;
+  border: 1px solid var(--border-default);
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.btw-reply:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.btw-reply textarea {
+  field-sizing: content;
+  flex: 1;
+  min-width: 0;
+  max-height: 140px;
+  padding: 4px 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  resize: none;
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-primary);
+}
+
+.btw-reply textarea::placeholder { color: var(--text-muted); }
+
+.btw-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.btw-reply button {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  color: var(--bg-surface);
+  background: var(--accent);
+}
+
+.btw-reply button:disabled {
+  color: var(--text-muted);
+  background: var(--border-default);
+  cursor: default;
+}
+
+.btw-branch {
+  gap: 4px;
+  padding: 5px 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.btw-branch:hover { color: var(--accent); }
+
 .composer-btw-hint {
   display: flex;
   align-items: center;

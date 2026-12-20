@@ -1,4 +1,4 @@
-import { branchFamilyThreadIds, createThreadBranchFamily } from '../thread-branching';
+import { branchFamilyThreadIds, createBtwBranch, createThreadBranchFamily } from '../thread-branching';
 import { summarizeThreadMessages } from '../thread-shell.js';
 import { REMOTE_SETTING_FIELDS } from '../app/remoteThreads';
 import { reconcileImportedMessages, shouldUpdateImportedTitle } from '../session-import-helpers.js';
@@ -328,7 +328,7 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
     }
     // The copy needs the transcripts of the thread and of the subagents
     // it carries along: load them, and keep them loaded until copied.
-    const familyIds = branchFamilyThreadIds(get().threads, sourceThreadId);
+    const familyIds = options?.btwId ? [sourceThreadId] : branchFamilyThreadIds(get().threads, sourceThreadId);
     const releases = familyIds.map((id) => holdThreadTranscript(id));
     let family: ReturnType<typeof createThreadBranchFamily>;
     try {
@@ -345,7 +345,13 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
         );
       }
       const state = get();
-      family = createThreadBranchFamily(state.threads, state.transcripts, sourceThreadId);
+      if (options?.btwId) {
+        const current = findThread(state.threads, sourceThreadId);
+        const transcript = state.transcripts[sourceThreadId];
+        family = current && transcript ? createBtwBranch(current, transcript, options.btwId) : null;
+      } else {
+        family = createThreadBranchFamily(state.threads, state.transcripts, sourceThreadId);
+      }
     } finally {
       for (const release of releases) release();
     }

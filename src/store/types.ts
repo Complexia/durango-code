@@ -652,7 +652,20 @@ export type UserAction = {
   secret?: UserActionSecret;
 };
 
+export type BtwTurn = {
+  question: string;
+  answer: string;
+  askedAt: string;
+  completedAt?: string;
+  error?: string;
+};
+
 export type BtwExchange = {
+  /** The anchor stays fixed while the current question and answer stream. */
+  askedAt?: string;
+  history?: BtwTurn[];
+  fork?: { providerId: ProviderId; modelId: string; sessionId: string };
+  activityCount?: number;
   id: string;
   question: string;
   answer: string;
@@ -1410,7 +1423,7 @@ export interface OrionState {
    * Copies a thread (and its settled subagents) into a new one. Loads the
    * transcripts it copies first; resolves to the new thread id.
    */
-  branchThread: (sourceThreadId: string, options?: { select?: boolean }) => Promise<string | null>;
+  branchThread: (sourceThreadId: string, options?: { select?: boolean; btwId?: string }) => Promise<string | null>;
   selectProject: (id: string | null) => void;
   selectThread: (id: string | null) => void;
   /** Add a thread as an extra pane beside the ones already open, and focus it. */

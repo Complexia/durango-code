@@ -186,7 +186,7 @@ export const createTranscriptSlice: OrionSliceCreator<TranscriptSlice> = (set) =
             status: 'running',
             createdAt,
             ...(afterMessageId ? { afterMessageId } : {}),
-            ...(anchorMessage?.kind === 'agent-run' ? { contentOffset: anchorMessage.content.length } : {}),
+            ...(anchorMessage?.kind === 'agent-run' ? { contentOffset: anchorMessage.content.length, activityCount: anchorMessage.activities?.length ?? 0 } : {}),
           };
           return { ...transcript, btwExchanges: [...(transcript.btwExchanges ?? []), exchange] };
         },

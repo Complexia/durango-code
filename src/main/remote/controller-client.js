@@ -2193,9 +2193,9 @@ export const remoteBtw = async ({
         t: 'btw',
         threadId,
         action,
-        ...(action === 'dismiss'
-          ? { exchangeId }
-          : { question, modelId, reasoningEffort, codexServiceTier, claudeContextWindow }),
+        ...(action === 'ask'
+          ? { question, modelId, reasoningEffort, codexServiceTier, claudeContextWindow }
+          : { exchangeId, ...(action === 'reply' ? { question } : {}) }),
       },
       REQUEST_TIMEOUT_MS + CLIENT_RESPONSE_GRACE_MS,
       { extendOnClaim: true }
@@ -2203,7 +2203,7 @@ export const remoteBtw = async ({
     if (!response.ok) {
       return { ok: false, error: unsupportedMessage(response, 'handle /btw') ?? response.error ?? 'Remote /btw failed.' };
     }
-    return { ok: true };
+    return action === 'branch' ? { ok: true, threadId: response.threadId } : { ok: true };
   } catch (error) {
     return clientErrorResult(error);
   }

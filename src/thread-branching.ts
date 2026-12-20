@@ -1,4 +1,4 @@
-import type { Message, NativeSubagentInfo, ProviderId, Thread, ThreadRecord, ThreadTranscript } from './store';
+import type { BtwExchange, BtwTurn, Message, NativeSubagentInfo, ProviderId, Thread, ThreadRecord, ThreadTranscript } from './store';
 
 const INHERITED_SUBAGENT_CLOSE_TAG = '</inherited_subagent_transcript>';
 const NEUTRALIZED_INHERITED_SUBAGENT_CLOSE_TAG = '<\u200b/inherited_subagent_transcript>';
@@ -85,6 +85,70 @@ const branchCopy = (
     // working in the source thread's Durango workspace (or its project).
     durangoWorkspace: source.durangoWorkspace,
   };
+};
+
+export const btwTurn = (exchange: BtwExchange): BtwTurn => ({
+  question: exchange.question,
+  answer: exchange.answer,
+  askedAt: exchange.askedAt ?? exchange.createdAt,
+  completedAt: exchange.completedAt,
+  error: exchange.status === 'error' ? exchange.error ?? 'The aside failed.' : undefined,
+});
+
+// Keep the original timeline anchor and the last successful fork until a
+// replacement answer completes. A failed follow-up can be retried from it.
+export const nextBtwTurn = (exchange: BtwExchange, question: string): Partial<BtwExchange> => ({
+  history: [...(exchange.history ?? []), btwTurn(exchange)],
+  question,
+  askedAt: new Date().toISOString(),
+  answer: '',
+  status: 'running',
+  completedAt: undefined,
+  error: undefined,
+  authProviderId: undefined,
+});
+
+// Session ids are local to the provider installation on the originating machine.
+export const withoutBtwForks = (exchanges?: BtwExchange[]) =>
+  exchanges?.map(exchange => ({ ...exchange, fork: undefined }));
+
+// The provider fork is immutable. Like an ordinary branch, the new thread
+// forks it on first send, so later inline replies can never enter this thread.
+export const createBtwBranch = (source: Thread, transcript: ThreadTranscript, exchangeId: string) => {
+  const aside = transcript.btwExchanges?.find(item => item.id === exchangeId);
+  if (!aside?.fork || aside.status !== 'done' || source.remote) return null;
+  const { providerId, sessionId, modelId } = aside.fork;
+  if (source.agentSessionIds?.[providerId] === sessionId) return null;
+  const end = transcript.messages.findIndex(message => message.id === aside.afterMessageId);
+  const messages = transcript.messages.slice(0, end + 1);
+  const anchor = messages[end];
+  if (anchor && aside.contentOffset != null &&
+      (anchor.content.length > aside.contentOffset || (anchor.completedAt ?? '') > aside.createdAt ||
+       (anchor.activities?.length ?? 0) > (aside.activityCount ?? 0) || anchor.status === 'running')) {
+    // Do not carry later results, checkpoints, or live run state into the copy.
+    messages[end] = {
+      id: anchor.id, role: anchor.role, kind: anchor.kind, modelId: anchor.modelId, ts: anchor.ts,
+      content: anchor.content.slice(0, aside.contentOffset),
+      activities: anchor.activities?.slice(0, aside.activityCount),
+      status: 'stopped',
+    };
+  }
+  const turns = [...(aside.history ?? []), btwTurn(aside)];
+  for (const turn of turns) {
+    messages.push(
+      { id: crypto.randomUUID(), role: 'user', content: turn.question, ts: turn.askedAt },
+      {
+        id: crypto.randomUUID(), role: 'agent', kind: 'agent-run', content: turn.answer, modelId,
+        ts: turn.askedAt, completedAt: turn.completedAt, status: turn.error ? 'error' : 'done', error: turn.error,
+      }
+    );
+  }
+  const rootId = crypto.randomUUID();
+  const root = branchCopy({
+    ...source, modelId, agentSessionIds: { [providerId]: sessionId }, codexForkPoint: undefined,
+  }, messages, rootId, new Date().toISOString());
+  root.title = turns[0].question.replace(/\s+/g, ' ').slice(0, 90);
+  return { rootId, threads: [root] };
 };
 
 export type ThreadBranchFamily = {

@@ -1433,6 +1433,13 @@ if (
       assert.equal(asked.accessMode, undefined);
       assert.equal(asked.runId, undefined);
       assert.equal((await rpc({ t: 'follow', threadIds: ['t-auto'] })).ok, true);
+      for (const action of ['reply', 'branch']) {
+        assert.equal((await rpc({ ...btw, action })).ok, false);
+        assert.equal((await rpc({ ...btw, action, exchangeId: 'a' })).ok, true);
+        assert.deepEqual(dispatchedCommands.at(-1).btw, {
+          action, exchangeId: 'a', ...(action === 'reply' ? { question: 'Progress?' } : {}),
+        });
+      }
       engine.noteAgentRunOutputMessage('aside', undefined, 't-auto', true);
       const beforeCompletion = flushRendererThreadsCount;
       for (const type of ['started', 'session', 'chunk', 'done']) {

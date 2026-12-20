@@ -16,6 +16,7 @@ const LazySessionImportCard = React.lazy(() =>
 import { ThemeCard } from './themes/ThemeCard';
 import { ActivitySearchContext, AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker, type AgentRunSegment } from './activity';
 import { AttachmentThumb } from './attachments';
+import { BtwControls, type ContinueBtw } from './BtwControls';
 import { FollowUpControls } from './FollowUpControls';
 import { REMOTE_ONLY_PATH_PREFIX, REMOTE_COPY_LIMIT_MIB, remoteAttachmentTooLarge } from './remoteThreads';
 import { useRemoteReadFailures } from './remoteThreadErrors';
@@ -1239,6 +1240,7 @@ export type ChatTranscriptProps = {
   onMoveTasksCard: (threadId: string, position: { x: number; y: number }) => void;
   onToggleTasksCard: (threadId: string) => void;
   onDismissTasksCard: (threadId: string, messageId: string) => void;
+  onContinueBtw: ContinueBtw;
   onDismissBtwExchange: (threadId: string, exchangeId: string) => void;
   onAuthenticateProvider: (providerId: string) => void;
   onContinueRetryableError?: (threadId: string, messageId: string, mode: 'continue' | 'retry') => void;
@@ -1378,6 +1380,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   onMoveTasksCard,
   onToggleTasksCard,
   onDismissTasksCard,
+  onContinueBtw,
   onDismissBtwExchange,
   onAuthenticateProvider,
   onContinueRetryableError,
@@ -2218,7 +2221,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
             BTW
           </span>
           <span className="btw-aside-note">
-            aside · answered from a fork · not part of the thread
+            Side conversation · read-only
           </span>
           <button
             type="button"
@@ -2233,6 +2236,17 @@ export const ChatTranscript = React.memo(function ChatTranscript({
             <X size={12} />
           </button>
         </div>
+        {exchange.history?.map((turn, index) => (
+          <div key={index} className="btw-previous">
+            <div className="btw-aside-question">{turn.question}</div>
+            {turn.answer && (
+              <div className="btw-aside-answer">
+                <StreamingMarkdownContent content={turn.answer} refLinks />
+              </div>
+            )}
+            {turn.error && <div className="agent-error">{turn.error}</div>}
+          </div>
+        ))}
         <div className="btw-aside-question">{exchange.question}</div>
         {exchange.status === 'running' && !exchange.answer && (
           <div className="agent-status-line running">
@@ -2259,11 +2273,21 @@ export const ChatTranscript = React.memo(function ChatTranscript({
           ) : (
             <div className="agent-error">{exchange.error ?? 'The aside failed.'}</div>
           ))}
+        {exchange.fork && (
+          <BtwControls
+            threadId={threadId}
+            exchangeId={exchange.id}
+            onContinue={onContinueBtw}
+            running={exchange.status === 'running'}
+            canBranch={exchange.status === 'done'}
+          />
+        )}
       </div>
     ),
     [
       authenticatingProviderId,
       onAuthenticateProvider,
+      onContinueBtw,
       onDismissBtwExchange,
       threadId,
     ]
