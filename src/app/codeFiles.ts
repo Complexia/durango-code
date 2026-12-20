@@ -80,3 +80,33 @@ export const remoteFileTabKey = (machineId: string, hostPath: string) => {
   const normalized = hostPath.replace(/\\/g, '/').replace(/^\/+/, '');
   return `remote://${encodeURIComponent(machineId)}/${normalized}`;
 };
+
+// Always include an authority (`tab`) and non-empty path prefix (`/f/`) so
+// Monaco's URI.parse accepts POSIX absolute paths (whose leading `%2F` decodes
+// to `/`, which would otherwise start with `//` without an authority and throw
+// UriError) and preserves Windows drive-letter case and `#`/`?` characters.
+export const monacoModelUriForPath = (filePath: string) =>
+  `durango-tab://tab/f/${encodeURIComponent(filePath)}`;
+
+type MonacoUriLike = { toString: () => string };
+type MonacoUriParser = { parse: (value: string) => MonacoUriLike };
+
+/**
+ * Compares a Monaco model's `uri.toString()` against a tab's URI after
+ * normalizing through Monaco's own `Uri.parse`, since `URI.parse` decodes
+ * `%2F` back to `/` while `encodeURIComponent` keeps it percent-encoded.
+ */
+export const monacoModelMatchesPath = (
+  actualUri: string | undefined,
+  filePath: string,
+  uriParser?: MonacoUriParser | null
+): boolean => {
+  if (!actualUri) return true;
+  const rawUri = monacoModelUriForPath(filePath);
+  if (!uriParser) return actualUri === rawUri;
+  try {
+    return actualUri === uriParser.parse(rawUri).toString();
+  } catch {
+    return actualUri === rawUri;
+  }
+};

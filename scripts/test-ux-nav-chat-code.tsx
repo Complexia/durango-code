@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 import { agentProviders, fallbackAgentModels, type AgentModel } from '../src/agentCatalog';
 import { extractActivityFilePath } from '../src/app/activity';
+import { CodeEditorPane } from '../src/app/CodeEditorPane';
 import { scoreCommandAction } from '../src/app/CommandPalette';
 import {
   ConfirmModal,
@@ -40,7 +41,7 @@ import {
   rankWorkspaceFiles,
   type WorkspaceFileEntry,
 } from '../src/app/workspaceFiles';
-import type { AgentActivity, Message } from '../src/store';
+import { useOrionStore, type AgentActivity, type Message } from '../src/store';
 
 // 1. IME guard & platform shortcut formatting
 {
@@ -380,6 +381,13 @@ import type { AgentActivity, Message } from '../src/store';
     ),
     0
   );
+}
+
+// 6. CodeEditorPane renders cleanly on initial mount
+{
+  useOrionStore.getState().closeAllFiles();
+  const emptyHtml = renderToStaticMarkup(<CodeEditorPane />);
+  assert.match(emptyHtml, /Open a file from the explorer/);
 }
 
 console.log('✓ test-ux-nav-chat-code passed');

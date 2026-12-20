@@ -12,7 +12,13 @@ import {
 } from '../src/main/editor-files.js';
 import { execFileAsync } from '../src/main/shell-env.js';
 import { editFile, editorText, flushEditorBuffers, saveEditorFile, startEditorRecovery } from '../src/app/editorSession';
-import { MAX_WATCHED_EDITOR_FILES, prioritizedWatchPaths } from '../src/app/codeFiles';
+import {
+  MAX_WATCHED_EDITOR_FILES,
+  monacoModelMatchesPath,
+  monacoModelUriForPath,
+  prioritizedWatchPaths,
+  selectOpenFilePaths,
+} from '../src/app/codeFiles';
 import { useConfirmDialog } from '../src/app/ConfirmDialog';
 import { useOrionStore } from '../src/store';
 import { fetchWorkspaceFiles, invalidateWorkspaceFilesCache, rankWorkspaceFiles, scoreWorkspaceFile } from '../src/app/workspaceFiles';
@@ -200,6 +206,58 @@ try {
   state().closeAllFiles();
   state().openFile(file, 'reopened');
   assert.equal(editorText(state().openFiles[0]), 'reopened');
+
+  // Verify open-file path selector stability (required by Zustand useShallow / React 19
+  // useSyncExternalStore) and Monaco model URI round-tripping through real Monaco URI.parse.
+  const pathsFirst = selectOpenFilePaths(state());
+  const pathsSecond = selectOpenFilePaths(state());
+  assert.equal(pathsFirst, pathsSecond, 'selectOpenFilePaths must preserve array identity for unchanged openFiles');
+  assert.deepEqual(pathsFirst, [file]);
+
+  const monacoUriCases = [
+    '/Users/alice/santa-letters/LEDGER.md',
+    '/Users/alice/dir/file#1?v=2%20name.ts',
+    '//server/share/file.ts',
+    'C:\\Users\\alice\\file.ts',
+    'c:\\Users\\alice\\file.ts',
+    'remote://machine-1/Users/alice/LEDGER.md',
+  ];
+  const parsedUris: string[] = JSON.parse(
+    execFileSync(
+      'node',
+      [
+        '--input-type=module',
+        '-e',
+        `import { URI } from 'monaco-editor/esm/vs/base/common/uri.js';
+         const inputs = JSON.parse(process.argv[1]);
+         console.log(JSON.stringify(inputs.map((raw) => URI.parse(raw).toString())));`,
+        JSON.stringify(monacoUriCases.map((p) => monacoModelUriForPath(p))),
+      ],
+      { cwd: path.resolve(import.meta.dir, '..'), encoding: 'utf8' }
+    )
+  );
+  assert.equal(new Set(parsedUris).size, monacoUriCases.length, 'Monaco tab URIs must be unique across distinct paths');
+  const stubParser = {
+    parse: (raw: string) => {
+      const idx = monacoUriCases.findIndex((p) => monacoModelUriForPath(p) === raw);
+      assert.notEqual(idx, -1);
+      return { toString: () => parsedUris[idx] };
+    },
+  };
+  for (let i = 0; i < monacoUriCases.length; i++) {
+    assert.equal(
+      monacoModelMatchesPath(parsedUris[i], monacoUriCases[i], stubParser),
+      true,
+      `Canonical Monaco model URI must match active tab path: ${monacoUriCases[i]}`
+    );
+    const other = monacoUriCases[(i + 1) % monacoUriCases.length];
+    assert.equal(
+      monacoModelMatchesPath(parsedUris[i], other, stubParser),
+      false,
+      `Canonical Monaco model URI must reject mismatched tab path: ${monacoUriCases[i]} vs ${other}`
+    );
+  }
+
   stop?.();
   console.log('Editor file safety, previews, Git index, conflicts and recovery passed.');
 } finally {
