@@ -280,6 +280,8 @@ import {
   claudeOneMillionOnlyModelSlugs,
   getEffectiveClaudeContextWindow,
   MID_TURN_PICKER_HINT,
+  modelSelectionPatch,
+  preferredCodexEffort,
   resolveActiveRunModelId,
   resolveActiveRunSteerSupport,
   validateBtwSessionContext,
@@ -11979,6 +11981,14 @@ const App: React.FC = () => {
     const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
     if (!fresh || fresh.subagent) return;
     if ('antigravityOverrides' in patch && fresh.remote) return;
+    if ('codexReasoningEffort' in patch && selectedAgentModel?.providerId === 'codex') {
+      const state = useOrionStore.getState();
+      if (patch.codexReasoningEffort) {
+        state.rememberCodexEffort(selectedAgentModel.id, patch.codexReasoningEffort);
+      } else if (fresh.codexReasoningEffort === 'persistent') {
+        patch = { ...patch, codexReasoningEffort: preferredCodexEffort(state, fresh.projectId, selectedAgentModel.id) };
+      }
+    }
     updateThread(selectedThread.id, patch);
   };
 
@@ -12815,7 +12825,7 @@ const App: React.FC = () => {
                   }
                   userPickedModelRef.current = true;
                   updateThread(selectedThread.id, {
-                    modelId: model.id,
+                    ...modelSelectionPatch(useOrionStore.getState(), fresh, model),
                     ...(fresh.modelId === claudeCodeCliModelId &&
                     model.id !== claudeCodeCliModelId
                       ? { status: 'idle' as const }

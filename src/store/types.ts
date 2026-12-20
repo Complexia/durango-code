@@ -1321,6 +1321,7 @@ export interface OrionState {
   onboardingCompleted: boolean;
   durangoCreditsOnRampDismissed: boolean;
   defaultModelId: string | null;
+  codexEffortByModel: Record<string, Exclude<Thread['codexReasoningEffort'], 'persistent'>>;
   /** Mask display name, email address, and profile photo across Settings for screen-sharing or streaming. */
   hideAccountDetails: boolean;
 
@@ -1337,6 +1338,7 @@ export interface OrionState {
   setOnboardingCompleted: (completed: boolean) => void;
   setDurangoCreditsOnRampDismissed: (dismissed: boolean) => void;
   setDefaultModelId: (modelId: string | null) => void;
+  rememberCodexEffort: (modelId: string, effort: Thread['codexReasoningEffort']) => void;
   setHideAccountDetails: (value: boolean) => void;
   setThreadAgentSession: (threadId: string, providerId: ProviderId, sessionId: string) => void;
 

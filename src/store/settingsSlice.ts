@@ -45,6 +45,7 @@ export type SettingsSlice = Pick<
   | 'onboardingCompleted'
   | 'durangoCreditsOnRampDismissed'
   | 'defaultModelId'
+  | 'codexEffortByModel'
   | 'hideAccountDetails'
   | 'setProviderEnabled'
   | 'setProviderOptions'
@@ -56,6 +57,7 @@ export type SettingsSlice = Pick<
   | 'setOnboardingCompleted'
   | 'setDurangoCreditsOnRampDismissed'
   | 'setDefaultModelId'
+  | 'rememberCodexEffort'
   | 'setHideAccountDetails'
   | 'setBrowserSettings'
   | 'setSplitViewSettings'
@@ -93,6 +95,7 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   onboardingCompleted: false,
   durangoCreditsOnRampDismissed: false,
   defaultModelId: null,
+  codexEffortByModel: {},
   hideAccountDetails: false,
 
   setProviderEnabled: (id, enabled) =>
@@ -192,6 +195,14 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
     set({ durangoCreditsOnRampDismissed: dismissed }),
 
   setDefaultModelId: (modelId) => set({ defaultModelId: modelId }),
+
+  rememberCodexEffort: (modelId, effort) => {
+    // Persistent mode is a per-thread opt-in. Toggling it leaves the last ordinary choice intact.
+    if (!effort || effort === 'persistent') return;
+    set((state) => ({
+      codexEffortByModel: { ...state.codexEffortByModel, [modelId]: effort },
+    }));
+  },
 
   setHideAccountDetails: (value) => set({ hideAccountDetails: value }),
 

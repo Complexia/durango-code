@@ -1,11 +1,42 @@
 import {
+  getEffectiveCodexReasoningEffort,
   providerFollowUpSupport,
   type AgentModel,
   type AgentProviderId,
   type ClaudeContextWindow,
 } from '../agentCatalog';
+import type { OrionState, Thread } from '../store/types';
+import { getThreadActivityTime } from './time';
 
 export const MID_TURN_PICKER_HINT = 'Changes apply to the next turn or /btw';
+
+type CodexPreferences = Pick<OrionState, 'threads' | 'codexEffortByModel'>;
+
+export const preferredCodexEffort = (state: CodexPreferences, projectId: string, modelId: string) => {
+  if (!modelId.startsWith('codex:')) return undefined;
+  const saved = state.codexEffortByModel[modelId];
+  if (saved) return saved;
+
+  // Older profiles only have thread settings. Recover the last ordinary
+  // effort for this model in this project, skipping automated and remote work.
+  let latest: Thread | undefined;
+  for (const thread of state.threads) {
+    if (thread.projectId !== projectId || thread.modelId !== modelId) continue;
+    if (thread.parentThreadId || thread.subagent || thread.spawnedBy || thread.remote || thread.hiddenFromRecent) continue;
+    if (!thread.codexReasoningEffort || thread.codexReasoningEffort === 'persistent') continue;
+    if (!latest || getThreadActivityTime(thread) > getThreadActivityTime(latest)) latest = thread;
+  }
+  return latest?.codexReasoningEffort;
+};
+
+// Opening an existing thread or reselecting its model keeps its own effort.
+export const modelSelectionPatch = (state: CodexPreferences, thread: Thread, model: AgentModel) => {
+  const effort = model.id !== thread.modelId && preferredCodexEffort(state, thread.projectId, model.id);
+  return {
+    modelId: model.id,
+    ...(effort ? { codexReasoningEffort: getEffectiveCodexReasoningEffort(model, effort) } : {}),
+  };
+};
 
 export type ActiveRunTracking = {
   threadId: string;

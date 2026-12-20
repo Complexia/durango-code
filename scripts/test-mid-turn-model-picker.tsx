@@ -6,6 +6,7 @@ import {
   agentProviders,
   fallbackAgentModels,
   findAgentModel,
+  getEffectiveCodexReasoningEffort,
   modelSupportsSteer,
   providerFollowUpSupport,
   providerSupportsSteer,
@@ -17,12 +18,14 @@ import { ModelPickerPopover } from '../src/app/ModelPickerPopover';
 import {
   activeCodexGoalRunId,
   MID_TURN_PICKER_HINT,
+  modelSelectionPatch,
   resolveActiveRunModelId,
   resolveActiveRunSteerSupport,
   validateBtwSessionContext,
 } from '../src/app/modelPrefs';
 import { adoptRemoteSettings, remoteSettingsOf, remoteTurnSettingsToSend } from '../src/app/remoteThreads';
 import { useOrionStore, type Thread } from '../src/store';
+import { mergePersistedState, persistedSettingsOf } from '../src/store/persistence';
 import { summarizeThreadMessages } from '../src/thread-shell.js';
 
 const findModel = (id: string) => findAgentModel(fallbackAgentModels, id);
@@ -342,6 +345,66 @@ assert.equal(
   assert.deepEqual(actions.slice(-2), ['priority', 'clear']);
 
   useOrionStore.setState({ threads: prevThreads, transcripts: prevTranscripts });
+}
+
+// A new thread after Persistent used to lose the previous ordinary effort.
+// Switching from Neon to Astra then silently took the catalog default.
+{
+  const before = useOrionStore.getState();
+  const astra = {
+    ...findModel('codex:gpt-6-astra')!,
+    id: 'codex:gpt-6.3-astra', slug: 'gpt-6.3-astra',
+    reasoningEfforts: ['low', 'medium', 'high', 'persistent'], defaultReasoningEffort: 'medium',
+  };
+  const neon = findModel('antigravity:gemini-4-neon')!;
+  const high: Thread = {
+    id: 'high', projectId: 'p', modelId: astra.id, codexReasoningEffort: 'high',
+    title: 'Previous', status: 'idle', accessMode: 'full-access',
+    createdAt: '2026-11-01T00:00:00Z', summary: summarizeThreadMessages([]),
+  };
+  const persistent: Thread = {
+    ...high, id: 'persistent', createdAt: '2026-11-02T00:00:00Z', codexReasoningEffort: 'persistent',
+  };
+  const child: Thread = {
+    ...persistent, id: 'child', parentThreadId: persistent.id, codexReasoningEffort: 'low',
+  };
+  useOrionStore.setState({ threads: [persistent, child, high], codexEffortByModel: {} });
+  const state = useOrionStore.getState;
+  const backgroundId = state().createThread('p', undefined, { parentThreadId: persistent.id, select: false });
+  assert.equal(state().threads.find((thread) => thread.id === backgroundId)?.codexReasoningEffort, undefined);
+  const id = state().createThread('p');
+  const current = () => state().threads.find((thread) => thread.id === id)!;
+  assert.equal(current().codexReasoningEffort, 'high', 'new thread skips Persistent and child settings');
+  const pick = (model: typeof neon) => state().updateThread(id, modelSelectionPatch(state(), current(), model));
+  state().updateThread(id, { modelId: neon.id, codexReasoningEffort: undefined });
+  assert.equal(getEffectiveCodexReasoningEffort(astra, current().codexReasoningEffort), 'medium');
+  pick(astra);
+  assert.equal(current().codexReasoningEffort, 'high', 'existing profiles recover High without a new selection');
+  assert.deepEqual(modelSelectionPatch(state(), persistent, astra), { modelId: astra.id });
+  assert.deepEqual(modelSelectionPatch(state(), { ...current(), projectId: 'other', modelId: neon.id }, astra),
+    { modelId: astra.id }, 'no history in this project preserves the catalog fallback');
+
+  const luna = findModel('codex:gpt-6-luna')!;
+  const oldSettings = persistedSettingsOf(state());
+  state().rememberCodexEffort(astra.id, 'high');
+  state().rememberCodexEffort(astra.id, 'persistent');
+  state().rememberCodexEffort(luna.id, 'low');
+  const saved = persistedSettingsOf(state());
+  assert.notEqual(saved, oldSettings);
+  const disk = JSON.parse(JSON.stringify(saved));
+  disk.codexEffortByModel['codex:invalid'] = 'persistent';
+  const restored = mergePersistedState(disk, before);
+  assert.deepEqual(restored.codexEffortByModel, { [astra.id]: 'high', [luna.id]: 'low' });
+  useOrionStore.setState({ threads: [current()], codexEffortByModel: restored.codexEffortByModel });
+  pick(luna);
+  assert.equal(current().codexReasoningEffort, 'low');
+  pick(neon);
+  pick(astra);
+  assert.equal(current().codexReasoningEffort, 'high', 'switching models restores the saved effort after restart');
+  pick(neon);
+  pick({ ...astra, reasoningEfforts: ['low', 'medium'] });
+  assert.equal(current().codexReasoningEffort, 'medium', 'restored effort respects the live menu');
+  useOrionStore.setState(before);
 }
 
 // 9. Chat dispatch steerable providers stay in lockstep with providerFollowUpSupport.

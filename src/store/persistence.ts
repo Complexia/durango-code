@@ -658,6 +658,7 @@ const PERSISTED_SOURCE_KEYS = [
   'appearanceSettings',
   'browserSettings',
   'botDrafts',
+  'codexEffortByModel',
   'composerDrafts',
   'defaultModelId',
   'deploymentSettings',
@@ -768,6 +769,7 @@ const buildPersistedSettings = (state: OrionState) => ({
   onboardingCompleted: state.onboardingCompleted,
   durangoCreditsOnRampDismissed: state.durangoCreditsOnRampDismissed === true,
   defaultModelId: state.defaultModelId,
+  codexEffortByModel: state.codexEffortByModel,
   hideAccountDetails: state.hideAccountDetails === true,
 });
 
@@ -917,6 +919,12 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
   merged.durangoCreditsOnRampDismissed =
     (persisted as Partial<OrionState> | undefined)?.durangoCreditsOnRampDismissed === true;
   merged.hideAccountDetails = merged.hideAccountDetails === true;
+  // Never allow persisted preferences to opt a new thread into Persistent mode.
+  merged.codexEffortByModel = Object.fromEntries(
+    Object.entries(merged.codexEffortByModel ?? {}).filter(([id, effort]) =>
+      id.startsWith('codex:') && typeof effort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort)
+    )
+  );
   const rawDefaultModelId = (persisted as Partial<OrionState> | undefined)?.defaultModelId;
   if (typeof rawDefaultModelId === 'string' && rawDefaultModelId.trim()) {
     const upgradedDefault = upgradeModelId(rawDefaultModelId.trim());

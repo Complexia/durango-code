@@ -1,5 +1,6 @@
 import { branchFamilyThreadIds, createBtwBranch, createThreadBranchFamily } from '../thread-branching';
 import { summarizeThreadMessages } from '../thread-shell.js';
+import { preferredCodexEffort } from '../app/modelPrefs';
 import { REMOTE_SETTING_FIELDS } from '../app/remoteThreads';
 import { reconcileImportedMessages, shouldUpdateImportedTitle } from '../session-import-helpers.js';
 import { defaultAgentModelId } from '../agentCatalog';
@@ -264,16 +265,22 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
         ? 'claude:claude-fable-5-1'
         : lastProjectThread?.modelId;
 
+    const modelId = options?.modelId ?? inheritedModelId ?? get().defaultModelId ?? defaultAgentModelId;
+    // Persistent mode requires a fresh opt-in. For a new conversation, fall
+    // back to the model's ordinary effort instead of losing it after Persistent.
+    const inheritedEffort = lastProjectThread?.codexReasoningEffort;
+    const userThread = !options?.parentThreadId && options?.select !== false && !options?.subagent && !options?.spawnedBy;
+    const codexReasoningEffort = inheritedEffort && inheritedEffort !== 'persistent'
+      ? inheritedEffort
+      : userThread ? preferredCodexEffort(get(), projectId, modelId) : undefined;
     const newThread: Thread = {
       id: crypto.randomUUID(),
       projectId,
       title: title || `Thread ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
       status: 'idle',
-      modelId: options?.modelId ?? inheritedModelId ?? get().defaultModelId ?? defaultAgentModelId,
+      modelId,
       accessMode: options?.accessMode ?? lastProjectThread?.accessMode ?? 'full-access',
-      // Persistent mode can keep spending tokens after a reply. Opt in per thread.
-      codexReasoningEffort: lastProjectThread?.codexReasoningEffort === 'persistent'
-        ? undefined : lastProjectThread?.codexReasoningEffort,
+      codexReasoningEffort,
       codexServiceTier: lastProjectThread?.codexServiceTier,
       claudeReasoningEffort: lastProjectThread?.claudeReasoningEffort,
       claudeContextWindow: lastProjectThread?.claudeContextWindow,
