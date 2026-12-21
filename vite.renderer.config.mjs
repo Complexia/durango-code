@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { buildRendererCsp, rewriteIndexHtmlCsp } from './src/renderer-csp.js';
+import { durangoLucideIconsPlugin } from './scripts/lucide-icons-plugin.mjs';
 
 const devServerUrlsFromContext = (ctx) => {
   const urls = [];
@@ -38,7 +39,7 @@ export const rendererDevCspPlugin = () => ({
 
 // https://vitejs.dev/config
 export default defineConfig({
-  plugins: [tailwindcss(), react(), rendererDevCspPlugin()],
+  plugins: [tailwindcss(), react(), rendererDevCspPlugin(), durangoLucideIconsPlugin()],
   build: {
     target: 'chrome156',
     rollupOptions: { input: ['index.html', 'companion.html'] },

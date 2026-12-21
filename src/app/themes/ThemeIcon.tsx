@@ -1,14 +1,75 @@
-import React, { useMemo } from 'react';
-import { DynamicIcon, iconNames, type IconName } from 'lucide-react/dynamic';
+import React, { useEffect, useMemo, useState } from 'react';
+import { iconNames } from 'virtual:durango-lucide-names';
+import type { LucideCatalog } from 'virtual:durango-lucide-data';
 
 /**
- * An icon a theme names: a Lucide icon by name (loaded on demand) or the
- * theme's own inline SVG, rebuilt from an allowlist of shapes and geometry
- * attributes (no scripts, links, styles, foreign content or url()).
+ * An icon a theme names: a Lucide icon by name (loaded from a single lazy
+ * geometry chunk) or the theme's own inline SVG, rebuilt from an allowlist of
+ * shapes and geometry attributes (no scripts, links, styles, foreign content
+ * or url()).
  */
 
 const KNOWN_ICONS = new Set<string>(iconNames);
 export const isKnownIcon = (name: string | undefined) => Boolean(name && KNOWN_ICONS.has(name));
+
+let cachedCatalog: LucideCatalog | null = null;
+let catalogPromise: Promise<LucideCatalog> | null = null;
+
+const loadLucideCatalog = (): Promise<LucideCatalog> => {
+  if (cachedCatalog) return Promise.resolve(cachedCatalog);
+  if (!catalogPromise) {
+    catalogPromise = import('virtual:durango-lucide-data')
+      .then((mod) => {
+        cachedCatalog = mod.lucideCatalog;
+        return mod.lucideCatalog;
+      })
+      .catch((error) => {
+        catalogPromise = null;
+        throw error;
+      });
+  }
+  return catalogPromise;
+};
+
+const LucideThemeIcon: React.FC<{ name: string; size: number; className?: string }> = ({ name, size, className }) => {
+  const [catalog, setCatalog] = useState<LucideCatalog | null>(() => cachedCatalog);
+
+  useEffect(() => {
+    if (catalog) return undefined;
+    let cancelled = false;
+    void loadLucideCatalog()
+      .then((loaded) => {
+        if (!cancelled) setCatalog(loaded);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [catalog]);
+
+  if (!catalog) return null;
+  const canonical = Object.hasOwn(catalog.aliases, name) ? catalog.aliases[name] : name;
+  const nodes = Object.hasOwn(catalog.icons, canonical) ? catalog.icons[canonical] : undefined;
+  if (!nodes) return null;
+
+  return React.createElement(
+    'svg',
+    {
+      xmlns: 'http://www.w3.org/2000/svg',
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 2,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      className: `lucide lucide-${canonical} theme-control-icon${className ? ` ${className}` : ''}`,
+      'aria-hidden': true,
+    },
+    ...nodes.map(([tag, attrs], index) => React.createElement(tag, { key: index, ...attrs }))
+  );
+};
 
 const SHAPES = new Set(['svg', 'g', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon']);
 const ATTRIBUTES: Record<string, string> = {
@@ -96,7 +157,7 @@ export const ThemeIcon: React.FC<{ icon?: string; svg?: string; size?: number; c
     );
   }
   if (icon && isKnownIcon(icon)) {
-    return <DynamicIcon name={icon as IconName} size={size} className={`theme-control-icon${className ? ` ${className}` : ''}`} aria-hidden />;
+    return <LucideThemeIcon name={icon} size={size} className={className} />;
   }
   return null;
 };

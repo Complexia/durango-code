@@ -1,4 +1,4 @@
-import type { GrammarState, HighlighterCore, ThemedToken } from 'shiki/core';
+import type { GrammarState, HighlighterCore, LanguageRegistration, ThemedToken } from 'shiki/core';
 
 /**
  * The tokenizing side of code highlighting. It runs in a Web Worker
@@ -59,7 +59,7 @@ export type StyleEntry = { index: number; color?: string; fontStyle: number };
 export const PLAIN_LANGUAGES = new Set(['', 'text', 'txt', 'plain', 'plaintext', 'output', 'console-output', 'log']);
 
 /** Common fence names Shiki doesn't alias itself. */
-const EXTRA_ALIASES: Record<string, string> = {
+export const EXTRA_ALIASES: Record<string, string> = {
   console: 'shellsession',
   shell: 'shellscript',
   terminal: 'shellsession',
@@ -72,13 +72,17 @@ const EXTRA_ALIASES: Record<string, string> = {
   conf: 'ini',
 };
 
-type LangsModule = typeof import('shiki/langs');
+export type LangImporter = () => Promise<{ default: LanguageRegistration[] } | LanguageRegistration[]>;
+export type LangsRegistry = {
+  bundledLanguagesInfo: ReadonlyArray<{ id: string; aliases?: readonly string[] }>;
+  bundledLanguages: Readonly<Record<string, LangImporter>>;
+};
 
 /** Shiki's grammar id for a fence language, or null when there is none to load. */
-export const resolveGrammar = (language: string, langs: LangsModule): string | null => {
+export const resolveGrammar = (language: string, langs: LangsRegistry): string | null => {
   const name = language.trim().toLowerCase();
   if (PLAIN_LANGUAGES.has(name)) return null;
-  const candidate = EXTRA_ALIASES[name] ?? name;
+  const candidate = Object.hasOwn(EXTRA_ALIASES, name) ? EXTRA_ALIASES[name] : name;
   const info = langs.bundledLanguagesInfo.find(
     (entry) => entry.id === candidate || entry.aliases?.includes(candidate)
   );
@@ -120,7 +124,7 @@ export type EngineDeps = {
   loadShiki: () => Promise<{
     core: typeof import('shiki/core');
     engine: typeof import('shiki/engine/javascript');
-    langs: LangsModule;
+    langs: LangsRegistry;
   }>;
   post: (response: HighlightResponse) => void;
   /** Lets queued messages in between steps. */
@@ -130,7 +134,7 @@ export type EngineDeps = {
 
 export const createHighlightEngine = (deps: EngineDeps) => {
   const now = deps.now ?? (() => performance.now());
-  let ready: Promise<{ highlighter: HighlighterCore; langs: LangsModule }> | null = null;
+  let ready: Promise<{ highlighter: HighlighterCore; langs: LangsRegistry }> | null = null;
   const loaded = new Map<string, Promise<boolean>>();
   const sessions = new Map<number, Session>();
   const pending = new Map<number, HighlightRequest>();
@@ -152,10 +156,10 @@ export const createHighlightEngine = (deps: EngineDeps) => {
     return ready;
   };
 
-  const loadGrammar = (grammar: string, highlighter: HighlighterCore, langs: LangsModule) => {
+  const loadGrammar = (grammar: string, highlighter: HighlighterCore, langs: LangsRegistry) => {
     let load = loaded.get(grammar);
     if (!load) {
-      const importer = langs.bundledLanguages[grammar as keyof LangsModule['bundledLanguages']];
+      const importer = Object.hasOwn(langs.bundledLanguages, grammar) ? langs.bundledLanguages[grammar] : undefined;
       load = importer
         ? highlighter.loadLanguage(importer).then(
             () => true,

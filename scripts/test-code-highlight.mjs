@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 
 const { createHighlightEngine, continuesFrom, MAX_RUNS_PER_BLOCK } = await import('../src/app/codeHighlightEngine.ts');
+const curatedLangs = await import('../src/app/codeHighlightLangs.ts');
 
 const responses = [];
 const styles = new Map();
@@ -11,7 +12,7 @@ const engine = createHighlightEngine({
   loadShiki: async () => ({
     core: await import('shiki/core'),
     engine: await import('shiki/engine/javascript'),
-    langs: await import('shiki/langs'),
+    langs: curatedLangs,
   }),
   post: (response) => {
     for (const entry of response.styles) styles.set(entry.index, entry);
@@ -105,13 +106,28 @@ assert.ok(capped.length < 1990, 'stopped before the end');
 const cappedLast = responses.filter((r) => r.id === 6).at(-1);
 assert.equal(cappedLast.consumed, dense.split('\n').slice(0, capped.length).join('\n').length + 1, 'consumed ends after the last line taken');
 
-// Unknown and plain languages: done, nothing to show.
+// Unknown, plain, and intentionally unbundled exotic languages: done, plain text.
 await highlight(7, 'whatever', true, 'not-a-language');
 assert.deepEqual(linesOf(7), []);
+await highlight(70, '(defun hello () 1)', true, 'emacs-lisp');
+assert.deepEqual(linesOf(70), [], 'unbundled exotic grammars degrade cleanly to plain text');
 
 // A dropped block's session goes away.
+const sessionsBeforeDrop = engine.sessionCount();
 engine.receive({ type: 'drop', id: 5 });
-assert.ok(engine.sessionCount() < 7);
+assert.equal(engine.sessionCount(), sessionsBeforeDrop - 1);
+
+// Common aliases and embedded-language grammars in the curated registry resolve and tokenize.
+await highlight(71, 'def greet(x):\n    return x + 1', true, 'py');
+assert.equal(textOf(linesOf(71)), 'def greet(x):\n    return x + 1');
+assert.equal(colorOf(linesOf(71), 'def'), 'var(--code-token-keyword)');
+await highlight(72, 'FROM node:24\nRUN echo hi', true, 'dockerfile');
+assert.equal(textOf(linesOf(72)), 'FROM node:24\nRUN echo hi');
+assert.equal(colorOf(linesOf(72), 'FROM'), 'var(--code-token-keyword)');
+const vueSource = '<template><div class="a">{{ msg }}</div></template>\n<script setup lang="ts">\nconst msg: string = "hi";\n</script>';
+await highlight(73, vueSource, true, 'vue');
+assert.equal(textOf(linesOf(73)), vueSource);
+assert.equal(colorOf(linesOf(73), 'const'), 'var(--code-token-keyword)');
 
 // A last line tokenized as final, then extended, is tokenized again (not glued
 // to its old tokens as a new line).

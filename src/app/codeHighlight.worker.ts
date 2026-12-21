@@ -9,7 +9,7 @@ const engine = createHighlightEngine({
     const [core, engineModule, langs] = await Promise.all([
       import('shiki/core'),
       import('shiki/engine/javascript'),
-      import('shiki/langs'),
+      import('./codeHighlightLangs'),
     ]);
     return { core, engine: engineModule, langs };
   },
