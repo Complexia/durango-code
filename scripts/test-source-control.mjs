@@ -8,11 +8,14 @@ import { promisify } from 'node:util';
 
 import {
   BASELINE_GITIGNORE,
+  buildStarterDurangoToml,
   classifyRemoteUrl,
   configureOrionSourceControl,
   canReuseLinkedCloudRepo,
   ensureBaselineGitignore,
+  ensureDurangoTomlCommitted,
   ensureGitRepository,
+  ensureStarterDurangoToml,
   describeGitPushFailure,
   gitPushWasAlreadyUpToDate,
   inspectSourceControl,
@@ -642,6 +645,60 @@ try {
     assert.equal(detachedState.currentBranch, null);
     assert.equal(detachedState.detachedHead, headOid.slice(0, 7));
     console.log('ok  collapsed getGitStateForPath, porcelain=v2 parser, and treeGitRootCache sharing/nested-repo isolation');
+  }
+
+  // Starter durango.toml generation and isolated commit on Durango Source sync.
+  {
+    const bunRepo = await initRepo('bun-durango-toml');
+    await fs.writeFile(path.join(bunRepo, 'bun.lock'), '');
+    await fs.writeFile(
+      path.join(bunRepo, 'package.json'),
+      JSON.stringify({ name: 'bun-app', scripts: { dev: 'vite', test: 'bun test' } })
+    );
+    const generated = await buildStarterDurangoToml(bunRepo);
+    assert.match(generated, /clone = \["\*\*\/node_modules"\]/);
+    assert.match(generated, /serve = "bun run dev"/);
+    assert.match(generated, /fast = "bun run test"/);
+
+    // Stage one file and leave another modified unstaged: ensureDurangoTomlCommitted
+    // must commit ONLY durango.toml while preserving both staged and unstaged edits.
+    await fs.writeFile(path.join(bunRepo, 'staged.txt'), 'staged-content\n');
+    git(bunRepo, 'add', 'staged.txt');
+    await fs.writeFile(path.join(bunRepo, 'README.md'), 'unstaged-edit\n');
+    const committed = await ensureDurangoTomlCommitted(bunRepo);
+    assert.equal(committed.created, true);
+    assert.equal(committed.committed, true);
+    assert.equal(git(bunRepo, 'show', '--name-only', '--pretty=format:', 'HEAD').trim(), 'durango.toml');
+    assert.equal(git(bunRepo, 'diff', '--cached', '--name-only'), 'staged.txt');
+    assert.equal(git(bunRepo, 'diff', '--name-only'), 'README.md');
+    assert.equal(git(bunRepo, 'show', 'HEAD:README.md'), '# bun-durango-toml');
+
+    // Second call is a no-op, and deleting tracked durango.toml locally is respected.
+    assert.equal((await ensureDurangoTomlCommitted(bunRepo)).committed, false);
+    await fs.rm(path.join(bunRepo, 'durango.toml'));
+    assert.equal((await ensureDurangoTomlCommitted(bunRepo)).committed, false);
+    assert.equal(await fs.access(path.join(bunRepo, 'durango.toml')).then(() => true, () => false), false);
+
+    // Existing durango.toml is never overwritten.
+    const existingTomlRepo = await initRepo('existing-durango-toml');
+    await fs.writeFile(path.join(existingTomlRepo, 'durango.toml'), '[workspace]\nport_block = 5\n');
+    assert.equal((await ensureStarterDurangoToml(existingTomlRepo)).created, false);
+    assert.equal(await fs.readFile(path.join(existingTomlRepo, 'durango.toml'), 'utf8'), '[workspace]\nport_block = 5\n');
+
+    // Detached HEAD skips committing durango.toml.
+    const detachedTomlRepo = await initRepo('detached-durango-toml');
+    git(detachedTomlRepo, 'checkout', '--detach');
+    assert.equal((await ensureDurangoTomlCommitted(detachedTomlRepo)).committed, false);
+    assert.equal(await fs.access(path.join(detachedTomlRepo, 'durango.toml')).then(() => true, () => false), false);
+
+    // Ignored durango.toml cleans up cleanly without failing Source sync.
+    const ignoredTomlRepo = await initRepo('ignored-durango-toml');
+    await fs.writeFile(path.join(ignoredTomlRepo, '.gitignore'), '*.toml\n');
+    git(ignoredTomlRepo, 'add', '.gitignore');
+    git(ignoredTomlRepo, 'commit', '-m', 'ignore toml');
+    assert.equal((await ensureDurangoTomlCommitted(ignoredTomlRepo)).committed, false);
+    assert.equal(await fs.access(path.join(ignoredTomlRepo, 'durango.toml')).then(() => true, () => false), false);
+    console.log('ok  starter durango.toml commits cleanly on Source sync without disturbing working tree');
   }
 
   console.log('\nAll source-control tests passed.');

@@ -315,6 +315,212 @@ export const ensureBaselineGitignore = async (gitRoot) => {
   }
 };
 
+const DEFAULT_NPM_TEST_STUB = /no test specified/i;
+
+const fileExists = async (filePath) => {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const immediateSubdirs = async (root) => {
+  try {
+    const entries = await fs.readdir(root, { withFileTypes: true });
+    return entries
+      .filter((entry) => !entry.name.startsWith('.') && entry.name !== 'node_modules' && entry.name !== 'target' && entry.name !== 'dist')
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return [];
+  }
+};
+
+const readRootPackageJson = async (root) => {
+  try {
+    const raw = await fs.readFile(path.join(root, 'package.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+const detectPackageManager = async (root) => {
+  if (await fileExists(path.join(root, 'bun.lock')) || await fileExists(path.join(root, 'bun.lockb'))) return 'bun';
+  if (await fileExists(path.join(root, 'pnpm-lock.yaml'))) return 'pnpm';
+  if (await fileExists(path.join(root, 'yarn.lock'))) return 'yarn';
+  if (await fileExists(path.join(root, 'package-lock.json'))) return 'npm';
+  if (await fileExists(path.join(root, 'package.json'))) return 'npm';
+  return null;
+};
+
+const hasAnyPackageJson = async (root) => {
+  if (await fileExists(path.join(root, 'package.json'))) return true;
+  for (const sub of await immediateSubdirs(root)) {
+    const subDir = path.join(root, sub);
+    if (await fileExists(path.join(subDir, 'package.json'))) return true;
+    for (const nested of await immediateSubdirs(subDir)) {
+      if (await fileExists(path.join(subDir, nested, 'package.json'))) return true;
+    }
+  }
+  return false;
+};
+
+const detectCargoTargetPatterns = async (root) => {
+  const patterns = [];
+  if (await fileExists(path.join(root, 'Cargo.toml'))) patterns.push('target');
+  for (const sub of await immediateSubdirs(root)) {
+    if (await fileExists(path.join(root, sub, 'Cargo.toml'))) {
+      patterns.push(`${sub}/target`);
+    }
+  }
+  return patterns;
+};
+
+/** Build a starter `durango.toml` tailored to the repository at `gitRoot`. */
+export const buildStarterDurangoToml = async (gitRoot) => {
+  const [pm, pkg, hasJs, cargoTargets, hasRootCargo] = await Promise.all([
+    detectPackageManager(gitRoot),
+    readRootPackageJson(gitRoot),
+    hasAnyPackageJson(gitRoot),
+    detectCargoTargetPatterns(gitRoot),
+    fileExists(path.join(gitRoot, 'Cargo.toml')),
+  ]);
+  const scripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+
+  const clonePatterns = [];
+  if (hasJs) clonePatterns.push('**/node_modules');
+  for (const cargoTarget of cargoTargets) clonePatterns.push(cargoTarget);
+
+  const runPrefix = pm ? `${pm} run` : null;
+  let serve = null;
+  if (runPrefix) {
+    if (typeof scripts.dev === 'string' && scripts.dev.trim()) serve = `${runPrefix} dev`;
+    else if (typeof scripts.start === 'string' && scripts.start.trim()) serve = `${runPrefix} start`;
+  }
+
+  const fastParts = [];
+  if (runPrefix) {
+    if (typeof scripts.typecheck === 'string' && scripts.typecheck.trim()) fastParts.push(`${runPrefix} typecheck`);
+    else if (typeof scripts.check === 'string' && scripts.check.trim()) fastParts.push(`${runPrefix} check`);
+    if (typeof scripts.test === 'string' && scripts.test.trim() && !DEFAULT_NPM_TEST_STUB.test(scripts.test)) {
+      fastParts.push(`${runPrefix} test`);
+    }
+  }
+  if (fastParts.length === 0 && hasRootCargo) {
+    fastParts.push('cargo test');
+  }
+  const fast = fastParts.length > 0 ? fastParts.join(' && ') : null;
+
+  const lines = [
+    '# durango.toml — parallel agent workspaces and target checks.',
+    '# Works locally with any Git/GitHub repository or with Durango Source.',
+    '',
+    '[workspace]',
+  ];
+  if (clonePatterns.length > 0) {
+    lines.push(`clone = [${clonePatterns.map((pattern) => JSON.stringify(pattern)).join(', ')}]`);
+  } else {
+    lines.push('# clone = ["**/node_modules"]');
+  }
+  lines.push('port_block = 10          # workspace N gets ports 3000 + 100*N … +9 ($PORT)');
+  if (serve) {
+    lines.push(`serve = ${JSON.stringify(serve)}   # \`durango-code ws serve <name>\` runs this on the workspace's port`);
+  } else {
+    lines.push('# serve = "npm run dev"  # `durango-code ws serve <name>` runs this on the workspace\'s port');
+  }
+  lines.push('max_servers = 3          # cap concurrent dev servers; extra calls queue');
+  lines.push('');
+  lines.push('[target.app]');
+  lines.push('roots = ["."]');
+  lines.push('port = 0');
+  if (fast) {
+    lines.push(`fast = ${JSON.stringify(fast)}`);
+  } else {
+    lines.push('# fast = "npm run typecheck && npm run test"');
+  }
+  lines.push('');
+
+  return lines.join('\n');
+};
+
+/** Create a starter `durango.toml` only when none exists at `gitRoot`. */
+export const ensureStarterDurangoToml = async (gitRoot) => {
+  const tomlPath = path.join(gitRoot, 'durango.toml');
+  if (await fileExists(tomlPath)) return { created: false, path: tomlPath };
+  const content = await buildStarterDurangoToml(gitRoot);
+  try {
+    await fs.writeFile(tomlPath, content, { encoding: 'utf8', flag: 'wx' });
+    return { created: true, path: tomlPath };
+  } catch (error) {
+    if (error?.code === 'EEXIST') return { created: false, path: tomlPath };
+    throw error;
+  }
+};
+
+/**
+ * Ensure repositories synced with Durango Source inherit a committed
+ * `durango.toml` without disturbing any existing staged or unstaged edits.
+ * Skips unborn repositories, detached HEADs, and repos that already have
+ * `durango.toml` on disk or tracked in HEAD.
+ */
+export const ensureDurangoTomlCommitted = async (
+  gitRoot,
+  { authorName, authorEmail } = {}
+) => {
+  const tomlPath = path.join(gitRoot, 'durango.toml');
+  const hasHead = Boolean(await tryGit(gitRoot, ['rev-parse', '--verify', 'HEAD']));
+  if (!hasHead) return { created: false, committed: false, path: tomlPath };
+
+  const branch = await tryGit(gitRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  if (!branch) return { created: false, committed: false, path: tomlPath };
+
+  const trackedInHead = Boolean(await tryGit(gitRoot, ['ls-tree', 'HEAD', '--', 'durango.toml']));
+  if (trackedInHead) return { created: false, committed: false, path: tomlPath };
+
+  const ensured = await ensureStarterDurangoToml(gitRoot);
+  if (!ensured.created) return { created: false, committed: false, path: tomlPath };
+
+  try {
+    const configArgs = [];
+    if (!(await tryGit(gitRoot, ['config', '--get', 'user.name']))) {
+      configArgs.push('-c', `user.name=${String(authorName || 'Durango Code User')}`);
+    }
+    if (!(await tryGit(gitRoot, ['config', '--get', 'user.email']))) {
+      configArgs.push('-c', `user.email=${String(authorEmail || 'orion@users.noreply.orioncode.xyz')}`);
+    }
+    try {
+      await runGit(gitRoot, ['add', '--', 'durango.toml']);
+    } catch (error) {
+      const detail = String(error?.stderr ?? error?.message ?? '');
+      if (/ignored by one of your \.gitignore/i.test(detail)) {
+        await fs.rm(tomlPath, { force: true }).catch(() => {});
+        return { created: false, committed: false, path: tomlPath };
+      }
+      throw error;
+    }
+    await runGit(gitRoot, [
+      ...configArgs,
+      'commit',
+      '--only',
+      '--no-verify',
+      '-m',
+      'Add durango.toml',
+      '--',
+      'durango.toml',
+    ]);
+    return { created: true, committed: true, path: tomlPath, branch };
+  } catch (error) {
+    await tryGit(gitRoot, ['reset', '-q', 'HEAD', '--', 'durango.toml']);
+    await fs.rm(tomlPath, { force: true }).catch(() => {});
+    throw error;
+  }
+};
+
 /** Initialize a plain project on main and return its actual repository root. */
 export const ensureGitRepository = async (projectPath, { createGitignore = true } = {}) => {
   const before = await inspectSourceControl(projectPath);

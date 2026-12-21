@@ -5,7 +5,7 @@ import { clearCloudRepoLink, createCloudRepo, deployApp, findOwnedCloudRepo, get
 import { commandSucceeds, getCurrentGitBranch, getGitRoot, getGitStateForPath, readGitStatusEntries } from '../git-utils.js';
 import { execFileAsync } from '../shell-env.js';
 import { externalWebUrl, openExternalWebUrl } from '../linked-navigation.js';
-import { configureOrionSourceControl, ensureBaselineGitignore, ensureGitRepository, inspectSourceControl, isEquivalentOrionGitRemote, isOrionRepoRemoteUrl, canReuseLinkedCloudRepo, parseNamedGitRefs, planGithubRefImport, pushSourceControl, runAuthenticatedGit, sanitizeRepositoryName, shouldReconcileDefaultBranch, shouldMirrorGithubLocally, switchSourceControlToOrion } from '../source-control.js';
+import { configureOrionSourceControl, ensureBaselineGitignore, ensureDurangoTomlCommitted, ensureGitRepository, ensureStarterDurangoToml, inspectSourceControl, isEquivalentOrionGitRemote, isOrionRepoRemoteUrl, canReuseLinkedCloudRepo, parseNamedGitRefs, planGithubRefImport, pushSourceControl, runAuthenticatedGit, sanitizeRepositoryName, shouldReconcileDefaultBranch, shouldMirrorGithubLocally, switchSourceControlToOrion } from '../source-control.js';
 
 export function registerCloudIpc({
   getDurangoWebUrl,
@@ -169,6 +169,7 @@ export function registerCloudIpc({
     if (hasHead) return false;
 
     await ensureBaselineGitignore(gitRoot);
+    await ensureStarterDurangoToml(gitRoot);
     const readConfig = async (key) => {
       try {
         const { stdout } = await execFileAsync('git', ['-C', gitRoot, 'config', '--get', key]);
@@ -468,6 +469,25 @@ export function registerCloudIpc({
       }
     }
 
+    let durangoTomlWarning = null;
+    try {
+      const activeBranch = currentPreservation?.preserved ?? current;
+      const ensured = await ensureDurangoTomlCommitted(gitRoot, {
+        authorName: session?.user?.name,
+        authorEmail: session?.user?.email,
+      });
+      if (ensured.committed) {
+        const pushed = await pushOrionSourceControl({
+          gitRoot,
+          branch: activeBranch,
+          token: session.token,
+        });
+        if (pushed.mirrorWarning) durangoTomlWarning = pushed.mirrorWarning;
+      }
+    } catch (error) {
+      durangoTomlWarning = `Added durango.toml locally, but could not push it to Durango Source: ${cloudErrorMessage(error)}`;
+    }
+
     const preservedNames = [
       ...branchPreservations.map((entry) => entry.preserved),
       ...tagPreservations.map((entry) => `tag ${entry.preserved}`),
@@ -475,6 +495,7 @@ export function registerCloudIpc({
     const preservationMessage = preservedNames.length > 0
       ? `Differing local refs were preserved in Durango Cloud as ${preservedNames.join(', ')}.`
       : null;
+    const warnings = [preservationMessage, mirrorConfigurationWarning, durangoTomlWarning].filter(Boolean);
     return {
       ok: true,
       createdRepository: provisioned.created,
@@ -482,11 +503,7 @@ export function registerCloudIpc({
       originUrl: cloneUrl,
       githubMirrorUrl: state.originUrl,
       mirror,
-      ...(
-        preservationMessage || mirrorConfigurationWarning
-          ? { mirrorWarning: [preservationMessage, mirrorConfigurationWarning].filter(Boolean).join(' ') }
-          : {}
-      ),
+      ...(warnings.length > 0 ? { mirrorWarning: warnings.join(' ') } : {}),
     };
   };
 
@@ -511,6 +528,10 @@ export function registerCloudIpc({
         orionHosts: trustedOrionHosts,
         provisionRepo: async ({ name, defaultBranch, gitRoot }) => {
           await ensureInitialSourceControlCommit(gitRoot, session);
+          await ensureDurangoTomlCommitted(gitRoot, {
+            authorName: session?.user?.name,
+            authorEmail: session?.user?.email,
+          });
           let link = await getCloudRepoLink(gitRoot);
           let repo = null;
 
@@ -668,6 +689,10 @@ export function registerCloudIpc({
       const existing = await getCloudRepoLink(gitRoot);
       if (consent && existing) return changed;
       if (consent?.initialCommit) await ensureInitialSourceControlCommit(gitRoot, session);
+      await ensureDurangoTomlCommitted(gitRoot, {
+        authorName: session?.user?.name,
+        authorEmail: session?.user?.email,
+      });
       if (existing) {
         // Already linked — publishing again just means updating the cloud copy.
         try {

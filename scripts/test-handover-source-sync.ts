@@ -99,7 +99,7 @@ try {
   assert.equal((await answer(true)).confirmLabel, 'Sync and start');
   assert.equal((await failed)?.error, 'Name taken');
   assert.deepEqual(calls.splice(0), ['create']);
-  assert.equal(git('ls-files'), '.gitignore\nREADME.md');
+  assert.equal(git('ls-files'), '.gitignore\nREADME.md\ndurango.toml');
 
   failCreate = false;
   git('remote', 'add', 'origin', 'https://example.invalid/original.git');
@@ -116,6 +116,31 @@ try {
   assert.equal((await run(false))?.projectId, 'already-there');
   assert.deepEqual(calls, []);
   assert.equal(useConfirmDialog.getState().queue.length, 0);
+
+  // An existing Git repository without durango.toml gets one committed cleanly
+  // during cloud:publish while keeping staged and unstaged edits intact.
+  const existingRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'handover-sync-existing-')));
+  const gitExisting = (...args: string[]) => execFileSync('git', ['-C', existingRoot, ...args], { encoding: 'utf8' }).trim();
+  try {
+    gitExisting('init', '-b', 'main');
+    gitExisting('config', 'user.name', 'Test User');
+    gitExisting('config', 'user.email', 'test@example.com');
+    await fs.writeFile(path.join(existingRoot, 'README.md'), 'v1');
+    gitExisting('add', 'README.md');
+    gitExisting('commit', '-m', 'Initial');
+    await fs.writeFile(path.join(existingRoot, 'staged.txt'), 'staged');
+    gitExisting('add', 'staged.txt');
+    await fs.writeFile(path.join(existingRoot, 'README.md'), 'dirty');
+
+    const publishedExisting = await invoke('cloud:publish', { projectPath: existingRoot });
+    assert.equal(publishedExisting.ok, true, publishedExisting.error);
+    assert.equal(gitExisting('show', '--name-only', '--pretty=format:', 'HEAD').trim(), 'durango.toml');
+    assert.equal(gitExisting('show', 'HEAD:README.md'), 'v1');
+    assert.equal(gitExisting('diff', '--cached', '--name-only'), 'staged.txt');
+    assert.equal(gitExisting('diff', '--name-only'), 'README.md');
+  } finally {
+    await fs.rm(existingRoot, { recursive: true, force: true });
+  }
   console.log('Handover Source sync passed');
 } finally {
   await fs.rm(root, { recursive: true, force: true });
