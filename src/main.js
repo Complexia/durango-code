@@ -69,7 +69,7 @@ import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBr
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
-import { readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
+import { externalizeActivityHtmlBlobsSync, readThreadBlob, readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
@@ -85,7 +85,7 @@ import { threadDurangoMcp } from './main/durango-mcp.js';
 import { createAccountConnectors } from './main/account-connectors.js';
 import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp } from './main/provider-mcps.js';
 import { callMcpAppTool, createMcpAppFrame, handleMcpAppFrameRequest, MCP_APP_FRAME_PROTOCOL, readMcpAppResource, revokeMcpAppFrame, revokeMcpAppToolApproval } from './main/mcp-apps.js';
-import { addAgentEventListener, sendToAllWindows, setEventWindowProvider } from './main/events.js';
+import { addAgentEventListener, sendToAllWindows, setActivityBlobExternalizer, setEventWindowProvider } from './main/events.js';
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
 import { canUndoTheme, configureThemeStore, deleteTheme, duplicateTheme, getTheme, listThemes, recordSceneError, setVideoPoster, videoForPoster, renameTheme, resetThemeValues, setActiveTheme, setThemeSaved, setThemeValues, adoptLegacyThemesAnimate, setThemesAnimate, themeAssetPath, undoTheme } from './main/ui-themes-store.js';
 import { isThemeAssetName, isVideoAsset } from './ui-themes.js';
@@ -150,6 +150,7 @@ import computerReplWorkerSource from './main/computer/repl-worker.cjs?raw';
 const getAppWindows = () =>
   BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && mainWindowWebContentsIds.has(win.webContents.id));
 setEventWindowProvider(() => getAppWindows());
+setActivityBlobExternalizer(externalizeActivityHtmlBlobsSync);
 import { startDurangoWorkspaceWatch, stopAllDurangoWorkspaceServers, stopDurangoWorkspaceWatch } from './main/durango-workspaces.js';
 import { registerTerminalManager } from './main/terminal-manager.js';
 import { registerAgentTurnIpc } from './main/ipc/agent-turns.js';
@@ -3038,6 +3039,16 @@ ipcMain.handle('storage:loadThreadsBatch', async (_event, input) => {
     return { ok: true, value: await readThreadsBatch(input) };
   } catch (error) {
     console.error('storage:loadThreadsBatch error', error);
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('storage:readThreadBlob', async (_event, hash) => {
+  try {
+    const html = typeof hash === 'string' ? await readThreadBlob(hash) : null;
+    return { ok: true, html };
+  } catch (error) {
+    console.error('storage:readThreadBlob error', error);
     return { ok: false };
   }
 });

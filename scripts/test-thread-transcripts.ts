@@ -498,4 +498,197 @@ assert.equal(disk.has('interrupted'), false);
   delete orionBridge.hydrateStore;
 }
 
+// --- Wave 2 #6: Live thought detailDelta tail clamping & adaptive save backoff.
+{
+  const {
+    ACTIVITY_DETAIL_TRUNCATED,
+    MAX_ACTIVITY_DETAIL_CHARS,
+    appendBoundedActivityDetail,
+    mergeBufferedActivity,
+  } = await import('../src/app/activityBuffer');
+  const { computeThreadsSaveDelayMs } = await import('../src/store/persistence');
+  const { appendBoundedReasoningDelta, MAX_PENDING_REASONING_CHARS } = await import('../src/main/reasoning-stream.js');
+  const { boundDiffPatch, DIFF_MAX_PATCH_CHARS, DIFF_PATCH_TRUNCATED, antigravityEditDiff } = await import(
+    '../src/main/antigravity-protocol.js'
+  );
+
+  // 1. Streaming detailDelta clamps to newest 32 KiB tail and preserves UTF-16 surrogate pairs.
+  const emoji = '🚀'; // surrogate pair (2 UTF-16 code units)
+  const hugeChunk = `${emoji.repeat(20_000)}TAIL_MARKER`;
+  const clamped = appendBoundedActivityDetail('', hugeChunk);
+  assert.ok(clamped.length <= MAX_ACTIVITY_DETAIL_CHARS, 'clamped detail respects MAX_ACTIVITY_DETAIL_CHARS');
+  assert.ok(clamped.startsWith(ACTIVITY_DETAIL_TRUNCATED), 'clamped detail carries truncation prefix');
+  assert.ok(clamped.endsWith('TAIL_MARKER'), 'clamped detail keeps newest tail');
+  const firstBodyChar = clamped.charCodeAt(ACTIVITY_DETAIL_TRUNCATED.length);
+  assert.ok(!(firstBodyChar >= 0xdc00 && firstBodyChar <= 0xdfff), 'clamped tail never starts on a lone low surrogate');
+
+  // Coalescing buffered activity updates keeps detailDelta bounded too.
+  const merged = mergeBufferedActivity(
+    { key: 'r:0', type: 'thought', title: 'Reasoning', detailDelta: 'a'.repeat(25_000), status: 'running' },
+    { key: 'r:0', type: 'thought', title: 'Reasoning', detailDelta: 'b'.repeat(25_000) + 'END', status: 'running' }
+  );
+  assert.ok((merged.detailDelta?.length ?? 0) <= MAX_ACTIVITY_DETAIL_CHARS);
+  assert.ok(merged.detailDelta?.endsWith('END'));
+
+  // Regression checks for Neon High review findings (P1 #8, P2 #10):
+  // - delta within [limit - prefix.length, limit] still includes truncation marker when base was dropped.
+  const borderDelta = 'd'.repeat(MAX_ACTIVITY_DETAIL_CHARS - 10);
+  const borderResult = appendBoundedActivityDetail('old-prefix-overflow', borderDelta);
+  assert.ok(borderResult.startsWith(ACTIVITY_DETAIL_TRUNCATED), 'dropping base keeps truncation marker');
+  assert.ok(borderResult.length <= MAX_ACTIVITY_DETAIL_CHARS);
+  // - small limit <= prefix length does not drop base silently for short delta.
+  assert.equal(appendBoundedActivityDetail('ab', 'cd', 3), 'bcd');
+  // - single-char tail of a surrogate pair returns empty string, never a lone low surrogate.
+  assert.equal(appendBoundedActivityDetail('x', '🚀', 1), '');
+  assert.equal(appendBoundedReasoningDelta('x', '🚀', 1), '');
+  // - mergeBufferedActivity with both next.detail and next.detailDelta resets prev.detailDelta cleanly.
+  const resetMerged = mergeBufferedActivity(
+    { key: 'r:1', type: 'thought', title: 'Reasoning', detailDelta: 'stale', status: 'running' },
+    { key: 'r:1', type: 'thought', title: 'Reasoning', detail: 'fresh-', detailDelta: 'tail', status: 'running' }
+  );
+  assert.equal(resetMerged.detail, 'fresh-tail');
+  assert.equal(resetMerged.detailDelta, undefined);
+  // - transcriptExcerptFromLines matches tokens even when optional bodyLines is omitted.
+  const { transcriptExcerptFromLines } = await import('../src/thread-shell.js');
+  assert.match(
+    transcriptExcerptFromLines(['First message', 'Found the nebula bug here', 'Closing note'], ['nebula']) ?? '',
+    /nebula bug/
+  );
+
+  // Store reducer clamps accumulated detail across multiple dispatches.
+  const targetId = store().threads[0].id;
+  await ensureThreadTranscript(targetId);
+  const msgId = store().addMessageToThread(targetId, { role: 'agent', kind: 'agent-run', content: '', status: 'running' });
+  store().addActivityToThreadMessage(targetId, msgId, {
+    key: 'r-clamp',
+    type: 'thought',
+    title: 'Reasoning',
+    detailDelta: 'x'.repeat(24_000),
+    status: 'running',
+  });
+  store().addActivityToThreadMessage(targetId, msgId, {
+    key: 'r-clamp',
+    type: 'thought',
+    title: 'Reasoning',
+    detailDelta: 'y'.repeat(24_000) + 'FINAL_THOUGHT',
+    status: 'running',
+  });
+  const storedAct = store().transcripts[targetId].messages.find((m) => m.id === msgId)?.activities?.find((a) => a.key === 'r-clamp');
+  assert.ok(storedAct && (storedAct.detail?.length ?? 0) <= MAX_ACTIVITY_DETAIL_CHARS);
+  assert.ok(storedAct?.detail?.endsWith('FINAL_THOUGHT'));
+
+  // Main-side pending reasoning buffer caps burst deltas cleanly.
+  const mainClamped = appendBoundedReasoningDelta('a'.repeat(20_000), 'b'.repeat(20_000) + 'LIVE');
+  assert.ok(mainClamped.length <= MAX_PENDING_REASONING_CHARS);
+  assert.ok(mainClamped.endsWith('LIVE'));
+
+  // 2. Antigravity diff.patch clamping keeps head <= 64 KiB cleanly on line boundaries.
+  const longLines = Array.from({ length: 1200 }, (_, i) => `+line-${i}-${'z'.repeat(80)}`).join('\n');
+  const boundedPatch = boundDiffPatch(longLines);
+  assert.ok(boundedPatch.length <= DIFF_MAX_PATCH_CHARS);
+  assert.ok(boundedPatch.endsWith(DIFF_PATCH_TRUNCATED));
+  const largeOld = Array.from({ length: 300 }, (_, i) => `old-${i}-${'a'.repeat(180)}`).join('\n');
+  const largeNew = Array.from({ length: 300 }, (_, i) => `new-${i}-${'b'.repeat(180)}`).join('\n');
+  const computedDiff = antigravityEditDiff({
+    path: 'big.ts',
+    rawInput: { TargetContent: largeOld, ReplacementContent: largeNew },
+    readPreEditFile: null,
+  });
+  assert.ok(computedDiff?.patch && computedDiff.patch.length <= DIFF_MAX_PATCH_CHARS, 'antigravityEditDiff bounds patch to <= 64 KiB');
+  assert.ok(computedDiff.patch.endsWith(DIFF_PATCH_TRUNCATED));
+
+  // 3. Adaptive THREADS_SAVE_MS backoff only backs off for large actively-running transcripts.
+  const mkShell = (id: string, status: 'running' | 'idle'): Thread => ({
+    id,
+    projectId: 'p',
+    title: id,
+    status,
+    modelId: 'm',
+    accessMode: 'full-access',
+    createdAt: '2026-10-01T00:00:00.000Z',
+    summary: summarizeThreadMessages([]),
+  });
+  const smallTr: ThreadTranscript = { messages: [{ id: '1', role: 'agent', content: 'hi', ts: '2026-10-01T00:00:00.000Z' }] };
+  const largeTr: ThreadTranscript = {
+    messages: [{ id: '1', role: 'agent', content: 'x'.repeat(600 * 1024), ts: '2026-10-01T00:00:00.000Z' }],
+  };
+  const hugeTr: ThreadTranscript = {
+    messages: [{ id: '1', role: 'agent', content: 'x'.repeat(2_200 * 1024), ts: '2026-10-01T00:00:00.000Z' }],
+  };
+  assert.equal(
+    computeThreadsSaveDelayMs({
+      blocked: true,
+      dirtyTranscriptIds: ['t-huge'],
+      dirtyShellCount: 0,
+      pendingDeleteCount: 0,
+      hasPendingOrder: false,
+      threads: [mkShell('t-huge', 'running')],
+      transcripts: { 't-huge': hugeTr },
+    }),
+    1000
+  );
+  assert.equal(
+    computeThreadsSaveDelayMs({
+      blocked: false,
+      dirtyTranscriptIds: ['t-small'],
+      dirtyShellCount: 0,
+      pendingDeleteCount: 0,
+      hasPendingOrder: false,
+      threads: [mkShell('t-small', 'running')],
+      transcripts: { 't-small': smallTr },
+    }),
+    5000
+  );
+  assert.equal(
+    computeThreadsSaveDelayMs({
+      blocked: false,
+      dirtyTranscriptIds: ['t-large'],
+      dirtyShellCount: 0,
+      pendingDeleteCount: 0,
+      hasPendingOrder: false,
+      threads: [mkShell('t-large', 'running')],
+      transcripts: { 't-large': largeTr },
+    }),
+    15_000
+  );
+  assert.equal(
+    computeThreadsSaveDelayMs({
+      blocked: false,
+      dirtyTranscriptIds: ['t-huge'],
+      dirtyShellCount: 0,
+      pendingDeleteCount: 0,
+      hasPendingOrder: false,
+      threads: [mkShell('t-huge', 'running')],
+      transcripts: { 't-huge': hugeTr },
+    }),
+    30_000
+  );
+  assert.equal(
+    computeThreadsSaveDelayMs({
+      blocked: false,
+      dirtyTranscriptIds: ['t-huge'],
+      dirtyShellCount: 0,
+      pendingDeleteCount: 0,
+      hasPendingOrder: false,
+      threads: [mkShell('t-huge', 'idle')],
+      transcripts: { 't-huge': hugeTr },
+    }),
+    5000,
+    'finished huge thread drops back to 5s save cadence'
+  );
+  assert.equal(
+    computeThreadsSaveDelayMs({
+      blocked: false,
+      dirtyTranscriptIds: ['t-huge'],
+      dirtyShellCount: 1,
+      pendingDeleteCount: 0,
+      hasPendingOrder: false,
+      threads: [mkShell('t-huge', 'running')],
+      transcripts: { 't-huge': hugeTr },
+    }),
+    5000,
+    'shell edits keep normal 5s save cadence'
+  );
+}
+
 console.log('Thread shell hydration, lazy transcripts, eviction and save safety checks passed.');

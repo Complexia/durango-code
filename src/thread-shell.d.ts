@@ -68,10 +68,16 @@ export function mergeShellWithStored<T extends object>(shell: T, stored: unknown
 export function normalizeSearchText(value: string): string;
 export const ACTIVITY_DETAIL_INDEX_LIMIT: number;
 export function messageSearchText(message: unknown): string;
+export function messageExcerptText(message: unknown): string;
 export function isWordStart(text: string, index: number): boolean;
 export const BODY_MATCH_WORD: number;
 export const BODY_MATCH_SUBSTRING: number;
 export function scoreBodyToken(chunks: readonly string[], token: string): number;
+export function transcriptExcerptFromLines(
+  excerptLines: readonly string[] | undefined,
+  tokens: readonly string[],
+  bodyLines?: readonly string[]
+): string | null;
 export function transcriptExcerpt(
   messages: readonly { content?: string }[] | undefined,
   tokens: readonly string[],

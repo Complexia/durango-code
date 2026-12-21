@@ -4,6 +4,22 @@
 // assistant text chunk, or turn end arrives — so a finished thought stops
 // occupying the live slot and each thinking stretch stays in chronological
 // order beside the actions it led to.
+
+export const MAX_PENDING_REASONING_CHARS = 32 * 1024;
+
+/** Bounds a pending reasoning buffer to its newest tail (UTF-16 safe). */
+export const appendBoundedReasoningDelta = (pending, delta, limit = MAX_PENDING_REASONING_CHARS) => {
+  if (typeof delta !== 'string' || !delta) return pending || '';
+  const combined = pending ? `${pending}${delta}` : delta;
+  if (combined.length <= limit) return combined;
+  let start = combined.length - limit;
+  const code = combined.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff && start < combined.length) {
+    start += 1;
+  }
+  return combined.slice(start);
+};
+
 export const createReasoningStream = ({ runId, emit, intervalMs = 150 }) => {
   let seq = 0;
   let active = false;
@@ -34,7 +50,7 @@ export const createReasoningStream = ({ runId, emit, intervalMs = 150 }) => {
     // reasoning item closes; don't open a blank thought step for whitespace.
     if (!active && !delta.trim()) return;
     active = true;
-    pending = `${pending}${delta}`;
+    pending = appendBoundedReasoningDelta(pending, delta);
     const elapsed = Date.now() - lastEmitAt;
     if (elapsed >= intervalMs) {
       lastEmitAt = Date.now();

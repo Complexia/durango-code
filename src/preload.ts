@@ -78,6 +78,7 @@ const orionApi: OrionBridgeApi = {
   threadSearchExcerpts: (input) => ipcRenderer.invoke(IPC_CHANNELS.storage.threadSearchExcerpts, input),
   warmThreadSearch: () => ipcRenderer.invoke(IPC_CHANNELS.storage.warmThreadSearch),
   loadThreadsBatch: (input) => ipcRenderer.invoke(IPC_CHANNELS.storage.loadThreadsBatch, input),
+  readThreadBlob: (hash) => ipcRenderer.invoke(IPC_CHANNELS.storage.readThreadBlob, hash),
   saveThreads: (value) => ipcRenderer.invoke(IPC_CHANNELS.storage.saveThreads, value),
   // Synchronous on purpose: the quit-time flush must block unload until the
   // write is on disk (an async invoke would race app teardown).

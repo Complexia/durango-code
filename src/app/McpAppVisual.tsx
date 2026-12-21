@@ -331,11 +331,24 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = React.memo(({
     frameRef.current = node;
   }, []);
 
-  // Keep latest toolInput/toolResult in refs so handshake flushes always see fresh values.
+  // Keep latest toolInput/toolResult and descriptor metadata in refs so
+  // shallowly-cloned object props (csp/permissions) never tear down a live iframe.
   const toolInputRef = useRef(mcpApp.toolInput);
   const toolResultRef = useRef(mcpApp.toolResult);
+  const descriptorMetaRef = useRef({
+    mimeType: mcpApp.mimeType,
+    csp: mcpApp.csp,
+    permissions: mcpApp.permissions,
+    title: mcpApp.title,
+  });
   toolInputRef.current = mcpApp.toolInput;
   toolResultRef.current = mcpApp.toolResult;
+  descriptorMetaRef.current = {
+    mimeType: mcpApp.mimeType,
+    csp: mcpApp.csp,
+    permissions: mcpApp.permissions,
+    title: mcpApp.title,
+  };
 
   const postToApp = useCallback((payload: unknown) => {
     try {
@@ -442,8 +455,8 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = React.memo(({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [displayMode, instanceId, setDisplayModeSafe]);
 
-  // Fetch `ui://` HTML resource from main process strictly via the bound handle
-  // once the card approaches the viewport.
+  // Fetch `ui://` HTML resource from main process (or externalized inlineHtml
+  // blob) once the card approaches the viewport.
   useEffect(() => {
     if (inlineInitial) {
       setResource(inlineInitial);
@@ -451,46 +464,83 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = React.memo(({
       setLoadError(null);
       return undefined;
     }
-    if (!nearViewport) return undefined;
+    if (!nearViewport) {
+      setResource(null);
+      setLoading(true);
+      setLoadError(null);
+      return undefined;
+    }
     let cancelled = false;
+    setResource(null);
     setLoading(true);
     setLoadError(null);
 
-    const fetcher = window.orion?.readMcpAppResource;
-    if (!fetcher) {
-      setLoading(false);
-      setLoadError('MCP App resource loader is unavailable.');
-      return undefined;
-    }
-    if (!mcpApp.resourceHandle) {
-      setLoading(false);
-      setLoadError('This MCP App session handle is no longer active. Re-run the tool to load the interactive view.');
-      return undefined;
-    }
-
-    void fetcher({
-      resourceHandle: mcpApp.resourceHandle,
-      resourceUri: mcpApp.resourceUri,
-    })
-      .then((result) => {
-        if (cancelled) return;
-        if (result && result.ok) {
-          // Strictly use ONLY the matched resource's own CSP (never fall back
-          // to tool/result metadata when the resource omits `_meta.ui.csp`).
-          setResource({
-            html: result.html,
-            mimeType: result.mimeType,
-            csp: result.csp,
-            permissions: result.permissions ?? mcpApp.permissions,
-            prefersBorder: result.prefersBorder,
-            title: result.title ?? mcpApp.title,
-          });
-          setLoadError(null);
-        } else {
-          setResource(null);
-          setLoadError(result && !result.ok && result.error ? result.error : 'Could not load MCP App UI resource.');
+    const loadResource = async () => {
+      const meta = descriptorMetaRef.current;
+      if (mcpApp.inlineHtmlBlob) {
+        const blobReader = window.orion?.readThreadBlob;
+        if (blobReader) {
+          try {
+            const blobRes = await blobReader(mcpApp.inlineHtmlBlob);
+            if (cancelled) return;
+            if (blobRes?.ok && typeof blobRes.html === 'string' && blobRes.html.trim()) {
+              setResource({
+                html: blobRes.html,
+                mimeType: meta.mimeType || 'text/html;profile=mcp-app',
+                csp: meta.csp,
+                permissions: meta.permissions,
+                title: meta.title,
+              });
+              setLoadError(null);
+              return;
+            }
+          } catch {}
+          if (cancelled) return;
         }
-      })
+        // If no live handle exists to re-fetch from the MCP server, surface a clean error.
+        if (!mcpApp.resourceHandle) {
+          setResource(null);
+          setLoadError('Could not load this saved MCP App view.');
+          return;
+        }
+      }
+
+      const fetcher = window.orion?.readMcpAppResource;
+      if (!fetcher) {
+        setResource(null);
+        setLoadError('MCP App resource loader is unavailable.');
+        return;
+      }
+      if (!mcpApp.resourceHandle) {
+        setResource(null);
+        setLoadError('This MCP App session handle is no longer active. Re-run the tool to load the interactive view.');
+        return;
+      }
+
+      const result = await fetcher({
+        resourceHandle: mcpApp.resourceHandle,
+        resourceUri: mcpApp.resourceUri,
+      });
+      if (cancelled) return;
+      if (result && result.ok) {
+        // Strictly use ONLY the matched resource's own CSP (never fall back
+        // to tool/result metadata when the resource omits `_meta.ui.csp`).
+        setResource({
+          html: result.html,
+          mimeType: result.mimeType,
+          csp: result.csp,
+          permissions: result.permissions ?? meta.permissions,
+          prefersBorder: result.prefersBorder,
+          title: result.title ?? meta.title,
+        });
+        setLoadError(null);
+      } else {
+        setResource(null);
+        setLoadError(result && !result.ok && result.error ? result.error : 'Could not load MCP App UI resource.');
+      }
+    };
+
+    void loadResource()
       .catch((error) => {
         if (cancelled) return;
         setResource(null);
@@ -503,7 +553,14 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = React.memo(({
     return () => {
       cancelled = true;
     };
-  }, [inlineInitial, nearViewport, mcpApp.resourceHandle, mcpApp.resourceUri, mcpApp.permissions, mcpApp.title, reloadNonce]);
+  }, [
+    inlineInitial,
+    nearViewport,
+    mcpApp.inlineHtmlBlob,
+    mcpApp.resourceHandle,
+    mcpApp.resourceUri,
+    reloadNonce,
+  ]);
 
   // Restrictive zero-network default whenever the loaded resource omits CSP.
   const effectiveCsp = resource?.csp ?? null;
@@ -1360,7 +1417,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = React.memo(({
                   <div className="font-medium text-[var(--text-primary)]">Could not load interactive MCP App</div>
                   <div className="mt-0.5 text-[var(--text-muted)]">{effectiveLoadError}</div>
                 </div>
-                {mcpApp.resourceHandle && (
+                {(mcpApp.resourceHandle || mcpApp.inlineHtmlBlob) && (
                   <button
                     type="button"
                     onClick={handleReload}

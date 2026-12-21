@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { prepareTranscript } from './transcript-serializer.js';
+import { indexTranscriptSearch, prepareTranscript } from './transcript-serializer.js';
 import { writeFileAtomicSync } from './atomic-write.js';
 import fs from 'node:fs/promises';
 import {
@@ -22,12 +22,13 @@ import {
 import path from 'node:path';
 import { getThreadsDirectoryPath, getThreadsFilePath } from './paths.js';
 import {
+  messageExcerptText,
   messageSearchText,
   persistedShellOf,
   scoreBodyToken,
   summarizeThreadMessages,
   threadShellOf,
-  transcriptExcerpt,
+  transcriptExcerptFromLines,
   withSubagentDetails,
 } from '../thread-shell.js';
 import { reconcileInterruptedThreadRecord, threadNeedsRestartRecovery } from '../restart-recovery.js';
@@ -37,7 +38,8 @@ import { reconcileInterruptedThreadRecord, threadNeedsRestartRecovery } from '..
 //
 //   <id>.<shellHash>.shell.json            the shell: every field but the transcript
 //   <id>.<transcriptHash>.transcript.json  { messages, btwExchanges? }
-//   <id>.<transcriptHash>.v2.search           normalized search text, one line per message
+//   <id>.<transcriptHash>.v3.search        normalized search text + flattened excerpt lines
+//   blobs/<sha256>.html                    externalized visual.html / mcpApp.inlineHtml blobs
 //   manifest.json                          { version: 3, revision, entries }
 //
 // (<id> is the thread id in base64url.) The manifest is the commit point:
@@ -70,7 +72,33 @@ let initializingStorage = false;
 const encodeId = (id) => Buffer.from(id, 'utf8').toString('base64url');
 const shellFileName = (id, hash) => `${encodeId(id)}.${hash}.shell.json`;
 const transcriptFileName = (id, hash) => `${encodeId(id)}.${hash}.transcript.json`;
-const searchFileName = (id, hash) => `${encodeId(id)}.${hash}.v2.search`;
+const searchFileName = (id, hash) => `${encodeId(id)}.${hash}.v3.search`;
+// Content-addressed HTML sidecars for large `visual.html` / `mcpApp.inlineHtml`
+// payloads so they are neither rewritten every autosave nor held inline in Zustand.
+const BLOBS_DIR = 'blobs';
+export const BLOB_EXTERNALIZE_MIN_CHARS = 4096;
+const BLOB_HASH_RE = /^[0-9a-f]{64}$/;
+const BLOB_FILE_RE = /^([0-9a-f]{64})\.html$/;
+const blobsDirectory = (directory = getThreadsDirectoryPath()) => path.join(directory, BLOBS_DIR);
+const blobFilePath = (hash, directory = getThreadsDirectoryPath()) => path.join(blobsDirectory(directory), `${hash}.html`);
+const blobRelativeName = (hash) => `${BLOBS_DIR}/${hash}.html`;
+const knownBlobs = new Set();
+const damagedBlobs = new Set();
+// Blobs recently handed out via live events or direct blob writes before the
+// referencing thread's debounced autosave commits: kept off version cleanup
+// and background sweep for SWEEP_MIN_AGE_MS so a concurrent delete/save can
+// never unlink a live blob out from under an unsaved renderer thread.
+const recentLiveBlobs = new Map();
+const touchRecentLiveBlob = (dirKey, now = Date.now()) => {
+  recentLiveBlobs.set(dirKey, now);
+};
+const isRecentLiveBlob = (dirKey, now = Date.now()) => {
+  const touchedAt = recentLiveBlobs.get(dirKey);
+  if (touchedAt === undefined) return false;
+  if (now - touchedAt < SWEEP_MIN_AGE_MS) return true;
+  recentLiveBlobs.delete(dirKey);
+  return false;
+};
 // Version 2's combined thread file (kept only for a thread that couldn't be
 // read during the migration: see unreadableFile).
 const legacyThreadFileName = (id, hash) => `${encodeId(id)}.${hash}.json`;
@@ -122,11 +150,306 @@ const joinThreadRaw = (shellRaw, transcriptRaw) => `${shellRaw.slice(0, -1)},${t
 
 const searchTextOf = (transcript) =>
   (Array.isArray(transcript.messages) ? transcript.messages : []).map(messageSearchText).join('\n');
+const excerptTextOf = (transcript) =>
+  (Array.isArray(transcript.messages) ? transcript.messages : []).map(messageExcerptText).join('\n');
+const formatSearchFile = (searchText, excerptText) => `v3:${searchText.length}\n${searchText}\n${excerptText}`;
+const parseSearchFile = (raw) => {
+  if (typeof raw !== 'string' || !raw.startsWith('v3:')) return null;
+  const nl = raw.indexOf('\n');
+  if (nl === -1) return null;
+  const searchLen = Number(raw.slice(3, nl));
+  if (!Number.isInteger(searchLen) || searchLen < 0) return null;
+  const searchStart = nl + 1;
+  const searchEnd = searchStart + searchLen;
+  if (raw.length < searchEnd + 1 || raw[searchEnd] !== '\n') return null;
+  return {
+    searchText: raw.slice(searchStart, searchEnd),
+    excerptText: raw.slice(searchEnd + 1),
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Content-addressed HTML blobs (visual.html & mcpApp.inlineHtml).
+
+const isValidBlobHash = (value) => typeof value === 'string' && BLOB_HASH_RE.test(value);
+
+const collectTranscriptBlobHashes = (transcript) => {
+  const hashes = new Set();
+  for (const message of Array.isArray(transcript?.messages) ? transcript.messages : []) {
+    for (const activity of Array.isArray(message?.activities) ? message.activities : []) {
+      if (isValidBlobHash(activity?.visual?.htmlBlob)) hashes.add(activity.visual.htmlBlob);
+      if (isValidBlobHash(activity?.mcpApp?.inlineHtmlBlob)) hashes.add(activity.mcpApp.inlineHtmlBlob);
+    }
+  }
+  return hashes.size > 0 ? [...hashes].sort() : [];
+};
+
+// Extracts large inline `visual.html` / `mcpApp.inlineHtml` into blob refs
+// without mutating the input transcript. Returns the (possibly unchanged)
+// transcript, any new blobs to write, and all referenced blob hashes.
+const externalizeTranscriptBlobs = (transcript) => {
+  const messages = Array.isArray(transcript?.messages) ? transcript.messages : [];
+  const blobsToWrite = new Map();
+  const blobHashes = new Set();
+  let nextMessages = null;
+
+  for (let mIndex = 0; mIndex < messages.length; mIndex += 1) {
+    const message = messages[mIndex];
+    const activities = Array.isArray(message?.activities) ? message.activities : null;
+    if (!activities || activities.length === 0) continue;
+    let nextActivities = null;
+
+    for (let aIndex = 0; aIndex < activities.length; aIndex += 1) {
+      const activity = activities[aIndex];
+      if (!activity || typeof activity !== 'object') continue;
+      let nextActivity = null;
+
+      const visual = activity.visual;
+      if (visual && typeof visual === 'object') {
+        if (typeof visual.html === 'string' && visual.html.length >= BLOB_EXTERNALIZE_MIN_CHARS) {
+          const hash = sha256(visual.html);
+          blobsToWrite.set(hash, visual.html);
+          blobHashes.add(hash);
+          const { html: _droppedHtml, ...visualRest } = visual;
+          nextActivity = { ...(nextActivity ?? activity), visual: { ...visualRest, htmlBlob: hash } };
+        } else if (isValidBlobHash(visual.htmlBlob)) {
+          blobHashes.add(visual.htmlBlob);
+          if ('html' in visual && visual.html === undefined) {
+            const { html: _droppedHtml, ...visualRest } = visual;
+            nextActivity = { ...(nextActivity ?? activity), visual: visualRest };
+          }
+        }
+      }
+
+      const mcpApp = activity.mcpApp;
+      if (mcpApp && typeof mcpApp === 'object') {
+        if (typeof mcpApp.inlineHtml === 'string' && mcpApp.inlineHtml.length >= BLOB_EXTERNALIZE_MIN_CHARS) {
+          const hash = sha256(mcpApp.inlineHtml);
+          blobsToWrite.set(hash, mcpApp.inlineHtml);
+          blobHashes.add(hash);
+          const { inlineHtml: _droppedInlineHtml, ...mcpAppRest } = mcpApp;
+          nextActivity = { ...(nextActivity ?? activity), mcpApp: { ...mcpAppRest, inlineHtmlBlob: hash } };
+        } else if (isValidBlobHash(mcpApp.inlineHtmlBlob)) {
+          blobHashes.add(mcpApp.inlineHtmlBlob);
+          if ('inlineHtml' in mcpApp && mcpApp.inlineHtml === undefined) {
+            const { inlineHtml: _droppedInlineHtml, ...mcpAppRest } = mcpApp;
+            nextActivity = { ...(nextActivity ?? activity), mcpApp: mcpAppRest };
+          }
+        }
+      }
+
+      if (nextActivity) {
+        if (!nextActivities) nextActivities = activities.slice();
+        nextActivities[aIndex] = nextActivity;
+      }
+    }
+
+    if (nextActivities) {
+      if (!nextMessages) nextMessages = messages.slice();
+      nextMessages[mIndex] = { ...message, activities: nextActivities };
+    }
+  }
+
+  return {
+    transcript: nextMessages ? { ...transcript, messages: nextMessages } : transcript,
+    blobsToWrite,
+    blobHashes: blobHashes.size > 0 ? [...blobHashes].sort() : [],
+  };
+};
+
+const writeBlobFile = async (hash, html, directory = getThreadsDirectoryPath(), { live = false } = {}) => {
+  const dirKey = `${directory}\u0000${hash}`;
+  if (live) touchRecentLiveBlob(dirKey);
+  const needsRepair = damagedBlobs.has(dirKey);
+  if (!needsRepair && knownBlobs.has(dirKey)) {
+    if (live) {
+      const now = new Date();
+      await fs.utimes(blobFilePath(hash, directory), now, now).catch(() => {});
+    }
+    return;
+  }
+  const targetDir = blobsDirectory(directory);
+  const filePath = blobFilePath(hash, directory);
+  await fs.mkdir(targetDir, { recursive: true });
+  let existsOnDisk = false;
+  if (!needsRepair) {
+    try {
+      await fs.access(filePath);
+      existsOnDisk = true;
+    } catch {}
+  }
+  if (existsOnDisk) {
+    const now = new Date();
+    await fs.utimes(filePath, now, now).catch(() => {});
+  } else {
+    await writeAtomic(filePath, html, 'blob.tmp');
+    damagedBlobs.delete(dirKey);
+  }
+  knownBlobs.add(dirKey);
+};
+
+const writeBlobFileSync = (hash, html, directory = getThreadsDirectoryPath(), { live = false } = {}) => {
+  const dirKey = `${directory}\u0000${hash}`;
+  if (live) touchRecentLiveBlob(dirKey);
+  const needsRepair = damagedBlobs.has(dirKey);
+  if (!needsRepair && knownBlobs.has(dirKey)) {
+    if (live) {
+      try {
+        const now = new Date();
+        utimesSync(blobFilePath(hash, directory), now, now);
+      } catch {}
+    }
+    return;
+  }
+  const targetDir = blobsDirectory(directory);
+  const filePath = blobFilePath(hash, directory);
+  mkdirSync(targetDir, { recursive: true });
+  if (!needsRepair && existsSync(filePath)) {
+    try {
+      const now = new Date();
+      utimesSync(filePath, now, now);
+    } catch {}
+  } else {
+    writeAtomicSync(filePath, html, 'blob.sync.tmp');
+    damagedBlobs.delete(dirKey);
+  }
+  knownBlobs.add(dirKey);
+};
+
+/** Writes an HTML blob to `<threadsDir>/blobs/<sha256>.html` asynchronously and returns its hash. */
+export const writeThreadBlob = async (html) => {
+  if (typeof html !== 'string' || !html) throw new Error('Invalid thread blob payload.');
+  const hash = sha256(html);
+  await writeBlobFile(hash, html, getThreadsDirectoryPath(), { live: true });
+  return hash;
+};
+
+/** Writes an HTML blob synchronously and returns its hash. */
+export const writeThreadBlobSync = (html) => {
+  if (typeof html !== 'string' || !html) throw new Error('Invalid thread blob payload.');
+  const hash = sha256(html);
+  writeBlobFileSync(hash, html, getThreadsDirectoryPath(), { live: true });
+  return hash;
+};
+
+/** Reads and checksum-verifies an externalized HTML blob by SHA-256 hash. Returns null if missing/corrupt. */
+export const readThreadBlob = async (hash) => {
+  if (!isValidBlobHash(hash)) return null;
+  const directory = getThreadsDirectoryPath();
+  const dirKey = `${directory}\u0000${hash}`;
+  try {
+    const raw = await fs.readFile(blobFilePath(hash, directory), 'utf8');
+    if (sha256(raw) !== hash) {
+      knownBlobs.delete(dirKey);
+      damagedBlobs.add(dirKey);
+      return null;
+    }
+    damagedBlobs.delete(dirKey);
+    knownBlobs.add(dirKey);
+    return raw;
+  } catch (error) {
+    if (error?.code === 'ENOENT') knownBlobs.delete(dirKey);
+    return null;
+  }
+};
+
+/**
+ * Externalizes large `visual.html` / `mcpApp.inlineHtml` on a single redacted
+ * live `agent:turnEvent` payload for the local renderer (never mutates `event`,
+ * so remote control listeners still receive self-contained inline HTML).
+ */
+export const externalizeActivityHtmlBlobsSync = (event) => {
+  if (event?.type !== 'activity' || !event.activity || typeof event.activity !== 'object') return event;
+  const activity = event.activity;
+  const hasLargeVisual =
+    typeof activity.visual?.html === 'string' && activity.visual.html.length >= BLOB_EXTERNALIZE_MIN_CHARS;
+  const hasLargeMcpApp =
+    typeof activity.mcpApp?.inlineHtml === 'string' && activity.mcpApp.inlineHtml.length >= BLOB_EXTERNALIZE_MIN_CHARS;
+  if (!hasLargeVisual && !hasLargeMcpApp) return event;
+  try {
+    let nextActivity = activity;
+    if (hasLargeVisual) {
+      const hash = writeThreadBlobSync(activity.visual.html);
+      const { html: _droppedHtml, ...visualRest } = activity.visual;
+      nextActivity = { ...nextActivity, visual: { ...visualRest, htmlBlob: hash } };
+    }
+    if (hasLargeMcpApp) {
+      const hash = writeThreadBlobSync(activity.mcpApp.inlineHtml);
+      const { inlineHtml: _droppedInlineHtml, ...mcpAppRest } = activity.mcpApp;
+      nextActivity = { ...nextActivity, mcpApp: { ...mcpAppRest, inlineHtmlBlob: hash } };
+    }
+    return { ...event, activity: nextActivity };
+  } catch (error) {
+    console.warn('Could not externalize live activity HTML blob; delivering inline', error);
+    return event;
+  }
+};
+
+// Re-hydrates externalized `htmlBlob` / `inlineHtmlBlob` back into inline strings
+// for self-contained external consumers (remote control, workspace sync, read_thread).
+const hydrateThreadBlobs = async (thread) => {
+  const messages = Array.isArray(thread?.messages) ? thread.messages : null;
+  if (!messages || messages.length === 0) return thread;
+  const needed = new Set();
+  for (const message of messages) {
+    for (const activity of Array.isArray(message?.activities) ? message.activities : []) {
+      if (activity?.visual && !activity.visual.html && isValidBlobHash(activity.visual.htmlBlob)) {
+        needed.add(activity.visual.htmlBlob);
+      }
+      if (activity?.mcpApp && !activity.mcpApp.inlineHtml && isValidBlobHash(activity.mcpApp.inlineHtmlBlob)) {
+        needed.add(activity.mcpApp.inlineHtmlBlob);
+      }
+    }
+  }
+  if (needed.size === 0) return thread;
+  const loaded = new Map();
+  await mapConcurrent([...needed], READ_CONCURRENCY, async (hash) => {
+    const html = await readThreadBlob(hash);
+    if (typeof html === 'string') loaded.set(hash, html);
+  });
+  if (loaded.size === 0) return thread;
+
+  let nextMessages = null;
+  for (let mIndex = 0; mIndex < messages.length; mIndex += 1) {
+    const message = messages[mIndex];
+    const activities = Array.isArray(message?.activities) ? message.activities : null;
+    if (!activities) continue;
+    let nextActivities = null;
+    for (let aIndex = 0; aIndex < activities.length; aIndex += 1) {
+      const activity = activities[aIndex];
+      if (!activity || typeof activity !== 'object') continue;
+      let nextActivity = null;
+      if (activity.visual && !activity.visual.html && isValidBlobHash(activity.visual.htmlBlob)) {
+        const html = loaded.get(activity.visual.htmlBlob);
+        if (typeof html === 'string') {
+          const { htmlBlob: _blob, ...visualRest } = activity.visual;
+          nextActivity = { ...(nextActivity ?? activity), visual: { ...visualRest, html } };
+        }
+      }
+      if (activity.mcpApp && !activity.mcpApp.inlineHtml && isValidBlobHash(activity.mcpApp.inlineHtmlBlob)) {
+        const html = loaded.get(activity.mcpApp.inlineHtmlBlob);
+        if (typeof html === 'string') {
+          const { inlineHtmlBlob: _blob, ...mcpAppRest } = activity.mcpApp;
+          nextActivity = { ...(nextActivity ?? activity), mcpApp: { ...mcpAppRest, inlineHtml: html } };
+        }
+      }
+      if (nextActivity) {
+        if (!nextActivities) nextActivities = activities.slice();
+        nextActivities[aIndex] = nextActivity;
+      }
+    }
+    if (nextActivities) {
+      if (!nextMessages) nextMessages = messages.slice();
+      nextMessages[mIndex] = { ...message, activities: nextActivities };
+    }
+  }
+  return nextMessages ? { ...thread, messages: nextMessages } : thread;
+};
 
 // The manifest entry for a thread version. `hash` names the whole version
 // (shell and transcript); index readers (workspace sync) use it to see what
 // changed.
-const entryFor = ({ shell, summary, shellHash, transcriptHash, shellBytes, transcriptBytes, unreadableFile, legacyHash }) => ({
+const entryFor = ({ shell, summary, shellHash, transcriptHash, shellBytes, transcriptBytes, blobs, unreadableFile, legacyHash }) => ({
   id: shell.id,
   hash: sha256(`${shellHash ?? ''}\n${transcriptHash ?? ''}`),
   shellHash,
@@ -134,6 +457,7 @@ const entryFor = ({ shell, summary, shellHash, transcriptHash, shellBytes, trans
   // File sizes (workspace sync batches its reads by them).
   ...(shellBytes !== undefined ? { shellBytes } : {}),
   ...(transcriptBytes !== undefined ? { transcriptBytes } : {}),
+  ...(Array.isArray(blobs) && blobs.length > 0 ? { blobs } : {}),
   projectId: typeof shell.projectId === 'string' ? shell.projectId : null,
   parentThreadId: typeof shell.parentThreadId === 'string' ? shell.parentThreadId : null,
   subagent: shell.subagent === true,
@@ -274,6 +598,22 @@ const entriesById = (manifest) => {
     manifestEntryIndex.set(manifest, index);
   }
   return index;
+};
+// Each manifest's set of referenced content-addressed HTML blob hashes.
+const manifestBlobSet = new WeakMap();
+const blobsInManifest = (manifest) => {
+  if (!manifest) return new Set();
+  let set = manifestBlobSet.get(manifest);
+  if (!set) {
+    set = new Set();
+    for (const entry of manifest.entries) {
+      if (Array.isArray(entry.blobs)) {
+        for (const hash of entry.blobs) set.add(hash);
+      }
+    }
+    manifestBlobSet.set(manifest, set);
+  }
+  return set;
 };
 // Parsed shard files by hash (they never change), for the shards still in use.
 let shardCache = new Map();
@@ -514,6 +854,13 @@ const rebuildEntry = (id, files, directory) => {
       raw: split.files[1].raw,
       value: JSON.parse(split.files[1].raw),
     };
+    if (split.blobsToWrite?.size) {
+      for (const [blobHash, html] of split.blobsToWrite) {
+        try {
+          writeBlobFileSync(blobHash, html, directory);
+        } catch {}
+      }
+    }
     for (const file of split.files) {
       try {
         writeAtomicSync(file.path, file.raw, 'rebuild.tmp');
@@ -526,6 +873,7 @@ const rebuildEntry = (id, files, directory) => {
       transcriptHash: transcriptPart.file.hash,
       shellBytes: Buffer.byteLength(shellPart.raw, 'utf8'),
       transcriptBytes: Buffer.byteLength(transcriptPart.raw, 'utf8'),
+      blobs: collectTranscriptBlobHashes(transcriptPart.value),
       legacyHash: transcript ? undefined : legacy.file.hash,
     });
   }
@@ -541,6 +889,7 @@ const rebuildEntry = (id, files, directory) => {
     transcriptHash: transcript.file.hash,
     shellBytes: Buffer.byteLength(shell.raw, 'utf8'),
     transcriptBytes: Buffer.byteLength(transcript.raw, 'utf8'),
+    blobs: collectTranscriptBlobHashes(transcript.value),
   });
 };
 
@@ -757,12 +1106,15 @@ const writeVersionFileSync = (filePath, raw, suffix) => {
   damagedVersionFiles.delete(path.basename(filePath));
 };
 
-// The files of a whole thread (shell and transcript), and its entry.
-// When `previous` is provided, skip rewriting a version file whose content
-// hash already matches the committed version (unless it was flagged damaged).
-const splitThread = (thread, directory, previous = null, prepared = null) => {
+// The files of a whole thread (shell, transcript, and any externalized HTML
+// blobs), and its entry. When `previous` is provided, skip rewriting a version
+// file whose content hash already matches the committed version (unless it was
+// flagged damaged).
+const splitThread = (thread, directory, previous = null, prepared = null, externalized = null) => {
   const shell = threadShellOf(thread);
-  const transcript = transcriptOfThread(thread);
+  const rawTranscript = externalized ? externalized.transcript : transcriptOfThread(thread);
+  const ext = externalized ?? externalizeTranscriptBlobs(rawTranscript);
+  const transcript = ext.transcript;
   const shellFile = serializedShell(shell);
   const transcriptFile = prepared ?? serializedTranscript(transcript);
   const shellName = shellFileName(shell.id, shellFile.hash);
@@ -780,6 +1132,7 @@ const splitThread = (thread, directory, previous = null, prepared = null) => {
   }
   return {
     files,
+    blobsToWrite: ext.blobsToWrite,
     transcript,
     entry: entryFor({
       shell,
@@ -788,6 +1141,7 @@ const splitThread = (thread, directory, previous = null, prepared = null) => {
       transcriptHash: transcriptFile.hash,
       shellBytes: shellFile.bytes,
       transcriptBytes: transcriptFile.bytes,
+      blobs: ext.blobHashes,
     }),
   };
 };
@@ -831,6 +1185,7 @@ const shellOnlyEntry = (shell, previous, storedShell, directory) => {
   }
   return {
     files,
+    blobsToWrite: null,
     entry: entryFor({
       shell: next,
       summary: previous.summary ?? summarizeThreadMessages([]),
@@ -838,6 +1193,7 @@ const shellOnlyEntry = (shell, previous, storedShell, directory) => {
       transcriptHash: previous.transcriptHash,
       shellBytes: shellFile.bytes,
       transcriptBytes: previous.transcriptBytes,
+      blobs: previous.blobs,
       unreadableFile: previous.unreadableFile,
       // Still the migrated transcript: still recoverable from the v2 file.
       legacyHash: previous.legacyHash,
@@ -913,30 +1269,47 @@ const legacyPartsOf = (entry, raw) => {
   return {
     shell: split.entry.shellHash === entry.shellHash ? shellFile : null,
     transcript: split.entry.transcriptHash === entry.transcriptHash ? transcriptFile : null,
+    blobsToWrite: split.entry.transcriptHash === entry.transcriptHash ? split.blobsToWrite : null,
   };
 };
 const recoverFromLegacy = async (entry, part) => {
   if (!entry.legacyHash) return null;
-  let file;
+  let parts;
   try {
-    file = legacyPartsOf(entry, await fs.readFile(inDirectory(legacyThreadFileName(entry.id, entry.legacyHash)), 'utf8'))[part];
+    parts = legacyPartsOf(entry, await fs.readFile(inDirectory(legacyThreadFileName(entry.id, entry.legacyHash)), 'utf8'));
   } catch {
     return null;
   }
+  const file = parts[part];
   if (!file) return null;
+  const directory = getThreadsDirectoryPath();
+  if (part === 'transcript' && parts.blobsToWrite?.size) {
+    for (const [blobHash, html] of parts.blobsToWrite) {
+      await writeBlobFile(blobHash, html, directory).catch(() => {});
+    }
+  }
   await writeAtomic(file.path, file.raw, 'recover.tmp').catch(() => {});
   console.warn(`Recovered the ${part} of Orion thread ${entry.id} from its copy from before the storage upgrade`);
   return file.raw;
 };
 const recoverFromLegacySync = (entry, part) => {
   if (!entry.legacyHash) return null;
-  let file;
+  let parts;
   try {
-    file = legacyPartsOf(entry, readFileSync(inDirectory(legacyThreadFileName(entry.id, entry.legacyHash)), 'utf8'))[part];
+    parts = legacyPartsOf(entry, readFileSync(inDirectory(legacyThreadFileName(entry.id, entry.legacyHash)), 'utf8'));
   } catch {
     return null;
   }
+  const file = parts[part];
   if (!file) return null;
+  const directory = getThreadsDirectoryPath();
+  if (part === 'transcript' && parts.blobsToWrite?.size) {
+    for (const [blobHash, html] of parts.blobsToWrite) {
+      try {
+        writeBlobFileSync(blobHash, html, directory);
+      } catch {}
+    }
+  }
   try {
     writeAtomicSync(file.path, file.raw, 'recover.sync.tmp');
   } catch {}
@@ -998,7 +1371,7 @@ const readThreadRawOf = async (entry) => {
 
 // The verified JSON of one whole thread, as the current manifest names it.
 const readEntryRaw = (entry) => withCurrentEntry(entry, readThreadRawOf);
-const readEntry = async (entry) => assertThread(JSON.parse(await readEntryRaw(entry)));
+const readEntry = async (entry) => hydrateThreadBlobs(assertThread(JSON.parse(await readEntryRaw(entry))));
 const readEntryTranscript = async (entry) => JSON.parse(await withCurrentEntry(entry, readTranscriptRawOf));
 const readEntryShell = async (entry) => JSON.parse(await withCurrentEntry(entry, readShellRawOf));
 
@@ -1118,10 +1491,17 @@ const migrateFromV2 = (legacy) => {
         return unreadableEntry(old);
       }
       const split = splitThread(thread, directory);
+      if (split.blobsToWrite?.size) {
+        for (const [hash, html] of split.blobsToWrite) await writeBlobFile(hash, html, directory);
+      }
       for (const file of split.files) await writeAtomic(file.path, file.raw, file.suffix.replace('.tmp', '.migrate.tmp'));
       const searchPath = inDirectory(searchFileName(old.id, split.entry.transcriptHash), directory);
       if (!existsSync(searchPath)) {
-        await writeAtomic(searchPath, searchTextOf(split.transcript), 'search.migrate.tmp').catch(() => {});
+        await writeAtomic(
+          searchPath,
+          formatSearchFile(searchTextOf(split.transcript), excerptTextOf(split.transcript)),
+          'search.migrate.tmp'
+        ).catch(() => {});
       }
       return migratedEntry(split.entry, old.hash);
     });
@@ -1153,6 +1533,9 @@ const migrateFromV2Sync = (legacy) => {
       return unreadableEntry(old);
     }
     const split = splitThread(thread, directory);
+    if (split.blobsToWrite?.size) {
+      for (const [hash, html] of split.blobsToWrite) writeBlobFileSync(hash, html, directory);
+    }
     for (const file of split.files) writeAtomicSync(file.path, file.raw, file.suffix.replace('.tmp', '.migrate-sync.tmp'));
     return migratedEntry(split.entry, old.hash);
   });
@@ -1208,6 +1591,9 @@ const migrateLegacy = () => {
       const entries = [];
       for (const thread of threads) {
         const split = splitThread(thread, staging);
+        if (split.blobsToWrite?.size) {
+          for (const [hash, html] of split.blobsToWrite) await writeBlobFile(hash, html, staging);
+        }
         for (const file of split.files) await fs.writeFile(file.path, file.raw, 'utf8');
         entries.push(migratedEntry(split.entry, sha256(JSON.stringify(thread)), { recoverable: false }));
       }
@@ -1243,6 +1629,9 @@ const migrateLegacySync = () => {
     const entries = [];
     for (const thread of threads) {
       const split = splitThread(thread, staging);
+      if (split.blobsToWrite?.size) {
+        for (const [hash, html] of split.blobsToWrite) writeBlobFileSync(hash, html, staging);
+      }
       for (const file of split.files) writeFileSync(file.path, file.raw, 'utf8');
       entries.push(migratedEntry(split.entry, sha256(JSON.stringify(thread)), { recoverable: false }));
     }
@@ -1269,7 +1658,7 @@ let sweepScheduled = false;
 let sweepTimer = null;
 const UNREFERENCED_SWEEP_DELAY_MS = 15_000;
 const THREAD_FILE =
-  /^(?:[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:shell\.json|transcript\.json|(?:v2\.)?search|json|json\.search)|manifest\.[0-9a-f]{2}\.[0-9a-f]{64}\.json)$/;
+  /^(?:[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:shell\.json|transcript\.json|(?:v[23]\.)?search|json|json\.search)|manifest\.[0-9a-f]{2}\.[0-9a-f]{64}\.json)$/;
 // Files this young may belong to a save that has written them but not yet
 // committed the manifest that names them; a later launch sweeps them if
 // they really are leftovers.
@@ -1282,13 +1671,16 @@ const TEMP_FILE = /\.\d+\.(?:[0-9a-f]+\.)?[a-z.-]*tmp$/;
 // previous root's (still the fallback).
 const keptFilesAsync = async (manifest, directory) => {
   const keep = new Set([MANIFEST_FILE, PREVIOUS_MANIFEST_FILE, ...liveFiles(manifest)]);
+  const keepBlobs = new Set(blobsInManifest(manifest));
   try {
-    for (const name of liveFiles(await readPreviousManifest(directory))) keep.add(name);
+    const prev = await readPreviousManifest(directory);
+    for (const name of liveFiles(prev)) keep.add(name);
+    for (const hash of blobsInManifest(prev)) keepBlobs.add(hash);
   } catch {}
-  return keep;
+  return { keep, keepBlobs };
 };
 
-const LEGACY_SEARCH_FILE = /^[A-Za-z0-9_-]+\.[0-9a-f]{64}\.json\.search$/;
+const LEGACY_SEARCH_FILE = /^[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:json|v2)\.search$/;
 
 const runUnreferencedSweepAsync = async () => {
   if (swept) return;
@@ -1302,7 +1694,7 @@ const runUnreferencedSweepAsync = async () => {
   swept = true;
   const directory = getThreadsDirectoryPath();
   const sweepStartedAt = Date.now();
-  const keep = await keptFilesAsync(manifest, directory);
+  const { keep, keepBlobs } = await keptFilesAsync(manifest, directory);
   // Damaged roots kept for recovery by hand (for a week): every file of the
   // threads one names is kept with it; one that can't be read keeps all.
   const protectedIds = new Set();
@@ -1351,6 +1743,37 @@ const runUnreferencedSweepAsync = async () => {
       }
       await fs.unlink(filePath).catch(() => {});
     } catch {}
+  }
+  // Sweep unreferenced content-addressed HTML blobs (unless a damaged manifest
+  // is still under the 7-day protection window, in which case keep blobs intact).
+  for (const [dirKey, touchedAt] of recentLiveBlobs) {
+    if (sweepStartedAt - touchedAt >= SWEEP_MIN_AGE_MS) recentLiveBlobs.delete(dirKey);
+  }
+  if (!protectAll && protectedIds.size === 0) {
+    const bDir = blobsDirectory(directory);
+    let blobNames = null;
+    try {
+      blobNames = await fs.readdir(bDir);
+    } catch {}
+    if (Array.isArray(blobNames)) {
+      for (const name of blobNames) {
+        const temp = TEMP_FILE.test(name);
+        const match = temp ? null : BLOB_FILE_RE.exec(name);
+        if (!temp && !match) continue;
+        if (match && keepBlobs.has(match[1])) continue;
+        const dirKey = match ? `${directory}\u0000${match[1]}` : null;
+        if (dirKey && isRecentLiveBlob(dirKey, sweepStartedAt)) continue;
+        try {
+          const filePath = path.join(bDir, name);
+          if (sweepStartedAt - (await fs.stat(filePath)).mtimeMs < SWEEP_MIN_AGE_MS) continue;
+          await fs.unlink(filePath).catch(() => {});
+          if (dirKey) {
+            knownBlobs.delete(dirKey);
+            damagedBlobs.delete(dirKey);
+          }
+        } catch {}
+      }
+    }
   }
   if (legacyThreadFiles > 0 && !migratedThisLaunch) scheduleLegacyRetirement();
 };
@@ -1434,6 +1857,15 @@ export const retireLegacyThreadFiles = async () => {
       } catch {
         damaged = true;
         await recoverFromLegacy(current, 'transcript');
+      }
+      if (!damaged && Array.isArray(current.blobs) && current.blobs.length > 0) {
+        for (const blobHash of current.blobs) {
+          if ((await readThreadBlob(blobHash)) === null) {
+            damaged = true;
+            await recoverFromLegacy(current, 'transcript');
+            break;
+          }
+        }
       }
       if (current.syncHash === hash) {
         try {
@@ -1685,6 +2117,18 @@ const computeRetiredCandidates = (previous, updated, touchedIds) => {
         name: oldEntry.unreadableFile,
       });
     }
+    if (Array.isArray(oldEntry.blobs) && oldEntry.blobs.length > 0) {
+      const nextBlobs = Array.isArray(newEntry?.blobs) ? new Set(newEntry.blobs) : null;
+      for (const hash of oldEntry.blobs) {
+        if (!nextBlobs?.has(hash)) {
+          candidates.push({
+            kind: 'blob',
+            hash,
+            name: blobRelativeName(hash),
+          });
+        }
+      }
+    }
   }
   const prevShards = manifestShards.get(previous);
   const nextShards = manifestShards.get(updated);
@@ -1707,6 +2151,9 @@ const isCandidateLiveIn = (candidate, manifest) => {
   if (!manifest) return false;
   if (candidate.kind === 'shard') {
     return manifestShards.get(manifest)?.get(candidate.key)?.hash === candidate.hash;
+  }
+  if (candidate.kind === 'blob') {
+    return blobsInManifest(manifest).has(candidate.hash);
   }
   const entry = entriesById(manifest).get(candidate.id);
   if (!entry) return false;
@@ -1733,9 +2180,16 @@ const scheduleVersionCleanup = (previous, updated, touchedIds) => {
       try {
         const latest = await ensureManifest();
         const prevManifest = retainedPrevious?.manifest ?? null;
+        const directory = getThreadsDirectoryPath();
         for (const candidate of retired) {
+          if (candidate.kind === 'blob' && isRecentLiveBlob(`${directory}\u0000${candidate.hash}`)) continue;
           if (!isCandidateLiveIn(candidate, latest) && !isCandidateLiveIn(candidate, prevManifest)) {
-            await fs.unlink(inDirectory(candidate.name)).catch(() => {});
+            await fs.unlink(inDirectory(candidate.name, directory)).catch(() => {});
+            if (candidate.kind === 'blob') {
+              const dirKey = `${directory}\u0000${candidate.hash}`;
+              knownBlobs.delete(dirKey);
+              damagedBlobs.delete(dirKey);
+            }
           }
         }
       } catch {}
@@ -1772,6 +2226,24 @@ const keepRootAsPrevious = () => {
     } catch {}
   }
 };
+const preparePreviousLinkAsync = async (linkPath, currentManifestPath) => {
+  try {
+    await fs.rm(linkPath, { force: true });
+    try {
+      await fs.link(currentManifestPath, linkPath);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false;
+      const sourceStat = await fs.stat(currentManifestPath);
+      await fs.copyFile(currentManifestPath, linkPath);
+      await fs.utimes(linkPath, sourceStat.atime, sourceStat.mtime).catch(() => {});
+    }
+    return true;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') console.warn('Could not prepare the previous Orion threads manifest', error);
+    await fs.rm(linkPath, { force: true }).catch(() => {});
+    return false;
+  }
+};
 const touchedIdsOf = (normalized) => {
   const ids = new Set(normalized.deletes);
   for (const thread of normalized.upserts) ids.add(thread.id);
@@ -1787,11 +2259,71 @@ const commitManifestSync = (updated, previous, touchedIds) => {
 
 // Whether `manifest` is still the committed one (a synchronous save — quit,
 // window reload — may have committed since it was read).
-const isCommittedManifest = (manifest) => {
+const isCommittedManifestAsync = async (manifest) => {
   try {
-    return readManifestFileSync() === manifest;
+    return (await readManifestFile()) === manifest;
   } catch (error) {
     if (error?.code === 'ENOENT') return manifest.entries.length === 0 && !manifestShards.has(manifest);
+    throw error;
+  }
+};
+
+// Stages all changed manifest shards, the new root temp file, and the
+// previous-root hardlink asynchronously via fs.promises so normal 5s saves
+// do not write files synchronously on the main event loop. The final atomic
+// pointer swap runs only if `pending.syncCommitted` is still false right
+// after the last await, making it impossible for an in-flight async rename
+// to overwrite a concurrent synchronous quit-time commit.
+const commitManifestAsync = async (updated, previous, touchedIds, pending) => {
+  const directory = getThreadsDirectoryPath();
+  const filePath = manifestPath(directory);
+  const { shards, files, root } = manifestWrite(updated, previous);
+  const tempRootPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.manifest.tmp`;
+  const shouldKeepPrevious = Boolean(manifestShards.get(previous) && previous.version === MANIFEST_VERSION);
+  const tempPrevPath = shouldKeepPrevious
+    ? `${previousManifestPath(directory)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.link.tmp`
+    : null;
+  let prevPrepared = false;
+  try {
+    await Promise.all([
+      ...files.map((file) => writeAtomic(inDirectory(file.name, directory), file.raw, 'shard.tmp')),
+      fs.writeFile(tempRootPath, root, 'utf8'),
+      ...(tempPrevPath
+        ? [
+            preparePreviousLinkAsync(tempPrevPath, filePath).then((ok) => {
+              prevPrepared = ok;
+            }),
+          ]
+        : []),
+    ]);
+    const stillCommitted = !pending.syncCommitted && (await isCommittedManifestAsync(previous));
+    if (pending.syncCommitted || !stillCommitted) {
+      await Promise.all([
+        fs.rm(tempRootPath, { force: true }).catch(() => {}),
+        ...(tempPrevPath ? [fs.rm(tempPrevPath, { force: true }).catch(() => {})] : []),
+      ]);
+      return false;
+    }
+    if (prevPrepared && tempPrevPath) {
+      try {
+        renameSync(tempPrevPath, previousManifestPath(directory));
+      } catch (error) {
+        if (error?.code !== 'ENOENT') console.warn('Could not keep the previous Orion threads manifest', error);
+        try {
+          rmSync(tempPrevPath, { force: true });
+        } catch {}
+      }
+    }
+    renameSync(tempRootPath, filePath);
+    committed(filePath, updated, shards, () => statSync(filePath));
+    initializingStorage = false;
+    scheduleVersionCleanup(previous, updated, touchedIds);
+    return true;
+  } catch (error) {
+    await Promise.all([
+      fs.rm(tempRootPath, { force: true }).catch(() => {}),
+      ...(tempPrevPath ? [fs.rm(tempPrevPath, { force: true }).catch(() => {})] : []),
+    ]);
     throw error;
   }
 };
@@ -1802,8 +2334,9 @@ async function* patchWrites(normalized, manifest) {
   const directory = getThreadsDirectoryPath();
   for (const thread of normalized.upserts) {
     const previous = byId.get(thread.id) ?? null;
-    const prepared = await prepareTranscript(transcriptOfThread(thread), previous?.transcriptBytes);
-    yield splitThread(thread, directory, previous, prepared);
+    const ext = externalizeTranscriptBlobs(transcriptOfThread(thread));
+    const prepared = await prepareTranscript(ext.transcript, previous?.transcriptBytes);
+    yield splitThread(thread, directory, previous, prepared, ext);
   }
   for (const shell of normalized.shells) {
     const previous = byId.get(shell.id);
@@ -1884,21 +2417,30 @@ const writeThreadsPatchNow = async (patch, pending) => {
       pending.syncCommitted = false;
     }
     const metadata = [];
+    const directory = getThreadsDirectoryPath();
     for await (const write of patchWrites(normalized, manifest)) {
+      if (write.blobsToWrite?.size) {
+        for (const [hash, html] of write.blobsToWrite) await writeBlobFile(hash, html, directory);
+      }
       for (const file of write.files) await writeVersionFile(file.path, file.raw, file.suffix);
       metadata.push(write.entry);
     }
-    // The commit is synchronous, and only on top of the manifest the entries
-    // were computed from. If a synchronous save committed while these files
-    // were written, rebase: its threads keep its (newer) state, and the rest
-    // of this patch is computed again on top of it.
-    if (pending.syncCommitted || !isCommittedManifest(manifest)) {
+    // Only commit on top of the manifest the entries were computed from. If a
+    // synchronous save committed while files or staged manifest shards were
+    // written, rebase: its threads keep its (newer) state, and the rest of
+    // this patch is computed again on top of it.
+    if (pending.syncCommitted || !(await isCommittedManifestAsync(manifest))) {
       if (attempt >= REBASE_ATTEMPTS) throw new Error('Orion thread storage kept changing during a save.');
-      normalized = rebasePatch(normalized, manifest, readManifestFileSync());
+      normalized = rebasePatch(normalized, manifest, await readManifestFile());
       continue;
     }
     const updated = nextManifest(manifest, normalized, metadata);
-    commitManifestSync(updated, manifest, touchedIdsOf(normalized));
+    const didCommit = await commitManifestAsync(updated, manifest, touchedIdsOf(normalized), pending);
+    if (!didCommit) {
+      if (attempt >= REBASE_ATTEMPTS) throw new Error('Orion thread storage kept changing during a save.');
+      normalized = rebasePatch(normalized, manifest, await readManifestFile());
+      continue;
+    }
     return updated;
   }
 };
@@ -1907,7 +2449,11 @@ export const writeThreadsPatchSync = (patch) => {
   const normalized = normalizePatch(patch);
   const manifest = ensureManifestSync({ create: true });
   const metadata = [];
+  const directory = getThreadsDirectoryPath();
   for (const write of patchWritesSync(normalized, manifest)) {
+    if (write.blobsToWrite?.size) {
+      for (const [hash, html] of write.blobsToWrite) writeBlobFileSync(hash, html, directory);
+    }
     for (const file of write.files) writeVersionFileSync(file.path, file.raw, file.suffix.replace('.tmp', '.sync.tmp'));
     metadata.push(write.entry);
   }
@@ -1943,7 +2489,7 @@ export const reconcileInterruptedThreadsOnDisk = async (restartedAt = new Date()
   for (const entry of candidates) {
     let record = null;
     try {
-      record = await readEntry(entry);
+      record = assertThread(JSON.parse(await readEntryRaw(entry)));
     } catch (error) {
       console.warn(`Could not read interrupted Orion thread ${entry.id}`, error);
       continue;
@@ -2004,7 +2550,12 @@ export const readThreadsForSync = async (ids) => {
         entry = current;
         raw = await readThreadRawOf(entry);
       }
-      results.push({ thread: assertThread(JSON.parse(raw)), raw, version: syncVersionOf(entry) });
+      let thread = assertThread(JSON.parse(raw));
+      if (entry.blobs?.length) {
+        thread = await hydrateThreadBlobs(thread);
+        raw = JSON.stringify(thread);
+      }
+      results.push({ thread, raw, version: syncVersionOf(entry) });
     } catch (error) {
       results.push({ id, version: syncVersionOf(entry), error: error instanceof Error ? error.message : String(error) });
     }
@@ -2141,30 +2692,48 @@ const keepSearchTexts = () => {
 
 const searchKey = (entry) => `${entry.id}\u0000${entry.transcriptHash}`;
 
-// The search text of exactly the transcript version `entry` names: built
-// from that version's file when missing, never from a newer one (which would
-// file it under the wrong name). A version removed meanwhile is skipped; the
-// next search sees its replacement.
-const searchTextFor = async (entry) => {
+// Builds `{ searchText, excerptText }` from a raw transcript JSON string,
+// offloading large (>= 256 KiB) transcripts to the transcript worker thread.
+const buildSearchData = async (raw) => {
+  const offThread = await indexTranscriptSearch(raw);
+  if (offThread) return offThread;
+  const parsed = JSON.parse(raw);
+  return {
+    searchText: searchTextOf(parsed),
+    excerptText: excerptTextOf(parsed),
+  };
+};
+
+// The search text (and optionally excerpt lines) of exactly the transcript
+// version `entry` names: read from its `.v3.search` sidecar when present, or
+// built from that version's transcript file (off-thread for large transcripts)
+// when missing. Never reads a newer version under an older hash.
+const searchDataFor = async (entry, { needExcerpts = false } = {}) => {
   if (!entry.transcriptHash) return null;
   const key = searchKey(entry);
-  const cached = cachedSearchText(key);
-  if (cached !== undefined) return cached;
+  if (!needExcerpts) {
+    const cached = cachedSearchText(key);
+    if (cached !== undefined) return { searchText: cached, excerptText: null };
+  }
   const filePath = inDirectory(searchFileName(entry.id, entry.transcriptHash));
-  let text;
+  let parsed = null;
   try {
-    text = await fs.readFile(filePath, 'utf8');
-  } catch {
+    parsed = parseSearchFile(await fs.readFile(filePath, 'utf8'));
+  } catch {}
+  if (!parsed) {
     try {
-      text = searchTextOf(JSON.parse(await readTranscriptRawOf(entry)));
+      const raw = await readTranscriptRawOf(entry);
+      parsed = await buildSearchData(raw);
     } catch {
       return null;
     }
-    await writeAtomic(filePath, text, 'search.tmp').catch(() => {});
+    await writeAtomic(filePath, formatSearchFile(parsed.searchText, parsed.excerptText), 'search.tmp').catch(() => {});
   }
-  rememberSearchText(key, text);
-  return text;
+  rememberSearchText(key, parsed.searchText);
+  return parsed;
 };
+
+const searchTextFor = async (entry) => (await searchDataFor(entry, { needExcerpts: false }))?.searchText ?? null;
 
 // Every stored thread's search text in turn, a few at a time: `visit` sees
 // each one and nothing keeps it beyond the bounded cache. Stops early (and
@@ -2238,7 +2807,7 @@ export const searchThreadBodies = async ({ tokens = [] } = {}) => {
   return { tokens: wanted, scores: results };
 };
 
-/** The excerpt each listed thread shows in search results (transcriptExcerpt), by id. */
+/** The excerpt each listed thread shows in search results, served from `.v3.search` without parsing `.transcript.json`. */
 export const searchThreadExcerpts = async ({ items = [] } = {}) => {
   const manifest = await ensureManifest();
   const byId = entriesById(manifest);
@@ -2248,18 +2817,19 @@ export const searchThreadExcerpts = async ({ items = [] } = {}) => {
     const entry = typeof item?.id === 'string' ? byId.get(item.id) : undefined;
     if (!entry) return;
     try {
-      // The cached per-message lines belong to this version: use them only
-      // with this version's messages (a newer one is read without them).
-      let transcript;
-      let body;
-      try {
-        transcript = JSON.parse(await readTranscriptRawOf(entry));
-        body = cachedSearchText(searchKey(entry))?.split('\n');
-      } catch (error) {
-        if (error?.code !== 'ENOENT') throw error;
-        transcript = await readEntryTranscript(entry);
+      let data = await searchDataFor(entry, { needExcerpts: true });
+      if (!data) {
+        const replacement = entriesById(await ensureManifest()).get(entry.id);
+        if (replacement && replacement.hash !== entry.hash) {
+          data = await searchDataFor(replacement, { needExcerpts: true });
+        }
       }
-      excerpts[entry.id] = transcriptExcerpt(transcript.messages, searchTokens(item.tokens), body);
+      if (!data) return;
+      excerpts[entry.id] = transcriptExcerptFromLines(
+        data.excerptText.split('\n'),
+        searchTokens(item.tokens),
+        data.searchText.split('\n')
+      );
     } catch {}
   });
   return excerpts;
@@ -2324,7 +2894,7 @@ export const readThreadRecovery = async () => {
       recovered.set(record.id, record);
       continue;
     }
-    const { hash } = serializedTranscript(transcriptOfThread(record));
+    const { hash } = serializedTranscript(externalizeTranscriptBlobs(transcriptOfThread(record)).transcript);
     if (existing.transcriptHash === hash) continue;
     const id = 'recovered-' + sha256(record.id + ':' + hash);
     if (byId.has(id) || recovered.has(id)) continue;
@@ -2343,6 +2913,9 @@ export const clearThreadsStorage = async () => {
   shardCache = new Map();
   retainedPrevious = null;
   damagedVersionFiles.clear();
+  knownBlobs.clear();
+  damagedBlobs.clear();
+  recentLiveBlobs.clear();
   if (sweepTimer) {
     clearTimeout(sweepTimer);
     sweepTimer = null;
@@ -2365,6 +2938,9 @@ export const resetThreadStorageStateForTests = () => {
   reportedDamage = false;
   retainedPrevious = null;
   damagedVersionFiles.clear();
+  knownBlobs.clear();
+  damagedBlobs.clear();
+  recentLiveBlobs.clear();
   if (legacyRetirement) clearTimeout(legacyRetirement);
   legacyRetirement = null;
   if (sweepTimer) clearTimeout(sweepTimer);

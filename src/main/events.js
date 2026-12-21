@@ -4,9 +4,19 @@ import { createAgentChunkBatcher } from './chunk-batcher.js';
 
 const require = createRequire(import.meta.url);
 let getWindowsImpl = null;
+let activityBlobExternalizer = null;
 
 export const setEventWindowProvider = (provider) => {
   getWindowsImpl = typeof provider === 'function' ? provider : null;
+};
+
+/**
+ * Registers a synchronous transform applied only to the local renderer copy
+ * of redacted `agent:turnEvent` payloads (e.g. externalizing large HTML blobs
+ * while keeping remote-control listener events self-contained).
+ */
+export const setActivityBlobExternalizer = (fn) => {
+  activityBlobExternalizer = typeof fn === 'function' ? fn : null;
 };
 
 export const getAppWindows = () => {
@@ -78,7 +88,8 @@ const PRE_FLUSH_EVENT_TYPES = new Set(['done', 'error']);
 const deliverAgentEvent = (webContents, rawEvent) => {
   const event = redactSecrets(rawEvent);
   if (webContents && !webContents.isDestroyed()) {
-    webContents.send('agent:turnEvent', event);
+    const localEvent = activityBlobExternalizer ? activityBlobExternalizer(event) : event;
+    webContents.send('agent:turnEvent', localEvent);
   }
   notifyAgentEventListeners(event);
 };

@@ -28,6 +28,8 @@ const DATA_IMAGE_PREFIX = /^\s*data:image\//i;
 const PRE_EDIT_MAX_BYTES = 1024 * 1024;
 const DIFF_MAX_CHANGED_LINES = 1000;
 const DIFF_MAX_TEXT_BYTES = 256 * 1024;
+export const DIFF_MAX_PATCH_CHARS = 64 * 1024;
+export const DIFF_PATCH_TRUNCATED = '\n… (diff truncated)';
 const DIFF_CONTEXT_LINES = 3;
 
 const isHighSurrogate = (code) => code >= 0xd800 && code <= 0xdbff;
@@ -55,6 +57,21 @@ const sliceTailSafe = (text, maxLength) => {
     start += 1;
   }
   return copyBoundedText(text.slice(start));
+};
+
+/** Bounds a unified diff patch to `limit` chars (head-preserving, UTF-16 & line-boundary safe). */
+export const boundDiffPatch = (patch, limit = DIFF_MAX_PATCH_CHARS) => {
+  if (typeof patch !== 'string') return '';
+  const cap = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : DIFF_MAX_PATCH_CHARS;
+  if (patch.length <= cap) return patch;
+  if (cap <= DIFF_PATCH_TRUNCATED.length) return DIFF_PATCH_TRUNCATED.slice(0, cap);
+  const headBudget = cap - DIFF_PATCH_TRUNCATED.length;
+  let head = sliceHeadSafe(patch, headBudget);
+  const lastNewline = head.lastIndexOf('\n');
+  if (lastNewline >= Math.floor(headBudget * 0.75)) {
+    head = head.slice(0, lastNewline);
+  }
+  return `${head}${DIFF_PATCH_TRUNCATED}`;
 };
 
 /** Bounds a command line by keeping its head (UTF-16 high-surrogate safe). */
@@ -845,7 +862,7 @@ export const antigravityEditDiff = ({
       path: resolvedPath,
       additions,
       deletions,
-      patch: `--- ${resolvedPath}\n+++ ${resolvedPath}\n${hunks.join('\n')}`,
+      patch: boundDiffPatch(`--- ${resolvedPath}\n+++ ${resolvedPath}\n${hunks.join('\n')}`),
       snippetOnly: false,
     };
   }
@@ -871,7 +888,7 @@ export const antigravityEditDiff = ({
     path: resolvedPath,
     additions: totalAdditions,
     deletions: totalDeletions,
-    patch: `--- ${resolvedPath}\n+++ ${resolvedPath}\n${allHunks.join('\n')}`,
+    patch: boundDiffPatch(`--- ${resolvedPath}\n+++ ${resolvedPath}\n${allHunks.join('\n')}`),
     snippetOnly: true,
   };
 };
@@ -1031,7 +1048,7 @@ export const extractAntigravityContentDiff = (
     }
   }
 
-  const patch = patchAvailable && filePatches.length > 0 ? filePatches.join('\n') : null;
+  const patch = patchAvailable && filePatches.length > 0 ? boundDiffPatch(filePatches.join('\n')) : null;
   return {
     path: groups[0].path,
     fileCount: groups.length,

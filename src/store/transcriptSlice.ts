@@ -1,6 +1,11 @@
 import type { AgentActivity, BtwExchange, Message, OrionSliceCreator, OrionState } from './types';
 import { mapMessage, SUMMARY_MESSAGE_FIELDS } from './defaults';
 import { transcriptChange } from './persistence';
+import {
+  appendBoundedActivityDetail,
+  clampActivityDetailTail,
+  MAX_ACTIVITY_DETAIL_CHARS,
+} from '../app/activityBuffer';
 
 export type TranscriptSlice = Pick<
   OrionState,
@@ -106,7 +111,16 @@ export const createTranscriptSlice: OrionSliceCreator<TranscriptSlice> = (set) =
                 }
               }
               if (detailDelta) {
-                updated.detail = `${existing.detail ?? ''}${detailDelta}`;
+                updated.detail = appendBoundedActivityDetail(
+                  activityFields.detail !== undefined ? activityFields.detail : existing.detail,
+                  detailDelta
+                );
+              } else if (
+                updated.type === 'thought' &&
+                typeof updated.detail === 'string' &&
+                updated.detail.length > MAX_ACTIVITY_DETAIL_CHARS
+              ) {
+                updated.detail = clampActivityDetailTail(updated.detail);
               }
               updated.ts = nowIso;
               updated.contentOffset = existing.contentOffset;
@@ -115,9 +129,16 @@ export const createTranscriptSlice: OrionSliceCreator<TranscriptSlice> = (set) =
               return { ...message, activities: nextActivities };
             }
 
+            const initialDetail = detailDelta
+              ? appendBoundedActivityDetail(activity.detail, detailDelta)
+              : activityFields.type === 'thought' &&
+                  typeof activityFields.detail === 'string' &&
+                  activityFields.detail.length > MAX_ACTIVITY_DETAIL_CHARS
+                ? clampActivityDetailTail(activityFields.detail)
+                : activityFields.detail;
             const nextActivity: AgentActivity = {
               ...activityFields,
-              ...(detailDelta ? { detail: `${activity.detail ?? ''}${detailDelta}` } : {}),
+              ...(initialDetail !== undefined ? { detail: initialDetail } : {}),
               id: crypto.randomUUID(),
               ts: nowIso,
               contentOffset: message.content.length,

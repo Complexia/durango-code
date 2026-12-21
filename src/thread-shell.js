@@ -370,6 +370,33 @@ const excerptAround = (source, index) => {
 
 const flattenText = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
+/** Single-line flattened content of one message, stored alongside search text for zero-parse excerpts. */
+export const messageExcerptText = (message) => flattenText(message?.content);
+
+/**
+ * Computes a search result excerpt directly from precomputed per-message
+ * `excerptLines` (`messageExcerptText`) and normalized `bodyLines`
+ * (`messageSearchText`), avoiding reading or parsing `.transcript.json`.
+ */
+export const transcriptExcerptFromLines = (excerptLines, tokens, bodyLines) => {
+  const count = Array.isArray(excerptLines) ? excerptLines.length : 0;
+  for (const token of tokens) {
+    if (token.length < 2) continue;
+    for (let index = count - 1; index >= 0; index -= 1) {
+      const bodyLine = bodyLines ? (bodyLines[index] ?? '') : normalizeSearchText(excerptLines[index] ?? '');
+      if (!bodyLine.includes(token)) continue;
+      const source = excerptLines[index] ?? '';
+      const hit = source.toLowerCase().indexOf(token);
+      if (hit !== -1) return excerptAround(source, hit);
+    }
+  }
+  for (let index = count - 1; index >= 0; index -= 1) {
+    const source = excerptLines[index] ?? '';
+    if (source) return excerptAround(source, 0);
+  }
+  return null;
+};
+
 /**
  * The line a search result shows under a thread: where the transcript matched
  * one of `tokens` (the newest mention), else the newest message. `body` is

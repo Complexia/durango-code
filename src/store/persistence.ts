@@ -190,6 +190,9 @@ if (typeof window !== 'undefined') {
 // Threads are excluded from the persisted store above and live in sharded
 // storage (main/thread-storage.js) on a slower save cadence.
 let threadsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let threadsSaveScheduledAt = 0;
+let threadsSaveDelayMs = 0;
+let threadsSaveSizedIds: Set<string> | null = null;
 let threadsSaveFlush: Promise<boolean> | null = null;
 // Thread ids whose transcript changed since it was last handed to main.
 const dirtyTranscripts = new Set<string>();
@@ -223,6 +226,9 @@ const cancelQueuedThreadsSave = () => {
     clearTimeout(threadsSaveTimer);
     threadsSaveTimer = null;
   }
+  threadsSaveScheduledAt = 0;
+  threadsSaveDelayMs = 0;
+  threadsSaveSizedIds = null;
 };
 
 type PersistedThreadShells = { version: 2; present: boolean; shells: Thread[]; threads: ThreadRecord[] };
@@ -992,13 +998,155 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
 // Throttled threads saver
 
 const THREADS_SAVE_MS = 5000;
+const THREADS_SAVE_LARGE_RUNNING_MS = 15_000;
+const THREADS_SAVE_HUGE_RUNNING_MS = 30_000;
+const LARGE_RUNNING_TRANSCRIPT_BYTES = 512 * 1024;
+const HUGE_RUNNING_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
+
+// Fast capped size estimator for deciding adaptive autosave backoff during
+// active streaming. Stops scanning once `HUGE_RUNNING_TRANSCRIPT_BYTES` is hit.
+const approxTranscriptSaveBytes = (transcript: ThreadTranscript | undefined): number => {
+  if (!transcript) return 0;
+  let bytes = 0;
+  for (const msg of transcript.messages ?? []) {
+    bytes += 128 + (msg.content?.length ?? 0);
+    if (bytes >= HUGE_RUNNING_TRANSCRIPT_BYTES) return bytes;
+    for (const act of msg.activities ?? []) {
+      bytes +=
+        128 +
+        (act.detail?.length ?? 0) +
+        (act.input?.length ?? 0) +
+        (act.output?.length ?? 0) +
+        (act.diff?.patch?.length ?? 0) +
+        (act.visual?.html?.length ?? 0) +
+        (act.mcpApp?.inlineHtml?.length ?? 0);
+      if (bytes >= HUGE_RUNNING_TRANSCRIPT_BYTES) return bytes;
+    }
+  }
+  return bytes;
+};
+
+/**
+ * Adaptive debounce delay for autosaving dirty threads:
+ * - Blocked persistence: 1s (recovery journal cadence).
+ * - Shell edits, deletes, order changes, idle/finished threads, or small
+ *   transcripts (< 512 KiB): standard 5s.
+ * - Large actively-running transcripts only: 15s (>= 512 KiB) or 30s (>= 2 MiB)
+ *   to avoid repeatedly cloning and rewriting multi-MB files every 5s.
+ */
+export const computeThreadsSaveDelayMs = ({
+  blocked,
+  dirtyTranscriptIds,
+  dirtyShellCount,
+  pendingDeleteCount,
+  hasPendingOrder,
+  threads,
+  transcripts,
+}: {
+  blocked: boolean;
+  dirtyTranscriptIds: Iterable<string>;
+  dirtyShellCount: number;
+  pendingDeleteCount: number;
+  hasPendingOrder: boolean;
+  threads: Thread[];
+  transcripts: Record<string, ThreadTranscript>;
+}): number => {
+  if (blocked) return 1000;
+  if (dirtyShellCount > 0 || pendingDeleteCount > 0 || hasPendingOrder) return THREADS_SAVE_MS;
+  let count = 0;
+  let maxBytes = 0;
+  for (const id of dirtyTranscriptIds) {
+    count += 1;
+    const shell = findThread(threads, id);
+    // Any finished/idle thread (or missing shell) flushes at the normal 5s cadence.
+    if (!shell || shell.status !== 'running') return THREADS_SAVE_MS;
+    const size = approxTranscriptSaveBytes(transcripts[id]);
+    if (size < LARGE_RUNNING_TRANSCRIPT_BYTES) return THREADS_SAVE_MS;
+    if (size > maxBytes) maxBytes = size;
+  }
+  if (count === 0) return THREADS_SAVE_MS;
+  if (maxBytes >= HUGE_RUNNING_TRANSCRIPT_BYTES) return THREADS_SAVE_HUGE_RUNNING_MS;
+  return THREADS_SAVE_LARGE_RUNNING_MS;
+};
 
 const scheduleThreadsSave = () => {
-  if (threadsSaveTimer !== null) return;
+  if (threadsSaveTimer !== null) {
+    // Fast-path: already scheduled at the minimum delay for the current mode.
+    if (threadsPersistenceBlocked ? threadsSaveDelayMs <= 1000 : threadsSaveDelayMs <= THREADS_SAVE_MS) {
+      return;
+    }
+    // Backed-off timer (> 5s): check cheap shorteners first so 60ms streaming
+    // chunks on an already-sized large running thread never rescan 2 MiB of
+    // messages on every tick.
+    const state = getStore().getState();
+    const cheapShorten =
+      threadsPersistenceBlocked ||
+      dirtyShells.size > 0 ||
+      pendingThreadDeletes.size > 0 ||
+      pendingThreadOrder;
+    let hasNewDirtyId = false;
+    let anyNotRunning = false;
+    if (!cheapShorten) {
+      for (const id of dirtyTranscripts) {
+        const shell = findThread(state.threads, id);
+        if (!shell || shell.status !== 'running') {
+          anyNotRunning = true;
+          break;
+        }
+        if (!threadsSaveSizedIds?.has(id)) {
+          hasNewDirtyId = true;
+        }
+      }
+      if (!anyNotRunning && !hasNewDirtyId) return;
+    }
+    const nextDelayMs = computeThreadsSaveDelayMs({
+      blocked: threadsPersistenceBlocked,
+      dirtyTranscriptIds: dirtyTranscripts,
+      dirtyShellCount: dirtyShells.size,
+      pendingDeleteCount: pendingThreadDeletes.size,
+      hasPendingOrder: pendingThreadOrder,
+      threads: state.threads,
+      transcripts: state.transcripts,
+    });
+    if (nextDelayMs >= threadsSaveDelayMs) {
+      threadsSaveSizedIds = new Set(dirtyTranscripts);
+      return;
+    }
+    const elapsed = Math.max(0, Date.now() - threadsSaveScheduledAt);
+    const remaining = Math.max(0, nextDelayMs - elapsed);
+    clearTimeout(threadsSaveTimer);
+    threadsSaveDelayMs = nextDelayMs;
+    threadsSaveSizedIds = nextDelayMs > THREADS_SAVE_MS ? new Set(dirtyTranscripts) : null;
+    threadsSaveTimer = setTimeout(() => {
+      threadsSaveTimer = null;
+      threadsSaveScheduledAt = 0;
+      threadsSaveDelayMs = 0;
+      threadsSaveSizedIds = null;
+      flushThreadsSave();
+    }, remaining);
+    (threadsSaveTimer as { unref?: () => void } | null)?.unref?.();
+    return;
+  }
+  const state = getStore().getState();
+  const nextDelayMs = computeThreadsSaveDelayMs({
+    blocked: threadsPersistenceBlocked,
+    dirtyTranscriptIds: dirtyTranscripts,
+    dirtyShellCount: dirtyShells.size,
+    pendingDeleteCount: pendingThreadDeletes.size,
+    hasPendingOrder: pendingThreadOrder,
+    threads: state.threads,
+    transcripts: state.transcripts,
+  });
+  threadsSaveScheduledAt = Date.now();
+  threadsSaveDelayMs = nextDelayMs;
+  threadsSaveSizedIds = nextDelayMs > THREADS_SAVE_MS ? new Set(dirtyTranscripts) : null;
   threadsSaveTimer = setTimeout(() => {
     threadsSaveTimer = null;
+    threadsSaveScheduledAt = 0;
+    threadsSaveDelayMs = 0;
+    threadsSaveSizedIds = null;
     flushThreadsSave();
-  }, threadsPersistenceBlocked ? 1000 : THREADS_SAVE_MS);
+  }, nextDelayMs);
   (threadsSaveTimer as { unref?: () => void } | null)?.unref?.();
 };
 

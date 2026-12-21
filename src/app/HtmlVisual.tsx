@@ -68,6 +68,10 @@ const ToolButton: React.FC<{ label: string; onClick: () => void; children: React
 
 type FrameProps = {
   visual: AgentVisual;
+  html: string | null;
+  loadingHtml: boolean;
+  htmlError: string | null;
+  active: boolean;
   expanded: boolean;
   onExpand: () => void;
   onCollapse: () => void;
@@ -90,6 +94,10 @@ type FrameProps = {
  */
 const VisualFrame: React.FC<FrameProps> = ({
   visual,
+  html,
+  loadingHtml,
+  htmlError,
+  active,
   expanded,
   onExpand,
   onCollapse,
@@ -106,12 +114,11 @@ const VisualFrame: React.FC<FrameProps> = ({
   const loads = useRef(0);
   const [autoHeight, setAutoHeight] = useState(visual.height ?? VISUAL_AUTO_INITIAL_HEIGHT);
   const [navigatedAway, setNavigatedAway] = useState(false);
-  const { ref: holderRef, near } = useNearViewport<HTMLDivElement>();
   const headingId = useId();
-  const srcDoc = useMemo(() => buildVisualDocument(visual.html, readTheme()), [visual.html]);
+  const srcDoc = useMemo(() => (html ? buildVisualDocument(html, readTheme()) : null), [html]);
 
   useEffect(() => {
-    if (!near) return undefined;
+    if (!active) return undefined;
     const onMessage = (event: MessageEvent) => {
       // Only this frame's window; other frames and the app itself are ignored.
       if (!frameRef.current || event.source !== frameRef.current.contentWindow) return;
@@ -125,7 +132,7 @@ const VisualFrame: React.FC<FrameProps> = ({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [near, expanded, onCollapse, onError, onLink]);
+  }, [active, expanded, onCollapse, onError, onLink]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -204,11 +211,10 @@ const VisualFrame: React.FC<FrameProps> = ({
         </div>
       )}
       <div
-        ref={holderRef}
         className={expanded ? 'relative min-h-0 w-full flex-1 overflow-hidden' : 'relative w-full overflow-hidden'}
         style={height !== undefined ? { height } : undefined}
       >
-        {near && !navigatedAway ? (
+        {active && !navigatedAway && srcDoc ? (
           <iframe
             ref={frameRef}
             title={visual.title}
@@ -227,8 +233,16 @@ const VisualFrame: React.FC<FrameProps> = ({
           <div role="note" className="grid h-full w-full place-items-center p-4 text-center text-[12px] text-[#a0a0a8]">
             This visual tried to navigate away and was stopped. Use Reload to run it again.
           </div>
+        ) : htmlError ? (
+          <div role="note" className="grid h-full w-full place-items-center p-4 text-center text-[12px] text-[#a0a0a8]">
+            {htmlError}
+          </div>
         ) : (
-          <div className="h-full w-full animate-pulse rounded-lg bg-white/[0.03]" aria-hidden />
+          <div
+            className="h-full w-full animate-pulse rounded-lg bg-white/[0.03]"
+            aria-hidden={!loadingHtml}
+            aria-busy={loadingHtml || undefined}
+          />
         )}
       </div>
       {linkPrompt}
@@ -257,6 +271,47 @@ export const HtmlVisual: React.FC<{ visual: AgentVisual }> = React.memo(({ visua
   // clicking anything, so it only opens from this prompt, on a real click in
   // the app; a newer ask replaces an older one.
   const [pendingLink, setPendingLink] = useState<string | null>(null);
+  const { ref: holderRef, near } = useNearViewport<HTMLDivElement>();
+  const [blobState, setBlobState] = useState<{
+    hash: string | null;
+    html: string | null;
+    error: string | null;
+  }>({ hash: null, html: null, error: null });
+
+  const inlineHtml = typeof visual.html === 'string' && visual.html.length > 0 ? visual.html : null;
+  const blobHash = !inlineHtml && typeof visual.htmlBlob === 'string' && visual.htmlBlob ? visual.htmlBlob : null;
+  const shouldLoadBlob = Boolean(blobHash && (near || sourceOpen || expanded));
+
+  useEffect(() => {
+    if (!shouldLoadBlob || !blobHash) return undefined;
+    if (blobState.hash === blobHash && blobState.html !== null) return undefined;
+    let cancelled = false;
+    const reader = window.orion?.readThreadBlob;
+    if (!reader) {
+      setBlobState({ hash: blobHash, html: null, error: 'Saved visual blob loader is unavailable.' });
+      return undefined;
+    }
+    void reader(blobHash)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.ok && typeof res.html === 'string' && res.html.length > 0) {
+          setBlobState({ hash: blobHash, html: res.html, error: null });
+        } else {
+          setBlobState({ hash: blobHash, html: null, error: 'Could not load this saved visual.' });
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setBlobState({ hash: blobHash, html: null, error: 'Could not load this saved visual.' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldLoadBlob, blobHash, runKey]);
+
+  const resolvedHtml = inlineHtml ?? (blobState.hash === blobHash ? blobState.html : null);
+  const htmlError = inlineHtml ? null : blobState.hash === blobHash ? blobState.error : null;
+  const loadingHtml = Boolean(blobHash && shouldLoadBlob && resolvedHtml === null && htmlError === null);
 
   const onError = useCallback((message: string) => {
     setErrors((current) => {
@@ -268,8 +323,9 @@ export const HtmlVisual: React.FC<{ visual: AgentVisual }> = React.memo(({ visua
   }, []);
   const reload = useCallback(() => {
     setErrors({ shown: [], more: 0 });
+    if (blobHash) setBlobState({ hash: null, html: null, error: null });
     setRunKey((key) => key + 1);
-  }, []);
+  }, [blobHash]);
   const collapse = useCallback(() => setExpanded(false), []);
   const expand = useCallback(() => setExpanded(true), []);
   const toggleSource = useCallback(() => setSourceOpen((open) => !open), []);
@@ -279,17 +335,22 @@ export const HtmlVisual: React.FC<{ visual: AgentVisual }> = React.memo(({ visua
     setPendingLink(null);
   }, [pendingLink]);
   const copySource = useCallback(() => {
-    void navigator.clipboard?.writeText(visual.html).then(() => {
+    if (!resolvedHtml) return;
+    void navigator.clipboard?.writeText(resolvedHtml).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     });
-  }, [visual.html]);
+  }, [resolvedHtml]);
 
   return (
-    <div className="html-visual my-2" data-testid="html-visual">
+    <div ref={holderRef} className="html-visual my-2" data-testid="html-visual">
       <VisualFrame
         key={runKey}
         visual={visual}
+        html={resolvedHtml}
+        loadingHtml={loadingHtml}
+        htmlError={htmlError}
+        active={near || expanded}
         expanded={expanded}
         onExpand={expand}
         onCollapse={collapse}
@@ -341,7 +402,7 @@ export const HtmlVisual: React.FC<{ visual: AgentVisual }> = React.memo(({ visua
             </ToolButton>
           </div>
           <pre className="max-h-[360px] overflow-auto p-3 font-mono text-[11.5px] leading-relaxed text-[#cfcfd4]">
-            <code>{visual.html}</code>
+            <code>{resolvedHtml ?? (loadingHtml ? 'Loading source…' : htmlError ?? '')}</code>
           </pre>
         </div>
       ) : null}

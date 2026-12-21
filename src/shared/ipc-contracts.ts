@@ -57,6 +57,7 @@ export const IPC_CHANNELS = {
     threadSearchExcerpts: 'storage:threadSearchExcerpts',
     warmThreadSearch: 'storage:warmThreadSearch',
     loadThreadsBatch: 'storage:loadThreadsBatch',
+    readThreadBlob: 'storage:readThreadBlob',
     saveThreads: 'storage:saveThreads',
     saveThreadsSync: 'storage:saveThreadsSync',
     saveThreadRecoverySync: 'storage:saveThreadRecoverySync',

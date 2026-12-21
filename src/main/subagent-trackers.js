@@ -5,6 +5,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { emitAgentEvent } from './events.js';
+import { appendBoundedReasoningDelta } from './reasoning-stream.js';
 import { codexPlanActivity, extractActivitiesFromJsonEvent, formatToolInput, formatToolOutput, stringifySummary } from './stream-adapters.js';
 
 // ---------------------------------------------------------------------------
@@ -193,7 +194,7 @@ export const createSubagentTracker = ({
     },
     reasoning: (delta) => {
       if (!delta) return;
-      sub.pendingReasoning = `${sub.pendingReasoning}${delta}`;
+      sub.pendingReasoning = appendBoundedReasoningDelta(sub.pendingReasoning, delta);
       const elapsed = Date.now() - sub.lastReasoningAt;
       if (elapsed >= SUBAGENT_REASONING_EMIT_MS) {
         sub.lastReasoningAt = Date.now();

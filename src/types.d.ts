@@ -2117,6 +2117,8 @@ type OrionCodexBrowserIntegrationStatus = {
       loadThreadSync: (id: string) => { ok: boolean; value?: string | null };
       /** Stored transcripts by id, in bounded batches, as JSON text. */
       loadThreadsBatch: (input: { ids: string[]; maxBytes?: number }) => Promise<{ ok: boolean; value?: string }>;
+      /** Reads an externalized content-addressed HTML blob (visual / MCP App inline HTML) by SHA-256 hash. */
+      readThreadBlob: (hash: string) => Promise<{ ok: boolean; html?: string | null }>;
       /** Transcript match scores per query token, by thread id (threads that matched any token). */
       /**
        * Scores per thread, aligned with `tokens` (the request's tokens main

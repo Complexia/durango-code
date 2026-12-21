@@ -22,6 +22,7 @@ import { getClaudeConnectorsFilePath } from './paths.js';
 import { existsSync } from 'node:fs';
 import crypto from 'node:crypto';
 import { emitAgentEvent, getAppWindows } from './events.js';
+import { appendBoundedReasoningDelta } from './reasoning-stream.js';
 import { recordClaudeRateLimit } from './usage-limits.js';
 import { extractSkillNameFromActivity, recordSkillUsage } from './skills-usage.js';
 import { captureGitChangeSnapshot, summarizeChangedFilesWithSnapshot } from './git-utils.js';
@@ -2494,7 +2495,7 @@ export const handleClaudeSessionMessage = async (session, message) => {
   const reasoningDelta = extractClaudeReasoningFromJsonEvent(message, turn.streamContext);
   if (reasoningDelta && (turn.reasoningActive || reasoningDelta.trim())) {
     turn.reasoningActive = true;
-    turn.pendingReasoning = `${turn.pendingReasoning}${reasoningDelta}`;
+    turn.pendingReasoning = appendBoundedReasoningDelta(turn.pendingReasoning, reasoningDelta);
     queueClaudeTurnReasoning(session, turn);
   }
 

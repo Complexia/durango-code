@@ -11,8 +11,11 @@ app.setPath('userData', testDataDir);
 try {
   const { getThreadsDirectoryPath, getThreadsFilePath } = await import('../src/main/paths.js');
   const {
+    BLOB_EXTERNALIZE_MIN_CHARS,
     clearThreadsStorage,
+    externalizeActivityHtmlBlobsSync,
     readAllThreads,
+    readThreadBlob,
     readThreadById,
     readThreadsIndex,
     reconcileInterruptedThreadsOnDisk,
@@ -677,7 +680,7 @@ try {
   assert.ok(names.includes(uncommitted), 'a fresh unreferenced file is kept: it may belong to a save in flight');
   assert.ok(names.includes('stray.123.transcript.tmp'), 'temp files of writes in flight are left alone');
   assert.ok(!names.includes(staleTemp), 'a temp file an old failed write left is removed');
-  assert.ok(names.some((name) => /\.[0-9a-f]{64}\.v2\.search$/.test(name)), 'search texts are built');
+  assert.ok(names.some((name) => /\.[0-9a-f]{64}\.v3\.search$/.test(name)), 'search texts are built');
   // Running again changes nothing.
   resetThreadStorageStateForTests();
   assert.deepEqual(await readThreadsIndex(), JSON.parse(JSON.stringify(migrated)), 'the migration runs once');
@@ -978,6 +981,299 @@ try {
 
     // Calling reconciliation a second time is a fast no-op.
     assert.deepEqual(await reconcileInterruptedThreadsOnDisk(restartedAt), []);
+
+    await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+  }
+
+  // --- Wave 2 #6: Zero-parse .v3.search excerpts (including off-thread >= 256 KiB indexing)
+  // and legacy .v2.search cleanup.
+  {
+    const bigPadding = 'x'.repeat(280 * 1024);
+    const largeSearchThread = {
+      ...first,
+      id: 'thread-v3-search-large',
+      title: 'Large search thread',
+      messages: [
+        { id: 'm1', role: 'user', content: 'Earlier question about quantum telemetry', ts: '2026-08-04T00:00:01.000Z' },
+        {
+          id: 'm2',
+          role: 'agent',
+          content: 'Found the root cause: nebula-checksum mismatch in shard loader.',
+          activities: [{ id: 'a1', type: 'tool', title: 'Read', output: bigPadding, ts: '2026-08-04T00:00:02.000Z' }],
+          ts: '2026-08-04T00:00:02.000Z',
+        },
+      ],
+    };
+    await writeThreadsPatch({ version: 2, upserts: [largeSearchThread], deletes: [] });
+    const largeEntry = await entryOf(largeSearchThread.id);
+    assert.ok(largeEntry.transcriptBytes >= 256 * 1024, 'fixture exceeds off-thread worker threshold');
+
+    // First search builds .v3.search via the off-thread worker.
+    const bodyRes = await searchThreadBodies({ tokens: ['nebula-checksum'] });
+    assert.deepEqual(bodyRes.scores[largeSearchThread.id], [18]);
+    const v3SearchPath = fileOf(`${encode(largeSearchThread.id)}.${largeEntry.transcriptHash}.v3.search`);
+    await fs.access(v3SearchPath);
+
+    // Make .transcript.json unreadable: searchThreadExcerpts must serve purely from .v3.search!
+    const largeTranscriptFile = transcriptPath(largeEntry);
+    await fs.chmod(largeTranscriptFile, 0o000);
+    try {
+      const excerpts = await searchThreadExcerpts({
+        items: [{ id: largeSearchThread.id, tokens: ['nebula-checksum'] }],
+      });
+      assert.match(excerpts[largeSearchThread.id], /nebula-checksum mismatch in shard loader/);
+      const fallbackExcerpts = await searchThreadExcerpts({
+        items: [{ id: largeSearchThread.id, tokens: ['nonexistent-xyz'] }],
+      });
+      assert.match(fallbackExcerpts[largeSearchThread.id], /Found the root cause/);
+    } finally {
+      await fs.chmod(largeTranscriptFile, 0o644);
+    }
+
+    // Legacy .v2.search files are cleaned up on sweep even when young.
+    const legacyV2Search = fileOf(`${encode(largeSearchThread.id)}.${largeEntry.transcriptHash}.v2.search`);
+    await fs.writeFile(legacyV2Search, 'legacy v2 text', 'utf8');
+    resetThreadStorageStateForTests();
+    await sweepUnreferencedFilesNow();
+    await assert.rejects(fs.access(legacyV2Search), 'legacy .v2.search file should be swept');
+    await fs.access(v3SearchPath);
+
+    await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+  }
+
+  // --- Wave 2 #6: Content-addressed HTML blob externalization, hydration, refcount GC & recovery.
+  {
+    const largeVisualHtml = `<section><h1>Chart</h1><p>${'A'.repeat(BLOB_EXTERNALIZE_MIN_CHARS + 512)}</p></section>`;
+    const largeMcpHtml = `<div><span>${'B'.repeat(BLOB_EXTERNALIZE_MIN_CHARS + 1024)}</span></div>`;
+    const smallVisualHtml = '<svg><circle r="4"/></svg>';
+
+    // Live event externalizer returns blob ref for renderer without mutating the event for remote listeners.
+    const liveEvent = {
+      runId: 'run-blob',
+      threadId: 'thread-blob-1',
+      type: 'activity',
+      activity: {
+        key: 'visual:v-live',
+        type: 'tool',
+        kind: 'visual',
+        title: 'Live Chart',
+        status: 'done',
+        visual: { html: largeVisualHtml, title: 'Live Chart', height: 320 },
+      },
+    };
+    const localEvent = externalizeActivityHtmlBlobsSync(liveEvent);
+    assert.equal(liveEvent.activity.visual.html, largeVisualHtml, 'original event keeps inline html for remote viewers');
+    assert.equal(localEvent.activity.visual.html, undefined, 'local renderer event omits inline html');
+    assert.match(localEvent.activity.visual.htmlBlob, /^[0-9a-f]{64}$/);
+    assert.equal(await readThreadBlob(localEvent.activity.visual.htmlBlob), largeVisualHtml);
+    assert.equal(await readThreadBlob('not-a-valid-hash'), null);
+
+    const blobThread1 = {
+      ...first,
+      id: 'thread-blob-1',
+      title: 'Thread with blobs',
+      messages: [
+        {
+          id: 'b-m1',
+          role: 'agent',
+          kind: 'agent-run',
+          content: 'Rendered visuals',
+          status: 'done',
+          ts: '2026-08-04T00:00:01.000Z',
+          activities: [
+            {
+              id: 'act-big-vis',
+              type: 'tool',
+              kind: 'visual',
+              title: 'Big Chart',
+              status: 'done',
+              ts: '2026-08-04T00:00:01.000Z',
+              visual: { html: largeVisualHtml, title: 'Big Chart', height: 400 },
+            },
+            {
+              id: 'act-small-vis',
+              type: 'tool',
+              kind: 'visual',
+              title: 'Tiny Icon',
+              status: 'done',
+              ts: '2026-08-04T00:00:01.000Z',
+              visual: { html: smallVisualHtml, title: 'Tiny Icon' },
+            },
+            {
+              id: 'act-big-mcp',
+              type: 'tool',
+              title: 'MCP App',
+              status: 'done',
+              ts: '2026-08-04T00:00:01.000Z',
+              mcpApp: {
+                resourceUri: 'ui://app/dashboard',
+                serverName: 'dash',
+                toolName: 'open',
+                inlineHtml: largeMcpHtml,
+                mimeType: 'text/html;profile=mcp-app',
+              },
+            },
+          ],
+        },
+      ],
+    };
+    // Second thread sharing the exact same visual HTML (content-addressed dedup + refcount).
+    const blobThread2 = {
+      ...first,
+      id: 'thread-blob-2',
+      title: 'Branch sharing visual',
+      messages: [
+        {
+          id: 'b2-m1',
+          role: 'agent',
+          kind: 'agent-run',
+          content: 'Shared chart',
+          status: 'done',
+          ts: '2026-08-04T00:00:02.000Z',
+          activities: [
+            {
+              id: 'act-shared-vis',
+              type: 'tool',
+              kind: 'visual',
+              title: 'Big Chart',
+              status: 'done',
+              ts: '2026-08-04T00:00:02.000Z',
+              visual: { html: largeVisualHtml, title: 'Big Chart' },
+            },
+          ],
+        },
+      ],
+    };
+
+    await writeThreadsPatch({ version: 2, upserts: [blobThread1, blobThread2], deletes: [] });
+    const b1Entry = await entryOf(blobThread1.id);
+    assert.equal(b1Entry.blobs?.length, 2, 'manifest entry tracks both externalized blob hashes');
+
+    // Local renderer batch & shells keep compact blob refs (no huge inline HTML).
+    const batch = JSON.parse(await readThreadsBatch({ ids: [blobThread1.id] }));
+    const rendererActs = batch.threads[0].messages[0].activities;
+    assert.equal(rendererActs[0].visual.html, undefined, 'large visual html is externalized for renderer');
+    assert.match(rendererActs[0].visual.htmlBlob, /^[0-9a-f]{64}$/);
+    assert.equal(rendererActs[1].visual.html, smallVisualHtml, 'small visual stays inline');
+    assert.equal(rendererActs[2].mcpApp.inlineHtml, undefined, 'large mcpApp inlineHtml is externalized for renderer');
+    assert.match(rendererActs[2].mcpApp.inlineHtmlBlob, /^[0-9a-f]{64}$/);
+    const visualHash = rendererActs[0].visual.htmlBlob;
+    const mcpHash = rendererActs[2].mcpApp.inlineHtmlBlob;
+
+    // Self-contained readers (remote control / workspace sync) hydrate inline HTML back.
+    const hydrated = await readThreadById(blobThread1.id);
+    assert.equal(hydrated.messages[0].activities[0].visual.html, largeVisualHtml);
+    assert.equal(hydrated.messages[0].activities[0].visual.htmlBlob, undefined);
+    assert.equal(hydrated.messages[0].activities[2].mcpApp.inlineHtml, largeMcpHtml);
+    assert.equal(hydrated.messages[0].activities[2].mcpApp.inlineHtmlBlob, undefined);
+
+    const synced = await readThreadsForSync([blobThread1.id]);
+    assert.equal(synced.length, 1);
+    assert.equal(synced[0].thread.messages[0].activities[0].visual.html, largeVisualHtml);
+    assert.ok(synced[0].raw.includes('Rendered visuals') && synced[0].raw.includes(largeMcpHtml));
+
+    // Manifest recovery preserves entry.blobs.
+    await fs.rm(fileOf('manifest.json'));
+    await fs.rm(fileOf('manifest.prev.json'), { force: true });
+    resetThreadStorageStateForTests();
+    const rebuiltBlobEntry = await entryOf(blobThread1.id);
+    assert.deepEqual(rebuiltBlobEntry.blobs, b1Entry.blobs, 'manifest recovery restores blob references');
+
+    // Deleting thread-blob-1 retires mcpHash (only used by thread 1), but keeps visualHash (still used by thread 2)!
+    await writeThreadsPatch({ version: 2, upserts: [], deletes: [blobThread1.id] });
+    // Advance one more commit so the previous manifest no longer pins mcpHash.
+    await writeThreadsPatch({
+      version: 2,
+      upserts: [],
+      shells: [{ ...shellOnly(blobThread2), title: 'Branch still alive' }],
+      deletes: [],
+    });
+    await sleep(1_200);
+    assert.equal(await readThreadBlob(visualHash), largeVisualHtml, 'shared blob survives deletion of one referencing thread');
+    assert.equal(await readThreadBlob(mcpHash), null, 'unreferenced blob is cleaned up once previous manifest advances');
+
+    // Tampered blob fails checksum and returns null, and is repaired on subsequent rewrite (P1 #5).
+    const visualBlobFile = path.join(getThreadsDirectoryPath(), 'blobs', `${visualHash}.html`);
+    await fs.writeFile(visualBlobFile, 'tampered', 'utf8');
+    assert.equal(await readThreadBlob(visualHash), null, 'tampered blob fails sha256 verification');
+    await writeThreadsPatch({
+      version: 2,
+      upserts: [
+        {
+          ...blobThread2,
+          messages: [
+            {
+              ...blobThread2.messages[0],
+              activities: [
+                {
+                  ...blobThread2.messages[0].activities[0],
+                  visual: { html: largeVisualHtml, title: 'Big Chart' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      deletes: [],
+    });
+    assert.equal(await readThreadBlob(visualHash), largeVisualHtml, 'damaged blob is atomically repaired on rewrite');
+
+    // Updated inline html with stale htmlBlob always hashes the new inline html (P1 #3).
+    const updatedVisualHtml = `<section><h1>Updated</h1><p>${'C'.repeat(BLOB_EXTERNALIZE_MIN_CHARS + 512)}</p></section>`;
+    await writeThreadsPatch({
+      version: 2,
+      upserts: [
+        {
+          ...blobThread2,
+          messages: [
+            {
+              ...blobThread2.messages[0],
+              activities: [
+                {
+                  ...blobThread2.messages[0].activities[0],
+                  visual: { html: updatedVisualHtml, htmlBlob: visualHash, title: 'Updated Chart' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      deletes: [],
+    });
+    const updatedHydrated = await readThreadById(blobThread2.id);
+    assert.equal(updatedHydrated.messages[0].activities[0].visual.html, updatedVisualHtml, 'inline html takes precedence over stale htmlBlob');
+
+    // Live-externalized blob reused while an older thread referencing the same hash is deleted
+    // survives both scheduleVersionCleanup and aged-mtime background sweep (P0 #1).
+    const reusedLiveEvent = {
+      runId: 'run-reuse',
+      threadId: 'thread-unsaved-live',
+      type: 'activity',
+      activity: {
+        key: 'visual:reuse',
+        type: 'tool',
+        kind: 'visual',
+        title: 'Reused Live',
+        status: 'done',
+        visual: { html: updatedVisualHtml, title: 'Reused Live' },
+      },
+    };
+    const reusedLocal = externalizeActivityHtmlBlobsSync(reusedLiveEvent);
+    const reusedHash = reusedLocal.activity.visual.htmlBlob;
+    const reusedBlobPath = path.join(getThreadsDirectoryPath(), 'blobs', `${reusedHash}.html`);
+    // Age file mtime to 20 min ago before deleting the only manifest-referenced thread.
+    const agedTime = new Date(Date.now() - 20 * 60 * 1000);
+    await fs.utimes(reusedBlobPath, agedTime, agedTime);
+    await writeThreadsPatch({ version: 2, upserts: [], deletes: [blobThread2.id] });
+    await writeThreadsPatch({ version: 2, upserts: [{ ...first, id: 'thread-advance' }], deletes: [] });
+    await sleep(1_200);
+    resetThreadStorageStateForTests();
+    // Simulate another live reuse right before sweep fires on an aged unreferenced blob.
+    externalizeActivityHtmlBlobsSync(reusedLiveEvent);
+    await sweepUnreferencedFilesNow();
+    assert.equal(await readThreadBlob(reusedHash), updatedVisualHtml, 'recently live-externalized blob survives cleanup and sweep');
 
     await clearThreadsStorage();
     resetThreadStorageStateForTests();

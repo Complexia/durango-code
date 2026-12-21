@@ -3,6 +3,57 @@ import { measureDesktop, perfStart } from './desktopPerformance';
 
 export type ActivityInput = Omit<AgentActivity, 'id' | 'ts'>;
 
+/** Upper bound on accumulated streaming activity `detail` (e.g. thought reasoning). */
+export const MAX_ACTIVITY_DETAIL_CHARS = 32 * 1024;
+export const ACTIVITY_DETAIL_TRUNCATED = '…[Earlier detail truncated]\n\n';
+
+const sliceTailUtf16Safe = (text: string, maxChars: number): string => {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff && start < text.length) {
+    start += 1;
+  }
+  return text.slice(start);
+};
+
+/** Keeps the newest tail of an activity detail string within `limit` chars (UTF-16 safe). */
+export const clampActivityDetailTail = (
+  text: string,
+  limit = MAX_ACTIVITY_DETAIL_CHARS
+): string => {
+  if (text.length <= limit) return text;
+  if (limit <= ACTIVITY_DETAIL_TRUNCATED.length) {
+    return sliceTailUtf16Safe(text, limit);
+  }
+  const body = text.startsWith(ACTIVITY_DETAIL_TRUNCATED)
+    ? text.slice(ACTIVITY_DETAIL_TRUNCATED.length)
+    : text;
+  const budget = limit - ACTIVITY_DETAIL_TRUNCATED.length;
+  return `${ACTIVITY_DETAIL_TRUNCATED}${sliceTailUtf16Safe(body, budget)}`;
+};
+
+/** Appends a streaming `detailDelta` onto `existing` while capping total length to the newest tail. */
+export const appendBoundedActivityDetail = (
+  existing: string | undefined,
+  delta: string,
+  limit = MAX_ACTIVITY_DETAIL_CHARS
+): string => {
+  const base = existing ?? '';
+  if (!delta) return base.length > limit ? clampActivityDetailTail(base, limit) : base;
+  if (base.length + delta.length <= limit) return `${base}${delta}`;
+  const budget = limit - ACTIVITY_DETAIL_TRUNCATED.length;
+  if (budget > 0 && delta.length >= budget) {
+    if (delta.startsWith(ACTIVITY_DETAIL_TRUNCATED) && delta.length <= limit) return delta;
+    const body = delta.startsWith(ACTIVITY_DETAIL_TRUNCATED)
+      ? delta.slice(ACTIVITY_DETAIL_TRUNCATED.length)
+      : delta;
+    return `${ACTIVITY_DETAIL_TRUNCATED}${sliceTailUtf16Safe(body, budget)}`;
+  }
+  return clampActivityDetailTail(`${base}${delta}`, limit);
+};
+
 export type BufferedActivityEntry = {
   threadId: string;
   messageId: string;
@@ -55,16 +106,19 @@ export const mergeBufferedActivity = (
   }
 
   if (next.detail !== undefined && next.detailDelta === undefined) {
-    merged.detail = next.detail;
+    merged.detail =
+      merged.type === 'thought' && next.detail.length > MAX_ACTIVITY_DETAIL_CHARS
+        ? clampActivityDetailTail(next.detail)
+        : next.detail;
     delete merged.detailDelta;
   } else if (next.detailDelta !== undefined) {
     if (next.detail !== undefined) {
-      merged.detail = next.detail;
-      merged.detailDelta = `${prev.detailDelta ?? ''}${next.detailDelta}`;
+      merged.detail = appendBoundedActivityDetail(next.detail, next.detailDelta);
+      delete merged.detailDelta;
     } else if (prev.detail !== undefined && prev.detailDelta === undefined) {
-      merged.detail = `${prev.detail}${next.detailDelta}`;
+      merged.detail = appendBoundedActivityDetail(prev.detail, next.detailDelta);
     } else {
-      merged.detailDelta = `${prev.detailDelta ?? ''}${next.detailDelta}`;
+      merged.detailDelta = appendBoundedActivityDetail(prev.detailDelta, next.detailDelta);
     }
   }
 

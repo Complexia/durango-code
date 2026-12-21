@@ -179,4 +179,16 @@ const running: Message = { ...done, status: 'running', completedAt: undefined, c
 const runningHtml = renderToStaticMarkup(<ChatMessage message={running} runRunning />);
 assert.match(runningHtml, /data-testid="html-visual".*>Thinking</s, 'after a visual the agent is thinking');
 
+// Externalized htmlBlob visual renders cleanly without inline html in SSR/pre-load state.
+const blobVisual = step('v2', {
+  kind: 'visual',
+  title: 'Externalized Flow',
+  contentOffset: 10,
+  visual: { htmlBlob: 'a'.repeat(64), title: 'Externalized Flow', height: 240 },
+});
+const blobHtml = renderToStaticMarkup(
+  <ChatMessage message={{ ...done, activities: [blobVisual] }} runRunning={false} />
+);
+assert.match(blobHtml, /data-testid="html-visual"/, 'externalized visual renders placeholder container cleanly');
+
 console.log('html visual tests passed');

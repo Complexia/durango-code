@@ -356,7 +356,10 @@ export type AgentPlanEntry = {
 
 /** A page an agent showed with show_html (src/main/visual-tools.js). */
 export type AgentVisual = {
-  html: string;
+  /** Inline HTML (present for small visuals, remote mirrors, or legacy threads). */
+  html?: string;
+  /** Content-addressed SHA-256 blob hash when HTML is externalized to `<threadsDir>/blobs/<hash>.html`. */
+  htmlBlob?: string;
   title: string;
   /** Fixed frame height in CSS pixels; absent = fit the content. */
   height?: number;
@@ -407,6 +410,8 @@ export type McpAppDescriptor = {
   permissions?: McpAppPermissions;
   /** Optional inline HTML when the tool result itself embedded a ui:// resource. */
   inlineHtml?: string;
+  /** Content-addressed SHA-256 blob hash when inlineHtml is externalized on disk. */
+  inlineHtmlBlob?: string;
   mimeType?: string;
 };
 
