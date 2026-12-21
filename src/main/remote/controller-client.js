@@ -1,4 +1,15 @@
-import { clearThreadPrefixes, hashChunk, rememberThreadPrefix, threadPrefix, withThreadTransfer } from './thread-transfer.js';
+import {
+  advanceThreadDeltaAnchor,
+  buildThreadDeltaAnchor,
+  clearThreadPrefixes,
+  decompressThreadPayload,
+  hashChunk,
+  rememberThreadPrefix,
+  sanitizeDeltaAnchor,
+  splitPrefixChunks,
+  threadPrefix,
+  withThreadTransfer,
+} from './thread-transfer.js';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import {
@@ -1695,32 +1706,86 @@ export const fetchRemoteSnapshot = async ({ machineId } = {}) => {
  * this machine has), a host that still has that version answers
  * `{ unchanged: true }` instead of sending it again.
  */
-export const fetchRemoteThread = async ({ machineId, threadId, knownVersion } = {}) => {
+export const fetchRemoteThread = async ({ machineId, threadId, knownVersion, deltaAnchor } = {}) => {
   try {
     const targetMachineId = String(machineId ?? '');
     const targetThreadId = String(threadId ?? '');
     const session = await ensureClientSession(targetMachineId);
-    return await withThreadTransfer(session, targetThreadId, () => pullThread(session, targetThreadId, knownVersion));
+    return await withThreadTransfer(session, targetThreadId, () =>
+      pullThread(session, targetThreadId, knownVersion, deltaAnchor)
+    );
   } catch (error) {
     return clientErrorResult(error);
   }
 };
 
-const pullThread = async (session, targetThreadId, knownVersion) => {
+const pullThread = async (session, targetThreadId, knownVersion, rawDeltaAnchor) => {
   const incremental = session.hostFeatures.has('threadPrefixes');
+  const supportsGzip = session.hostFeatures.has('threadGzip');
+  const supportsDelta = session.hostFeatures.has('threadDelta');
+  const sanitizedAnchor = supportsDelta ? sanitizeDeltaAnchor(rawDeltaAnchor) : null;
   const prefix = incremental ? threadPrefix(session, targetThreadId) : null;
   const chunks = [];
   let expectedOffset;
   let expectedVersion;
   let expectedBytes;
+  let expectedEncoding;
+  let expectedRawOffset = 0;
+  let expectedRawBytes;
+  let expectedIsDelta = false;
   let storedVersion;
   let pendingUserActions;
   let sidebarState;
+
+  const validateDeltaPayload = (delta) => {
+    if (
+      !sanitizedAnchor ||
+      !delta ||
+      typeof delta !== 'object' ||
+      delta.keepCount !== sanitizedAnchor.keepCount ||
+      !Array.isArray(delta.tailMessages)
+    ) {
+      throw new Error('The host sent an invalid thread delta.');
+    }
+    return delta;
+  };
+
+  const finalizeAssembledRaw = (joinedRaw, { isDelta, extras }) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(joinedRaw.toString('utf8'));
+    } catch {
+      throw new Error('The host sent a malformed thread.');
+    }
+    if (isDelta) {
+      const threadDelta = validateDeltaPayload(parsed);
+      const nextAnchor = advanceThreadDeltaAnchor(sanitizedAnchor, threadDelta.tailMessages);
+      return {
+        ok: true,
+        threadDelta,
+        ...(nextAnchor ? { deltaAnchor: nextAnchor } : {}),
+        ...extras(),
+      };
+    }
+    if (incremental && remoteState.clientSessions.get(session.key) === session) {
+      rememberThreadPrefix(session, targetThreadId, splitPrefixChunks(joinedRaw));
+    }
+    const nextAnchor = buildThreadDeltaAnchor(parsed?.messages);
+    return {
+      ok: true,
+      thread: parsed,
+      ...(nextAnchor ? { deltaAnchor: nextAnchor } : {}),
+      ...extras(),
+    };
+  };
+
   for (;;) {
     const response = await sendSessionRequest(session, {
       t: 'thread',
       threadId: targetThreadId,
       threadChunking: true,
+      ...(supportsGzip && expectedOffset === undefined ? { threadCompression: 'gzip' } : {}),
+      ...(sanitizedAnchor && expectedOffset === undefined ? { deltaAnchor: sanitizedAnchor } : {}),
       ...(incremental && expectedOffset === undefined ? { threadChunkHashes: prefix?.hashes ?? [] } : {}),
       ...(expectedOffset === undefined && typeof knownVersion === 'string' && knownVersion
         ? { knownVersion: knownVersion.slice(0, 200) }
@@ -1748,13 +1813,126 @@ const pullThread = async (session, targetThreadId, knownVersion) => {
     });
     if (response.thread !== undefined && expectedOffset === undefined) {
       clearThreadPrefixes(session, targetThreadId);
-      return { ok: true, thread: response.thread, ...extras() };
+      const nextAnchor = buildThreadDeltaAnchor(response.thread?.messages);
+      return {
+        ok: true,
+        thread: response.thread,
+        ...(nextAnchor ? { deltaAnchor: nextAnchor } : {}),
+        ...extras(),
+      };
     }
-    if (expectedOffset === undefined && prefix && response.threadOffset > 0 &&
-        response.threadOffset <= prefix.bytes && response.threadOffset % THREAD_CHUNK_BYTES === 0) {
-      expectedOffset = response.threadOffset;
-      chunks.push(...prefix.chunks.slice(0, expectedOffset / THREAD_CHUNK_BYTES));
+    if (
+      response.threadDelta &&
+      typeof response.threadDelta === 'object' &&
+      expectedOffset === undefined
+    ) {
+      const threadDelta = validateDeltaPayload(response.threadDelta);
+      const nextAnchor = advanceThreadDeltaAnchor(sanitizedAnchor, threadDelta.tailMessages);
+      return {
+        ok: true,
+        threadDelta,
+        ...(nextAnchor ? { deltaAnchor: nextAnchor } : {}),
+        ...extras(),
+      };
     }
+    // Single-shot gzipped thread or delta.
+    if (
+      typeof response.threadGzip === 'string' &&
+      response.threadEncoding === 'gzip' &&
+      expectedOffset === undefined
+    ) {
+      const isDelta = response.threadDelta === true;
+      if (isDelta && !sanitizedAnchor) {
+        throw new Error('The host sent an unsolicited thread delta.');
+      }
+      const rawBytes = response.threadRawBytes;
+      const rawOffset = response.threadRawOffset === undefined ? 0 : response.threadRawOffset;
+      if (
+        typeof response.threadVersion !== 'string' ||
+        !Number.isSafeInteger(rawBytes) ||
+        rawBytes <= 0 ||
+        rawBytes > MAX_THREAD_TRANSFER_BYTES ||
+        !Number.isSafeInteger(rawOffset) ||
+        rawOffset < 0 ||
+        rawOffset >= rawBytes ||
+        (isDelta && rawOffset !== 0) ||
+        (rawOffset > 0 && (!prefix || rawOffset > prefix.bytes || rawOffset % THREAD_CHUNK_BYTES !== 0))
+      ) {
+        throw new Error('The host sent an invalid compressed thread.');
+      }
+      const compressed = Buffer.from(response.threadGzip, 'base64');
+      if (compressed.length === 0 || compressed.length > MAX_THREAD_TRANSFER_BYTES) {
+        throw new Error('The host sent an invalid compressed thread.');
+      }
+      let rawTail;
+      try {
+        rawTail = await decompressThreadPayload(compressed, {
+          maxOutputLength: rawBytes - rawOffset,
+        });
+      } catch {
+        throw new Error('The host sent a malformed compressed thread.');
+      }
+      if (rawOffset + rawTail.length !== rawBytes) {
+        throw new Error('The host sent an incomplete compressed thread.');
+      }
+      const joinedRaw =
+        rawOffset > 0
+          ? Buffer.concat([...prefix.chunks.slice(0, rawOffset / THREAD_CHUNK_BYTES), rawTail], rawBytes)
+          : rawTail;
+      if (hashChunk(joinedRaw) !== response.threadVersion) {
+        throw new Error('The host sent a malformed thread.');
+      }
+      return finalizeAssembledRaw(joinedRaw, { isDelta, extras });
+    }
+
+    if (response.threadEncoding !== undefined && response.threadEncoding !== 'gzip') {
+      throw new Error('The host sent an unsupported thread encoding.');
+    }
+    const chunkEncoding = response.threadEncoding === 'gzip' ? 'gzip' : null;
+    const chunkIsDelta = response.threadDelta === true;
+    if (chunkIsDelta && !sanitizedAnchor) {
+      throw new Error('The host sent an unsolicited thread delta.');
+    }
+    if (expectedOffset === undefined) {
+      expectedEncoding = chunkEncoding;
+      expectedIsDelta = chunkIsDelta;
+      if (chunkEncoding === 'gzip') {
+        const rawBytes = response.threadRawBytes;
+        const rawOffset = response.threadRawOffset === undefined ? 0 : response.threadRawOffset;
+        if (
+          !Number.isSafeInteger(rawBytes) ||
+          rawBytes <= 0 ||
+          rawBytes > MAX_THREAD_TRANSFER_BYTES ||
+          !Number.isSafeInteger(rawOffset) ||
+          rawOffset < 0 ||
+          rawOffset >= rawBytes ||
+          (chunkIsDelta && rawOffset !== 0) ||
+          (rawOffset > 0 && (!prefix || rawOffset > prefix.bytes || rawOffset % THREAD_CHUNK_BYTES !== 0))
+        ) {
+          throw new Error('The host sent an invalid thread chunk.');
+        }
+        expectedRawBytes = rawBytes;
+        expectedRawOffset = rawOffset;
+      } else if (
+        !chunkIsDelta &&
+        prefix &&
+        response.threadOffset > 0 &&
+        response.threadOffset <= prefix.bytes &&
+        response.threadOffset % THREAD_CHUNK_BYTES === 0
+      ) {
+        expectedOffset = response.threadOffset;
+        chunks.push(...prefix.chunks.slice(0, expectedOffset / THREAD_CHUNK_BYTES));
+      }
+    } else if (
+      chunkEncoding !== expectedEncoding ||
+      chunkIsDelta !== expectedIsDelta ||
+      (expectedEncoding === 'gzip' &&
+        (response.threadRawBytes !== expectedRawBytes ||
+          (response.threadRawOffset === undefined ? 0 : response.threadRawOffset) !== expectedRawOffset))
+    ) {
+      throw new Error('The host sent an invalid thread chunk.');
+    }
+
     if (
       typeof response.threadChunk !== 'string' ||
       !Number.isSafeInteger(response.threadOffset) ||
@@ -1778,18 +1956,34 @@ const pullThread = async (session, targetThreadId, knownVersion) => {
     const receivedBytes = response.threadOffset + chunk.length;
     if (response.nextThreadOffset === null) {
       if (receivedBytes !== expectedBytes) throw new Error('The host sent an incomplete thread.');
-      let thread;
-      try {
-        const joined = Buffer.concat(chunks, expectedBytes);
-        if (incremental && hashChunk(joined) !== expectedVersion) throw new Error('Snapshot mismatch.');
-        thread = JSON.parse(joined.toString('utf8'));
-      } catch {
-        throw new Error('The host sent a malformed thread.');
+      let joinedRaw;
+      if (expectedEncoding === 'gzip') {
+        const wireCompressed = Buffer.concat(chunks, expectedBytes);
+        let rawTail;
+        try {
+          rawTail = await decompressThreadPayload(wireCompressed, {
+            maxOutputLength: expectedRawBytes - expectedRawOffset,
+          });
+        } catch {
+          throw new Error('The host sent a malformed compressed thread.');
+        }
+        if (expectedRawOffset + rawTail.length !== expectedRawBytes) {
+          throw new Error('The host sent an incomplete thread.');
+        }
+        joinedRaw =
+          expectedRawOffset > 0
+            ? Buffer.concat([...prefix.chunks.slice(0, expectedRawOffset / THREAD_CHUNK_BYTES), rawTail], expectedRawBytes)
+            : rawTail;
+        if (hashChunk(joinedRaw) !== expectedVersion) {
+          throw new Error('The host sent a malformed thread.');
+        }
+      } else {
+        joinedRaw = Buffer.concat(chunks, expectedBytes);
+        if ((incremental || expectedIsDelta) && hashChunk(joinedRaw) !== expectedVersion) {
+          throw new Error('The host sent a malformed thread.');
+        }
       }
-      if (incremental && remoteState.clientSessions.get(session.key) === session) {
-        rememberThreadPrefix(session, targetThreadId, chunks);
-      }
-      return { ok: true, thread, ...extras() };
+      return finalizeAssembledRaw(joinedRaw, { isDelta: expectedIsDelta, extras });
     }
     if (
       !Number.isSafeInteger(response.nextThreadOffset) ||

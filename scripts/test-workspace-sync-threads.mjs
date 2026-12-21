@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import {
   configureWorkspaceSync,
   initWorkspaceSync,
@@ -54,6 +55,10 @@ let active = 0;
 let peak = 0;
 let readNotUploaded = 0;
 let maxReadNotUploaded = 0;
+let negotiateGzip = false;
+let lastSyncAcceptEncodings = null;
+const uploadRecords = [];
+const confirmedRecords = [];
 const json = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 globalThis.fetch = async (input, options = {}) => {
   const url = input.toString();
@@ -63,22 +68,41 @@ globalThis.fetch = async (input, options = {}) => {
   }
   if (pathname === '/api/sync/snapshot') return json({ ok: true });
   if (pathname === '/api/sync/threads') {
-    const { threads } = JSON.parse(options.body);
+    const parsed = JSON.parse(options.body);
+    lastSyncAcceptEncodings = parsed.acceptEncodings ?? null;
+    const { threads } = parsed;
     synced.push(...threads);
     // Uploads only for hashes the server doesn't have.
     const uploads = threads
       .filter((entry) => serverHashes.get(entry.id) !== entry.transcriptHash)
-      .map((entry) => ({ threadId: entry.id, url: `https://uploads.test/${entry.id}` }));
+      .map((entry) => ({
+        threadId: entry.id,
+        url: `https://uploads.test/${entry.id}`,
+        ...(negotiateGzip ? { contentEncoding: 'gzip' } : {}),
+      }));
     // Hash matches need no upload: the batch is done with.
     readNotUploaded -= threads.length - uploads.length;
     return json({ uploads });
   }
   if (pathname === '/api/sync/threads/complete') {
-    for (const upload of JSON.parse(options.body).uploads) serverHashes.set(upload.threadId, upload.transcriptHash);
+    const parsed = JSON.parse(options.body);
+    confirmedRecords.push(...parsed.uploads);
+    for (const upload of parsed.uploads) serverHashes.set(upload.threadId, upload.transcriptHash);
     return json({ ok: true });
   }
   if (url.startsWith('https://uploads.test/')) {
-    const id = JSON.parse(options.body).id;
+    const contentEncoding = options.headers?.['content-encoding'] ?? null;
+    const decodedText =
+      contentEncoding === 'gzip'
+        ? zlib.gunzipSync(Buffer.isBuffer(options.body) ? options.body : Buffer.from(options.body)).toString('utf8')
+        : String(options.body);
+    const id = JSON.parse(decodedText).id;
+    uploadRecords.push({
+      id,
+      contentEncoding,
+      wireBytes: Buffer.isBuffer(options.body) ? options.body.length : Buffer.byteLength(String(options.body)),
+      rawBytes: Buffer.byteLength(decodedText),
+    });
     uploaded.push(id);
     peak = Math.max(peak, ++active);
     await new Promise((resolve) => setTimeout(resolve, 1));
@@ -178,6 +202,32 @@ await workspaceSyncNow();
 assert.equal(synced.at(-1).id, 't9');
 assert.equal(synced.at(-1).title, 'Nine, twice');
 assert.equal(synced.at(-1).transcriptHash, indexOnce.hash, 'uploaded under the hash of the version read, not the index');
+assert.deepEqual(lastSyncAcceptEncodings, ['gzip'], 'desktop advertises gzip upload capability');
+assert.equal(uploadRecords.at(-1)?.contentEncoding, null, 'legacy server receives plain uncompressed JSON');
+
+// Server-negotiated gzip uploads compress the PUT body while confirming logical uncompressed size.
+negotiateGzip = true;
+uploadRecords.length = 0;
+confirmedRecords.length = 0;
+const repetitiveBody = 'hello world '.repeat(2000);
+save('t10', {
+  title: 'Ten compressed',
+  messages: [{ id: 't10-m', role: 'agent', content: repetitiveBody, ts: '2026-11-01T00:00:02.000Z' }],
+});
+await workspaceSyncNow();
+assert.equal(uploadRecords.length, 1);
+assert.equal(uploadRecords[0].id, 't10');
+assert.equal(uploadRecords[0].contentEncoding, 'gzip', 'negotiated upload sends content-encoding: gzip');
+assert.ok(
+  uploadRecords[0].wireBytes < uploadRecords[0].rawBytes / 4,
+  `gzip should shrink repetitive transcript significantly (${uploadRecords[0].wireBytes} vs ${uploadRecords[0].rawBytes})`
+);
+assert.equal(
+  confirmedRecords.at(-1)?.transcriptSize,
+  uploadRecords[0].rawBytes,
+  'complete call reports logical uncompressed transcriptSize'
+);
+negotiateGzip = false;
 
 configureWorkspaceSync({ enabled: false });
 shutdownWorkspaceSync();

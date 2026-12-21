@@ -1,4 +1,10 @@
-import { matchingThreadOffset } from './thread-transfer.js';
+import {
+  compressThreadPayload,
+  hashChunk,
+  matchingThreadOffset,
+  sanitizeDeltaAnchor,
+  tryBuildThreadDelta,
+} from './thread-transfer.js';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import {
@@ -44,6 +50,7 @@ import {
   REQUEST_TIMEOUT_MS,
   RUN_TURN_TIMEOUT_MS,
   THREAD_CHUNK_BYTES,
+  THREAD_GZIP_MIN_BYTES,
   THREAD_SIDEBAR_STATE_KEYS,
   THREAD_TRANSFER_TTL_MS,
   WORKSPACE_EVENT_DEBOUNCE_MS,
@@ -1472,15 +1479,25 @@ const clearThreadTransfer = (session) => {
   for (const threadId of [...(session.threadTransfers?.keys() ?? [])]) dropThreadTransfer(session, threadId);
 };
 
-const retainThreadTransfer = (session, threadId, serialized) => {
+const retainThreadTransfer = (
+  session,
+  threadId,
+  serialized,
+  { encoding = null, rawOffset = 0, rawBytes = serialized.length, version = null, isDelta = false } = {}
+) => {
   dropThreadTransfer(session, threadId);
+  if (session.channel?.closed) return null;
   while (session.threadTransfers.size >= MAX_THREAD_TRANSFERS) {
     dropThreadTransfer(session, session.threadTransfers.keys().next().value);
   }
   const transfer = {
     threadId,
     serialized,
-    version: crypto.createHash('sha256').update(serialized).digest('base64url'),
+    encoding,
+    rawOffset,
+    rawBytes,
+    isDelta,
+    version: version ?? crypto.createHash('sha256').update(serialized).digest('base64url'),
     expiryTimer: null,
   };
   transfer.expiryTimer = setTimeout(() => {
@@ -1558,14 +1575,15 @@ const storedThreadVersion = async (threadId) => {
 export const threadResponseFitsFrame = (
   reqId,
   directPayload,
-  { maxBytes = MAX_FRAME_BYTES, threadBytes } = {},
+  { maxBytes = MAX_FRAME_BYTES, threadBytes, payloadKey = 'thread' } = {},
 ) => {
   let envelopeBytes;
   if (typeof threadBytes === 'number' && Number.isFinite(threadBytes)) {
-    const { thread: _thread, ...rest } = directPayload ?? {};
+    const rest = { ...(directPayload ?? {}) };
+    delete rest[payloadKey];
     const restBytes = Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...rest }), 'utf8');
-    // Account for `,"thread":` key overhead plus exact UTF-8 serialized thread size.
-    envelopeBytes = restBytes + threadBytes + 12;
+    // Account for `,"<payloadKey>":` key overhead plus exact UTF-8 serialized payload size.
+    envelopeBytes = restBytes + threadBytes + payloadKey.length + 6;
   } else {
     envelopeBytes = Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...directPayload }), 'utf8');
   }
@@ -2159,6 +2177,9 @@ const handleHostRequest = async (session, message) => {
             nextThreadOffset: end < transfer.serialized.length ? end : null,
             threadVersion: transfer.version,
             threadBytes: transfer.serialized.length,
+            ...(transfer.encoding ? { threadEncoding: transfer.encoding, threadRawBytes: transfer.rawBytes } : {}),
+            ...(transfer.rawOffset ? { threadRawOffset: transfer.rawOffset } : {}),
+            ...(transfer.isDelta ? { threadDelta: true } : {}),
           });
           return;
         }
@@ -2177,65 +2198,233 @@ const handleHostRequest = async (session, message) => {
             thread = (threadsFile?.threads ?? []).find((candidate) => candidate?.id === threadId) ?? null;
           }
         } catch {}
+        if (session.channel?.closed) return;
         if (!thread) {
           respond({ ok: false, error: 'Thread not found on the host (it may not be saved yet).' });
           return;
         }
-        // Keep volatile shell fields after the stable messages so that appends
-        // and status changes reuse the same prefix on updated controllers.
-        const incremental = Array.isArray(message?.threadChunkHashes);
-        const wireThread = incremental && Array.isArray(thread.messages) ? { messages: thread.messages, ...thread } : thread;
-        const serialized = Buffer.from(JSON.stringify(wireThread), 'utf8');
-        if (serialized.length > MAX_THREAD_TRANSFER_BYTES) {
-          respond({ ok: false, error: `This thread exceeds the ${MAX_THREAD_TRANSFER_BYTES / 1024 ** 2} MiB remote limit. Open it on the host or start a shorter thread there.` });
-          return;
-        }
         const pendingUserActions = await pendingUserActionsOf(threadId);
+        if (session.channel?.closed) return;
         // Settled, snoozed and pinned, read with the status the thread
         // carries: the controller records it like a listing's, so an older
         // response never leaves the mirror filed differently for good.
         const sidebarState = Object.fromEntries(
           THREAD_SIDEBAR_STATE_KEYS.map((key) => [key, optionalString(thread[key])])
         );
-        const directPayload = {
-          ok: true,
-          thread,
-          pendingUserActions,
-          sidebarState,
-          ...(storedVersion ? { storedVersion } : {}),
+        const wantsGzip = message?.threadCompression === 'gzip';
+        const deltaAnchor = sanitizeDeltaAnchor(message?.deltaAnchor);
+
+        // Computes how many raw bytes fit into chunk 0's base64 `threadChunk`
+        // field alongside `commonMeta` without overflowing MAX_FRAME_BYTES.
+        const maxChunkBytesForFrame = (baseEnvelope) => {
+          const overhead =
+            Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...baseEnvelope, threadChunk: '' }), 'utf8') +
+            ENCRYPTED_FRAME_OVERHEAD_BYTES +
+            FRAME_SAFETY_MARGIN_BYTES +
+            32;
+          const availBase64 = MAX_FRAME_BYTES - overhead;
+          if (availBase64 < 4) return 0;
+          return Math.min(THREAD_CHUNK_BYTES, Math.floor(availBase64 / 4) * 3);
         };
-        // Keep the original response shape for ordinary transcripts and older
-        // controllers. Oversized transcripts use a pull-based byte transfer:
-        // the controller requests the next chunk only after receiving this
-        // one, so the host never queues the entire transcript to a slow peer.
-        if (
-          serialized.length < MAX_FRAME_BYTES &&
-          threadResponseFitsFrame(reqId, directPayload, { threadBytes: serialized.length })
-        ) {
-          respond(directPayload);
-          return;
-        }
-        if (message?.threadChunking !== true) {
+
+        // Helper that sends a serialized payload (delta or full) with optional
+        // gzip + chunking while respecting frame limits and legacy callers.
+        const sendSerializedPayload = async ({
+          serialized,
+          rawOffset = 0,
+          isDelta = false,
+          directObject = null,
+          directKey = 'thread',
+        }) => {
+          if (session.channel?.closed) return;
+          if (serialized.length > MAX_THREAD_TRANSFER_BYTES) {
+            respond({
+              ok: false,
+              error: `This thread exceeds the ${MAX_THREAD_TRANSFER_BYTES / 1024 ** 2} MiB remote limit. Open it on the host or start a shorter thread there.`,
+            });
+            return;
+          }
+          const commonMeta = {
+            pendingUserActions,
+            sidebarState,
+            ...(storedVersion ? { storedVersion } : {}),
+          };
+          const tail = rawOffset > 0 ? serialized.subarray(rawOffset) : serialized;
+          if (wantsGzip && tail.length >= THREAD_GZIP_MIN_BYTES) {
+            try {
+              const compressed = await compressThreadPayload(tail);
+              if (session.channel?.closed) return;
+              const base64Bytes = Math.ceil(compressed.length / 3) * 4;
+              // Use gzip when it genuinely shrinks wire bytes vs sending `tail` raw
+              // (or vs sending base64 chunks for oversized transfers).
+              const rawWireBytes =
+                !rawOffset && serialized.length < MAX_FRAME_BYTES
+                  ? serialized.length
+                  : Math.ceil(tail.length / 3) * 4;
+              if (compressed.length > 0 && base64Bytes < rawWireBytes) {
+                const fullVersion = hashChunk(serialized);
+                if (compressed.length <= THREAD_CHUNK_BYTES) {
+                  const threadGzip = compressed.toString('base64');
+                  const gzipDirect = {
+                    ok: true,
+                    threadGzip,
+                    threadEncoding: 'gzip',
+                    ...(rawOffset ? { threadRawOffset: rawOffset } : {}),
+                    threadRawBytes: serialized.length,
+                    threadVersion: fullVersion,
+                    ...(isDelta ? { threadDelta: true } : {}),
+                    ...commonMeta,
+                  };
+                  if (
+                    threadResponseFitsFrame(reqId, gzipDirect, {
+                      payloadKey: 'threadGzip',
+                      threadBytes: threadGzip.length + 2,
+                    })
+                  ) {
+                    respond(gzipDirect);
+                    return;
+                  }
+                }
+                if (message?.threadChunking !== true) {
+                  respond({
+                    ok: false,
+                    error: 'This thread is too large for this version of the controller. Update Durango Code and try again.',
+                  });
+                  return;
+                }
+                const firstChunkMeta = {
+                  ok: true,
+                  threadOffset: 0,
+                  nextThreadOffset: compressed.length,
+                  threadVersion: fullVersion,
+                  threadBytes: compressed.length,
+                  threadEncoding: 'gzip',
+                  ...(rawOffset ? { threadRawOffset: rawOffset } : {}),
+                  threadRawBytes: serialized.length,
+                  ...(isDelta ? { threadDelta: true } : {}),
+                  ...commonMeta,
+                };
+                const firstChunkMax = maxChunkBytesForFrame(firstChunkMeta);
+                if (firstChunkMax <= 0) {
+                  respond({ ok: false, error: 'Thread metadata exceeds the remote frame limit.' });
+                  return;
+                }
+                const transfer = retainThreadTransfer(session, threadId, compressed, {
+                  encoding: 'gzip',
+                  rawOffset,
+                  rawBytes: serialized.length,
+                  version: fullVersion,
+                  isDelta,
+                });
+                if (!transfer) return;
+                const end = Math.min(compressed.length, firstChunkMax);
+                if (end === compressed.length) dropThreadTransfer(session, threadId);
+                respond({
+                  ok: true,
+                  threadChunk: compressed.subarray(0, end).toString('base64'),
+                  threadOffset: 0,
+                  nextThreadOffset: end < compressed.length ? end : null,
+                  threadVersion: transfer.version,
+                  threadBytes: compressed.length,
+                  threadEncoding: 'gzip',
+                  ...(rawOffset ? { threadRawOffset: rawOffset } : {}),
+                  threadRawBytes: serialized.length,
+                  ...(isDelta ? { threadDelta: true } : {}),
+                  ...commonMeta,
+                });
+                return;
+              }
+            } catch {
+              // Fall back cleanly to uncompressed transfer on any zlib error.
+            }
+          }
+
+          if (session.channel?.closed) return;
+          if (directObject !== null) {
+            const directPayload = {
+              ok: true,
+              [directKey]: directObject,
+              ...commonMeta,
+            };
+            if (
+              serialized.length < MAX_FRAME_BYTES &&
+              threadResponseFitsFrame(reqId, directPayload, {
+                payloadKey: directKey,
+                threadBytes: serialized.length,
+              })
+            ) {
+              respond(directPayload);
+              return;
+            }
+          }
+          if (message?.threadChunking !== true) {
+            respond({
+              ok: false,
+              error: 'This thread is too large for this version of the controller. Update Durango Code and try again.',
+            });
+            return;
+          }
+          const offset = isDelta ? 0 : rawOffset;
+          const firstChunkMeta = {
+            ok: true,
+            threadOffset: offset,
+            nextThreadOffset: serialized.length,
+            threadVersion: '0'.repeat(44),
+            threadBytes: serialized.length,
+            ...(isDelta ? { threadDelta: true } : {}),
+            ...commonMeta,
+          };
+          const firstChunkMax = maxChunkBytesForFrame(firstChunkMeta);
+          if (firstChunkMax <= 0) {
+            respond({ ok: false, error: 'Thread metadata exceeds the remote frame limit.' });
+            return;
+          }
+          const transfer = retainThreadTransfer(session, threadId, serialized, {
+            isDelta,
+            rawBytes: serialized.length,
+          });
+          if (!transfer) return;
+          const end = Math.min(serialized.length, offset + firstChunkMax);
+          if (end === serialized.length) dropThreadTransfer(session, threadId);
           respond({
-            ok: false,
-            error: 'This thread is too large for this version of the controller. Update Durango Code and try again.',
+            ok: true,
+            threadChunk: serialized.subarray(offset, end).toString('base64'),
+            threadOffset: offset,
+            nextThreadOffset: end < serialized.length ? end : null,
+            threadVersion: transfer.version,
+            threadBytes: serialized.length,
+            ...(isDelta ? { threadDelta: true } : {}),
+            ...commonMeta,
+          });
+        };
+
+        // Tail-delta fast path: when the controller's settled message prefix
+        // matches verbatim, send only shell fields + trailing messages.
+        const deltaPayload = deltaAnchor ? tryBuildThreadDelta(thread, deltaAnchor) : null;
+        if (deltaPayload) {
+          const deltaSerialized = Buffer.from(JSON.stringify(deltaPayload), 'utf8');
+          await sendSerializedPayload({
+            serialized: deltaSerialized,
+            rawOffset: 0,
+            isDelta: true,
+            directObject: deltaPayload,
+            directKey: 'threadDelta',
           });
           return;
         }
-        const transfer = retainThreadTransfer(session, threadId, serialized);
-        const offset = matchingThreadOffset(serialized, message.threadChunkHashes);
-        const end = Math.min(serialized.length, offset + THREAD_CHUNK_BYTES);
-        if (end === serialized.length) dropThreadTransfer(session, threadId);
-        respond({
-          ok: true,
-          threadChunk: serialized.subarray(offset, end).toString('base64'),
-          threadOffset: offset,
-          nextThreadOffset: end < serialized.length ? end : null,
-          threadVersion: transfer.version,
-          threadBytes: serialized.length,
-          pendingUserActions,
-          sidebarState,
-          ...(storedVersion ? { storedVersion } : {}),
+
+        // Keep volatile shell fields after the stable messages so that appends
+        // and status changes reuse the same prefix on updated controllers.
+        const incremental = Array.isArray(message?.threadChunkHashes);
+        const wireThread = incremental && Array.isArray(thread.messages) ? { messages: thread.messages, ...thread } : thread;
+        const serialized = Buffer.from(JSON.stringify(wireThread), 'utf8');
+        const rawOffset = incremental ? matchingThreadOffset(serialized, message.threadChunkHashes) : 0;
+        await sendSerializedPayload({
+          serialized,
+          rawOffset,
+          isDelta: false,
+          directObject: thread,
+          directKey: 'thread',
         });
         return;
       }

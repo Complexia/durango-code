@@ -6,10 +6,13 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import { clearCloudRepoLink, getCloudRepoLink, publishRepo, pushRepo } from '../cloud-sync.js';
 import { isOrionRepoRemoteUrl } from './source-control.js';
 
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(zlib.gzip);
+const SYNC_GZIP_LEVEL = 4;
 
 // Workspace sync engine. Mirrors the local workspace — projects, threads with
 // full transcripts, token usage, and (optionally) code as Durango Cloud repos
@@ -834,6 +837,7 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
       signal,
       body: JSON.stringify({
         threads: payloads.map(({ payload }) => payload),
+        acceptEncodings: ['gzip'],
       }),
     });
 
@@ -854,17 +858,24 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
         if (!entry) continue;
         try {
           if (!upload.url) throw new Error('Missing upload URL.');
+          const useGzip = upload.contentEncoding === 'gzip';
+          const rawBytes = Buffer.byteLength(entry.serialized);
+          const body = useGzip
+            ? await gzipAsync(Buffer.from(entry.serialized, 'utf8'), { level: SYNC_GZIP_LEVEL })
+            : entry.serialized;
           const put = await fetchForSync(upload.url, {
             method: 'PUT',
-            body: entry.serialized,
+            body,
             signal,
-            headers: { 'content-type': 'application/json' },
+            headers: useGzip
+              ? { 'content-type': 'application/json', 'content-encoding': 'gzip' }
+              : { 'content-type': 'application/json' },
           });
           if (!put.ok) throw new Error('Upload rejected.');
           confirmed.push({
             threadId: entry.thread.id,
             transcriptHash: entry.hash,
-            transcriptSize: Buffer.byteLength(entry.serialized),
+            transcriptSize: rawBytes,
           });
         } catch {
           failed.add(entry.thread.id);
@@ -903,7 +914,7 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
 const getGitRootSafe = async (startPath) => {
   if (!startPath || typeof startPath !== 'string') return null;
   try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
+    const { stdout } = await execFileAsync('git', ['--no-optional-locks', 'rev-parse', '--show-toplevel'], {
       cwd: startPath,
     });
     const root = stdout.trim();
@@ -917,7 +928,7 @@ const gitBranchState = async (gitRoot) => {
   try {
     const { stdout } = await execFileAsync(
       'git',
-      ['for-each-ref', '--sort=refname', '--format=%(refname) %(objectname)', 'refs/heads'],
+      ['--no-optional-locks', 'for-each-ref', '--sort=refname', '--format=%(refname) %(objectname)', 'refs/heads'],
       { cwd: gitRoot }
     );
     return stdout.trim() || null;
@@ -929,9 +940,9 @@ const gitBranchState = async (gitRoot) => {
 const usesOrionOrigin = async (gitRoot) => {
   try {
     const [{ stdout: configured }, { stdout: repoId }, { stdout: originUrl }] = await Promise.all([
-      execFileAsync('git', ['config', '--local', '--get', 'orion.sourcecontrol'], { cwd: gitRoot }),
-      execFileAsync('git', ['config', '--local', '--get', 'orion.cloudrepoid'], { cwd: gitRoot }),
-      execFileAsync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot }),
+      execFileAsync('git', ['--no-optional-locks', 'config', '--local', '--get', 'orion.sourcecontrol'], { cwd: gitRoot }),
+      execFileAsync('git', ['--no-optional-locks', 'config', '--local', '--get', 'orion.cloudrepoid'], { cwd: gitRoot }),
+      execFileAsync('git', ['--no-optional-locks', 'remote', 'get-url', 'origin'], { cwd: gitRoot }),
     ]);
     return configured.trim() === 'orion' && isOrionRepoRemoteUrl(originUrl.trim(), repoId.trim());
   } catch {

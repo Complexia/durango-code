@@ -7,6 +7,7 @@ import {
   remoteSidebarStatePatch,
   useOrionStore,
   type Thread,
+  type ThreadRecord,
 } from '../store';
 import type { RemoteEvent, RemoteMachineEntry } from '../types';
 import { preserveCompletedReplyImages } from './markdown';
@@ -41,6 +42,14 @@ const EVENT_REFRESH_DELAY_MS = 1_000;
 const STREAM_FLUSH_MS = 50;
 const NO_LIVE_MESSAGES: ReadonlySet<string> = new Set();
 const RUNNING_POLL_MS = 8_000;
+// Rate-limit workspaceChanged / 8 s poll refreshes while contiguous live
+// turnEvents are arriving, while still delivering non-turnEvent updates
+// (/btw asides, request_user_action cards, sidebar state) promptly via delta.
+const LIVE_STREAM_QUIET_MS = 12_000;
+const LIVE_STREAM_WORKSPACE_COOLDOWN_MS = 5_000;
+const LIVE_STREAM_POLL_QUIET_MS = 15_000;
+const LIVE_STREAM_RECONCILE_MS = 16_000;
+const ATTACHMENT_FETCH_CONCURRENCY = 4;
 // Right after a turn starts there, poll quickly until its copy shows it.
 const STARTING_POLL_MS = 1_500;
 // Machine thread lists: after its push events (at most this often), and a
@@ -109,14 +118,34 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   const stoppingRef = React.useRef(new Set<string>());
   // Mirrors whose just-started turn already ended there (its done event).
   const endedRef = React.useRef(new Set<string>());
-  // The storedVersion of each mirror's last fetched copy: an unchanged thread
-  // isn't transferred again (most refreshes while a host streams).
-  const versionsRef = React.useRef(new Map<string, { machineId: string; hostThreadId: string; version: string }>());
+  // The storedVersion and settled prefix deltaAnchor of each mirror's last
+  // fetched copy: unchanged threads skip transfer, and appended turns send
+  // only the tail messages.
+  const versionsRef = React.useRef(
+    new Map<
+      string,
+      {
+        machineId: string;
+        hostThreadId: string;
+        version?: string;
+        deltaAnchor?: { keepCount: number; lastMessageId: string; prefixDigest: string };
+      }
+    >()
+  );
+  // Last completed refresh timestamp per mirror (used to throttle safety polls
+  // during contiguous live turnEvent streaming).
+  const lastFetchedAtRef = React.useRef(new Map<string, number>());
+  // Timestamp of the last contiguous turnEvent applied to liveRef per mirror.
+  const liveStreamLastEventAtRef = React.useRef(new Map<string, number>());
   const enabledRef = React.useRef(enabled);
   enabledRef.current = enabled;
   // Back on after being off: nothing here is known current any more.
   React.useEffect(() => {
-    if (enabled) versionsRef.current.clear();
+    if (enabled) {
+      versionsRef.current.clear();
+      lastFetchedAtRef.current.clear();
+      liveStreamLastEventAtRef.current.clear();
+    }
   }, [enabled]);
   // Unmounting (or turned off): fetches under way apply nothing and start
   // nothing after them. First of the effects, so a remount (StrictMode
@@ -199,18 +228,29 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     };
     try {
       const prior = versionsRef.current.get(threadId);
-      const knownVersion = prior?.machineId === remote.machineId && prior.hostThreadId === hostThreadId
-        ? prior.version : undefined;
-      // (A forced refresh dropped the version, so the copy comes whole.)
+      const priorMatches = prior?.machineId === remote.machineId && prior.hostThreadId === hostThreadId;
+      const knownVersion = priorMatches ? prior.version : undefined;
+      const loadedMirror = useOrionStore.getState().transcripts[threadId];
+      const deltaAnchor =
+        priorMatches &&
+        prior.deltaAnchor &&
+        loadedMirror &&
+        loadedMirror.messages.length >= prior.deltaAnchor.keepCount &&
+        loadedMirror.messages[prior.deltaAnchor.keepCount - 1]?.id === prior.deltaAnchor.lastMessageId
+          ? prior.deltaAnchor
+          : undefined;
+      // (A forced refresh dropped the version & anchor, so the copy comes whole.)
       const result = await window.orion.remoteFetchThread({
         machineId: remote.machineId,
         threadId: remote.threadId,
         ...(knownVersion ? { knownVersion } : {}),
+        ...(deltaAnchor ? { deltaAnchor } : {}),
       });
       // Remote control turned off (or the app closing), or a remote Stop
       // started while this fetch was in flight (this copy predates the stop).
       if (!stillCurrent()) return;
       if (result?.ok && result.unchanged) {
+        lastFetchedAtRef.current.set(threadId, Date.now());
         setRemoteReadFailure(threadId);
         transferRetriesRef.current.delete(threadId);
         // Just started there and not saved yet: look again soon (for a while).
@@ -219,7 +259,8 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         else clearStarted(threadId);
         return;
       }
-      if (!result?.ok || !result.thread) {
+      const isDelta = Boolean(result?.ok && result.threadDelta);
+      if (!result?.ok || (!result.thread && !result.threadDelta)) {
         // The host keeps only a couple of large transfers per connection and
         // drops the oldest (more open panes, or a read ahead): an open
         // thread asks again, a few times.
@@ -242,9 +283,48 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       const state = useOrionStore.getState();
       const current = state.threads.find((candidate) => candidate.id === threadId);
       if (current?.remote?.machineId !== remote.machineId || current.remote.threadId !== remote.threadId) return;
-      setRemoteReadFailure(threadId);
-      const host = result.thread;
       const mirror = state.transcripts[threadId];
+      let host: ThreadRecord;
+      let messages: ThreadRecord['messages'];
+      let missing: string[];
+      let replyCandidates: ThreadRecord['messages'];
+      if (isDelta && result.threadDelta) {
+        const { keepCount, tailMessages, ...shellFields } = result.threadDelta;
+        if (
+          !deltaAnchor ||
+          keepCount !== deltaAnchor.keepCount ||
+          !mirror ||
+          mirror.messages.length < keepCount ||
+          mirror.messages[keepCount - 1]?.id !== deltaAnchor.lastMessageId
+        ) {
+          // Local transcript was evicted or modified while the delta fetch was
+          // in flight: fall back immediately to a full authoritative fetch.
+          versionsRef.current.delete(threadId);
+          immediateAgainRef.current.add(threadId);
+          return;
+        }
+        const retainedPrefix = mirror.messages.slice(0, keepCount);
+        const mappedPrefix = mapRemoteAttachments(retainedPrefix, current.remote.attachmentPaths, 'mirror');
+        const mappedTail = mapRemoteAttachments(
+          Array.isArray(tailMessages) ? tailMessages : [],
+          current.remote.attachmentPaths,
+          'host'
+        );
+        messages = [...mappedPrefix.messages, ...mappedTail.messages];
+        missing = mappedPrefix.missing.length > 0
+          ? [...new Set([...mappedPrefix.missing, ...mappedTail.missing])]
+          : mappedTail.missing;
+        replyCandidates = Array.isArray(tailMessages) ? tailMessages : [];
+        host = { ...(shellFields as Omit<ThreadRecord, 'messages'>), messages };
+      } else {
+        host = result.thread!;
+        const hostMessages = Array.isArray(host.messages) ? host.messages : [];
+        const mapped = mapRemoteAttachments(hostMessages, current.remote.attachmentPaths);
+        messages = mapped.messages;
+        missing = mapped.missing;
+        replyCandidates = hostMessages;
+      }
+      setRemoteReadFailure(threadId);
       const startedAt = startedAtRef.current.get(threadId) ?? null;
       const update = remoteMirrorUpdate(
         current,
@@ -258,19 +338,27 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         retrySoon = true;
         return;
       }
+      lastFetchedAtRef.current.set(threadId, Date.now());
       startedAtRef.current.delete(threadId);
       endedRef.current.delete(threadId);
       transferRetriesRef.current.delete(threadId);
-      if (result.storedVersion) {
-        versionsRef.current.set(threadId, { machineId: remote.machineId, hostThreadId, version: result.storedVersion });
+      const anchorChanged = Boolean(
+        result.deltaAnchor && prior?.deltaAnchor?.prefixDigest !== result.deltaAnchor.prefixDigest
+      );
+      if (result.storedVersion || result.deltaAnchor) {
+        versionsRef.current.set(threadId, {
+          machineId: remote.machineId,
+          hostThreadId,
+          ...(result.storedVersion ? { version: result.storedVersion } : {}),
+          ...(result.deltaAnchor ? { deltaAnchor: result.deltaAnchor } : {}),
+        });
+      } else {
+        versionsRef.current.delete(threadId);
       }
-      else versionsRef.current.delete(threadId);
-      const hostMessages = Array.isArray(host.messages) ? host.messages : [];
-      const { messages, missing } = mapRemoteAttachments(hostMessages, current.remote.attachmentPaths);
-      // A new version there is a changed thread, wherever in it the change is
-      // (the cheap check only looks at its end, for hosts without versions).
+      // A new version or changed delta anchor means the thread changed anywhere
+      // in its history (the cheap check only looks at its end, for hosts without versions).
       let copyPredatesRun = false;
-      if (result.storedVersion || remoteTranscriptChanged(mirror, host)) {
+      if (isDelta || result.storedVersion || anchorChanged || remoteTranscriptChanged(mirror, host)) {
         // Text streamed in since that copy was saved stays.
         flushStreamRef.current();
         const live = liveRef.current.get(threadId);
@@ -283,7 +371,10 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         // Settled, or the saved copy took over: no longer streamed into.
         for (const id of kept.settled) live?.delete(id);
         copyPredatesRun = kept.predatesRun;
-        if (live?.size === 0) liveRef.current.delete(threadId);
+        if (live?.size === 0) {
+          liveRef.current.delete(threadId);
+          liveStreamLastEventAtRef.current.delete(threadId);
+        }
         state.updateThreadTranscript(threadId, (transcript) => ({
           ...transcript,
           messages: kept.messages,
@@ -299,7 +390,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         threadId: hostThreadId,
         ...(remote.projectId ? { projectId: remote.projectId } : {}),
       };
-      for (const message of hostMessages) {
+      for (const message of replyCandidates) {
         if (message.role !== 'agent' || message.status === 'running' || !message.content) continue;
         const key = `${remote.machineId}:${hostThreadId}:${message.id}:${message.content.length}`;
         if (preservedRemoteRepliesRef.current.has(key)) continue;
@@ -423,22 +514,37 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   const unavailableRef = React.useRef(new Set<string>());
   const fetchAttachmentsRef = React.useRef(async (threadId: string, machineId: string, hostThreadId: string, hostPaths: string[]) => {
     if (!window.orion?.remoteFetchAttachment) return;
-    const fetched: Record<string, string> = {};
+    const queued: { hostPath: string; key: string }[] = [];
     for (const hostPath of hostPaths) {
-      if (!enabledRef.current) return;
       const key = `${machineId}:${hostPath}`;
       if (fetchingRef.current.has(key) || unavailableRef.current.has(key)) continue;
       fetchingRef.current.add(key);
-      try {
-        const result = await window.orion.remoteFetchAttachment({ machineId, path: hostPath });
-        if (result?.ok && result.path) fetched[hostPath] = result.path;
-        else unavailableRef.current.add(key);
-      } catch {
-        unavailableRef.current.add(key);
-      } finally {
-        fetchingRef.current.delete(key);
-      }
+      queued.push({ hostPath, key });
     }
+    if (queued.length === 0) return;
+    const fetched: Record<string, string> = {};
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < queued.length) {
+        const item = queued[cursor++];
+        if (!enabledRef.current) {
+          fetchingRef.current.delete(item.key);
+          continue;
+        }
+        try {
+          const result = await window.orion!.remoteFetchAttachment!({ machineId, path: item.hostPath });
+          if (result?.ok && result.path) fetched[item.hostPath] = result.path;
+          else unavailableRef.current.add(item.key);
+        } catch {
+          unavailableRef.current.add(item.key);
+        } finally {
+          fetchingRef.current.delete(item.key);
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(queued.length, ATTACHMENT_FETCH_CONCURRENCY) }, () => worker())
+    );
     if (Object.keys(fetched).length === 0) return;
     const state = useOrionStore.getState();
     const current = state.threads.find((candidate) => candidate.id === threadId);
@@ -505,6 +611,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       const machineId = thread.remote?.machineId;
       if (!machineId || !changedMachines.has(machineId)) continue;
       liveRef.current.delete(thread.id);
+      liveStreamLastEventAtRef.current.delete(thread.id);
       versionsRef.current.delete(thread.id);
     }
     for (const machineId of changedMachines) {
@@ -535,11 +642,35 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, watchedKey, connectedKey, schedule]);
 
-  // Push events from the other machines.
+  // Unified push event listener from paired machines (replaces 5 separate
+  // onRemoteEvent subscriptions so high-frequency streaming events only
+  // dispatch once and share mirror lookups).
   const watchedRef = React.useRef(watched);
   watchedRef.current = watched;
+  const queueReadAheadRef = React.useRef<(threadId: string, options?: { delay?: number; first?: boolean }) => void>(
+    () => {}
+  );
+  const hasFreshContiguousStream = (threadId: string, now: number, maxQuietMs: number) => {
+    const live = liveRef.current.get(threadId);
+    if (!live || live.size === 0 || startedAtRef.current.has(threadId)) return false;
+    const lastEventAt = liveStreamLastEventAtRef.current.get(threadId) ?? 0;
+    return now - lastEventAt < maxQuietMs;
+  };
   React.useEffect(() => {
     if (!enabled) return undefined;
+    const buffers = new Map<string, { threadId: string; messageId: string; text: string }>();
+    const checkingQuestions = new Set<string>();
+    let timer: number | null = null;
+    const flush = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = null;
+      const pending = [...buffers.values()];
+      buffers.clear();
+      const store = useOrionStore.getState();
+      for (const { threadId, messageId, text } of pending) store.appendToThreadMessage(threadId, messageId, text);
+    };
+    flushStreamRef.current = flush;
+
     const unsubscribe = window.orion?.onRemoteEvent?.((event: RemoteEvent) => {
       if (event.kind === 'systemResume') {
         // Laptop woke from sleep: drop cached versions for watched threads on
@@ -549,6 +680,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         for (const thread of watchedRef.current) {
           if (thread.remote?.machineId !== event.machineId || !thread.remote.threadId) continue;
           versionsRef.current.delete(thread.id);
+          liveStreamLastEventAtRef.current.delete(thread.id);
           machineThreadIds.push(thread.remote.threadId);
           schedule(thread.id, 0);
         }
@@ -561,147 +693,185 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         scheduleListRef.current(event.machineId);
         return;
       }
-      if (event.kind !== 'workspaceChanged' && event.kind !== 'turnEvent') return;
-      // Streamed into the mirror as it comes (below): no refresh needed.
-      if (event.kind === 'turnEvent' && isStreamedEvent(event)) return;
-      for (const thread of watchedRef.current) {
-        if (thread.remote?.machineId !== event.machineId) continue;
-        if (event.kind === 'workspaceChanged' || event.payload?.threadId === thread.remote.threadId) {
+
+      if (event.kind === 'workspaceChanged') {
+        scheduleListRef.current(event.machineId);
+        const now = Date.now();
+        const transcripts = useOrionStore.getState().transcripts;
+        for (const thread of watchedRef.current) {
+          if (thread.remote?.machineId !== event.machineId) continue;
+          // Rate-limit autosave-driven refreshes during contiguous live
+          // streaming while never delaying running /btw asides or letting
+          // non-turnEvent updates (userActions, sidebar state) wait long.
+          const hasRunningAside = Boolean(
+            transcripts[thread.id]?.btwExchanges?.some((aside) => aside.status === 'running')
+          );
+          if (
+            !hasRunningAside &&
+            thread.status === 'running' &&
+            hasFreshContiguousStream(thread.id, now, LIVE_STREAM_QUIET_MS) &&
+            now - (lastFetchedAtRef.current.get(thread.id) ?? 0) < LIVE_STREAM_WORKSPACE_COOLDOWN_MS
+          ) {
+            continue;
+          }
           schedule(thread.id);
         }
+        return;
       }
-    });
-    return () => unsubscribe?.();
-  }, [enabled, schedule]);
 
-  // The turn streaming there, as it streams: its text and tool activity go
-  // straight into the mirror's copy of the run's message (the host names it:
-  // outputMessageId), the way a local run's events do. Refreshes from that
-  // machine's saved copy then settle the message (keepStreamedMessages).
-  React.useEffect(() => {
-    if (!enabled) return undefined;
-    const buffers = new Map<string, { threadId: string; messageId: string; text: string }>();
-    let timer: number | null = null;
-    const flush = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      timer = null;
-      const pending = [...buffers.values()];
-      buffers.clear();
-      const store = useOrionStore.getState();
-      for (const { threadId, messageId, text } of pending) store.appendToThreadMessage(threadId, messageId, text);
-    };
-    flushStreamRef.current = flush;
-    const unsubscribe = window.orion?.onRemoteEvent?.((event: RemoteEvent) => {
       if (event.kind !== 'turnEvent' || !event.payload) return;
       const { type, threadId: hostThreadId, outputMessageId: messageId, streamSeq } = event.payload;
+
+      // Non-streamed turn events schedule a watched refresh.
+      if (!isStreamedEvent(event)) {
+        for (const thread of watchedRef.current) {
+          if (thread.remote?.machineId !== event.machineId) continue;
+          if (hostThreadId === thread.remote.threadId) schedule(thread.id);
+        }
+      }
+
       if (!hostThreadId) return;
-      if (type !== 'chunk' && type !== 'activity' && type !== 'done' && type !== 'error') return;
       const store = useOrionStore.getState();
-      if (type === 'done' || type === 'error') {
-        // A turn just started from here ended there (streamed or not): its
-        // saved copy may now show it finished within the start grace.
-        for (const thread of store.threads) {
-          if (
-            thread.remote?.machineId === event.machineId &&
-            thread.remote.threadId === hostThreadId &&
-            startedAtRef.current.has(thread.id)
-          ) {
-            endedRef.current.add(thread.id);
+
+      // Streamed text/activity & turn completion into the mirror's message.
+      if (type === 'chunk' || type === 'activity' || type === 'done' || type === 'error') {
+        if (type === 'done' || type === 'error') {
+          for (const thread of store.threads) {
+            if (thread.remote?.machineId !== event.machineId || thread.remote.threadId !== hostThreadId) continue;
+            // Clear live-stream freshness even if done/error arrived without outputMessageId.
+            liveStreamLastEventAtRef.current.delete(thread.id);
+            if (startedAtRef.current.has(thread.id)) {
+              endedRef.current.add(thread.id);
+            }
+          }
+        }
+        if (messageId) {
+          const loadedMirror = store.threads.find(
+            (thread) =>
+              thread.remote?.machineId === event.machineId &&
+              thread.remote.threadId === hostThreadId &&
+              Boolean(store.transcripts[thread.id])
+          );
+          const transcript = loadedMirror ? store.transcripts[loadedMirror.id] : undefined;
+          if (loadedMirror && transcript && !stoppingRef.current.has(loadedMirror.id)) {
+            const live = liveRef.current.get(loadedMirror.id);
+            if (type === 'done' || type === 'error') {
+              liveStreamLastEventAtRef.current.delete(loadedMirror.id);
+              if (live?.has(messageId)) {
+                flush();
+                store.updateThreadMessage(loadedMirror.id, messageId, {
+                  status: type === 'done' ? 'done' : 'error',
+                  completedAt: new Date().toISOString(),
+                });
+              }
+            } else {
+              const fallBack = () => {
+                live?.delete(messageId);
+                if (live?.size === 0) {
+                  liveRef.current.delete(loadedMirror.id);
+                  liveStreamLastEventAtRef.current.delete(loadedMirror.id);
+                }
+                schedule(loadedMirror.id);
+              };
+              if (typeof streamSeq !== 'number') {
+                fallBack();
+              } else {
+                let expected = live?.get(messageId);
+                let ok = true;
+                if (expected === undefined) {
+                  const existing = transcript.messages.find((message) => message.id === messageId);
+                  if (streamSeq !== 0 || existing?.content || existing?.activities?.length) {
+                    fallBack();
+                    ok = false;
+                  } else {
+                    if (!existing) {
+                      const nowIso = new Date().toISOString();
+                      store.updateThreadTranscript(loadedMirror.id, (current) =>
+                        current.messages.some((message) => message.id === messageId)
+                          ? current
+                          : {
+                              ...current,
+                              messages: [
+                                ...current.messages,
+                                {
+                                  id: messageId,
+                                  role: 'agent',
+                                  kind: 'agent-run',
+                                  content: '',
+                                  ts: nowIso,
+                                  status: 'running',
+                                  statusText: "I'm working on this now.",
+                                  startedAt: nowIso,
+                                  activities: [],
+                                },
+                              ],
+                            }
+                      );
+                    }
+                    expected = 0;
+                  }
+                }
+                if (ok) {
+                  if (streamSeq !== expected) {
+                    flush();
+                    fallBack();
+                  } else {
+                    let streams = live;
+                    if (!streams) {
+                      streams = new Map();
+                      liveRef.current.set(loadedMirror.id, streams);
+                    }
+                    streams.set(messageId, expected + 1);
+                    liveStreamLastEventAtRef.current.set(loadedMirror.id, Date.now());
+                    if (type === 'chunk' && typeof event.payload.chunk === 'string' && event.payload.chunk) {
+                      const key = `${loadedMirror.id}\n${messageId}`;
+                      const buffer = buffers.get(key);
+                      if (buffer) buffer.text += event.payload.chunk;
+                      else buffers.set(key, { threadId: loadedMirror.id, messageId, text: event.payload.chunk });
+                      if (timer === null) timer = window.setTimeout(flush, STREAM_FLUSH_MS);
+                    } else if (type === 'activity' && event.payload.activity) {
+                      flush();
+                      store.addActivityToThreadMessage(loadedMirror.id, messageId, event.payload.activity);
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
-      if (!messageId) return;
-      // A listing may have imported a second copy for a moment: the one
-      // loaded here.
-      const mirror = store.threads.find(
-        (thread) =>
-          thread.remote?.machineId === event.machineId &&
-          thread.remote.threadId === hostThreadId &&
-          Boolean(store.transcripts[thread.id])
-      );
-      // Not loaded here, or currently stopping: read whole on open / after stop.
-      const transcript = mirror ? store.transcripts[mirror.id] : undefined;
-      if (!mirror || !transcript || stoppingRef.current.has(mirror.id)) return;
-      const live = liveRef.current.get(mirror.id);
-      if (type === 'done' || type === 'error') {
-        if (!live?.has(messageId)) return;
-        flush();
-        // Shown finished now; that machine's saved copy (saved as the run
-        // ended) brings its final state.
-        store.updateThreadMessage(mirror.id, messageId, {
-          status: type === 'done' ? 'done' : 'error',
-          completedAt: new Date().toISOString(),
-        });
-        return;
-      }
-      // Streamed only into a message seen from its first event on, with none
-      // missed; anything else is read from that machine's saved copy.
-      const fallBack = () => {
-        live?.delete(messageId);
-        schedule(mirror.id);
-      };
-      if (typeof streamSeq !== 'number') {
-        fallBack();
-        return;
-      }
-      let expected = live?.get(messageId);
-      if (expected === undefined) {
-        const existing = transcript.messages.find((message) => message.id === messageId);
-        if (streamSeq !== 0 || existing?.content || existing?.activities?.length) {
-          fallBack();
-          return;
+
+      // A question/approval asked or a run finished: update sidebar "Needs you"
+      // and queue read-ahead for closed mirrors (single mirror lookup).
+      if (type === 'user-input' || type === 'done' || type === 'error') {
+        const threadsNow = useOrionStore.getState().threads;
+        const mirror = threadsNow.find(
+          (thread) => thread.remote?.machineId === event.machineId && thread.remote.threadId === hostThreadId
+        );
+        if (!mirror) return;
+        if (!checkingQuestions.has(mirror.id) && window.orion?.remoteListQuestions) {
+          checkingQuestions.add(mirror.id);
+          void window.orion
+            .remoteListQuestions({ machineId: event.machineId, threadId: hostThreadId })
+            .then((result) => {
+              if (!result?.ok) return;
+              const latestState = useOrionStore.getState();
+              const current = latestState.threads.find((thread) => thread.id === mirror.id);
+              if (!current?.remote) return;
+              const patch = remoteAttentionPatch(current, current.userActions, (result.questions ?? []).length > 0);
+              if (Object.keys(patch).length > 0) latestState.updateThread(current.id, patch);
+            })
+            .catch(() => {})
+            .finally(() => checkingQuestions.delete(mirror.id));
         }
-        if (!existing) {
-          // The run's message as that machine starts it.
-          const now = new Date().toISOString();
-          store.updateThreadTranscript(mirror.id, (current) =>
-            current.messages.some((message) => message.id === messageId)
-              ? current
-              : {
-                  ...current,
-                  messages: [
-                    ...current.messages,
-                    {
-                      id: messageId,
-                      role: 'agent',
-                      kind: 'agent-run',
-                      content: '',
-                      ts: now,
-                      status: 'running',
-                      statusText: "I'm working on this now.",
-                      startedAt: now,
-                      activities: [],
-                    },
-                  ],
-                }
-          );
+        if (mirror.parentThreadId) {
+          const parent = threadsNow.find((candidate) => candidate.id === mirror.parentThreadId);
+          if (parent?.remote && !openIdsRef.current.has(parent.id)) return;
         }
-        expected = 0;
-      }
-      if (streamSeq !== expected) {
-        // One went missing (not followed for a moment): the saved copy takes over.
-        flush();
-        fallBack();
-        return;
-      }
-      let streams = live;
-      if (!streams) {
-        streams = new Map();
-        liveRef.current.set(mirror.id, streams);
-      }
-      streams.set(messageId, expected + 1);
-      if (type === 'chunk' && typeof event.payload.chunk === 'string' && event.payload.chunk) {
-        const key = `${mirror.id}\n${messageId}`;
-        const buffer = buffers.get(key);
-        if (buffer) buffer.text += event.payload.chunk;
-        else buffers.set(key, { threadId: mirror.id, messageId, text: event.payload.chunk });
-        if (timer === null) timer = window.setTimeout(flush, STREAM_FLUSH_MS);
-      } else if (type === 'activity' && event.payload.activity) {
-        // After the text that streamed before it.
-        flush();
-        store.addActivityToThreadMessage(mirror.id, messageId, event.payload.activity);
+        queueReadAheadRef.current(mirror.id, { delay: EVENT_REFRESH_DELAY_MS, first: type === 'user-input' });
       }
     });
+
     return () => {
       unsubscribe?.();
       flush();
@@ -709,46 +879,29 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     };
   }, [enabled, schedule]);
 
-  // A question or approval asked (or answered) there: re-read whether the
-  // thread waits on the user, for the sidebar's "Needs you" (the open
-  // thread's question cards read the questions themselves).
-  React.useEffect(() => {
-    if (!enabled) return undefined;
-    const checking = new Set<string>();
-    const unsubscribe = window.orion?.onRemoteEvent?.((event: RemoteEvent) => {
-      if (event.kind !== 'turnEvent') return;
-      const hostThreadId = event.payload?.threadId;
-      const type = event.payload?.type;
-      if (!hostThreadId || (type !== 'user-input' && type !== 'done' && type !== 'error')) return;
-      const mirror = useOrionStore
-        .getState()
-        .threads.find((thread) => thread.remote?.machineId === event.machineId && thread.remote.threadId === hostThreadId);
-      if (!mirror || checking.has(mirror.id) || !window.orion?.remoteListQuestions) return;
-      checking.add(mirror.id);
-      void window.orion
-        .remoteListQuestions({ machineId: event.machineId, threadId: hostThreadId })
-        .then((result) => {
-          if (!result?.ok) return;
-          const state = useOrionStore.getState();
-          const current = state.threads.find((thread) => thread.id === mirror.id);
-          if (!current?.remote) return;
-          const patch = remoteAttentionPatch(current, current.userActions, (result.questions ?? []).length > 0);
-          if (Object.keys(patch).length > 0) state.updateThread(current.id, patch);
-        })
-        .catch(() => {})
-        .finally(() => checking.delete(mirror.id));
-    });
-    return () => unsubscribe?.();
-  }, [enabled]);
-
   // A missed event must not leave a run looking stuck.
   const anyRunning = watched.some((thread) => thread.status === 'running');
   React.useEffect(() => {
     if (!enabled || !anyRunning) return undefined;
     const tick = () => {
       if (document.hidden) return;
+      const now = Date.now();
+      const transcripts = useOrionStore.getState().transcripts;
       for (const thread of watchedRef.current) {
-        if (thread.status === 'running') schedule(thread.id);
+        if (thread.status !== 'running') continue;
+        const hasRunningAside = Boolean(
+          transcripts[thread.id]?.btwExchanges?.some((aside) => aside.status === 'running')
+        );
+        // Skip one 8 s safety poll while live turnEvents are flowing smoothly,
+        // unless a /btw aside is running or LIVE_STREAM_RECONCILE_MS elapsed.
+        if (
+          !hasRunningAside &&
+          hasFreshContiguousStream(thread.id, now, LIVE_STREAM_POLL_QUIET_MS) &&
+          now - (lastFetchedAtRef.current.get(thread.id) ?? 0) < LIVE_STREAM_RECONCILE_MS
+        ) {
+          continue;
+        }
+        schedule(thread.id);
       }
     };
     const timer = window.setInterval(tick, RUNNING_POLL_MS);
@@ -833,6 +986,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     },
     [pumpReadAhead]
   );
+  queueReadAheadRef.current = queueReadAhead;
 
   // A mirror that finished there or now waits on the user (its listing, or a
   // copy read, says so). The shells as they are when this starts are the
@@ -855,29 +1009,6 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       stopWaiting();
       unsubscribe();
     };
-  }, [enabled, queueReadAhead]);
-
-  // A run there ended, or asked the user something: read its copy once that
-  // machine has saved it, ahead of the listing that follows.
-  React.useEffect(() => {
-    if (!enabled) return undefined;
-    const unsubscribe = window.orion?.onRemoteEvent?.((event: RemoteEvent) => {
-      if (event.kind !== 'turnEvent') return;
-      const hostThreadId = event.payload?.threadId;
-      const type = event.payload?.type;
-      if (!hostThreadId || (type !== 'user-input' && type !== 'done' && type !== 'error')) return;
-      const threads = useOrionStore.getState().threads;
-      const mirror = threads.find(
-        (thread) => thread.remote?.machineId === event.machineId && thread.remote.threadId === hostThreadId
-      );
-      if (!mirror) return;
-      if (mirror.parentThreadId) {
-        const parent = threads.find((candidate) => candidate.id === mirror.parentThreadId);
-        if (parent?.remote && !openIdsRef.current.has(parent.id)) return;
-      }
-      queueReadAhead(mirror.id, { delay: EVENT_REFRESH_DELAY_MS, first: type === 'user-input' });
-    });
-    return () => unsubscribe?.();
   }, [enabled, queueReadAhead]);
 
   // --- Machine thread lists --------------------------------------------
@@ -960,15 +1091,6 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     };
   }, [connectedKey, enabled, scheduleList]);
 
-  // A machine's threads changed there: list it again.
-  React.useEffect(() => {
-    if (!enabled) return undefined;
-    const unsubscribe = window.orion?.onRemoteEvent?.((event: RemoteEvent) => {
-      if (event.kind === 'workspaceChanged') scheduleList(event.machineId);
-    });
-    return () => unsubscribe?.();
-  }, [enabled, scheduleList]);
-
   // Keep every paired machine connected while remote control is on (an
   // offline one is tried again now and then).
   const pairedKey = machines
@@ -1031,6 +1153,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         startedAtRef.current.delete(threadId);
         endedRef.current.delete(threadId);
         liveRef.current.delete(threadId);
+        liveStreamLastEventAtRef.current.delete(threadId);
         const timer = timersRef.current.get(threadId);
         if (timer !== undefined) {
           window.clearTimeout(timer);

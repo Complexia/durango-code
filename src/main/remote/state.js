@@ -45,6 +45,8 @@ export const THREAD_CHUNK_BYTES = 4 * 1024 * 1024;
 // memory growth and request loops.
 export const MAX_THREAD_TRANSFER_BYTES = 64 * 1024 * 1024;
 export const MAX_THREAD_TRANSFERS = 2;
+// Compress remote thread payloads (full or delta) at or above this raw byte threshold.
+export const THREAD_GZIP_MIN_BYTES = 8 * 1024;
 // Retain at most two serialized transcripts per authenticated host session, and
 // release it if a controller abandons the pull transfer.
 export const THREAD_TRANSFER_TTL_MS = 2 * 60 * 1000;
@@ -79,7 +81,17 @@ export const UPLOAD_RESUME_ATTEMPTS = 6;
 export const UNFINISHED_UPLOAD_TTL_MS = 30 * 60 * 1000;
 export const UNCLAIMED_UPLOAD_TTL_MS = 60 * 60 * 1000;
 // What this host supports beyond the base protocol, announced in `welcome`.
-export const HOST_FEATURES = ['uploads2', 'lan', 'health', 'handover', 'checkedHandover', 'threadPrefixes', 'uploads32'];
+export const HOST_FEATURES = [
+  'uploads2',
+  'lan',
+  'health',
+  'handover',
+  'checkedHandover',
+  'threadPrefixes',
+  'uploads32',
+  'threadGzip',
+  'threadDelta',
+];
 // The controller's connection that carries uploads, separate from the one
 // that carries the thread, closes after this long unused.
 export const TRANSFER_SESSION_IDLE_MS = 60_000;

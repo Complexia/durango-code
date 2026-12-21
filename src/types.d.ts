@@ -3851,9 +3851,16 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
         /** The storedVersion of the copy this machine has: an unchanged thread isn't sent again. */
         knownVersion?: string;
+        /** Settled message prefix anchor so updated hosts can send only newly added/running tail messages. */
+        deltaAnchor?: { keepCount: number; lastMessageId: string; prefixDigest: string };
       }) => Promise<{
         ok: boolean;
         thread?: import('./store').ThreadRecord;
+        threadDelta?: Omit<import('./store').ThreadRecord, 'messages'> & {
+          keepCount: number;
+          tailMessages: import('./store').Message[];
+        };
+        deltaAnchor?: { keepCount: number; lastMessageId: string; prefixDigest: string };
         unchanged?: boolean;
         storedVersion?: string;
         /** Its and its subagents' pending user actions there. */
