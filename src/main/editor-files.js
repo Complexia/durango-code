@@ -123,14 +123,16 @@ export async function writeEditorFile(filePath, content, expected) {
 
 // Git knows which generated directories to skip. Tracked paths are always
 // eligible, even if named build/, dist/, or nested below a later ignore rule.
-export async function listGitEditorFiles(root, options, execFile) {
-  const { stdout } = await execFile('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.'], {
+// Returns compact `{ root, relativePaths, incomplete, sep }` so IPC sends a
+// flat string array instead of structured-cloning up to 200K entry objects.
+export async function listGitEditorRelativePaths(root, options, execFile) {
+  const { stdout } = await execFile('git', ['--no-optional-locks', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.'], {
     cwd: root, maxBuffer: 64 * 1024 * 1024, timeout: 12_000,
   });
-  const files = [];
+  const relativePaths = [];
   const seen = new Set();
-  // Bound the number of cloned IPC objects separately from Git's byte limit.
   const maxFiles = Math.min(200_000, Math.max(1, Number(options?.maxFiles) || 200_000));
+  const maxDepth = options?.maxDepth ? Number(options.maxDepth) : 0;
   let incomplete = false;
   let start = 0;
   while (start < stdout.length) {
@@ -138,17 +140,27 @@ export async function listGitEditorFiles(root, options, execFile) {
     const relativePath = stdout.slice(start, end === -1 ? stdout.length : end);
     start = end === -1 ? stdout.length : end + 1;
     if (!relativePath || relativePath.endsWith('/') || seen.has(relativePath)) continue;
-    if (options?.maxDepth && relativePath.split('/').length - 1 > options.maxDepth) {
+    if (maxDepth > 0 && relativePath.split('/').length - 1 > maxDepth) {
       incomplete = true;
       continue;
     }
-    if (files.length >= maxFiles) {
+    if (relativePaths.length >= maxFiles) {
       incomplete = true;
       break;
     }
     seen.add(relativePath);
-    files.push({ relativePath, fullPath: path.join(root, relativePath), name: path.posix.basename(relativePath) });
+    relativePaths.push(relativePath);
   }
+  return { root, relativePaths, incomplete, sep: path.sep };
+}
+
+export async function listGitEditorFiles(root, options, execFile) {
+  const { relativePaths, incomplete } = await listGitEditorRelativePaths(root, options, execFile);
+  const files = relativePaths.map((relativePath) => ({
+    relativePath,
+    fullPath: path.join(root, relativePath),
+    name: path.posix.basename(relativePath),
+  }));
   return { files, incomplete };
 }
 

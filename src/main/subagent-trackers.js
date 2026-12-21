@@ -1,6 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, watch as watchFs } from 'node:fs';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
@@ -27,20 +27,36 @@ import { codexPlanActivity, extractActivitiesFromJsonEvent, formatToolInput, for
 // thread — uniformly across providers.
 
 export const SUBAGENT_TAIL_POLL_MS = 300;
+export const SUBAGENT_TAIL_WATCH_FALLBACK_MS = 2000;
+export const SUBAGENT_TAIL_WATCH_DEBOUNCE_MS = 25;
 export const SUBAGENT_FILE_WAIT_MS = 30000;
 export const SUBAGENT_TAIL_CHUNK_BYTES = 2 * 1024 * 1024;
 
-// Poll-tail a JSONL file: wait for it to exist (resolveFile), then stream
-// appended lines in bounded chunks. fs.watch is unreliable across the tmp/home
-// dirs involved, and a 300ms poll is imperceptible next to model latency.
-export const createJsonlTailer = ({ resolveFile, onLine, chunkBytes = SUBAGENT_TAIL_CHUNK_BYTES }) => {
+// Event-driven JSONL tailer with automatic slow fallback:
+// 1. While waiting for `resolveFile()` to locate the transcript, polls at
+//    SUBAGENT_TAIL_POLL_MS (300ms) up to SUBAGENT_FILE_WAIT_MS.
+// 2. Once located, attaches `fs.watch` on the transcript file (debounced to
+//    25ms for sub-30ms live updates) and backs off the interval safety net to
+//    SUBAGENT_TAIL_WATCH_FALLBACK_MS (2s). If `fs.watch` fails or errors,
+//    reverts seamlessly to 300ms polling.
+export const createJsonlTailer = ({
+  resolveFile,
+  onLine,
+  chunkBytes = SUBAGENT_TAIL_CHUNK_BYTES,
+  watchImpl = watchFs,
+}) => {
   const maxChunkBytes = Math.max(1024, Math.floor(Number(chunkBytes) || SUBAGENT_TAIL_CHUNK_BYTES));
   let stopped = false;
   let filePath = null;
   let offset = 0;
   let carry = '';
   let waitedMs = 0;
-  let polling = false;
+  let activePoll = null;
+  let repollRequested = false;
+  let watcher = null;
+  let watchDebounceTimer = null;
+  let timer = null;
+  let timerIntervalMs = SUBAGENT_TAIL_POLL_MS;
   const decoder = new StringDecoder('utf8');
 
   const consumeText = (chunkText) => {
@@ -63,58 +79,140 @@ export const createJsonlTailer = ({ resolveFile, onLine, chunkBytes = SUBAGENT_T
     }
   };
 
-  const poll = async () => {
-    if (stopped || polling) return;
-    polling = true;
-    try {
-      if (!filePath) {
-        try {
-          filePath = await resolveFile();
-        } catch {
-          filePath = null;
-        }
-        if (!filePath) {
-          waitedMs += SUBAGENT_TAIL_POLL_MS;
-          if (waitedMs >= SUBAGENT_FILE_WAIT_MS) stop();
-          return;
-        }
-      }
-      let handle;
+  const resetInterval = (intervalMs) => {
+    if (stopped || (timer && timerIntervalMs === intervalMs)) return;
+    if (timer) clearInterval(timer);
+    timerIntervalMs = intervalMs;
+    timer = setInterval(() => void poll(), intervalMs);
+  };
+
+  const closeWatcher = () => {
+    if (watchDebounceTimer) {
+      clearTimeout(watchDebounceTimer);
+      watchDebounceTimer = null;
+    }
+    if (watcher) {
       try {
-        handle = await fs.open(filePath, 'r');
-      } catch {
-        return;
-      }
-      try {
-        const { size } = await handle.stat();
-        if (size <= offset) return;
-        const buffer = Buffer.allocUnsafe(Math.min(size - offset, maxChunkBytes));
-        while (!stopped && offset < size) {
-          const length = Math.min(size - offset, buffer.length);
-          const { bytesRead } = await handle.read(buffer, 0, length, offset);
-          if (bytesRead <= 0) break;
-          offset += bytesRead;
-          consumeText(decoder.write(buffer.subarray(0, bytesRead)));
-        }
-      } finally {
-        await handle.close();
-      }
-    } finally {
-      polling = false;
+        watcher.close();
+      } catch {}
+      watcher = null;
     }
   };
 
-  const timer = setInterval(() => void poll(), SUBAGENT_TAIL_POLL_MS);
+  const scheduleWatchedPoll = () => {
+    if (stopped || watchDebounceTimer) return;
+    watchDebounceTimer = setTimeout(() => {
+      watchDebounceTimer = null;
+      void poll();
+    }, SUBAGENT_TAIL_WATCH_DEBOUNCE_MS);
+    watchDebounceTimer.unref?.();
+  };
+
+  const attachWatcher = (targetPath) => {
+    if (stopped || watcher || typeof watchImpl !== 'function') return;
+    try {
+      const w = watchImpl(targetPath, { persistent: false }, (eventType) => {
+        if (stopped) return;
+        if (eventType === 'rename') {
+          // File rotated or replaced: close watcher and fall back to fast polling.
+          closeWatcher();
+          resetInterval(SUBAGENT_TAIL_POLL_MS);
+        }
+        scheduleWatchedPoll();
+      });
+      w.on?.('error', () => {
+        if (watcher === w) {
+          closeWatcher();
+          resetInterval(SUBAGENT_TAIL_POLL_MS);
+        }
+      });
+      watcher = w;
+      resetInterval(SUBAGENT_TAIL_WATCH_FALLBACK_MS);
+    } catch {
+      closeWatcher();
+      resetInterval(SUBAGENT_TAIL_POLL_MS);
+    }
+  };
+
+  const runPoll = async () => {
+    if (stopped) return;
+    if (!filePath) {
+      try {
+        filePath = await resolveFile();
+      } catch {
+        filePath = null;
+      }
+      if (stopped) return;
+      if (!filePath) {
+        waitedMs += SUBAGENT_TAIL_POLL_MS;
+        if (waitedMs >= SUBAGENT_FILE_WAIT_MS) stop();
+        return;
+      }
+      attachWatcher(filePath);
+    }
+    let handle;
+    try {
+      handle = await fs.open(filePath, 'r');
+    } catch {
+      return;
+    }
+    try {
+      const { size } = await handle.stat();
+      if (size <= offset) return;
+      const buffer = Buffer.allocUnsafe(Math.min(size - offset, maxChunkBytes));
+      while (!stopped && offset < size) {
+        const length = Math.min(size - offset, buffer.length);
+        const { bytesRead } = await handle.read(buffer, 0, length, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+        consumeText(decoder.write(buffer.subarray(0, bytesRead)));
+      }
+    } catch {
+      // Transient stat/read errors (deleted/rotated file, FUSE EIO) are retried on the next tick.
+    } finally {
+      try {
+        await handle.close();
+      } catch {}
+    }
+  };
+
+  const poll = () => {
+    if (stopped) return Promise.resolve();
+    if (activePoll) {
+      repollRequested = true;
+      return activePoll;
+    }
+    activePoll = (async () => {
+      try {
+        do {
+          repollRequested = false;
+          try {
+            await runPoll();
+          } catch {}
+        } while (!stopped && repollRequested);
+      } finally {
+        activePoll = null;
+      }
+    })();
+    return activePoll;
+  };
+
+  resetInterval(SUBAGENT_TAIL_POLL_MS);
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    clearInterval(timer);
+    closeWatcher();
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
   };
   return {
     stop,
-    // One last read before stopping — catches lines flushed to disk just
-    // before the provider announced the subagent finished.
+    // One last read before stopping — awaits any in-flight poll and catches
+    // lines flushed to disk just before the provider announced completion.
     finish: async () => {
+      if (activePoll) await activePoll;
       await poll();
       const tail = `${carry}${decoder.end()}`.trim();
       carry = '';

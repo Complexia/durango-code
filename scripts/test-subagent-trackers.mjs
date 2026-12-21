@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   codexSubagentTitle,
+  createJsonlTailer,
   createSubagentTracker,
   handleCodexRolloutLine,
 } from '../src/main/subagent-trackers.js';
@@ -424,5 +425,62 @@ assert.equal(
   'completion metadata must be emitted synchronously before parent teardown'
 );
 await fs.rm(trackerDir, { recursive: true, force: true });
+
+// Wave 2 #7: createJsonlTailer uses fs.watch for sub-100ms delivery, falls back on
+// watcher error/throw, and flushes trailing lines on finish().
+{
+  const tailDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-jsonl-tail-'));
+  const tailFile = path.join(tailDir, 'events.jsonl');
+  await fs.writeFile(tailFile, '{"seq":1}\n', 'utf8');
+
+  let watchAttached = false;
+  let watchClosed = false;
+  let triggerWatch = null;
+  let errorListener = null;
+  const received = [];
+  const fakeWatch = (_target, _opts, listener) => {
+    watchAttached = true;
+    triggerWatch = listener;
+    return {
+      on: (event, cb) => {
+        if (event === 'error') errorListener = cb;
+      },
+      close: () => {
+        watchClosed = true;
+      },
+    };
+  };
+
+  const tailer = createJsonlTailer({
+    resolveFile: async () => tailFile,
+    onLine: (line) => received.push(line.seq),
+    watchImpl: fakeWatch,
+  });
+  // Wait for initial discovery poll (300ms) + attachWatcher.
+  for (let i = 0; i < 40 && !watchAttached; i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(watchAttached, true, 'tailer attaches fs.watch after resolving file');
+  assert.deepEqual(received, [1]);
+
+  // Append a line and fire watcher event: delivered promptly without waiting for 2s fallback.
+  await fs.appendFile(tailFile, '{"seq":2}\n', 'utf8');
+  const t0 = Date.now();
+  triggerWatch('change', 'events.jsonl');
+  for (let i = 0; i < 20 && received.length < 2; i += 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.deepEqual(received, [1, 2]);
+  assert.ok(Date.now() - t0 < 500, 'watched append is delivered promptly without waiting for fallback interval');
+
+  // Watcher error closes watcher and falls back to 300ms polling cleanly.
+  errorListener?.(new Error('ENOSPC'));
+  assert.equal(watchClosed, true, 'watcher closes on error');
+  await fs.appendFile(tailFile, '{"seq":3}', 'utf8');
+  await tailer.finish();
+  assert.deepEqual(received, [1, 2, 3], 'finish() flushes trailing line without newline');
+
+  await fs.rm(tailDir, { recursive: true, force: true });
+}
 
 console.log('subagent tracker regressions passed');

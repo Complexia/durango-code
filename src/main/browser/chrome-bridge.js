@@ -913,6 +913,302 @@ export const getChromeExtensionStatus = ({
     }
   }
 
+  const detectedExtension = detectInstalledChromeExtension({
+    homeDir,
+    platform,
+    env,
+    extensionIds: allowedExtensionIds,
+    browserUserDataDirs,
+  });
+  const expected =
+    (typeof expectedExtensionVersion === 'string' && expectedExtensionVersion.trim()
+      ? expectedExtensionVersion.trim()
+      : null) || (extensionDir ? readChromeExtensionManifestVersion(extensionDir) : null);
+
+  return formatChromeExtensionStatus({
+    userDataDir,
+    platform,
+    bridge,
+    extensionDir,
+    allowedExtensionIds,
+    resolvedWebStoreExtensionId,
+    resolvedWebStoreUrl,
+    installedManifestPaths,
+    detectedExtension,
+    expected,
+    nativeHostError,
+  });
+};
+
+const pathExistsAsync = async (targetPath) => {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const listBrowserProfileDirsAsync = async (userDataDir) => {
+  if (!userDataDir || !(await pathExistsAsync(userDataDir))) return [];
+  const profiles = [];
+  const defaultDir = path.join(userDataDir, 'Default');
+  if (await pathExistsAsync(defaultDir)) profiles.push(defaultDir);
+  try {
+    const entries = await fs.readdir(userDataDir, { withFileTypes: true });
+    const numbered = entries
+      .filter((entry) => entry.isDirectory() && /^Profile \d+$/i.test(entry.name))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    for (const name of numbered) {
+      if (profiles.length >= MAX_BROWSER_PROFILES_PER_APP) break;
+      profiles.push(path.join(userDataDir, name));
+    }
+  } catch {}
+  return profiles;
+};
+
+const isExtensionEntryPresentOnDiskAsync = async (profileDir, extensionId, entry) => {
+  const entryPath = typeof entry?.path === 'string' ? entry.path.trim() : '';
+  if (!entryPath) return true;
+  if (path.isAbsolute(entryPath)) {
+    return pathExistsAsync(entryPath);
+  }
+  const extRoot = path.join(profileDir, 'Extensions', extensionId);
+  if (await pathExistsAsync(extRoot)) {
+    return pathExistsAsync(path.join(extRoot, entryPath));
+  }
+  return true;
+};
+
+const hasPackedExtensionDirAsync = async (profileDir, extensionId) => {
+  const extDir = path.join(profileDir, 'Extensions', extensionId);
+  try {
+    const entries = await fs.readdir(extDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && (await pathExistsAsync(path.join(extDir, entry.name, 'manifest.json')))) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+};
+
+const supportedChromiumBrowsersAsync = async ({
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env,
+} = {}) => {
+  if (platform !== 'win32') {
+    return supportedChromiumBrowsers({ homeDir, platform, env });
+  }
+  const localAppData = env?.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+  const browsers = [
+    {
+      name: 'Google Chrome',
+      userDataDir: path.join(localAppData, 'Google', 'Chrome', 'User Data'),
+      nativeMessagingDir: null,
+      primary: true,
+    },
+    {
+      name: 'Google Chrome Beta',
+      userDataDir: path.join(localAppData, 'Google', 'Chrome Beta', 'User Data'),
+      nativeMessagingDir: null,
+      primary: false,
+    },
+    {
+      name: 'Google Chrome Canary',
+      userDataDir: path.join(localAppData, 'Google', 'Chrome SxS', 'User Data'),
+      nativeMessagingDir: null,
+      primary: false,
+    },
+    {
+      name: 'Chromium',
+      userDataDir: path.join(localAppData, 'Chromium', 'User Data'),
+      nativeMessagingDir: null,
+      primary: false,
+    },
+    {
+      name: 'Brave',
+      userDataDir: path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
+      nativeMessagingDir: null,
+      primary: false,
+    },
+    {
+      name: 'Microsoft Edge',
+      userDataDir: path.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
+      nativeMessagingDir: null,
+      primary: false,
+    },
+  ];
+  const packagesDir = path.join(localAppData, 'Packages');
+  try {
+    const entries = await fs.readdir(packagesDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && /^TheBrowserCompany\.Arc_/i.test(entry.name)) {
+        browsers.push({
+          name: 'Arc',
+          userDataDir: path.join(packagesDir, entry.name, 'LocalCache', 'Local', 'Arc', 'User Data'),
+          nativeMessagingDir: null,
+          primary: false,
+        });
+      }
+    }
+  } catch {}
+  return browsers;
+};
+
+/**
+ * Async version of `detectInstalledChromeExtension` using `fs.promises` so
+ * inspecting up to 24 Chromium profiles (each with 1-10 MB Preferences files)
+ * never blocks the Electron main event loop.
+ */
+export const detectInstalledChromeExtensionAsync = async ({
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env,
+  extensionIds = null,
+  webStoreExtensionId = null,
+  extraExtensionIds = [],
+  browserUserDataDirs = null,
+} = {}) => {
+  const targetIds =
+    Array.isArray(extensionIds) && extensionIds.length > 0
+      ? [...new Set(extensionIds.map((id) => String(id ?? '').trim().toLowerCase()).filter((id) => /^[a-p]{32}$/.test(id)))]
+      : getAllowedChromeExtensionIds({ env, webStoreExtensionId, extraExtensionIds });
+
+  if (targetIds.length === 0) {
+    return { installed: false, enabled: null, browsers: [], extensionIds: [] };
+  }
+
+  const browsers = Array.isArray(browserUserDataDirs)
+    ? browserUserDataDirs.map((entry, idx) =>
+        typeof entry === 'string'
+          ? { name: path.basename(entry) || `Browser ${idx + 1}`, userDataDir: entry }
+          : { name: String(entry?.name || `Browser ${idx + 1}`), userDataDir: String(entry?.userDataDir || '') }
+      )
+    : await supportedChromiumBrowsersAsync({ homeDir, platform, env });
+
+  const foundBrowsers = new Set();
+  const foundIds = new Set();
+  let anyEnabled = false;
+
+  for (const browser of browsers) {
+    const profileDirs = await listBrowserProfileDirsAsync(browser.userDataDir);
+    for (const profileDir of profileDirs) {
+      const matchedInPrefs = new Set();
+      for (const prefName of ['Secure Preferences', 'Preferences']) {
+        const prefPath = path.join(profileDir, prefName);
+        let raw;
+        try {
+          raw = await fs.readFile(prefPath, 'utf8');
+        } catch {
+          continue;
+        }
+        if (!targetIds.some((id) => raw.includes(id))) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        const settings = parsed?.extensions?.settings;
+        if (!settings || typeof settings !== 'object') continue;
+        for (const id of targetIds) {
+          const entry = settings[id];
+          if (!entry || typeof entry !== 'object') continue;
+          if (!(await isExtensionEntryPresentOnDiskAsync(profileDir, id, entry))) continue;
+          matchedInPrefs.add(id);
+          foundIds.add(id);
+          foundBrowsers.add(browser.name);
+          const disabledByState = entry.state === 0;
+          const disabledByReasons = Array.isArray(entry.disable_reasons) && entry.disable_reasons.length > 0;
+          if (!disabledByState && !disabledByReasons) {
+            anyEnabled = true;
+          }
+        }
+      }
+      for (const id of targetIds) {
+        if (matchedInPrefs.has(id)) continue;
+        if (await hasPackedExtensionDirAsync(profileDir, id)) {
+          foundIds.add(id);
+          foundBrowsers.add(browser.name);
+          anyEnabled = true;
+        }
+      }
+    }
+  }
+
+  return {
+    installed: foundIds.size > 0,
+    enabled: foundIds.size === 0 ? null : anyEnabled,
+    browsers: [...foundBrowsers],
+    extensionIds: [...foundIds],
+  };
+};
+
+const chromeNativeMessagingManifestDirsAsync = async ({
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env,
+  includeExistingOnly = false,
+} = {}) => {
+  const browsers = (await supportedChromiumBrowsersAsync({ homeDir, platform, env })).filter(
+    (b) => b.nativeMessagingDir
+  );
+  const dirs = [];
+  for (const browser of browsers) {
+    if (!includeExistingOnly && browser.primary) {
+      dirs.push(browser.nativeMessagingDir);
+      continue;
+    }
+    if (await pathExistsAsync(browser.userDataDir)) {
+      dirs.push(browser.nativeMessagingDir);
+    }
+  }
+  return [...new Set(dirs)];
+};
+
+const isValidInstalledManifestFileAsync = async (file, requiredExtensionIds = [DURANGO_CHROME_EXTENSION_ID]) => {
+  try {
+    const parsed = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (
+      parsed?.name !== NATIVE_HOST_NAME ||
+      typeof parsed.path !== 'string' ||
+      !(await pathExistsAsync(parsed.path)) ||
+      !Array.isArray(parsed.allowed_origins)
+    ) {
+      return false;
+    }
+    return requiredExtensionIds.every((id) => parsed.allowed_origins.includes(`chrome-extension://${id}/`));
+  } catch {
+    return false;
+  }
+};
+
+const readChromeExtensionManifestVersionAsync = async (extensionDir) => {
+  if (!extensionDir) return null;
+  try {
+    const manifest = JSON.parse(await fs.readFile(path.join(extensionDir, 'manifest.json'), 'utf8'));
+    return typeof manifest?.version === 'string' && manifest.version.trim() ? manifest.version.trim() : null;
+  } catch {
+    return null;
+  }
+};
+
+const formatChromeExtensionStatus = ({
+  userDataDir,
+  platform,
+  bridge,
+  extensionDir,
+  allowedExtensionIds,
+  resolvedWebStoreExtensionId,
+  resolvedWebStoreUrl,
+  installedManifestPaths,
+  detectedExtension,
+  expected,
+  nativeHostError,
+}) => {
   const nativeHostInstalled = installedManifestPaths.length > 0;
   const bridgeStatus = bridge?.status?.() ?? {
     connected: false,
@@ -922,20 +1218,9 @@ export const getChromeExtensionStatus = ({
     sharedTabCount: 0,
   };
   const connected = Boolean(bridgeStatus.connected);
-  const detectedExtension = detectInstalledChromeExtension({
-    homeDir,
-    platform,
-    env,
-    extensionIds: allowedExtensionIds,
-    browserUserDataDirs,
-  });
   const extensionInstalled = connected || detectedExtension.installed;
   const extensionEnabled = connected ? true : detectedExtension.enabled;
   const extensionBrowsers = detectedExtension.browsers;
-  const expected =
-    (typeof expectedExtensionVersion === 'string' && expectedExtensionVersion.trim()
-      ? expectedExtensionVersion.trim()
-      : null) || (extensionDir ? readChromeExtensionManifestVersion(extensionDir) : null);
   const actual =
     typeof bridgeStatus.extensionVersion === 'string' && bridgeStatus.extensionVersion.trim()
       ? bridgeStatus.extensionVersion.trim()
@@ -994,6 +1279,119 @@ export const getChromeExtensionStatus = ({
     socketPath: bridge?.socketPath ?? (userDataDir ? resolveChromeBridgeSocketPath({ userDataDir, platform }) : ''),
     detail,
   };
+};
+
+/**
+ * Async version of `getChromeExtensionStatus` using `fs.promises` and async
+ * `execFile('reg', ...)` on Windows so main-process boot and status checks
+ * never block on Chrome Preferences scans or synchronous registry queries.
+ */
+export const getChromeExtensionStatusAsync = async ({
+  userDataDir = '',
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env,
+  bridge = null,
+  extensionDir = '',
+  expectedExtensionVersion = null,
+  webStoreExtensionId = null,
+  webStoreUrl = null,
+  extraExtensionIds = [],
+  manifestDirs = null,
+  browserUserDataDirs = null,
+  runRegQueryAsync = null,
+  nativeHostError = null,
+  skipExtensionScan = false,
+} = {}) => {
+  const allowedExtensionIds = getAllowedChromeExtensionIds({ env, webStoreExtensionId, extraExtensionIds });
+  const resolvedWebStoreExtensionId = resolveChromeWebStoreExtensionId({ env, webStoreExtensionId });
+  const resolvedWebStoreUrl = resolveChromeWebStoreUrl({
+    env,
+    webStoreExtensionId: resolvedWebStoreExtensionId || null,
+    webStoreUrl,
+  });
+
+  const installedManifestPaths = [];
+  if (platform === 'win32') {
+    const execRegQuery =
+      runRegQueryAsync ??
+      (async (key) => {
+        try {
+          const { stdout } = await execFileAsync('reg', ['query', key, '/ve'], {
+            windowsHide: true,
+            encoding: 'utf8',
+            timeout: 5_000,
+          });
+          return { status: 0, stdout };
+        } catch (error) {
+          return { status: typeof error?.code === 'number' ? error.code : 1, error, stdout: error?.stdout ?? '' };
+        }
+      });
+    const results = await Promise.all(
+      WINDOWS_REG_KEYS.map(async (key) => {
+        try {
+          return await execRegQuery(key);
+        } catch {
+          return null;
+        }
+      })
+    );
+    const seen = new Set();
+    for (const res of results) {
+      if (!res || res.error || (typeof res.status === 'number' && res.status !== 0)) continue;
+      const manifestFile =
+        typeof res.value === 'string' ? res.value.trim() : parseWindowsRegDefaultValue(res.stdout);
+      if (
+        manifestFile &&
+        !seen.has(manifestFile) &&
+        (await isValidInstalledManifestFileAsync(manifestFile, allowedExtensionIds))
+      ) {
+        seen.add(manifestFile);
+        installedManifestPaths.push(manifestFile);
+      }
+    }
+  } else {
+    const dirs = Array.isArray(manifestDirs)
+      ? manifestDirs
+      : await chromeNativeMessagingManifestDirsAsync({ homeDir, platform, env, includeExistingOnly: true });
+    for (const dir of dirs) {
+      const file = path.join(dir, `${NATIVE_HOST_NAME}.json`);
+      if (await isValidInstalledManifestFileAsync(file, allowedExtensionIds)) {
+        installedManifestPaths.push(file);
+      }
+    }
+  }
+
+  const [detectedExtension, expected] = await Promise.all([
+    skipExtensionScan
+      ? Promise.resolve({ installed: false, enabled: null, browsers: [], extensionIds: [] })
+      : detectInstalledChromeExtensionAsync({
+          homeDir,
+          platform,
+          env,
+          extensionIds: allowedExtensionIds,
+          browserUserDataDirs,
+        }),
+    typeof expectedExtensionVersion === 'string' && expectedExtensionVersion.trim()
+      ? Promise.resolve(expectedExtensionVersion.trim())
+      : extensionDir
+        ? readChromeExtensionManifestVersionAsync(extensionDir)
+        : Promise.resolve(null),
+  ]);
+
+  return formatChromeExtensionStatus({
+    userDataDir,
+    platform,
+    bridge,
+    extensionDir,
+    allowedExtensionIds,
+    resolvedWebStoreExtensionId,
+    resolvedWebStoreUrl,
+    installedManifestPaths,
+    detectedExtension,
+    expected,
+    nativeHostError,
+  });
 };
 
 // ---- Main-process Chrome Bridge server & tab registry ----------------------

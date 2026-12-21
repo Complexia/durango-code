@@ -1,4 +1,4 @@
-import { createEditorFile, editorDraftStorage, listGitEditorFiles, readEditorFile, writeEditorFile } from '../editor-files.js';
+import { createEditorFile, editorDraftStorage, listGitEditorRelativePaths, readEditorFile, writeEditorFile } from '../editor-files.js';
 import { isPreviewFilePath, MAX_WATCHED_EDITOR_FILES } from '../../app/codeFiles.ts';
 import { app, BrowserWindow, clipboard, ipcMain, dialog, Menu, nativeImage, shell } from 'electron';
 import path from 'node:path';
@@ -117,22 +117,24 @@ export function registerFsIpc({
   ]);
 
   // Fast bounded recursive workspace file list for @file mentions and Cmd+P quick-open.
+  // Returns compact `{ root, relativePaths, sep, incomplete }` so Electron IPC
+  // clones a flat string[] instead of up to 200K entry objects.
   ipcMain.handle('fs:listFiles', async (_event, rootPath, options = {}) => {
     try {
-      if (!rootPath || typeof rootPath !== 'string') return { files: [], incomplete: true };
+      if (!rootPath || typeof rootPath !== 'string') return { root: '', relativePaths: [], sep: path.sep, incomplete: true };
       let incomplete = false;
       try {
-        return await listGitEditorFiles(rootPath, options, execFileAsync);
+        return await listGitEditorRelativePaths(rootPath, options, execFileAsync);
       } catch (error) {
         // Non-Git workspace, unavailable Git, or a repository too large to buffer.
         incomplete = error.code !== 128 && error.code !== 'ENOENT';
       }
       const maxFiles = Math.min(Math.max(Number(options?.maxFiles) || 5000, 1), 10000);
       const maxDepth = Math.min(Math.max(Number(options?.maxDepth) || 10, 1), 16);
-      const results = [];
+      const relativePaths = [];
       const queue = [{ dir: rootPath, relPrefix: '', depth: 0 }];
 
-      while (queue.length > 0 && results.length < maxFiles) {
+      while (queue.length > 0 && relativePaths.length < maxFiles) {
         const { dir, relPrefix, depth } = queue.shift();
         let entries;
         try {
@@ -160,19 +162,15 @@ export function registerFsIpc({
               });
             }
           } else if (entry.isFile()) {
-            results.push({
-              name,
-              relativePath: relPrefix ? `${relPrefix}/${name}` : name,
-              fullPath: path.join(dir, name),
-            });
-            if (results.length >= maxFiles) break;
+            relativePaths.push(relPrefix ? `${relPrefix}/${name}` : name);
+            if (relativePaths.length >= maxFiles) break;
           }
         }
       }
-      return { files: results, incomplete: incomplete || results.length >= maxFiles };
+      return { root: rootPath, relativePaths, sep: path.sep, incomplete: incomplete || relativePaths.length >= maxFiles };
     } catch (err) {
       console.error('listFiles error', err);
-      return { files: [], incomplete: true };
+      return { root: typeof rootPath === 'string' ? rootPath : '', relativePaths: [], sep: path.sep, incomplete: true };
     }
   });
 

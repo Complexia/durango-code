@@ -27,7 +27,14 @@ import {
   switchSourceControlToOrion,
   withGitAskPass,
 } from '../src/main/source-control.js';
-import { readOriginRemote } from '../src/main/git-utils.js';
+import {
+  getGitStateForPath,
+  getGitStatusMap,
+  parseGitConfigListOutput,
+  parseGitStatusV2Output,
+  readOriginRemote,
+  treeGitRootCache,
+} from '../src/main/git-utils.js';
 
 const execFileAsync = promisify(execFile);
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-source-control-test-'));
@@ -463,6 +470,178 @@ try {
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
+  }
+
+  // Wave 2 #7: porcelain=v2 parser, config --local --list parser, collapsed getGitStateForPath,
+  // and treeGitRootCache ancestor sharing with nested-repo isolation.
+  {
+    const v2 = parseGitStatusV2Output(
+      [
+        '# branch.oid 0123456789abcdef0123456789abcdef01234567',
+        '# branch.head feature/perf',
+        '# branch.upstream origin/feature/perf',
+        '# branch.ab +3 -2',
+        '2 R. N... 100644 100644 100644 aaa bbb R100 new.ts',
+        'old.ts',
+        '! ignored.log',
+        '',
+      ].join('\0')
+    );
+    assert.deepEqual(v2, {
+      currentBranch: 'feature/perf',
+      detachedHead: null,
+      ahead: 3,
+      behind: 2,
+      hasUncommittedChanges: true,
+    });
+    const v2Detached = parseGitStatusV2Output(
+      ['# branch.oid fedcba9876543210fedcba9876543210fedcba98', '# branch.head (detached)', '! ignored.tmp', ''].join('\0')
+    );
+    assert.deepEqual(v2Detached, {
+      currentBranch: null,
+      detachedHead: 'fedcba9',
+      ahead: 0,
+      behind: 0,
+      hasUncommittedChanges: false,
+    });
+    const v2Unborn = parseGitStatusV2Output(['# branch.oid (initial)', '# branch.head main', ''].join('\0'));
+    assert.deepEqual(v2Unborn, {
+      currentBranch: 'main',
+      detachedHead: null,
+      ahead: 0,
+      behind: 0,
+      hasUncommittedChanges: false,
+    });
+
+    const cfg = parseGitConfigListOutput(
+      [
+        'global',
+        'orion.sourcecontrol\nother',
+        'local',
+        'remote.origin.url\nhttps://github.com/org/first.git',
+        'local',
+        'remote.origin.url\nhttps://other.example/second.git',
+        'local',
+        'orion.sourcecontrol\norion',
+        'global',
+        'url.https://github.com/.insteadof\ngh:',
+        '',
+      ].join('\0'),
+      { scoped: true }
+    );
+    assert.equal(cfg.firstRemoteUrls.get('remote.origin.url'), 'https://github.com/org/first.git');
+    assert.equal(cfg.localEntries.get('orion.sourcecontrol'), 'orion');
+    assert.deepEqual(cfg.insteadOfPrefixes, ['gh:']);
+    assert.equal(cfg.alwaysResolveRemoteUrl, false);
+    const cfgFallback = parseGitConfigListOutput('remote.origin.url\nhttps://example.com/a.git\0', { scoped: false });
+    assert.equal(cfgFallback.alwaysResolveRemoteUrl, true);
+
+    // Real repo: getGitStateForPath returns full branch/remote/mirror/dirty/detached state.
+    const stateRepo = path.join(root, 'state-repo');
+    await fs.mkdir(path.join(stateRepo, 'nested-dir', 'deep'), { recursive: true });
+    git(stateRepo, 'init', '-b', 'main');
+    git(stateRepo, 'config', 'user.email', 'test@example.com');
+    git(stateRepo, 'config', 'user.name', 'Test');
+    await fs.writeFile(path.join(stateRepo, 'a.txt'), 'hello\n');
+    git(stateRepo, 'add', '.');
+    git(stateRepo, 'commit', '-m', 'init');
+    git(stateRepo, 'remote', 'add', 'origin', 'https://github.com/acme/demo.git');
+    git(stateRepo, 'config', '--local', 'orion.githubMirrorUrl', 'https://github.com/acme/mirror.git');
+
+    const cleanState = await getGitStateForPath(stateRepo);
+    assert.equal(cleanState.isGitRepository, true);
+    assert.equal(cleanState.currentBranch, 'main');
+    assert.equal(cleanState.detachedHead, null);
+    assert.equal(cleanState.hasUncommittedChanges, false);
+    assert.equal(cleanState.originUrl, 'https://github.com/acme/demo.git');
+    assert.equal(cleanState.sourceProvider, 'github');
+    assert.equal(cleanState.githubMirrorUrl, 'https://github.com/acme/mirror.git');
+    assert.equal(cleanState.branches.length, 1);
+    assert.equal(cleanState.branches[0].current, true);
+
+    // [include] + url.<base>.insteadOf rewrite resolves shorthand remotes accurately.
+    const includedConfigPath = path.join(root, 'included.gitconfig');
+    await fs.writeFile(includedConfigPath, '[url "https://github.com/"]\n\tinsteadOf = gh:\n');
+    const rewriteRepo = path.join(root, 'rewrite-repo');
+    await fs.mkdir(rewriteRepo, { recursive: true });
+    git(rewriteRepo, 'init', '-b', 'main');
+    git(rewriteRepo, 'config', '--local', 'include.path', includedConfigPath);
+    git(rewriteRepo, 'remote', 'add', 'origin', 'gh:acme/included-demo.git');
+    git(rewriteRepo, 'config', '--add', 'remote.origin.url', 'https://example.com/secondary.git');
+    const rewriteState = await getGitStateForPath(rewriteRepo);
+    assert.equal(rewriteState.originUrl, 'https://github.com/acme/included-demo.git');
+    assert.equal(rewriteState.sourceProvider, 'github');
+
+    await fs.writeFile(path.join(stateRepo, 'nested-dir', 'deep', 'dirty.txt'), 'dirty\n');
+    const dirtyState = await getGitStateForPath(path.join(stateRepo, 'nested-dir', 'deep'));
+    assert.equal(dirtyState.hasUncommittedChanges, true);
+
+    // Shared treeGitRootCache across child directories + nested repo isolation + symlink isolation.
+    treeGitRootCache.clear();
+    const rootStatus = await getGitStatusMap(stateRepo);
+    assert.ok(rootStatus.directStatuses.size >= 1);
+    const childDir = path.join(stateRepo, 'nested-dir', 'deep');
+    await getGitStatusMap(childDir);
+    assert.equal(
+      await treeGitRootCache.get(path.resolve(childDir))?.promise,
+      await treeGitRootCache.get(path.resolve(stateRepo))?.promise,
+      'child folder inherits cached parent gitRoot'
+    );
+
+    const nestedRepo = path.join(stateRepo, 'nested-subrepo');
+    await fs.mkdir(nestedRepo, { recursive: true });
+    git(nestedRepo, 'init', '-b', 'main');
+    await fs.writeFile(path.join(nestedRepo, 'sub.txt'), 'sub\n');
+    const nestedStatus = await getGitStatusMap(nestedRepo);
+    const nestedResolved = await treeGitRootCache.get(path.resolve(nestedRepo))?.promise;
+    assert.equal(
+      path.resolve(nestedResolved),
+      path.resolve(await fs.realpath(nestedRepo)),
+      'nested .git repo is never misattributed to parent cached gitRoot'
+    );
+    assert.ok(nestedStatus.directStatuses.has(path.resolve(nestedResolved, 'sub.txt')));
+
+    // Symlinked subdirectory inside a cached repo pointing to a subdirectory of another repo.
+    const externalRepo = path.join(root, 'external-repo');
+    const externalSub = path.join(externalRepo, 'packages', 'mod');
+    await fs.mkdir(externalSub, { recursive: true });
+    git(externalRepo, 'init', '-b', 'main');
+    await fs.writeFile(path.join(externalSub, 'ext.txt'), 'ext\n');
+    const symlinkInState = path.join(stateRepo, 'ext-link');
+    await fs.symlink(externalSub, symlinkInState, 'dir');
+    const symlinkStatus = await getGitStatusMap(symlinkInState);
+    const symlinkResolved = await treeGitRootCache.get(path.resolve(symlinkInState))?.promise;
+    assert.equal(
+      path.resolve(symlinkResolved),
+      path.resolve(await fs.realpath(externalRepo)),
+      'symlinked subdirectory falls back to its real gitRoot instead of inheriting parent repo'
+    );
+    assert.ok(symlinkStatus.directStatuses.has(path.resolve(symlinkResolved, 'packages', 'mod', 'ext.txt')));
+
+    // Concurrent multi-repo workspace scan: failing non-git parent must not poison child repo.
+    const multiWorkspace = path.join(root, 'non-git-workspace');
+    const childRepoA = path.join(multiWorkspace, 'repo-a');
+    await fs.mkdir(childRepoA, { recursive: true });
+    git(childRepoA, 'init', '-b', 'main');
+    await fs.writeFile(path.join(childRepoA, 'badge.txt'), 'badge\n');
+    treeGitRootCache.clear();
+    const [parentMap, childMap] = await Promise.all([
+      getGitStatusMap(multiWorkspace),
+      getGitStatusMap(childRepoA),
+    ]);
+    assert.equal(parentMap.directStatuses.size, 0);
+    assert.ok(
+      childMap.directStatuses.has(path.resolve(await fs.realpath(childRepoA), 'badge.txt')),
+      'child repo keeps git badges during concurrent scan with non-git parent'
+    );
+
+    // Detached HEAD via getGitStateForPath.
+    const headOid = git(stateRepo, 'rev-parse', 'HEAD');
+    git(stateRepo, 'checkout', '--detach', headOid);
+    const detachedState = await getGitStateForPath(stateRepo);
+    assert.equal(detachedState.currentBranch, null);
+    assert.equal(detachedState.detachedHead, headOid.slice(0, 7));
+    console.log('ok  collapsed getGitStateForPath, porcelain=v2 parser, and treeGitRootCache sharing/nested-repo isolation');
   }
 
   console.log('\nAll source-control tests passed.');

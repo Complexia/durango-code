@@ -17,6 +17,7 @@ export const getGitStatusKind = (rawStatus) => {
 
 export const getGitRoot = async (dirPath) => {
   const { stdout } = await execFileAsync('git', [
+    '--no-optional-locks',
     '-C',
     dirPath,
     'rev-parse',
@@ -441,18 +442,99 @@ export const invalidateTreeGitStatusCache = () => {
   treeGitStatusCache.clear();
 };
 
+// Checks whether any directory strictly below `ancestorRoot` down to `dirPath`
+// is a symlink or contains a `.git` entry (nested repo or submodule). Uses
+// async fs.lstat so child folders in a repo can reuse their parent's cached
+// gitRoot safely without spawning a `git rev-parse` subprocess per folder,
+// while falling back to `getGitRoot` for symlinks, nested repos, or errors.
+const hasIntermediateGitEntry = async (resolvedDir, resolvedAncestorRoot) => {
+  let cursor = resolvedDir;
+  while (cursor && cursor !== resolvedAncestorRoot) {
+    try {
+      const dirStat = await fs.lstat(cursor);
+      if (dirStat.isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+    try {
+      await fs.lstat(path.join(cursor, '.git'));
+      return true;
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') return true;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return false;
+};
+
+// Finds a fresh (< GIT_TREE_CACHE_TTL_MS) cached ancestor gitRoot for
+// `resolvedDir` so expanding 15 subdirectories in the same repo reuses one
+// `git rev-parse --show-toplevel` instead of spawning 15 subprocesses.
+const resolveTreeGitRoot = async (dirPath, now) => {
+  const resolvedDir = path.resolve(dirPath);
+  const direct = treeGitRootCache.get(resolvedDir);
+  if (direct && now - direct.at < GIT_TREE_CACHE_TTL_MS) {
+    return direct.promise;
+  }
+
+  // Walk up parent directories looking for a fresh cached entry.
+  let cursor = path.dirname(resolvedDir);
+  while (cursor && cursor !== resolvedDir) {
+    const ancestorEntry = treeGitRootCache.get(cursor);
+    if (ancestorEntry && now - ancestorEntry.at < GIT_TREE_CACHE_TTL_MS) {
+      const inherited = ancestorEntry.promise.then(
+        async (ancestorRoot) => {
+          const resolvedRoot = path.resolve(ancestorRoot);
+          const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+          if (resolvedDir === resolvedRoot || resolvedDir.startsWith(prefix)) {
+            if (!(await hasIntermediateGitEntry(resolvedDir, resolvedRoot))) {
+              return ancestorRoot;
+            }
+          }
+          return getGitRoot(dirPath);
+        },
+        () => getGitRoot(dirPath)
+      );
+      const entry = { at: ancestorEntry.at, promise: inherited };
+      entry.promise.catch(() => {
+        if (treeGitRootCache.get(resolvedDir) === entry) treeGitRootCache.delete(resolvedDir);
+      });
+      setBoundedMapEntry(treeGitRootCache, resolvedDir, entry, TREE_GIT_ROOT_CACHE_MAX);
+      return entry.promise;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+
+  const root = { at: now, promise: getGitRoot(dirPath) };
+  root.promise.catch(() => {
+    if (treeGitRootCache.get(resolvedDir) === root) treeGitRootCache.delete(resolvedDir);
+  });
+  setBoundedMapEntry(treeGitRootCache, resolvedDir, root, TREE_GIT_ROOT_CACHE_MAX);
+  const gitRoot = await root.promise;
+  // Seed the resolved gitRoot itself so sibling subdirectories inherit it too.
+  const resolvedRoot = path.resolve(gitRoot);
+  if (resolvedRoot !== resolvedDir) {
+    const existingRoot = treeGitRootCache.get(resolvedRoot);
+    if (!existingRoot || now - existingRoot.at >= GIT_TREE_CACHE_TTL_MS) {
+      setBoundedMapEntry(
+        treeGitRootCache,
+        resolvedRoot,
+        { at: now, promise: Promise.resolve(gitRoot) },
+        TREE_GIT_ROOT_CACHE_MAX
+      );
+    }
+  }
+  return gitRoot;
+};
+
 export const getGitStatusMap = async (dirPath) => {
   try {
     const now = Date.now();
-    let root = treeGitRootCache.get(dirPath);
-    if (!root || now - root.at >= GIT_TREE_CACHE_TTL_MS) {
-      root = { at: now, promise: getGitRoot(dirPath) };
-      root.promise.catch(() => {
-        if (treeGitRootCache.get(dirPath) === root) treeGitRootCache.delete(dirPath);
-      });
-      setBoundedMapEntry(treeGitRootCache, dirPath, root, TREE_GIT_ROOT_CACHE_MAX);
-    }
-    const gitRoot = await root.promise;
+    const gitRoot = await resolveTreeGitRoot(dirPath, now);
 
     let status = treeGitStatusCache.get(gitRoot);
     if (!status || now - status.at >= GIT_TREE_CACHE_TTL_MS) {
@@ -509,16 +591,8 @@ export const getDetachedGitHead = async (gitRoot) => {
   }
 };
 
-export const readGitBranches = async (gitRoot, currentBranch) => {
-  const { stdout } = await execFileAsync('git', [
-    '-C',
-    gitRoot,
-    'for-each-ref',
-    '--format=%(refname:short)\t%(upstream:short)',
-    'refs/heads',
-  ]);
-
-  return stdout
+const formatGitBranches = (stdout, currentBranch) =>
+  stdout
     .split('\n')
     .filter(Boolean)
     .map((line) => {
@@ -533,11 +607,168 @@ export const readGitBranches = async (gitRoot, currentBranch) => {
       if (a.current !== b.current) return a.current ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
+
+const readGitBranchesRaw = async (gitRoot) => {
+  const { stdout } = await execFileAsync('git', [
+    '--no-optional-locks',
+    '-C',
+    gitRoot,
+    'for-each-ref',
+    '--format=%(refname:short)\t%(upstream:short)',
+    'refs/heads',
+  ]);
+  return stdout;
+};
+
+export const readGitBranches = async (gitRoot, currentBranch) =>
+  formatGitBranches(await readGitBranchesRaw(gitRoot), currentBranch);
+
+/**
+ * Parses `git status --porcelain=v2 --branch -z --untracked-files=all` into
+ * branch head, detached short OID, ahead/behind counts, and uncommitted flag.
+ */
+export const parseGitStatusV2Output = (stdout) => {
+  let branchOid = null;
+  let branchHead = null;
+  let ahead = 0;
+  let behind = 0;
+  let hasUncommittedChanges = false;
+
+  const fields = stdout.split('\0');
+  for (let i = 0; i < fields.length; i += 1) {
+    const record = fields[i];
+    if (!record) continue;
+    if (record.startsWith('# ')) {
+      if (record.startsWith('# branch.oid ')) {
+        branchOid = record.slice('# branch.oid '.length).trim();
+      } else if (record.startsWith('# branch.head ')) {
+        branchHead = record.slice('# branch.head '.length).trim();
+      } else if (record.startsWith('# branch.ab ')) {
+        const match = /\+(\d+)\s+-(\d+)/.exec(record.slice('# branch.ab '.length));
+        if (match) {
+          ahead = Number.parseInt(match[1], 10) || 0;
+          behind = Number.parseInt(match[2], 10) || 0;
+        }
+      }
+      continue;
+    }
+    // Renamed/copied entries (`2 ...`) consume one extra NUL-terminated origPath field.
+    if (record.startsWith('2 ')) i += 1;
+    // Ignored (`! `) records are not uncommitted changes; everything else (1, 2, u, ?) is.
+    if (!record.startsWith('! ')) {
+      hasUncommittedChanges = true;
+    }
+  }
+
+  const detached = !branchHead || branchHead === '(detached)';
+  const currentBranch = detached ? null : branchHead;
+  const detachedHead =
+    detached && branchOid && branchOid !== '(initial)' ? branchOid.slice(0, 7) : null;
+
+  return {
+    currentBranch,
+    detachedHead,
+    ahead,
+    behind,
+    hasUncommittedChanges,
+  };
+};
+
+/**
+ * Parses `git config --list --show-scope -z` (or unscoped `--local --list -z`
+ * fallback for Git < 2.26) into:
+ * - `localEntries`: last-wins map of `local`-scope entries (matches `git config --local --get`)
+ * - `firstRemoteUrls`: first-wins map for `remote.origin.url` / `remote.github.url`
+ *   across all scopes + `[include]` + worktree config (matches `git remote get-url`)
+ * - `insteadOfPrefixes`: all `url.*.insteadof` prefixes across every scope so we
+ *   only spawn `git remote get-url` when a configured rewrite prefix matches.
+ */
+export const parseGitConfigListOutput = (stdout, { scoped = true } = {}) => {
+  const localEntries = new Map();
+  const firstRemoteUrls = new Map();
+  const insteadOfPrefixes = [];
+
+  const recordEntry = (scope, record) => {
+    if (!record) return;
+    const nl = record.indexOf('\n');
+    const key = nl === -1 ? record : record.slice(0, nl);
+    const value = nl === -1 ? '' : record.slice(nl + 1);
+    if (scope === 'local') {
+      localEntries.set(key, value);
+    }
+    if ((key === 'remote.origin.url' || key === 'remote.github.url') && !firstRemoteUrls.has(key)) {
+      firstRemoteUrls.set(key, value);
+    }
+    if (key.startsWith('url.') && key.endsWith('.insteadof') && value) {
+      insteadOfPrefixes.push(value);
+    }
+  };
+
+  const parts = stdout.split('\0');
+  if (scoped) {
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const scope = parts[i];
+      const record = parts[i + 1];
+      if (!scope || !record) continue;
+      recordEntry(scope, record);
+    }
+  } else {
+    for (const record of parts) {
+      if (!record) continue;
+      recordEntry('local', record);
+    }
+  }
+
+  return {
+    localEntries,
+    firstRemoteUrls,
+    insteadOfPrefixes,
+    alwaysResolveRemoteUrl: !scoped,
+  };
+};
+
+const readEffectiveGitConfig = async (gitRoot) => {
+  try {
+    const { stdout } = await execFileAsync('git', [
+      '--no-optional-locks',
+      '-C',
+      gitRoot,
+      'config',
+      '--list',
+      '--show-scope',
+      '-z',
+    ]);
+    return parseGitConfigListOutput(stdout, { scoped: true });
+  } catch {
+    // Fallback for Git < 2.26 where `--show-scope` is unavailable: read local
+    // config and mark `alwaysResolveRemoteUrl` so `git remote get-url` still
+    // resolves `[include]`, global `insteadOf`, and worktree config accurately.
+    try {
+      const { stdout } = await execFileAsync('git', [
+        '--no-optional-locks',
+        '-C',
+        gitRoot,
+        'config',
+        '--local',
+        '--list',
+        '-z',
+      ]);
+      return parseGitConfigListOutput(stdout, { scoped: false });
+    } catch {
+      return {
+        localEntries: new Map(),
+        firstRemoteUrls: new Map(),
+        insteadOfPrefixes: [],
+        alwaysResolveRemoteUrl: true,
+      };
+    }
+  }
 };
 
 export const readGitAheadBehind = async (gitRoot) => {
   try {
     const { stdout } = await execFileAsync('git', [
+      '--no-optional-locks',
       '-C',
       gitRoot,
       'rev-list',
@@ -554,51 +785,78 @@ export const readGitAheadBehind = async (gitRoot) => {
 
 export const sourceProviderForRemoteUrl = (remoteUrl) => classifyRemoteUrl(remoteUrl).kind;
 
-export const readOriginRemote = async (gitRoot) => {
-  try {
-    const { stdout } = await execFileAsync('git', ['-C', gitRoot, 'remote', 'get-url', 'origin']);
-    const url = stdout.trim();
-    let provider = sourceProviderForRemoteUrl(url);
+const needsRemoteUrlRewrite = (url, gitConfig) =>
+  Boolean(
+    gitConfig.alwaysResolveRemoteUrl ||
+      (url && gitConfig.insteadOfPrefixes.some((prefix) => prefix && url.startsWith(prefix)))
+  );
+
+const resolveOriginFromConfig = async (gitRoot, gitConfig) => {
+  let url = (gitConfig.firstRemoteUrls.get('remote.origin.url') ?? '').trim();
+  if (needsRemoteUrlRewrite(url, gitConfig)) {
     try {
-      const [{ stdout: configured }, { stdout: repoId }] = await Promise.all([
-        execFileAsync('git', ['-C', gitRoot, 'config', '--local', 'orion.sourcecontrol']),
-        execFileAsync('git', ['-C', gitRoot, 'config', '--local', 'orion.cloudrepoid']),
-      ]);
-      if (configured.trim() === 'orion' && isOrionRepoRemoteUrl(url, repoId.trim())) {
-        provider = 'orion';
-      }
+      const { stdout } = await execFileAsync('git', ['--no-optional-locks', '-C', gitRoot, 'remote', 'get-url', 'origin']);
+      url = stdout.trim();
     } catch {}
-    return { url: url || null, provider };
-  } catch {
-    return { url: null, provider: 'none' };
   }
+  if (!url) return { url: null, provider: 'none' };
+  let provider = sourceProviderForRemoteUrl(url);
+  const configured = (gitConfig.localEntries.get('orion.sourcecontrol') ?? '').trim();
+  const repoId = (gitConfig.localEntries.get('orion.cloudrepoid') ?? '').trim();
+  if (configured === 'orion' && isOrionRepoRemoteUrl(url, repoId)) {
+    provider = 'orion';
+  }
+  return { url, provider };
 };
 
-export const readGithubMirrorRemote = async (gitRoot) => {
-  for (const args of [
-    ['config', '--local', '--get', 'orion.githubMirrorUrl'],
-    ['remote', 'get-url', 'github'],
-  ]) {
+const resolveGithubMirrorFromConfig = async (gitRoot, gitConfig) => {
+  const mirrorUrl = (gitConfig.localEntries.get('orion.githubmirrorurl') ?? '').trim();
+  if (mirrorUrl && sourceProviderForRemoteUrl(mirrorUrl) === 'github') return mirrorUrl;
+  let githubUrl = (gitConfig.firstRemoteUrls.get('remote.github.url') ?? '').trim();
+  if (needsRemoteUrlRewrite(githubUrl, gitConfig)) {
     try {
-      const { stdout } = await execFileAsync('git', ['-C', gitRoot, ...args]);
-      const url = stdout.trim();
-      if (url && sourceProviderForRemoteUrl(url) === 'github') return url;
+      const { stdout } = await execFileAsync('git', ['--no-optional-locks', '-C', gitRoot, 'remote', 'get-url', 'github']);
+      githubUrl = stdout.trim();
     } catch {}
   }
+  if (githubUrl && sourceProviderForRemoteUrl(githubUrl) === 'github') return githubUrl;
   return null;
 };
 
+export const readOriginRemote = async (gitRoot) => {
+  const gitConfig = await readEffectiveGitConfig(gitRoot);
+  return resolveOriginFromConfig(gitRoot, gitConfig);
+};
+
+export const readGithubMirrorRemote = async (gitRoot) => {
+  const gitConfig = await readEffectiveGitConfig(gitRoot);
+  return resolveGithubMirrorFromConfig(gitRoot, gitConfig);
+};
+
 export const getGitStateForPath = async (projectPath) => {
-  const gitRoot = await getGitRoot(projectPath);
-  const [currentBranch, entries, aheadBehind, origin, githubMirrorUrl] = await Promise.all([
-    getCurrentGitBranch(gitRoot),
-    readGitStatusEntries(gitRoot),
-    readGitAheadBehind(gitRoot),
-    readOriginRemote(gitRoot),
-    readGithubMirrorRemote(gitRoot),
+  // Collapse what used to be 8-11 sequential/parallel git spawns into 3-4
+  // parallel lock-free spawns (3 when gitRoot is already cached & verified):
+  // 1) status --porcelain=v2 --branch -z --untracked-files=all (branch, detached OID, ahead/behind, dirty)
+  // 2) config --list --show-scope -z (remotes + includes + insteadOf across all scopes, plus local orion.* metadata)
+  // 3) for-each-ref refs/heads (branches + upstream)
+  // 4) rev-parse --show-toplevel (skipped when resolveGitRootForSnapshot hits a verified cached root)
+  const [gitRoot, statusStdout, gitConfig, branchesStdout] = await Promise.all([
+    resolveGitRootForSnapshot(projectPath),
+    execFileAsync(
+      'git',
+      ['--no-optional-locks', '-C', projectPath, 'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
+      { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 }
+    ).then((res) => res.stdout),
+    readEffectiveGitConfig(projectPath),
+    readGitBranchesRaw(projectPath),
   ]);
-  const branches = await readGitBranches(gitRoot, currentBranch);
-  const detachedHead = currentBranch === null ? await getDetachedGitHead(gitRoot) : null;
+
+  const status = parseGitStatusV2Output(statusStdout);
+  const [origin, githubMirrorUrl] = await Promise.all([
+    resolveOriginFromConfig(gitRoot, gitConfig),
+    resolveGithubMirrorFromConfig(gitRoot, gitConfig),
+  ]);
+  const branches = formatGitBranches(branchesStdout, status.currentBranch);
 
   return {
     ok: true,
@@ -607,11 +865,12 @@ export const getGitStateForPath = async (projectPath) => {
     originUrl: origin.url,
     sourceProvider: origin.provider,
     githubMirrorUrl,
-    currentBranch,
-    detachedHead,
+    currentBranch: status.currentBranch,
+    detachedHead: status.detachedHead,
     branches,
-    hasUncommittedChanges: entries.length > 0,
-    ...aheadBehind,
+    hasUncommittedChanges: status.hasUncommittedChanges,
+    ahead: status.ahead,
+    behind: status.behind,
   };
 };
 

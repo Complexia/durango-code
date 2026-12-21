@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2132,12 +2133,76 @@ const extractWorkspacePathsFromMetaJson = (parsed) => {
   return raw.map(workspaceUriToPath).filter(Boolean);
 };
 
-const readSessionWorkspacesFromMeta = (realCliHome, sessionId) => {
-  const resolved = resolveSafeManagedPath(realCliHome, ['conversations', `${sessionId}.meta`], 'file');
+const resolveSafeCliHomeAsync = async (cliHome) => {
+  if (cliHome) {
+    try {
+      const stat = await fsPromises.lstat(cliHome);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+      return await fsPromises.realpath(cliHome);
+    } catch {
+      return null;
+    }
+  }
+  let realHome;
+  try {
+    realHome = await fsPromises.realpath(os.homedir());
+  } catch {
+    return null;
+  }
+  let current = realHome;
+  for (const segment of ['.gemini', 'antigravity-cli']) {
+    current = path.join(current, segment);
+    try {
+      const stat = await fsPromises.lstat(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const realTarget = await fsPromises.realpath(current);
+    return realTarget === current ? realTarget : null;
+  } catch {
+    return null;
+  }
+};
+
+const resolveSafeManagedPathAsync = async (realCliHome, segments, expectedType) => {
+  if (!realCliHome) return null;
+  let current = realCliHome;
+  let stat = null;
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
+    if (!isSafeSegment(segment)) return null;
+    current = path.join(current, segment);
+    try {
+      stat = await fsPromises.lstat(current);
+    } catch {
+      return null;
+    }
+    if (stat.isSymbolicLink()) return null;
+    const isLeaf = index === segments.length - 1;
+    if (isLeaf) {
+      if (expectedType === 'file' && !stat.isFile()) return null;
+      if (expectedType === 'dir' && !stat.isDirectory()) return null;
+    } else if (!stat.isDirectory()) {
+      return null;
+    }
+  }
+  try {
+    const realTarget = await fsPromises.realpath(current);
+    return realTarget === current ? { path: realTarget, stat } : null;
+  } catch {
+    return null;
+  }
+};
+
+const readSessionWorkspacesFromMetaAsync = async (realCliHome, sessionId) => {
+  const resolved = await resolveSafeManagedPathAsync(realCliHome, ['conversations', `${sessionId}.meta`], 'file');
   if (!resolved || resolved.stat.size > META_MAX_BYTES) return [];
   let bytes;
   try {
-    bytes = fs.readFileSync(resolved.path);
+    bytes = await fsPromises.readFile(resolved.path);
   } catch {
     return [];
   }
@@ -2153,7 +2218,7 @@ const readSessionWorkspacesFromMeta = (realCliHome, sessionId) => {
 const readSessionWorkspacesFromDb = async (realCliHome, sessionId) => {
   const sqlite = await loadSqlite();
   if (!sqlite) return [];
-  const resolved = resolveSafeManagedPath(realCliHome, ['conversations', `${sessionId}.db`], 'file');
+  const resolved = await resolveSafeManagedPathAsync(realCliHome, ['conversations', `${sessionId}.db`], 'file');
   if (!resolved) return [];
   let database = null;
   try {
@@ -2193,9 +2258,71 @@ const readSessionWorkspacePaths = async (realCliHome, sessionId) => {
     const key = normalizeForCompare(canonical);
     if (!combined.has(key)) combined.set(key, canonical);
   };
-  for (const wsPath of readSessionWorkspacesFromMeta(realCliHome, sessionId)) add(wsPath);
+  for (const wsPath of await readSessionWorkspacesFromMetaAsync(realCliHome, sessionId)) add(wsPath);
   for (const wsPath of await readSessionWorkspacesFromDb(realCliHome, sessionId)) add(wsPath);
   return [...combined.values()];
+};
+
+const measurePathBytesNoFollowAsync = async (targetPath) => {
+  let stat;
+  try {
+    stat = await fsPromises.lstat(targetPath);
+  } catch {
+    return 0;
+  }
+  if (stat.isSymbolicLink()) return 0;
+  if (stat.isFile()) return stat.size;
+  if (!stat.isDirectory()) return 0;
+  let total = 0;
+  let entries;
+  try {
+    entries = await fsPromises.readdir(targetPath);
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    total += await measurePathBytesNoFollowAsync(path.join(targetPath, entry));
+  }
+  return total;
+};
+
+const measureSafeManagedTargetsAsync = async (realCliHome, sessionId) => {
+  let total = 0;
+  for (const segments of MANAGED_FILE_SEGMENTS(sessionId)) {
+    const resolved = await resolveSafeManagedPathAsync(realCliHome, segments, 'file');
+    if (resolved) total += resolved.stat.size;
+  }
+  const brainDir = await resolveSafeManagedPathAsync(realCliHome, ['brain', sessionId], 'dir');
+  if (brainDir) total += await measurePathBytesNoFollowAsync(brainDir.path);
+  return total;
+};
+
+const unlinkSafeManagedTargetsAsync = async (realCliHome, sessionId) => {
+  let removedAny = false;
+  let bytesFreed = 0;
+
+  for (const segments of MANAGED_FILE_SEGMENTS(sessionId)) {
+    const resolved = await resolveSafeManagedPathAsync(realCliHome, segments, 'file');
+    if (!resolved) continue;
+    const size = resolved.stat.size;
+    try {
+      await fsPromises.unlink(resolved.path);
+      removedAny = true;
+      bytesFreed += size;
+    } catch {}
+  }
+
+  const brainDir = await resolveSafeManagedPathAsync(realCliHome, ['brain', sessionId], 'dir');
+  if (brainDir) {
+    const size = await measurePathBytesNoFollowAsync(brainDir.path);
+    try {
+      await fsPromises.rm(brainDir.path, { recursive: true, force: true });
+      removedAny = true;
+      bytesFreed += size;
+    } catch {}
+  }
+
+  return { removed: removedAny, bytesFreed };
 };
 
 const measurePathBytesNoFollow = (targetPath) => {
@@ -2440,9 +2567,9 @@ const isInsideTempDir = (targetPath, prefixes) => {
   );
 };
 
-const pathExistsOnDisk = (targetPath) => {
+const pathExistsOnDiskAsync = async (targetPath) => {
   try {
-    fs.lstatSync(targetPath);
+    await fsPromises.lstat(targetPath);
     return true;
   } catch (error) {
     return error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR';
@@ -2466,7 +2593,8 @@ const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
  * Sweeps orphaned Durango-created temporary Antigravity sessions whose ALL
  * workspace paths live inside OS temp directories, match Durango's own temp
  * prefixes (`durango-agy-oneshot-`, `durango-agy-models-`), and no longer
- * exist on disk. Yields between entries so startup never blocks Electron.
+ * exist on disk. Uses async fs.promises throughout and yields between entries
+ * so startup never blocks Electron.
  */
 export const sweepOrphanAntigravityTempSessions = async ({
   cliHome,
@@ -2477,10 +2605,10 @@ export const sweepOrphanAntigravityTempSessions = async ({
   command = null,
   timeoutMs = DEFAULT_CLEAN_TIMEOUT_MS,
 } = {}) => {
-  const realCliHome = resolveSafeCliHome(cliHome);
+  const realCliHome = await resolveSafeCliHomeAsync(cliHome);
   if (!realCliHome) return { removed: [], bytesFreed: 0 };
 
-  const conversationsDir = resolveSafeManagedPath(realCliHome, ['conversations'], 'dir');
+  const conversationsDir = await resolveSafeManagedPathAsync(realCliHome, ['conversations'], 'dir');
   if (!conversationsDir) return { removed: [], bytesFreed: 0 };
 
   const excluded = new Set(excludeSessionIds ? [...excludeSessionIds] : []);
@@ -2490,7 +2618,7 @@ export const sweepOrphanAntigravityTempSessions = async ({
 
   let entries;
   try {
-    entries = fs.readdirSync(conversationsDir.path);
+    entries = await fsPromises.readdir(conversationsDir.path);
   } catch {
     return { removed: [], bytesFreed: 0 };
   }
@@ -2506,23 +2634,28 @@ export const sweepOrphanAntigravityTempSessions = async ({
     if (processed % 4 === 0) await yieldToEventLoop();
 
     // Skip symlinked or non-regular DB files.
-    const dbTarget = resolveSafeManagedPath(realCliHome, ['conversations', entry], 'file');
+    const dbTarget = await resolveSafeManagedPathAsync(realCliHome, ['conversations', entry], 'file');
     if (!dbTarget) continue;
 
     const workspacePaths = await readSessionWorkspacePaths(realCliHome, sessionId);
     if (!workspacePaths.length) continue;
 
-    const allOrphanTemp = workspacePaths.every(
-      (wsPath) =>
-        isInsideTempDir(wsPath, prefixes) &&
-        hasOwnedTempBasename(wsPath, ownedPrefixes) &&
-        !pathExistsOnDisk(wsPath)
-    );
+    let allOrphanTemp = true;
+    for (const wsPath of workspacePaths) {
+      if (
+        !isInsideTempDir(wsPath, prefixes) ||
+        !hasOwnedTempBasename(wsPath, ownedPrefixes) ||
+        (await pathExistsOnDiskAsync(wsPath))
+      ) {
+        allOrphanTemp = false;
+        break;
+      }
+    }
     if (!allOrphanTemp) continue;
 
     orphanCandidates.push({
       sessionId,
-      measuredBytes: measureSafeManagedTargets(realCliHome, sessionId),
+      measuredBytes: await measureSafeManagedTargetsAsync(realCliHome, sessionId),
     });
   }
 
@@ -2559,15 +2692,17 @@ export const sweepOrphanAntigravityTempSessions = async ({
         verifyExtraId: async (extraId) => {
           if (excluded.has(extraId)) return false;
           const extraWorkspaces = await readSessionWorkspacePaths(realCliHome, extraId);
-          return (
-            extraWorkspaces.length > 0 &&
-            extraWorkspaces.every(
-              (wsPath) =>
-                isInsideTempDir(wsPath, prefixes) &&
-                hasOwnedTempBasename(wsPath, ownedPrefixes) &&
-                !pathExistsOnDisk(wsPath)
-            )
-          );
+          if (extraWorkspaces.length === 0) return false;
+          for (const wsPath of extraWorkspaces) {
+            if (
+              !isInsideTempDir(wsPath, prefixes) ||
+              !hasOwnedTempBasename(wsPath, ownedPrefixes) ||
+              (await pathExistsOnDiskAsync(wsPath))
+            ) {
+              return false;
+            }
+          }
+          return true;
         },
       });
 
@@ -2586,7 +2721,7 @@ export const sweepOrphanAntigravityTempSessions = async ({
         if (cliResult?.ok) {
           for (const candidate of orphanCandidates) {
             if (execFile === execFileAsync) {
-              unlinkSafeManagedTargets(realCliHome, candidate.sessionId);
+              await unlinkSafeManagedTargetsAsync(realCliHome, candidate.sessionId);
             }
             removed.push(candidate.sessionId);
             bytesFreed += candidate.measuredBytes;
@@ -2610,7 +2745,7 @@ export const sweepOrphanAntigravityTempSessions = async ({
   }
 
   for (const candidate of orphanCandidates) {
-    const outcome = unlinkSafeManagedTargets(realCliHome, candidate.sessionId);
+    const outcome = await unlinkSafeManagedTargetsAsync(realCliHome, candidate.sessionId);
     if (outcome.removed) {
       removed.push(candidate.sessionId);
       bytesFreed += outcome.bytesFreed;

@@ -99,7 +99,7 @@ import {
   chromeExtensionDirectory,
   createChromeBridge,
   ensureChromeBridgeAuthToken,
-  getChromeExtensionStatus,
+  getChromeExtensionStatusAsync,
   installChromeNativeHost,
   resolveChromeBridgeSocketPath,
   resolveChromeBridgeTokenPath,
@@ -1578,7 +1578,7 @@ const ensureChromeNativeHostAutoInstalled = (bridge) => {
         const userDataDir = app.getPath('userData');
         const initialHostInstalled = app.isPackaged
           ? false
-          : getChromeExtensionStatus({ userDataDir, bridge }).nativeHostInstalled;
+          : (await getChromeExtensionStatusAsync({ userDataDir, bridge, skipExtensionScan: true })).nativeHostInstalled;
         if (
           !shouldAutoInstallChromeNativeHost({
             isPackaged: app.isPackaged,
@@ -1644,7 +1644,7 @@ const ensureChromeBridge = async () => {
   return bridge;
 };
 const currentChromeStatus = async () =>
-  getChromeExtensionStatus({
+  getChromeExtensionStatusAsync({
     userDataDir: app.getPath('userData'),
     bridge: chromeBridge,
     extensionDir: await getStableChromeExtensionDir(),

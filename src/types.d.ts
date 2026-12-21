@@ -2234,7 +2234,10 @@ type OrionCodexBrowserIntegrationStatus = {
       listFiles: (
         rootPath: string,
         options?: { maxFiles?: number; maxDepth?: number }
-      ) => Promise<{ files: Array<{ name: string; relativePath: string; fullPath: string }>; incomplete: boolean }>;
+      ) => Promise<
+        | { root: string; relativePaths: string[]; sep?: string; incomplete: boolean }
+        | { files: Array<{ name: string; relativePath: string; fullPath: string }>; incomplete: boolean }
+      >;
       readFile: (filePath: string) => Promise<string>;
       readFileResult: (filePath: string) => Promise<
         { ok: true; content: string; preview?: 'large' | 'binary' } | { ok: false; error?: string }

@@ -79,6 +79,26 @@ const fallbackWalkDirectory = async (root: string): Promise<WorkspaceFileEntry[]
   return results;
 };
 
+const hydrateRelativePaths = (root: string, relativePaths: string[], sep?: string): WorkspaceFileEntry[] => {
+  const effectiveSep = sep === '\\' || (!sep && root.includes('\\') && !root.includes('/')) ? '\\' : '/';
+  const isWin = effectiveSep === '\\';
+  const normalizedRoot = isWin ? root.replace(/\//g, '\\') : root;
+  const trimmedRoot =
+    normalizedRoot.length > 1 && (normalizedRoot.endsWith('/') || normalizedRoot.endsWith('\\'))
+      ? normalizedRoot.replace(/[\\/]+$/, '') || effectiveSep
+      : normalizedRoot;
+  const prefix = trimmedRoot === '/' || trimmedRoot === '\\' ? trimmedRoot : `${trimmedRoot}${effectiveSep}`;
+  const files = new Array<WorkspaceFileEntry>(relativePaths.length);
+  for (let i = 0; i < relativePaths.length; i += 1) {
+    const relativePath = relativePaths[i];
+    const lastSlash = relativePath.lastIndexOf('/');
+    const name = lastSlash === -1 ? relativePath : relativePath.slice(lastSlash + 1);
+    const fullPath = isWin ? `${prefix}${relativePath.replace(/\//g, '\\')}` : `${prefix}${relativePath}`;
+    files[i] = { relativePath, fullPath, name };
+  }
+  return files;
+};
+
 /**
  * Fetches workspace files with a short TTL cache so @file mentions and Cmd+P
  * quick-open stay instantaneous without re-walking disk on every keystroke.
@@ -101,7 +121,16 @@ export const fetchWorkspaceFiles = async (
         const result = await window.orion.listFiles(root);
         // An older main process may still return the capped array on a hot reload.
         if (Array.isArray(result)) return { root, files: result, incomplete: result.length >= 5000 };
-        return { root, ...result };
+        if (result && 'relativePaths' in result && Array.isArray(result.relativePaths)) {
+          const baseRoot = typeof result.root === 'string' && result.root ? result.root : root;
+          return {
+            root,
+            files: hydrateRelativePaths(baseRoot, result.relativePaths, result.sep),
+            incomplete: Boolean(result.incomplete),
+          };
+        }
+        const files = result && 'files' in result && Array.isArray(result.files) ? result.files : [];
+        return { root, files, incomplete: Boolean(result?.incomplete) };
       }
     } catch {
       // Allow quick-open with a legacy bridge or a transient IPC error.

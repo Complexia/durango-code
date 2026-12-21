@@ -7,6 +7,7 @@ import {
   createEditorFile,
   editorDraftStorage,
   listGitEditorFiles,
+  listGitEditorRelativePaths,
   readEditorFile,
   writeEditorFile,
 } from '../src/main/editor-files.js';
@@ -78,6 +79,11 @@ try {
   await fs.writeFile(path.join(dir, deep, 'still here.ts'), 'ok');
   const { files, incomplete } = await listGitEditorFiles(dir, {}, execFileAsync);
   assert.equal(incomplete, false);
+  const compact = await listGitEditorRelativePaths(dir, {}, execFileAsync);
+  assert.equal(compact.root, dir);
+  assert.equal(compact.incomplete, false);
+  assert.ok(compact.relativePaths.includes('build/source.ts'));
+  assert.ok(compact.relativePaths.includes(deep + 'still here.ts'));
   const capped = await listGitEditorFiles(dir, { maxFiles: 1 }, execFileAsync);
   assert.equal(capped.incomplete, true);
   assert.equal(capped.files.length, 1);
@@ -132,6 +138,31 @@ try {
   const freshIndex = fetchWorkspaceFiles(dir);
   finishIndex!([]);
   assert.deepEqual((await freshIndex).files, []);
+
+  // Slim `{ root, relativePaths, sep, incomplete }` IPC payload hydrates cleanly on POSIX and Windows.
+  invalidateWorkspaceFilesCache(dir);
+  const compactPosix = fetchWorkspaceFiles(dir);
+  finishIndex!({ root: '/repo/', relativePaths: ['README.md', 'src/app/index.ts'], sep: '/', incomplete: false } as unknown as unknown[]);
+  const hydratedPosix = await compactPosix;
+  assert.deepEqual(hydratedPosix.files, [
+    { relativePath: 'README.md', fullPath: '/repo/README.md', name: 'README.md' },
+    { relativePath: 'src/app/index.ts', fullPath: '/repo/src/app/index.ts', name: 'index.ts' },
+  ]);
+  invalidateWorkspaceFilesCache('C:\\work\\proj');
+  const compactWin = fetchWorkspaceFiles('C:\\work\\proj');
+  finishIndex!({ root: 'C:\\work\\proj\\', relativePaths: ['src/main.ts'], sep: '\\', incomplete: true } as unknown as unknown[]);
+  const hydratedWin = await compactWin;
+  assert.equal(hydratedWin.incomplete, true);
+  assert.deepEqual(hydratedWin.files, [
+    { relativePath: 'src/main.ts', fullPath: 'C:\\work\\proj\\src\\main.ts', name: 'main.ts' },
+  ]);
+  invalidateWorkspaceFilesCache('C:/work/proj');
+  const compactWinFwd = fetchWorkspaceFiles('C:/work/proj');
+  finishIndex!({ root: 'C:/work/proj/', relativePaths: ['src/main.ts'], sep: '\\', incomplete: false } as unknown as unknown[]);
+  const hydratedWinFwd = await compactWinFwd;
+  assert.deepEqual(hydratedWinFwd.files, [
+    { relativePath: 'src/main.ts', fullPath: 'C:\\work\\proj\\src\\main.ts', name: 'main.ts' },
+  ]);
 
   const stop = startEditorRecovery();
   const state = useOrionStore.getState;

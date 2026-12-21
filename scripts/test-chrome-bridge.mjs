@@ -22,11 +22,13 @@ import {
   chromeNativeMessagingManifestDirs,
   createChromeBridge,
   detectInstalledChromeExtension,
+  detectInstalledChromeExtensionAsync,
   ensureChromeBridgeAuthToken,
   ensureVerifiedOwnerDir,
   extensionIdFromPublicKey,
   getAllowedChromeExtensionIds,
   getChromeExtensionStatus,
+  getChromeExtensionStatusAsync,
   installChromeNativeHost,
   resolveChromeBridgeSocketPath,
   resolveChromeWebStoreUrl,
@@ -676,6 +678,41 @@ try {
       assert.equal(detectedPacked.enabled, true);
       assert.deepEqual(detectedPacked.browsers, ['Google Chrome']);
       assert.deepEqual(detectedPacked.extensionIds, [fakeWebStoreId]);
+
+      // 6b) Async extension & status checks match sync behavior without sync FS/reg blocking.
+      const detectedPackedAsync = await detectInstalledChromeExtensionAsync({
+        env: dualEnv,
+        browserUserDataDirs: [{ name: 'Google Chrome', userDataDir: fakeBrowserRoot }],
+      });
+      assert.deepEqual(detectedPackedAsync, detectedPacked);
+      const asyncStatus = await getChromeExtensionStatusAsync({
+        platform: 'linux',
+        env: dualEnv,
+        manifestDirs: [dualManifestDir],
+        browserUserDataDirs: [{ name: 'Google Chrome', userDataDir: fakeBrowserRoot }],
+      });
+      assert.equal(asyncStatus.nativeHostInstalled, true);
+      assert.equal(asyncStatus.extensionInstalled, true);
+      assert.equal(asyncStatus.extensionEnabled, true);
+      const asyncSkipScan = await getChromeExtensionStatusAsync({
+        platform: 'linux',
+        env: dualEnv,
+        manifestDirs: [dualManifestDir],
+        browserUserDataDirs: [{ name: 'Google Chrome', userDataDir: fakeBrowserRoot }],
+        skipExtensionScan: true,
+      });
+      assert.equal(asyncSkipScan.nativeHostInstalled, true);
+      assert.equal(asyncSkipScan.extensionInstalled, false);
+      const asyncWinReg = await getChromeExtensionStatusAsync({
+        platform: 'win32',
+        env: dualEnv,
+        skipExtensionScan: true,
+        runRegQueryAsync: async (key) =>
+          key.includes('Google\\Chrome')
+            ? { status: 0, value: path.join(dualManifestDir, `${NATIVE_HOST_NAME}.json`) }
+            : { status: 1, stdout: '' },
+      });
+      assert.equal(asyncWinReg.nativeHostInstalled, true);
 
       // 7) Reproducible Chrome Web Store zip packaging (strips key, deterministic SHA-256)
       const zipOut1 = path.join(testRoot, 'cws-pack-1.zip');
