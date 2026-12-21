@@ -3,6 +3,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { FusesPlugin } = require('@electron-forge/plugin-fuses');
 const { FuseV1Options, FuseVersion } = require('@electron/fuses');
+const MakerNSIS = require('@felixrieseberg/electron-forge-maker-nsis').default;
 const {
   pruneElectronLocales,
   prunePackagedBuild,
@@ -71,13 +72,8 @@ module.exports = {
     // Drop unused Chromium locales from the extracted Electron distribution
     // before ASAR packaging and code signing (~40-45 MB unpacked savings).
     afterExtract: [
-      (extractPath, _electronVersion, platform, _arch, callback) => {
-        try {
-          pruneElectronLocales(extractPath, platform);
-          callback();
-        } catch (error) {
-          callback(error);
-        }
+      ({ buildPath, platform }) => {
+        pruneElectronLocales(buildPath, platform);
       },
     ],
     osxSign: {
@@ -170,12 +166,12 @@ module.exports = {
     },
   },
   makers: [
-    {
-      // An NSIS installer, because electron-updater (the app's updater on
-      // every platform) only installs NSIS updates on Windows.
-      name: '@felixrieseberg/electron-forge-maker-nsis',
-      platforms: ['win32'],
-      config: {
+    // An NSIS installer, because electron-updater (the app's updater on
+    // every platform) only installs NSIS updates on Windows. Instantiated
+    // directly because the package is dual CJS/ESM with a nested `.default`
+    // that Forge v8's ESM `importSearch` does not unwrap.
+    new MakerNSIS(
+      {
         getAppBuilderConfig: async () => ({
           appId: 'com.complexia.orion',
           productName: 'Durango Code',
@@ -194,7 +190,8 @@ module.exports = {
           },
         }),
       },
-    },
+      ['win32'],
+    ),
     {
       name: '@electron-forge/maker-dmg',
       platforms: ['darwin'],
