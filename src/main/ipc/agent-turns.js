@@ -2370,7 +2370,9 @@ export function registerAgentTurnIpc({
       if (codexSteerableRunDrivers.has(runId) || codexGoalRunDrivers.has(runId)) return false;
       if (await steerFxRun(runId, text, attachments)) return true;
       if (await steerAntigravityRun(runId, text, attachments, { sameTurnOnly: options?.sameTurnOnly === true })) return true;
-      return await steerClaudeSdkRun(runId, text, attachments);
+      return await steerClaudeSdkRun(runId, text, attachments, {
+        humanOrigin: options?.humanOrigin === true,
+      });
     } catch (error) {
       if (error instanceof ImageValidationError) {
         return { ok: false, validationError: true, error: error.message };

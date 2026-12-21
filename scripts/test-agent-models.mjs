@@ -315,6 +315,7 @@ assert.deepEqual(
 );
 
 const {
+  extractClaudeTextFromJsonEvent,
   extractCursorTextFromJsonEvent,
   extractOpenCodeActivitiesFromJsonEvent,
   extractOpenCodeTextFromJsonEvent,
@@ -344,6 +345,87 @@ assert.equal(
   'FALLBACK',
   'the final Cursor assistant aggregate should remain a fallback when no partial output arrived'
 );
+
+// Claude stream-json text extraction: streamed deltas never duplicate from
+// assistant/result, while non-streamed slash command outputs (/cost, /context,
+// local_command_output, or result-only turns) still render once.
+const claudeStreamCtx = { textSeen: false };
+let claudeStreamed = '';
+for (const event of [
+  { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'Hello ' } } },
+  { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'world' } } },
+  { type: 'assistant', message: { content: [{ type: 'text', text: 'Hello world' }] } },
+  { type: 'result', subtype: 'success', is_error: false, result: 'Hello world' },
+]) {
+  const chunk = extractClaudeTextFromJsonEvent(event, claudeStreamCtx);
+  if (chunk) {
+    claudeStreamed += chunk;
+    claudeStreamCtx.textSeen = true;
+  }
+}
+assert.equal(claudeStreamed, 'Hello world', 'Claude streamed deltas must not duplicate from assistant or result');
+
+const claudeCommandCtx = { textSeen: false };
+let claudeCommandText = '';
+for (const event of [
+  { type: 'assistant', message: { content: [{ type: 'text', text: 'Estimated cost: $0.01' }] } },
+  { type: 'result', subtype: 'success', is_error: false, result: 'Estimated cost: $0.01' },
+]) {
+  const chunk = extractClaudeTextFromJsonEvent(event, claudeCommandCtx);
+  if (chunk) {
+    claudeCommandText += chunk;
+    claudeCommandCtx.textSeen = true;
+  }
+}
+assert.equal(claudeCommandText, 'Estimated cost: $0.01', 'Claude non-streamed command output renders once from assistant');
+
+const claudeLocalCmdCtx = { textSeen: false };
+const claudeLocalCmdText = extractClaudeTextFromJsonEvent(
+  { type: 'system', subtype: 'local_command_output', content: 'Compacted context.' },
+  claudeLocalCmdCtx
+);
+assert.equal(claudeLocalCmdText, 'Compacted context.', 'Claude local_command_output renders text');
+
+const claudeResultOnlyCtx = { textSeen: false };
+assert.equal(
+  extractClaudeTextFromJsonEvent(
+    { type: 'result', subtype: 'success', is_error: false, result: 'Only in result' },
+    claudeResultOnlyCtx
+  ),
+  'Only in result',
+  'Claude result text renders as fallback when nothing streamed'
+);
+
+// Synthetic API error assistant + error result must emit the error text once (never doubled).
+const claudeErrCtx = { textSeen: false };
+let claudeErrText = '';
+for (const event of [
+  { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: 'Rate limit reached' }] } },
+  { type: 'result', subtype: 'success', is_error: true, result: 'Rate limit reached' },
+]) {
+  const chunk = extractClaudeTextFromJsonEvent(event, claudeErrCtx);
+  if (chunk) {
+    claudeErrText += chunk;
+    claudeErrCtx.textSeen = true;
+  }
+}
+assert.equal(claudeErrText, 'Rate limit reached', 'Claude synthetic error assistant + error result renders once');
+
+// Mid-turn error after earlier streamed text gets a paragraph break.
+const claudeMidErrCtx = { textSeen: false };
+let claudeMidErrText = '';
+for (const event of [
+  { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_1' } } },
+  { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'Partial answer.' } } },
+  { type: 'result', subtype: 'success', is_error: true, result: 'API overloaded' },
+]) {
+  const chunk = extractClaudeTextFromJsonEvent(event, claudeMidErrCtx);
+  if (chunk) {
+    claudeMidErrText += chunk;
+    claudeMidErrCtx.textSeen = true;
+  }
+}
+assert.equal(claudeMidErrText, 'Partial answer.\n\nAPI overloaded', 'Mid-turn error separates cleanly from prior text');
 
 const openCodeTextEvent = {
   type: 'text',

@@ -985,11 +985,13 @@ const App: React.FC = () => {
         turnOptions?: {
           followUpAccess?: RemoteCommandRequest['command']['accessMode'];
           codexCompact?: boolean;
+          claudeCompact?: boolean;
           codexPlan?: boolean;
           codexApprovedPlan?: string;
           queuedMessageId?: string;
           omitUserMessage?: boolean;
           continuation?: boolean;
+          humanInput?: boolean;
           initialActivities?: InitialAgentActivity[];
           initialStatusText?: string;
           subagentReports?: BackgroundSubagentReport[];
@@ -5483,11 +5485,13 @@ const App: React.FC = () => {
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
         codexCompact?: boolean;
+        claudeCompact?: boolean;
         codexPlan?: boolean;
         codexApprovedPlan?: string;
         queuedMessageId?: string;
         omitUserMessage?: boolean;
         continuation?: boolean;
+        humanInput?: boolean;
         initialActivities?: InitialAgentActivity[];
         initialStatusText?: string;
         subagentReports?: BackgroundSubagentReport[];
@@ -5554,6 +5558,9 @@ const App: React.FC = () => {
       }
       if (turnOptions?.codexCompact && (providerId !== 'codex' || !thread.agentSessionIds?.codex || thread.remote || thread.pendingForkProviders?.includes('codex'))) {
         return { ok: false, error: 'Start a local Codex session before compacting.' };
+      }
+      if (turnOptions?.claudeCompact && (providerId !== 'claude' || !thread.agentSessionIds?.claude || thread.remote || thread.pendingForkProviders?.includes('claude'))) {
+        return { ok: false, error: 'Start a local Claude session before compacting.' };
       }
 
       if (normalizedProviderSettings[providerId]?.enabled === false) {
@@ -5642,12 +5649,13 @@ const App: React.FC = () => {
       let agentPrompt = attachments.length ? buildPromptWithAttachments(promptText, attachments) : promptText;
       // Claude and Antigravity expand slash commands (/goal, /compact, …) only
       // at the very start of the prompt, so added context goes after them.
+      const isClaudeCompact = turnOptions?.claudeCompact === true;
       const preserveSlashCommandStart =
-        !omitUserMessage &&
+        (isClaudeCompact || !omitUserMessage) &&
         (model.providerId === 'claude' || model.providerId === 'antigravity') &&
         promptText.trimStart().startsWith('/');
       const addAgentContext = (context: string | null) => {
-        if (context) {
+        if (context && !isClaudeCompact) {
           agentPrompt = addPromptContext(agentPrompt, context, preserveSlashCommandStart);
         }
       };
@@ -5948,6 +5956,16 @@ const App: React.FC = () => {
                 model,
                 thread.claudeContextWindow ?? defaultClaudeContextWindow
               ),
+              humanOrigin:
+                turnOptions?.humanInput !== undefined
+                  ? turnOptions.humanInput
+                  : !fromAgent &&
+                    botTurnTrigger !== null &&
+                    botTurnTrigger?.trigger !== 'external' &&
+                    !omitUserMessage &&
+                    !isContinuation &&
+                    !turnReportsToAgent(thread, fromAgent) &&
+                    effectiveHopDepth === 0,
             }
           : {}),
         ...(model.providerId === 'grok'
@@ -6081,11 +6099,13 @@ const App: React.FC = () => {
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
         codexCompact?: boolean;
+        claudeCompact?: boolean;
         codexPlan?: boolean;
         codexApprovedPlan?: string;
         queuedMessageId?: string;
         omitUserMessage?: boolean;
         continuation?: boolean;
+        humanInput?: boolean;
         initialActivities?: InitialAgentActivity[];
         initialStatusText?: string;
         subagentReports?: BackgroundSubagentReport[];
@@ -6317,7 +6337,9 @@ const App: React.FC = () => {
         toast.info(msg);
         return { ok: false, error: msg };
       }
-      const result = await startTurnForThread(threadId, trimmed, []);
+      const result = await startTurnForThread(threadId, trimmed, [], undefined, undefined, undefined, false, undefined, {
+        humanInput: false,
+      });
       if (!result.ok) {
         const err = 'error' in result && result.error ? result.error : 'Could not send message.';
         toast.error(err);
@@ -8523,6 +8545,25 @@ const App: React.FC = () => {
     }
   };
 
+  const compactClaudeThread = async (thread: Thread) => {
+    const id = thread.id;
+    if (activeRunsByThreadRef.current[id] || pendingTurnStartsRef.current.has(id) || thread.status === 'running') {
+      toast.error('Wait for the current turn to finish before compacting.');
+      return;
+    }
+    try {
+      const result = await startTurnForThread(id, '/compact', [], undefined, undefined, undefined, false, undefined, {
+        claudeCompact: true,
+        omitUserMessage: true,
+        humanInput: true,
+        initialStatusText: 'Compacting context…',
+      });
+      if (!result.ok) toast.error(result.error ?? 'Could not compact the thread.');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not compact the thread.');
+    }
+  };
+
   const compactCodexThread = async (thread: Thread) => {
     const id = thread.id;
     if (activeRunsByThreadRef.current[id] || pendingTurnStartsRef.current.has(id) || thread.status === 'running') {
@@ -9246,6 +9287,7 @@ const App: React.FC = () => {
     {
       queueFallback = true,
       sameTurnOnly,
+      humanInput = true,
       clientUserMessageId = crypto.randomUUID() as string,
       originalQueue,
       beforeInject,
@@ -9258,6 +9300,7 @@ const App: React.FC = () => {
        */
       queueFallback?: boolean;
       sameTurnOnly?: boolean;
+      humanInput?: boolean;
       clientUserMessageId?: string;
       originalQueue?: Thread;
       /** Last gate before the message goes into the turn (a remote command's claim). */
@@ -9402,7 +9445,7 @@ const App: React.FC = () => {
           target.runId,
           prepared.agentPrompt,
           prepared.turnAttachments,
-          { clientUserMessageId, rawText: promptText, sameTurnOnly }
+          { clientUserMessageId, rawText: promptText, sameTurnOnly, humanOrigin: humanInput }
         )) ?? false;
     } catch {
       // IPC can fail after the host wrote the message to the provider.
@@ -10609,6 +10652,11 @@ const App: React.FC = () => {
           performSteerWithContent(threadId, promptText, attachments, cancelled, {
             queueFallback: false,
             sameTurnOnly: !!command.liveDispatchId,
+            humanInput:
+              command.fromAgent !== true &&
+              command.source?.machineId !== 'durango-bot' &&
+              !(typeof command.hopDepth === 'number' && command.hopDepth >= 1) &&
+              !command.liveDispatchId,
             clientUserMessageId: command.clientUserMessageId,
             beforeInject: async () => {
               claimed = matchesDispatch() && await claimRemoteSideEffect(canPrepare, () => claimStart(threadId)) && matchesDispatch();
@@ -11865,7 +11913,9 @@ const App: React.FC = () => {
     widths.push(estimateChipWidth(selectedAccessModeLabel, 7.4, 60));
     if (!isTerminalThread) widths.push(34);
     if (!isTerminalThread && selectedThreadSkillProvider) widths.push(34);
-    if (selectedThreadCodex && !selectedThread?.remote) widths.push(34); // Context usage.
+    if ((selectedThreadCodex || (selectedThreadClaudeBacked && !isTerminalThread)) && !selectedThread?.remote) {
+      widths.push(34); // Context usage.
+    }
     widths.push(34); // File attachment picker.
     widths.push(36); // Send, or stop while a run is in flight.
     if (isSending && composerHasDraft) {
@@ -12914,15 +12964,37 @@ const App: React.FC = () => {
             )}
           </div>
 
-          {selectedThreadCodex && selectedAgentModel && !selectedThread.remote && !isNativeSubagentThread && (
+          {(selectedThreadCodex || (selectedThreadClaudeBacked && !isTerminalThread)) &&
+            selectedAgentModel &&
+            !selectedThread.remote &&
+            !isNativeSubagentThread && (
             <CodexContext
               key={selectedThread.id}
               ref={codexContextRef}
+              provider={selectedThreadCodex ? 'codex' : 'claude'}
               thread={selectedThread}
               model={selectedAgentModel.label}
-              busy={composerIsSending || selectedThreadWorkspaceUnavailable || Boolean(pendingHandoverByThread[selectedThread.id]) || Boolean(selectedThread.pendingForkProviders?.includes('codex'))}
-              contextMode={codexContextModeLabel(selectedAgentModel, normalizedProviderSettings.codex?.options?.codexContextManagementMode)}
-              onCompact={() => void compactCodexThread(selectedThread)}
+              busy={
+                composerIsSending ||
+                selectedThreadWorkspaceUnavailable ||
+                Boolean(pendingHandoverByThread[selectedThread.id]) ||
+                Boolean(
+                  selectedThread.pendingForkProviders?.includes(selectedThreadCodex ? 'codex' : 'claude')
+                )
+              }
+              contextMode={
+                selectedThreadCodex
+                  ? codexContextModeLabel(
+                      selectedAgentModel,
+                      normalizedProviderSettings.codex?.options?.codexContextManagementMode
+                    )
+                  : selectedClaudeContextWindowLabel
+              }
+              onCompact={() =>
+                void (selectedThreadCodex
+                  ? compactCodexThread(selectedThread)
+                  : compactClaudeThread(selectedThread))
+              }
               onUsage={() => { setSettingsTab('usage'); setSettingsOpen(true); }}
             />
           )}

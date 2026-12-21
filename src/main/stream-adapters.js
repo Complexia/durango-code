@@ -60,10 +60,12 @@ export const extractTextFromJsonEvent = (value) => {
   return direct.join('');
 };
 
-// Claude Code stream-json emits the same text three ways: incremental
-// stream_event deltas, a complete 'assistant' message per turn, and the final
-// 'result' event. Render only the deltas so text isn't repeated; keep the
-// 'result' payload only when it carries an error that was never streamed.
+// Claude Code stream-json emits text via incremental stream_event deltas on
+// streamed turns, but built-in slash commands (/cost, /usage, /context) and
+// non-streaming CLIs emit a complete 'assistant' message, a
+// 'system/local_command_output' event, or only the final 'result' payload.
+// Render deltas when present (never duplicating them from 'assistant' or
+// 'result'), and fall back to non-streamed text when no deltas arrived.
 // Text blocks separated by tool use are distinct paragraphs, so a new text
 // block after earlier text gets a blank line instead of gluing onto it.
 export const extractClaudeTextFromJsonEvent = (value, context = {}) => {
@@ -71,6 +73,12 @@ export const extractClaudeTextFromJsonEvent = (value, context = {}) => {
   if (value.type === 'stream_event') {
     if (value.parent_tool_use_id) return '';
     const streamEvent = value.event;
+    if (streamEvent?.type === 'message_start') {
+      context.messageTextDeltaSeen = false;
+      const msgId = streamEvent.message?.id;
+      if (typeof msgId === 'string' && msgId) context.currentStreamMessageId = msgId;
+      return '';
+    }
     if (
       streamEvent?.type === 'content_block_start' &&
       streamEvent.content_block?.type === 'text' &&
@@ -81,14 +89,54 @@ export const extractClaudeTextFromJsonEvent = (value, context = {}) => {
     }
     const delta = streamEvent?.delta;
     if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+      context.messageTextDeltaSeen = true;
+      if (context.currentStreamMessageId) {
+        context.lastStreamedMessageId = context.currentStreamMessageId;
+      }
       const prefix = context.pendingTextBreak ? '\n\n' : '';
       context.pendingTextBreak = false;
       return `${prefix}${delta.text}`;
     }
     return '';
   }
-  if (value.type === 'result' && value.is_error && typeof value.result === 'string') {
-    return value.result;
+  if (
+    value.type === 'system' &&
+    value.subtype === 'local_command_output' &&
+    typeof value.content === 'string' &&
+    value.content
+  ) {
+    const prefix = context.textSeen ? '\n\n' : '';
+    return `${prefix}${value.content}`;
+  }
+  if (
+    value.type === 'assistant' &&
+    !value.parent_tool_use_id &&
+    Array.isArray(value.message?.content)
+  ) {
+    const msgId = typeof value.message?.id === 'string' && value.message.id ? value.message.id : null;
+    const wasStreamed =
+      Boolean(context.messageTextDeltaSeen) ||
+      Boolean(msgId && context.lastStreamedMessageId === msgId);
+    context.messageTextDeltaSeen = false;
+    // Skip synthetic error assistant messages so the terminal error `result`
+    // emits the error text once instead of duplicating it.
+    if (wasStreamed || value.error) return '';
+    const text = value.message.content
+      .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('');
+    if (!text) return '';
+    const prefix = context.textSeen ? '\n\n' : '';
+    return `${prefix}${text}`;
+  }
+  if (
+    value.type === 'result' &&
+    (value.is_error || !context.textSeen) &&
+    typeof value.result === 'string' &&
+    value.result
+  ) {
+    const prefix = context.textSeen ? '\n\n' : '';
+    return `${prefix}${value.result}`;
   }
   return '';
 };

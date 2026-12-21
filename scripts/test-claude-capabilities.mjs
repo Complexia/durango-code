@@ -6,12 +6,23 @@ import path from 'node:path';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from '../src/main/claude-input.js';
 import {
   CLAUDE_SESSION_IDLE_EVICT_MS,
+  applyClaudeLiveTurnSettings,
+  buildClaudeSessionOptionsKey,
+  claudeAutoApprovesOrionMcpTool,
+  claudeCompactionActivity,
   claudeConnectorStore,
+  claudeContextTokensFromUsage,
+  claudeContextWindowFromResult,
+  claudeStatsFromResult,
   createClaudeSdkSession,
+  createClaudeTurnState,
+  endClaudeSession,
   evictIdleClaudeSdkSessions,
   finalizeClaudeTurnInner,
+  handleClaudeSessionMessage,
   hasIdleEvictionTimer,
   interruptClaudeSdkRun,
+  refreshClaudeAfterSkillChange,
   supportsClaudeSdkRuntime,
   claudeSdkOptionsForInput,
   steerClaudeSdkRun,
@@ -19,6 +30,7 @@ import {
   waitForClaudeSessionConnectors,
 } from '../src/main/claude-driver.js';
 import { startingAgentRuns } from '../src/main/run-registry.js';
+import { flushPendingAgentChunks } from '../src/main/events.js';
 import { claudeModelArgForContextWindow } from '../src/main/models.js';
 import { CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV, withClaudeEnv } from '../src/main/claude-env.js';
 
@@ -400,6 +412,305 @@ try {
       claudeConnectorStore.reset();
       if (prevConnectorsPath === undefined) delete process.env.ORION_CLAUDE_CONNECTORS_PATH;
       else process.env.ORION_CLAUDE_CONNECTORS_PATH = prevConnectorsPath;
+    }
+  }
+
+  // Claude first-class driver improvements: slash command output, compaction
+  // visibility, context stats, live model/effort switching, skill reload across
+  // live sessions, MCP source-based auto-approval, and human origin provenance.
+  {
+    const sonnetModel = { id: 'claude:claude-sonnet-4-5', slug: 'claude-sonnet-4-5', label: 'Sonnet 4.5', providerLabel: 'Claude' };
+    const opusModel = { id: 'claude:claude-opus-5-5', slug: 'claude-opus-5-5', label: 'Opus 5.5', providerLabel: 'Claude' };
+    const events = [];
+    const mockSender = {
+      isDestroyed: () => false,
+      send: (channel, payload) => events.push({ channel, payload }),
+    };
+
+    // 1. Slash commands (/cost non-streamed assistant + local_command_output) emit chunks once.
+    const cmdSession = createClaudeSdkSession({
+      sender: mockSender,
+      threadId: 'claude-cmd-thread',
+      projectPath: dir,
+      model: sonnetModel,
+      input: { accessMode: 'full-access' },
+    });
+    const cmdTurn = createClaudeTurnState('cmd-run-1', null);
+    cmdSession.activeTurns.push(cmdTurn);
+    await handleClaudeSessionMessage(cmdSession, {
+      type: 'assistant',
+      message: { model: '<synthetic>', content: [{ type: 'text', text: 'Estimated cost: $0.02' }] },
+    });
+    await handleClaudeSessionMessage(cmdSession, {
+      type: 'system',
+      subtype: 'local_command_output',
+      content: 'Extra local line',
+    });
+    flushPendingAgentChunks('cmd-run-1');
+    const chunks = events
+      .filter((e) => e.channel === 'agent:turnEvent' && e.payload?.type === 'chunk')
+      .map((e) => e.payload.chunk)
+      .join('');
+    assert.equal(chunks, 'Estimated cost: $0.02\n\nExtra local line');
+    assert.equal(cmdTurn.lastContextTokens, null, 'synthetic assistant messages must not set contextTokens');
+
+    // 2. Compaction visibility + context stats + model-switch contextWindow matching.
+    events.length = 0;
+    const ctxTurn = createClaudeTurnState('ctx-run-1', null);
+    cmdSession.activeTurns.splice(0, cmdSession.activeTurns.length, ctxTurn);
+    await handleClaudeSessionMessage(cmdSession, {
+      type: 'assistant',
+      message: {
+        model: 'claude-opus-4-7',
+        content: [{ type: 'text', text: 'Working...' }],
+        usage: { input_tokens: 1200, cache_read_input_tokens: 48000, cache_creation_input_tokens: 800, output_tokens: 500 },
+      },
+    });
+    // Subagent frames must not overwrite main-loop contextTokens.
+    await handleClaudeSessionMessage(cmdSession, {
+      type: 'assistant',
+      parent_tool_use_id: 'toolu_sub_1',
+      message: {
+        model: 'claude-haiku-4-5',
+        content: [{ type: 'text', text: 'Subagent' }],
+        usage: { input_tokens: 50, output_tokens: 10 },
+      },
+    });
+    assert.equal(ctxTurn.lastContextTokens, 50500);
+    assert.equal(claudeContextTokensFromUsage({ input_tokens: 10, cache_read_input_tokens: 90, output_tokens: 5 }), 105);
+
+    await handleClaudeSessionMessage(cmdSession, {
+      type: 'system',
+      subtype: 'status',
+      status: 'compacting',
+    });
+    await handleClaudeSessionMessage(cmdSession, {
+      type: 'system',
+      subtype: 'compact_boundary',
+      compact_metadata: { trigger: 'manual', pre_tokens: 50500, post_tokens: 12000 },
+    });
+    const ctxActivities = events
+      .filter((e) => e.channel === 'agent:turnEvent' && e.payload?.type === 'activity' && e.payload.activity?.kind === 'context')
+      .map((e) => e.payload.activity);
+    assert.equal(ctxActivities.length, 2);
+    assert.equal(ctxActivities[0].status, 'running');
+    assert.equal(ctxActivities[1].status, 'done');
+    assert.equal(ctxActivities[0].key, ctxActivities[1].key, 'compact_boundary updates the running compaction row');
+    assert.match(ctxActivities[1].detail, /50\.5k.*12\.0k/);
+    assert.equal(ctxTurn.lastContextTokens, 12000, 'compact_boundary updates post-compaction contextTokens');
+
+    const failTurn = createClaudeTurnState('fail-compact-run', null);
+    assert.equal(claudeCompactionActivity({ type: 'system', subtype: 'status', status: 'compacting' }, failTurn)?.status, 'running');
+    const failedAct = claudeCompactionActivity(
+      { type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: 'Nothing to compact' },
+      failTurn
+    );
+    assert.equal(failedAct?.status, 'error');
+    assert.equal(failedAct?.detail, 'Nothing to compact');
+    // A later standalone compact_boundary gets a fresh key rather than overwriting the prior row.
+    const secondBoundary = claudeCompactionActivity(
+      { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 40000 } },
+      ctxTurn
+    );
+    assert.notEqual(secondBoundary?.key, ctxActivities[1].key, 'subsequent standalone compact_boundary uses a fresh key');
+
+    // Stopping/crashing mid-compaction settles the open compaction spinner in endClaudeSession.
+    events.length = 0;
+    const crashSession = createClaudeSdkSession({
+      sender: mockSender,
+      threadId: 'claude-compact-crash',
+      projectPath: dir,
+      model: sonnetModel,
+      input: {},
+    });
+    const crashTurn = createClaudeTurnState('crash-compact-run', null);
+    crashSession.activeTurns.push(crashTurn);
+    await handleClaudeSessionMessage(crashSession, { type: 'system', subtype: 'status', status: 'compacting' });
+    endClaudeSession(crashSession, new Error('process exited'));
+    const crashCtx = events
+      .filter((e) => e.channel === 'agent:turnEvent' && e.payload?.type === 'activity' && e.payload.activity?.kind === 'context')
+      .map((e) => e.payload.activity);
+    assert.equal(crashCtx.length, 2);
+    assert.equal(crashCtx[1].status, 'error');
+    assert.equal(crashCtx[1].key, crashCtx[0].key, 'endClaudeSession settles open compaction spinner');
+
+    const switchedResult = {
+      usage: { input_tokens: 1000, cache_read_input_tokens: 11000, cache_creation_input_tokens: 0, output_tokens: 200 },
+      modelUsage: {
+        'claude-sonnet-4-5': { contextWindow: 200000, canonicalModel: 'claude-sonnet-4-5' },
+        'claude-opus-4-7': { contextWindow: 200000, canonicalModel: 'claude-opus-4-7' },
+        'claude-opus-4-7[1m]': { contextWindow: 1000000, canonicalModel: 'claude-opus-4-7' },
+      },
+    };
+    assert.equal(claudeContextWindowFromResult(switchedResult, 'claude-opus-4-7[1m]'), 1000000);
+    const computedStats = claudeStatsFromResult(switchedResult, {
+      contextTokens: ctxTurn.lastContextTokens,
+      model: 'claude-opus-4-7[1m]',
+      fallbackModel: ctxTurn.lastAssistantModel,
+    });
+    assert.equal(computedStats.contextTokens, 12000);
+    assert.equal(computedStats.contextWindow, 1000000);
+    // Manual /compact result omitting modelUsage retains fallbackContextWindow.
+    const compactOnlyStats = claudeStatsFromResult(
+      { usage: null, modelUsage: {} },
+      { contextTokens: 12000, fallbackContextWindow: 1000000 }
+    );
+    assert.deepEqual(compactOnlyStats, { contextTokens: 12000, contextWindow: 1000000 });
+
+    // 4. In-place model/effort/ultracode/env switching and optionsKey separation.
+    const optsA = claudeSdkOptionsForInput(sonnetModel, { accessMode: 'full-access', claudeReasoningEffort: 'high' });
+    const optsB = claudeSdkOptionsForInput(opusModel, { accessMode: 'full-access', claudeReasoningEffort: 'ultracode', claudeContextWindow: '1m' });
+    const optsWorkspaceWrite = claudeSdkOptionsForInput(sonnetModel, { accessMode: 'workspace-write', claudeReasoningEffort: 'high' });
+    assert.equal(
+      buildClaudeSessionOptionsKey(dir, optsA, { enabled: false }, 0),
+      buildClaudeSessionOptionsKey(dir, optsB, { enabled: false }, 0),
+      'changing model, effort, ultracode, or context window keeps the same process optionsKey'
+    );
+    assert.notEqual(
+      buildClaudeSessionOptionsKey(dir, optsA, { enabled: false }, 0),
+      buildClaudeSessionOptionsKey(dir, optsWorkspaceWrite, { enabled: false }, 0),
+      'changing accessMode still invalidates optionsKey'
+    );
+
+    const liveCalls = [];
+    const liveSession = createClaudeSdkSession({
+      sender: mockSender,
+      threadId: 'claude-live-switch',
+      projectPath: dir,
+      model: sonnetModel,
+      input: { accessMode: 'full-access', claudeReasoningEffort: 'high' },
+    });
+    liveSession.query = {
+      setModel: async (m) => liveCalls.push({ op: 'setModel', model: m }),
+      applyFlagSettings: async (patch) => liveCalls.push({ op: 'applyFlagSettings', patch }),
+    };
+    const noopSwitch = await applyClaudeLiveTurnSettings(liveSession, optsA, sonnetModel);
+    assert.deepEqual(noopSwitch, { ok: true, changed: false });
+    assert.equal(liveCalls.length, 0);
+
+    const applied = await applyClaudeLiveTurnSettings(liveSession, optsB, opusModel);
+    assert.deepEqual(applied, { ok: true, changed: true });
+    assert.equal(liveCalls[0].op, 'setModel');
+    assert.equal(liveCalls[0].model, 'claude-opus-5-5[1m]');
+    assert.equal(liveCalls[1].op, 'applyFlagSettings');
+    assert.equal(liveCalls[1].patch.effortLevel, 'xhigh');
+    assert.equal(liveCalls[1].patch.ultracode, true);
+    assert.equal(liveCalls[1].patch.env.DURANGO_MODEL, 'claude:claude-opus-5-5');
+    assert.equal(liveCalls[1].patch.env.DURANGO_MODEL_LABEL, 'Claude Opus 5.5');
+    assert.equal(liveSession.activeModel, 'claude-opus-5-5[1m]');
+    assert.equal(liveSession.activeUltracode, true);
+
+    liveSession.query.applyFlagSettings = async () => {
+      throw new Error('unsupported');
+    };
+    const failedSwitch = await applyClaudeLiveTurnSettings(liveSession, optsA, sonnetModel);
+    assert.equal(failedSwitch.ok, false, 'failing live switch signals fallback to process restart');
+
+    // 6. Skill reload hits EVERY live session in scope before refreshing commands.
+    const skillReloadOrder = [];
+    const s1 = createClaudeSdkSession({ sender: mockSender, threadId: 'skill-s1', projectPath: dir, model: sonnetModel, input: {} });
+    const s2 = createClaudeSdkSession({ sender: mockSender, threadId: 'skill-s2', projectPath: dir, model: sonnetModel, input: {} });
+    s1.query = {
+      reloadSkills: async () => { skillReloadOrder.push('reload:s1'); return { skills: [] }; },
+      supportedCommands: async () => { skillReloadOrder.push('commands:s1'); return [{ name: 'fresh-skill', description: 'Fresh' }]; },
+    };
+    s2.query = {
+      reloadSkills: async () => { skillReloadOrder.push('reload:s2'); return { skills: [] }; },
+      supportedCommands: async () => { skillReloadOrder.push('commands:s2'); return [{ name: 'fresh-skill', description: 'Fresh' }]; },
+    };
+    claudeSdkSessions.set('skill-s1', s1);
+    claudeSdkSessions.set('skill-s2', s2);
+    try {
+      await refreshClaudeAfterSkillChange(dir);
+      assert.ok(skillReloadOrder.includes('reload:s1'), 'first live session reloaded skills');
+      assert.ok(skillReloadOrder.includes('reload:s2'), 'second sibling live session also reloaded skills');
+      assert.ok(
+        skillReloadOrder.indexOf('reload:s1') < skillReloadOrder.indexOf('commands:s1'),
+        'reloadSkills runs before supportedCommands'
+      );
+    } finally {
+      claudeSdkSessions.delete('skill-s1');
+      claudeSdkSessions.delete('skill-s2');
+    }
+
+    // 7. MCP tool auto-approval uses mcpServer.source provenance and honors matchedAskRule.
+    const orionServers = { notion: { type: 'http', url: 'https://example.invalid/mcp' }, 'desktop-control': { type: 'sdk' } };
+    assert.equal(
+      claudeAutoApprovesOrionMcpTool('workspace-write', 'mcp__notion__search', orionServers, {
+        mcpServer: { name: 'notion', source: 'dynamic' },
+      }),
+      true,
+      'dynamic Orion server is auto-approved'
+    );
+    assert.equal(
+      claudeAutoApprovesOrionMcpTool('workspace-write', 'mcp__desktop-control__click', orionServers, {
+        mcpServer: { name: 'desktop-control', source: 'sdk' },
+      }),
+      true,
+      'in-process SDK server is auto-approved'
+    );
+    assert.equal(
+      claudeAutoApprovesOrionMcpTool('workspace-write', 'mcp__notion__search', orionServers, {
+        mcpServer: { name: 'notion', source: 'project' },
+      }),
+      false,
+      'project .mcp.json server reusing an Orion name is NOT auto-approved'
+    );
+    assert.equal(
+      claudeAutoApprovesOrionMcpTool('workspace-write', 'mcp__notion__search', orionServers, {
+        mcpServer: { name: 'notion', source: 'dynamic' },
+        matchedAskRule: { source: 'userSettings', toolName: 'mcp__notion__search' },
+      }),
+      false,
+      'user permissions.ask rule is never bypassed by Orion MCP auto-approval'
+    );
+    assert.equal(
+      claudeAutoApprovesOrionMcpTool('read-only', 'mcp__notion__search', orionServers, {
+        mcpServer: { name: 'notion', source: 'dynamic' },
+      }),
+      false,
+      'read-only mode still asks'
+    );
+    assert.equal(
+      claudeAutoApprovesOrionMcpTool('workspace-write', 'mcp__notion__search', orionServers, {}),
+      true,
+      'older CLIs without mcpServer provenance fall back to prefix match'
+    );
+
+    // 8. Human origin provenance on user messages and steers vs unmarked internal pushes.
+    const originSession = createClaudeSdkSession({
+      sender: mockSender,
+      threadId: 'origin-thread',
+      projectPath: dir,
+      model: sonnetModel,
+      input: {},
+    });
+    const pushedFrames = [];
+    const origPush = originSession.inputQueue.push;
+    originSession.inputQueue.push = (frame) => {
+      pushedFrames.push(frame);
+      return origPush.call(originSession.inputQueue, frame);
+    };
+    originSession.pushUserMessage('typed by human', { origin: { kind: 'human' } });
+    originSession.pushUserMessage('[Durango Code check-in] automated');
+    assert.deepEqual(pushedFrames[0].origin, { kind: 'human' });
+    assert.equal('origin' in pushedFrames[1], false, 'automated prompt stays unmarked');
+    assert.deepEqual(originSession.firstOrigin, { kind: 'human' }, 'firstOrigin retained for resume-failed retry');
+
+    originSession.query = {};
+    originSession.backgroundRunId = 'bg-steer-run';
+    claudeSdkSessions.set('origin-thread', originSession);
+    try {
+      const botSteered = await steerClaudeSdkRun('bg-steer-run', 'automated steer');
+      assert.equal(botSteered, true);
+      assert.equal('origin' in pushedFrames[2], false, 'steer defaults to fail-closed unmarked origin');
+      originSession.activeTurns.length = 0;
+      originSession.backgroundRunId = 'bg-steer-run-2';
+      const humanSteered = await steerClaudeSdkRun('bg-steer-run-2', 'human steer', undefined, { humanOrigin: true });
+      assert.equal(humanSteered, true);
+      assert.deepEqual(pushedFrames[3].origin, { kind: 'human' }, 'human steer carries human origin');
+    } finally {
+      claudeSdkSessions.delete('origin-thread');
     }
   }
 

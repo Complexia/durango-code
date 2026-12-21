@@ -1213,20 +1213,187 @@ export const createClaudeInputQueue = () => {
   };
 };
 
-export const claudeStatsFromResult = (result) => {
-  const usage = result?.usage;
+const formatClaudeTokenShort = (value) => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}m`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+};
+
+export const claudeContextTokensFromUsage = (usage) => {
   if (!usage || typeof usage !== 'object') return null;
-  const cachedRead = usage.cache_read_input_tokens ?? 0;
+  const count = (value) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
+  const total =
+    count(usage.input_tokens) +
+    count(usage.cache_read_input_tokens) +
+    count(usage.cache_creation_input_tokens) +
+    count(usage.output_tokens);
+  return total > 0 ? total : null;
+};
+
+const stripClaudeModelSuffix = (name) =>
+  typeof name === 'string' ? name.trim().replace(/\[[^\]]+\]$/, '') : '';
+
+export const claudeContextWindowFromResult = (result, model = null) => {
+  const modelUsage = result?.modelUsage;
+  if (!modelUsage || typeof modelUsage !== 'object') return null;
+  const entries = Object.entries(modelUsage).filter(
+    ([, entry]) => typeof entry?.contextWindow === 'number' && Number.isFinite(entry.contextWindow) && entry.contextWindow > 0
+  );
+  if (entries.length === 0) return null;
+  const target = typeof model === 'string' ? model.trim() : '';
+  const targetBase = stripClaudeModelSuffix(target);
+  if (target) {
+    const exact = entries.find(([key, entry]) => key === target || entry.canonicalModel === target);
+    if (exact) return exact[1].contextWindow;
+    const baseMatch = entries.find(
+      ([key, entry]) =>
+        stripClaudeModelSuffix(key) === targetBase ||
+        stripClaudeModelSuffix(entry.canonicalModel) === targetBase
+    );
+    if (baseMatch) return baseMatch[1].contextWindow;
+  }
+  return entries.length === 1 ? entries[0][1].contextWindow : entries[entries.length - 1][1].contextWindow;
+};
+
+export const claudeStatsFromResult = (
+  result,
+  { contextTokens = null, model = null, fallbackModel = null, fallbackContextWindow = null } = {}
+) => {
+  const usage = result?.usage;
+  const cachedRead = usage && typeof usage === 'object' ? (usage.cache_read_input_tokens ?? 0) : 0;
   const inputTokens =
-    (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + cachedRead;
-  const outputTokens = usage.output_tokens ?? 0;
-  if (inputTokens + outputTokens <= 0) return null;
+    usage && typeof usage === 'object'
+      ? (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + cachedRead
+      : 0;
+  const outputTokens = usage && typeof usage === 'object' ? (usage.output_tokens ?? 0) : 0;
+  const resolvedContextTokens =
+    typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
+      ? contextTokens
+      : null;
+  const modelContextWindow =
+    claudeContextWindowFromResult(result, model) ??
+    (fallbackModel && fallbackModel !== model ? claudeContextWindowFromResult(result, fallbackModel) : null);
+  const contextWindow =
+    modelContextWindow ??
+    (typeof fallbackContextWindow === 'number' &&
+    Number.isFinite(fallbackContextWindow) &&
+    fallbackContextWindow > 0
+      ? fallbackContextWindow
+      : null);
+  if (inputTokens + outputTokens <= 0 && resolvedContextTokens === null) return null;
   return {
-    totalTokens: inputTokens + outputTokens,
-    inputTokens,
-    outputTokens,
-    cachedReadTokens: cachedRead,
+    ...(inputTokens + outputTokens > 0
+      ? {
+          totalTokens: inputTokens + outputTokens,
+          inputTokens,
+          outputTokens,
+          cachedReadTokens: cachedRead,
+        }
+      : {}),
+    ...(resolvedContextTokens !== null ? { contextTokens: resolvedContextTokens } : {}),
+    ...(contextWindow !== null ? { contextWindow } : {}),
   };
+};
+
+export const claudeCompactionActivity = (message, turn) => {
+  if (!message || message.type !== 'system' || !turn) return null;
+  if (message.subtype === 'status') {
+    if (message.status === 'compacting') {
+      if (!turn.activeCompactionKey) {
+        turn.compactionSeq = (turn.compactionSeq ?? 0) + 1;
+        turn.activeCompactionKey = `${turn.runId}:compaction:${turn.compactionSeq}`;
+        turn.lastCompactionKey = turn.activeCompactionKey;
+      }
+      return {
+        key: turn.activeCompactionKey,
+        type: 'tool',
+        kind: 'context',
+        title: 'Compacting Claude context',
+        detail: 'Claude is summarizing earlier messages to free up context window.',
+        status: 'running',
+      };
+    }
+    if (message.status === null && turn.activeCompactionKey) {
+      const key = turn.activeCompactionKey;
+      if (message.compact_result === 'failed' || message.compact_error) {
+        turn.activeCompactionKey = null;
+        turn.lastCompactionKey = null;
+        return {
+          key,
+          type: 'tool',
+          kind: 'context',
+          title: 'Claude compaction failed',
+          detail:
+            typeof message.compact_error === 'string' && message.compact_error.trim()
+              ? message.compact_error.trim()
+              : 'Claude could not compact the conversation.',
+          status: 'error',
+        };
+      }
+      if (message.compact_result === 'success') {
+        turn.activeCompactionKey = null;
+        return {
+          key,
+          type: 'tool',
+          kind: 'context',
+          title: 'Claude context compacted',
+          detail: 'Claude compacted the conversation.',
+          status: 'done',
+        };
+      }
+    }
+    return null;
+  }
+  if (message.subtype === 'compact_boundary') {
+    const key =
+      turn.activeCompactionKey ??
+      turn.lastCompactionKey ??
+      `${turn.runId}:compaction:${(turn.compactionSeq = (turn.compactionSeq ?? 0) + 1)}`;
+    turn.activeCompactionKey = null;
+    turn.lastCompactionKey = null;
+    const meta = message.compact_metadata;
+    const pre = formatClaudeTokenShort(meta?.pre_tokens);
+    const post = formatClaudeTokenShort(meta?.post_tokens);
+    const prefix = meta?.trigger === 'manual' ? 'Manual compaction' : 'Auto-compaction';
+    const detail =
+      pre && post
+        ? `${prefix} reduced context from ${pre} to ${post} tokens.`
+        : pre
+          ? `${prefix} compacted context from ${pre} tokens.`
+          : 'Claude compacted the conversation.';
+    return {
+      key,
+      type: 'tool',
+      kind: 'context',
+      title: 'Claude context compacted',
+      detail,
+      status: 'done',
+    };
+  }
+  return null;
+};
+
+const settleOpenClaudeCompaction = (session, turn, failed) => {
+  if (!turn?.activeCompactionKey) return;
+  const key = turn.activeCompactionKey;
+  turn.activeCompactionKey = null;
+  turn.lastCompactionKey = null;
+  emitAgentEvent(session.sender, {
+    runId: turn.runId,
+    threadId: session.threadId,
+    type: 'activity',
+    activity: {
+      key,
+      type: 'tool',
+      kind: 'context',
+      title: failed ? 'Claude compaction failed' : 'Claude context compacted',
+      detail: failed
+        ? 'Claude ended the turn before compaction finished.'
+        : 'Claude compacted the conversation.',
+      status: failed ? 'error' : 'done',
+    },
+  });
 };
 
 export const CLAUDE_SDK_REASONING_EMIT_INTERVAL_MS = 150;
@@ -1246,6 +1413,11 @@ export const createClaudeTurnState = (runId, snapshot) => ({
   reasoningEmitTimer: null,
   lastReasoningEmitAt: 0,
   toolWrittenPaths: new Set(),
+  lastContextTokens: null,
+  lastAssistantModel: null,
+  compactionSeq: 0,
+  activeCompactionKey: null,
+  lastCompactionKey: null,
 });
 
 // Files this turn edited through the harness's file tools. Changed-files
@@ -1680,11 +1852,13 @@ export const finalizeClaudeTurn = async (session, resultMessage) => {
       type: 'activity',
       activity: claudeSteerActivity(steers),
     });
+    const allHumanSteers = steers.every((steer) => steer.origin?.kind === 'human');
     session.pushUserMessage(steers.map((steer) => steer.text).join('\n\n'), {
       content: steers.flatMap((steer, index) => [
         ...(index > 0 ? [{ type: 'text', text: '\n\n' }] : []),
         ...steer.content,
       ]),
+      ...(allHumanSteers ? { origin: { kind: 'human' } } : {}),
     });
     return;
   }
@@ -1709,6 +1883,7 @@ export const finalizeClaudeTurnInner = async (session, resultMessage, turn) => {
   session.lastFinishedRunId = turn.runId;
   finishClaudeTurnReasoning(session, turn);
   const resultIsError = resultMessage?.is_error === true;
+  settleOpenClaudeCompaction(session, turn, resultIsError);
   let changedFiles = [];
   const [gitSummary, connectorStatuses] = await Promise.all([
     summarizeChangedFilesWithSnapshot(session.projectPath, turn.snapshot, {
@@ -1730,7 +1905,15 @@ export const finalizeClaudeTurnInner = async (session, resultMessage, turn) => {
       exclude: claudeSessionOnDemandMcpNames(session),
     });
   }
-  const stats = claudeStatsFromResult(resultMessage);
+  const stats = claudeStatsFromResult(resultMessage, {
+    contextTokens: turn.lastContextTokens,
+    model: session.activeModel ?? turn.lastAssistantModel ?? null,
+    fallbackModel: turn.lastAssistantModel ?? null,
+    fallbackContextWindow: session.lastContextWindow ?? null,
+  });
+  if (typeof stats?.contextWindow === 'number' && stats.contextWindow > 0) {
+    session.lastContextWindow = stats.contextWindow;
+  }
   // Error results (auth failure, max turns, execution error) must not read
   // as a finished run. When subtype is 'success' the error text has already
   // streamed as a chunk via the adapter, so keep the event's message short.
@@ -1948,6 +2131,17 @@ const broadcastClaudeSlashCommands = (projectPath, commands, excludeSender = nul
   }
 };
 
+export const reloadClaudeSessionSkills = async (session) => {
+  if (!session?.query || session.ended || session.disposed) return false;
+  if (typeof session.query.reloadSkills !== 'function') return false;
+  try {
+    await raceWithTimeout(session.query.reloadSkills(), 5000, 'reloadSkills');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export const refreshClaudeAfterSkillChange = async (extraProjectPath) => {
   const trimmedExtra =
     typeof extraProjectPath === 'string' && extraProjectPath.trim() ? extraProjectPath.trim() : null;
@@ -1968,7 +2162,10 @@ export const refreshClaudeAfterSkillChange = async (extraProjectPath) => {
     claudeSlashCommandCache.clear();
   }
 
-  // Collect one live session per unique projectPath across active SDK sessions.
+  // Reload skills from disk on every live session in scope so newly installed
+  // skills become runnable mid-session, and pick one representative session per
+  // unique projectPath to broadcast the refreshed slash-command menu.
+  const affectedLiveSessions = [];
   const liveSessionByProject = new Map();
   const liveNormalizedProjects = new Set();
   for (const session of claudeSdkSessions.values()) {
@@ -1976,9 +2173,16 @@ export const refreshClaudeAfterSkillChange = async (extraProjectPath) => {
     const projectPath = typeof session.projectPath === 'string' ? session.projectPath.trim() : '';
     if (!projectPath) continue;
     const resolvedProject = path.resolve(projectPath);
+    if (!normalizedExtra || resolvedProject === normalizedExtra) {
+      affectedLiveSessions.push(session);
+    }
     if (liveNormalizedProjects.has(resolvedProject)) continue;
     liveNormalizedProjects.add(resolvedProject);
     liveSessionByProject.set(projectPath, session);
+  }
+
+  if (affectedLiveSessions.length > 0) {
+    await Promise.allSettled(affectedLiveSessions.map((session) => reloadClaudeSessionSkills(session)));
   }
 
   const liveRefreshes = [...liveSessionByProject.entries()].map(async ([projectPath, session]) => {
@@ -2226,10 +2430,42 @@ export const handleClaudeSessionMessage = async (session, message) => {
     flushPendingClaudeTaskNotifications(session, turn);
   }
   if (!turn) return;
+  const compaction = claudeCompactionActivity(message, turn);
+  if (compaction) {
+    finishClaudeTurnReasoning(session, turn);
+    if (message?.type === 'system' && message.subtype === 'compact_boundary') {
+      const postTokens = message.compact_metadata?.post_tokens;
+      turn.lastContextTokens =
+        typeof postTokens === 'number' && Number.isFinite(postTokens) && postTokens > 0
+          ? postTokens
+          : null;
+    }
+    emitAgentEvent(session.sender, {
+      runId: turn.runId,
+      threadId: session.threadId,
+      type: 'activity',
+      activity: compaction,
+    });
+  }
   const notice = claudeNoticeActivity(message);
   if (notice) emitAgentEvent(session.sender, {
     runId: turn.runId, threadId: session.threadId, type: 'activity', activity: notice,
   });
+
+  if (message?.type === 'system' && message.subtype === 'local_command_output') {
+    const text = extractClaudeTextFromJsonEvent(message, turn.streamContext);
+    if (text) {
+      finishClaudeTurnReasoning(session, turn);
+      turn.streamContext.textSeen = true;
+      emitAgentEvent(session.sender, {
+        runId: turn.runId,
+        threadId: session.threadId,
+        type: 'chunk',
+        chunk: text,
+      });
+    }
+    return;
+  }
 
   // The SDK yields the same message shapes the CLI's stream-json emits, so
   // the one-shot path's claude adapter functions apply unchanged.
@@ -2240,6 +2476,19 @@ export const handleClaudeSessionMessage = async (session, message) => {
     message?.type !== 'result'
   ) {
     return;
+  }
+
+  // Track the latest non-synthetic API call's context fill for the context meter.
+  if (
+    message?.type === 'assistant' &&
+    !message.error &&
+    message.message?.model !== '<synthetic>'
+  ) {
+    const contextTokens = claudeContextTokensFromUsage(message.message?.usage);
+    if (contextTokens !== null) turn.lastContextTokens = contextTokens;
+    if (typeof message.message?.model === 'string' && message.message.model) {
+      turn.lastAssistantModel = message.message.model;
+    }
   }
 
   const reasoningDelta = extractClaudeReasoningFromJsonEvent(message, turn.streamContext);
@@ -2503,6 +2752,7 @@ export const endClaudeSession = (session, error) => {
           content: outgoing.content,
           retryPrompt: session.firstPrompt,
           retryContent: session.firstContent,
+          ...(session.firstOrigin ? { origin: session.firstOrigin } : {}),
         });
       })
       .catch((startError) => {
@@ -2514,6 +2764,7 @@ export const endClaudeSession = (session, error) => {
 
   for (const turn of pendingTurns) {
     finishClaudeTurnReasoning(session, turn);
+    settleOpenClaudeCompaction(session, turn, true);
     const stderrTail = session.stderrTail.trim();
     const errorText = session.disposed
       ? null
@@ -2583,6 +2834,11 @@ const normalizeClaudeOriginChain = (chain) =>
     ? [...new Set(chain.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
     : [];
 
+// Options that require a fresh CLI process when changed. Model, effort,
+// ultracode, and Durango model-attribution env can be switched live inside a
+// running session (applyClaudeLiveTurnSettings); access mode, allowed tools,
+// browser mode, extra CLI flags, desktop control, project path, and remote hop
+// isolation are bound at process launch.
 export const buildClaudeSessionOptionsKey = (
   projectPath,
   sdkOptions,
@@ -2590,9 +2846,126 @@ export const buildClaudeSessionOptionsKey = (
   hopDepth = 0
 ) => {
   const remoteHopBucket = normalizeClaudeHopDepth(hopDepth) >= 1 ? 1 : 0;
+  const processOptions =
+    sdkOptions && typeof sdkOptions === 'object'
+      ? {
+          accessMode: sdkOptions.accessMode,
+          allowedTools: sdkOptions.allowedTools,
+          extraArgs: sdkOptions.extraArgs,
+          browser: sdkOptions.browser,
+        }
+      : sdkOptions;
   return remoteHopBucket > 0
-    ? JSON.stringify([projectPath, sdkOptions, desktopControl, remoteHopBucket])
-    : JSON.stringify([projectPath, sdkOptions, desktopControl]);
+    ? JSON.stringify([projectPath, processOptions, desktopControl, remoteHopBucket])
+    : JSON.stringify([projectPath, processOptions, desktopControl]);
+};
+
+export const CLAUDE_LIVE_SETTINGS_TIMEOUT_MS = 5000;
+
+const raceWithTimeout = async (promise, timeoutMs, label) => {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
+export const applyClaudeLiveTurnSettings = async (
+  session,
+  sdkOptions,
+  model,
+  { timeoutMs = CLAUDE_LIVE_SETTINGS_TIMEOUT_MS } = {}
+) => {
+  if (!session?.query || session.ended || session.disposed) return { ok: false };
+  const nextModel = sdkOptions.model;
+  const nextEffort = sdkOptions.effort;
+  const nextUltracode = Boolean(sdkOptions.ultracode);
+  const nextDurangoEnv = durangoAgentEnv({
+    threadId: session.threadId ? String(session.threadId) : null,
+    model,
+  });
+
+  const modelChanged = session.activeModel !== nextModel;
+  const effortChanged = session.activeEffort !== nextEffort;
+  const ultracodeChanged = Boolean(session.activeUltracode) !== nextUltracode;
+  const envChanged =
+    JSON.stringify(session.activeDurangoEnv ?? {}) !== JSON.stringify(nextDurangoEnv);
+
+  if (!modelChanged && !effortChanged && !ultracodeChanged && !envChanged) {
+    return { ok: true, changed: false };
+  }
+
+  try {
+    if (modelChanged) {
+      if (typeof session.query.setModel !== 'function') return { ok: false };
+      await raceWithTimeout(session.query.setModel(nextModel), timeoutMs, 'setModel');
+    }
+    if (effortChanged || ultracodeChanged || envChanged) {
+      if (typeof session.query.applyFlagSettings !== 'function') return { ok: false };
+      const patch = {};
+      if (effortChanged || ultracodeChanged) {
+        patch.effortLevel = nextEffort;
+        patch.ultracode = nextUltracode;
+      }
+      if (envChanged) {
+        patch.env = nextDurangoEnv;
+      }
+      await raceWithTimeout(
+        session.query.applyFlagSettings(patch),
+        timeoutMs,
+        'applyFlagSettings'
+      );
+    }
+  } catch {
+    return { ok: false };
+  }
+
+  session.activeModel = nextModel;
+  session.activeEffort = nextEffort;
+  session.activeUltracode = nextUltracode;
+  session.activeDurangoEnv = nextDurangoEnv;
+  return { ok: true, changed: true };
+};
+
+// Auto-approve tools belonging to Durango-connected MCP servers (outside Read
+// only), keyed on the SDK's `mcpServer.source` provenance when available so a
+// project/user/plugin `.mcp.json` server reusing one of those names is never
+// auto-approved. User-configured `permissions.ask` rules (`matchedAskRule`)
+// always remain with the person.
+const TRUSTED_ORION_MCP_SOURCES = new Set(['sdk', 'dynamic']);
+
+export const claudeAutoApprovesOrionMcpTool = (
+  accessMode,
+  toolName,
+  orionMcpServers,
+  toolOptions = {}
+) => {
+  if (accessMode === 'read-only') return false;
+  if (toolOptions?.matchedAskRule) return false;
+  const servers = orionMcpServers && typeof orionMcpServers === 'object' ? orionMcpServers : {};
+  const mcpServer = toolOptions?.mcpServer;
+  if (
+    mcpServer &&
+    typeof mcpServer === 'object' &&
+    typeof mcpServer.source === 'string' &&
+    mcpServer.source
+  ) {
+    return (
+      TRUSTED_ORION_MCP_SOURCES.has(mcpServer.source) &&
+      typeof mcpServer.name === 'string' &&
+      Object.prototype.hasOwnProperty.call(servers, mcpServer.name)
+    );
+  }
+  return (
+    typeof toolName === 'string' &&
+    Object.keys(servers).some((name) => toolName.startsWith(`mcp__${name}__`))
+  );
 };
 
 export const createClaudeSdkSession = ({
@@ -2613,6 +2986,10 @@ export const createClaudeSdkSession = ({
   const endedPromise = new Promise((resolve) => {
     resolveEnded = resolve;
   });
+  const initialDurangoEnv = durangoAgentEnv({
+    threadId: threadId ? String(threadId) : null,
+    model,
+  });
   const session = {
     threadId,
     projectPath,
@@ -2620,6 +2997,11 @@ export const createClaudeSdkSession = ({
     projectId: typeof input?.projectId === 'string' && input.projectId ? input.projectId : null,
     accessMode: sdkOptions.accessMode,
     browserMode: sdkOptions.browser,
+    activeModel: sdkOptions.model,
+    activeEffort: sdkOptions.effort,
+    activeUltracode: Boolean(sdkOptions.ultracode),
+    activeDurangoEnv: initialDurangoEnv,
+    lastContextWindow: null,
     hopDepth,
     remoteOriginChain,
     sender,
@@ -2692,11 +3074,13 @@ export const createClaudeSdkSession = ({
       content = [{ type: 'text', text }],
       retryPrompt = text,
       retryContent = content,
+      origin = null,
     } = {}
   ) => {
     if (session.firstPrompt === null) {
       session.firstPrompt = retryPrompt;
       session.firstContent = retryContent;
+      session.firstOrigin = origin;
     }
     session.lastActivityAt = Date.now();
     if (expectResult) session.resultsOwed += 1;
@@ -2704,6 +3088,7 @@ export const createClaudeSdkSession = ({
       type: 'user',
       message: { role: 'user', content },
       parent_tool_use_id: null,
+      ...(origin ? { origin } : {}),
     });
   };
 
@@ -2797,11 +3182,12 @@ export const createClaudeSdkSession = ({
               });
             }
           }
-          return (sdkOptions.accessMode !== 'read-only' &&
-            Object.keys(session.orionMcpServers ?? {}).some((name) =>
-              toolName.startsWith(`mcp__${name}__`)
-            )) ||
-            fullAccessApproves(sdkOptions.accessMode, toolName, toolOptions)
+          return claudeAutoApprovesOrionMcpTool(
+            sdkOptions.accessMode,
+            toolName,
+            session.orionMcpServers,
+            toolOptions
+          ) || fullAccessApproves(sdkOptions.accessMode, toolName, toolOptions)
             ? Promise.resolve({ behavior: 'allow', updatedInput: toolInput })
             : session.userInputs.canUseTool(toolName, toolInput, toolOptions);
         },
@@ -2884,13 +3270,13 @@ export const createClaudeSdkSession = ({
         },
         // DURANGO_THREAD_ID / DURANGO_MODEL(_LABEL): `durango-code change
         // create|amend` records the thread and model on the change (a Durango
-        // task linked to the thread follows it; Source shows the models). A
-        // model switch starts a new session (optionsKey), so they stay right.
+        // task linked to the thread follows it; Source shows the models). Mid-
+        // session model switches update these via applyFlagSettings({ env }).
         env: withClaudeEnv({
           ...process.env,
           FORCE_COLOR: '0',
           NO_COLOR: '1',
-          ...durangoAgentEnv({ threadId: session.threadId ? String(session.threadId) : null, model }),
+          ...initialDurangoEnv,
         }),
       },
     });
@@ -2945,21 +3331,49 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     session.createParams.sender = sender;
     session.hopDepth = hopDepth;
     session.remoteOriginChain = remoteOriginChain;
-    // Claim the session before the startup awaits below (git snapshot): a
-    // session idling near the eviction threshold must not be disposed out
-    // from under a turn that is about to push into it — the push would land
-    // in a closed input queue and the run would never get a terminal event.
-    // Synchronous with the selection above, so the sweeper can't interleave.
+    // Claim the session before the startup awaits below (live settings / git
+    // snapshot): a session idling near the eviction threshold must not be
+    // disposed out from under a turn that is about to push into it — the push
+    // would land in a closed input queue and the run would never get a terminal
+    // event. Synchronous with the selection above, so the sweeper can't interleave.
     session.lastActivityAt = Date.now();
+    // Apply model/effort/ultracode/env changes in-place when supported; if the
+    // live update fails (older CLI, control timeout, or closed query), fall back
+    // to replacing the process and resuming the same conversation below.
+    const liveApplied = await applyClaudeLiveTurnSettings(session, sdkOptions, model);
+    if (liveApplied.ok) {
+      session.createParams.model = model;
+      session.createParams.input = input;
+    } else {
+      // A failed or timed-out live switch may have partially mutated the CLI
+      // subprocess (e.g., setModel succeeded before applyFlagSettings threw).
+      // Dispose the desynced session immediately, even if a steer abort raced.
+      if (claudeSdkSessions.get(threadId) === session) disposeClaudeSdkSession(threadId);
+      else session.dispose();
+      session = null;
+    }
+    const abortedAfterLiveSwitch = startingAgentRuns.get(runId);
+    if (abortedAfterLiveSwitch?.aborted) {
+      if (
+        abortedAfterLiveSwitch.terminateBackground &&
+        session &&
+        claudeSdkSessions.get(threadId) === session
+      ) {
+        disposeClaudeSdkSession(threadId);
+      }
+      return { ok: true, runId };
+    }
   }
 
   if (existing && !session) {
-    // Model, effort, access mode, or project changed: replace the harness
-    // process, resuming the same conversation. Background agents started by
-    // the old process do not survive this. Route the old harness through the
-    // tracked disposal path so destructive workspace teardown also waits for
-    // it after the replacement takes over the thread's active map entry.
-    disposeClaudeSdkSession(threadId);
+    // Access mode, project, browser/tool options changed — or a live
+    // model/effort switch could not be applied: replace the harness process,
+    // resuming the same conversation. Background agents started by the old
+    // process do not survive this. Route the old harness through the tracked
+    // disposal path so destructive workspace teardown also waits for it after
+    // the replacement takes over the thread's active map entry.
+    if (claudeSdkSessions.get(threadId) === existing) disposeClaudeSdkSession(threadId);
+    else existing.dispose();
   }
 
   const startFreshSession = async (resumeSessionId, forkSession) => {
@@ -3124,10 +3538,12 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     content,
     connectorWait?.aborted ? [] : connectorWait?.missing
   );
+  const userOrigin = input.humanOrigin === true ? { kind: 'human' } : null;
   session.pushUserMessage(outgoing.prompt, {
     content: outgoing.content,
     retryPrompt: prompt,
     retryContent: content,
+    ...(userOrigin ? { origin: userOrigin } : {}),
   });
   // Notifications that landed while the thread sat idle (and never re-invoked
   // the model) surface in this turn — the model reads them here anyway.
@@ -3459,8 +3875,9 @@ const deliverClaudeDetachedReport = (session, label, result, { passive = false }
   flushClaudeUserActionNotices(session);
 };
 
-export const steerClaudeSdkRun = async (runId, text, attachments) => {
+export const steerClaudeSdkRun = async (runId, text, attachments, { humanOrigin = false } = {}) => {
   const content = await claudeUserContent(text, attachments);
+  const origin = humanOrigin ? { kind: 'human' } : null;
   for (const session of claudeSdkSessions.values()) {
     const activeOwner = session.activeTurns.find((turn) => turn.runId === runId);
     const retainedOwner = session.backgroundRunId === runId;
@@ -3480,7 +3897,7 @@ export const steerClaudeSdkRun = async (runId, text, attachments) => {
         return true;
       }
       session.steerInbox ??= [];
-      session.steerInbox.push({ runId, text, content });
+      session.steerInbox.push({ runId, text, content, ...(origin ? { origin } : {}) });
       releaseClaudeBlockingCalls(session);
       return true;
     }
@@ -3492,7 +3909,7 @@ export const steerClaudeSdkRun = async (runId, text, attachments) => {
       type: 'activity',
       activity: claudeSteerActivity([{ text }]),
     });
-    session.pushUserMessage(text, { content });
+    session.pushUserMessage(text, { content, ...(origin ? { origin } : {}) });
     return true;
   }
   return false;

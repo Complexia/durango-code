@@ -3164,6 +3164,8 @@ type OrionCodexBrowserIntegrationStatus = {
         codexStandingInstructions?: string;
         claudeReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultracode' | 'ultrathink';
         claudeContextWindow?: '200k' | '1m';
+        /** True when the prompt was entered directly by a human (marks Claude user messages with origin: { kind: 'human' }). */
+        humanOrigin?: boolean;
         grokReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
         museReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
         antigravityReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
@@ -3258,7 +3260,7 @@ type OrionCodexBrowserIntegrationStatus = {
         runId: string,
         text: string,
         attachments?: Array<{ path: string; mimeType?: string }>,
-        options?: { clientUserMessageId?: string; rawText?: string; sameTurnOnly?: boolean }
+        options?: { clientUserMessageId?: string; rawText?: string; sameTurnOnly?: boolean; humanOrigin?: boolean }
       ) => Promise<boolean | { ok: false; validationError: true; error: string } | { ok: false; deliveryUnconfirmed: true }>;
       getClaudeQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
       answerClaudeQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;

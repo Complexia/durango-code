@@ -35,29 +35,59 @@ const CodexLimits = () => {
   });
 };
 
+const ClaudeLimits = () => {
+  const [limits, setLimits] = useState<LiveUsageLimits['claude'] | null>();
+  useEffect(() => {
+    let cancelled = false;
+    if (!window.orion?.usageLiveLimits) {
+      setLimits(null);
+      return;
+    }
+    void window.orion.usageLiveLimits({ providers: ['claude'] }).then((result) => {
+      if (!cancelled) setLimits(result.ok ? result.limits.claude ?? null : null);
+    }).catch(() => { if (!cancelled) setLimits(null); });
+    return () => { cancelled = true; };
+  }, []);
+  if (limits === undefined) return <span>Checking limits…</span>;
+  if (!limits || limits.status !== 'ok') return <span>{limits?.detail ?? 'Limits unavailable'}</span>;
+  const windows = (limits.windows ?? []).filter(
+    (entry): entry is typeof entry & { usedPercent: number } => typeof entry?.usedPercent === 'number'
+  );
+  if (!windows.length) return <span>Limits unavailable</span>;
+  return windows.map((entry) => (
+    <div className="flex justify-between gap-3" key={entry.id}>
+      <span>{entry.label}</span><span>{Math.max(0, Math.round(100 - entry.usedPercent))}% remaining</span>
+    </div>
+  ));
+};
+
 // Subscribe here, separate from App, to the last reported snapshot. A new
 // step can start well before its own first token update.
 export const CodexContext = React.forwardRef<CodexContextHandle, {
+  provider?: 'codex' | 'claude';
   thread: Thread;
   model: string;
   busy: boolean;
-  contextMode: string;
+  contextMode?: string;
   onCompact: () => void;
   onUsage: () => void;
-}>(function CodexContext({ thread, model, busy, contextMode, onCompact, onUsage }, ref) {
+}>(function CodexContext({ provider = 'codex', thread, model, busy, contextMode, onCompact, onUsage }, ref) {
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const session = thread.pendingForkProviders?.includes('codex') ? undefined : thread.agentSessionIds?.codex;
+  const providerName = provider === 'claude' ? 'Claude' : 'Codex';
+  const modelPrefix = `${provider}:`;
+  const session = thread.pendingForkProviders?.includes(provider) ? undefined : thread.agentSessionIds?.[provider];
   const stats = useOrionStore((state) => {
     if (!session) return;
     const messages = state.transcripts[thread.id]?.messages ?? [];
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i];
-      if (!message.modelId?.startsWith('codex:')) continue;
-      if (message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
+      if (provider === 'claude' && message.role === 'system' && /^Context cleared\b/.test(message.content)) return;
+      if (!message.modelId?.startsWith(modelPrefix)) continue;
+      if (provider === 'codex' && message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
       if (message.stats?.contextTokens !== undefined) return message.stats;
-      // A manual compaction can complete before Codex reports a fresh
+      // A manual compaction can complete before the provider reports a fresh
       // usage snapshot. Don't keep displaying the pre-compaction meter.
       if (message.activities?.some((activity) => activity.kind === 'context' && activity.status === 'done')) return;
     }
@@ -67,8 +97,9 @@ export const CodexContext = React.forwardRef<CodexContextHandle, {
     const messages = state.transcripts[thread.id]?.messages ?? [];
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i];
-      if (!message.modelId?.startsWith('codex:')) continue;
-      if (message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
+      if (provider === 'claude' && message.role === 'system' && /^Context cleared\b/.test(message.content)) return;
+      if (!message.modelId?.startsWith(modelPrefix)) continue;
+      if (provider === 'codex' && message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
       const compact = message.activities?.findLast((a) => a.kind === 'context' && a.status === 'done');
       if (compact) return compact.ts;
     }
@@ -111,7 +142,7 @@ export const CodexContext = React.forwardRef<CodexContextHandle, {
     ? Math.min(100, Math.round(100 * stats.contextTokens / stats.contextWindow)) : null;
   const cache = stats?.inputTokens && stats.cachedReadTokens != null
     ? Math.round(100 * stats.cachedReadTokens / stats.inputTokens) : null;
-  const label = percent === null ? 'Codex status' : `Codex status · ${percent}% context used`;
+  const label = percent === null ? `${providerName} status` : `${providerName} status · ${percent}% context used`;
   return (
     <>
       <button
@@ -133,7 +164,7 @@ export const CodexContext = React.forwardRef<CodexContextHandle, {
         )}
       </button>
       {open && createPortal(
-        <div ref={panel} tabIndex={-1} role="dialog" aria-label="Codex status"
+        <div ref={panel} tabIndex={-1} role="dialog" aria-label={`${providerName} status`}
           className="fixed z-[150] grid w-80 max-w-[calc(100vw-24px)] gap-2 overflow-auto rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--bg-raised)] p-4 text-[12px] text-[var(--text-secondary)] shadow-[var(--shadow-lg)] outline-none">
           <div className="flex items-center justify-between gap-4 text-[var(--text-primary)]">
             <strong>{model}</strong>
@@ -144,10 +175,17 @@ export const CodexContext = React.forwardRef<CodexContextHandle, {
             <span>{percent === null ? 'Awaiting token usage' : `${formatTokenCount(stats?.contextTokens)} of ${formatTokenCount(stats?.contextWindow)} · ${percent}%`}</span>
           </div>
           {cache !== null && <div className="flex justify-between"><span>Cached input</span><span>{cache}%</span></div>}
-          <div className="flex justify-between gap-3"><span>Long-session context</span><span>{contextMode}</span></div>
+          {contextMode && (
+            <div className="flex justify-between gap-3">
+              <span>{provider === 'claude' ? 'Context window' : 'Long-session context'}</span>
+              <span>{contextMode}</span>
+            </div>
+          )}
           {compactedAt && <div className="flex justify-between gap-3"><span>Last compaction</span><span>{new Date(compactedAt).toLocaleString()}</span></div>}
-          {session && <code className="select-text break-all text-[11px]" title="Codex session ID">{session}</code>}
-          <div className="grid gap-1 border-t border-[var(--border-subtle)] pt-2"><CodexLimits /></div>
+          {session && <code className="select-text break-all text-[11px]" title={`${providerName} session ID`}>{session}</code>}
+          <div className="grid gap-1 border-t border-[var(--border-subtle)] pt-2">
+            {provider === 'claude' ? <ClaudeLimits /> : <CodexLimits />}
+          </div>
           <div className="flex justify-between gap-2 pt-1">
             <button type="button" className="rounded-md px-2 py-1.5 hover:bg-[var(--bg-hover)]" onClick={() => { setOpen(false); onUsage(); }}>View usage</button>
             <button type="button" disabled={busy || !session} title={busy ? 'Wait for this turn to finish' : !session ? 'Start a conversation first' : undefined}
