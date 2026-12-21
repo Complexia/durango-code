@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Download, ExternalLink, FileUp, Globe, Link2, Loader2, Share2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
-import { create } from 'zustand';
 import { themeShareFingerprint, type UiTheme } from '../../ui-themes.js';
 import { runThemeAction } from './themeState';
+import { openCommunityInstall, useInstallDialog } from './communityInstallStore';
+
+export { openCommunityInstall };
 
 /**
  * Community themes (durango.sh/code/themes, src/main/theme-community.js):
@@ -12,16 +14,6 @@ import { runThemeAction } from './themeState';
  * link), and the Community section of Settings → Themes. The gallery itself
  * is a web page; nothing here lists themes.
  */
-
-type InstallState = { slug: string | null; open: (slugOrUrl: string) => void; close: () => void };
-
-const useInstallDialog = create<InstallState>((set) => ({
-  slug: null,
-  open: (slugOrUrl) => set({ slug: slugOrUrl.trim() || null }),
-  close: () => set({ slug: null }),
-}));
-
-export const openCommunityInstall = (slugOrUrl: string) => useInstallDialog.getState().open(slugOrUrl);
 
 const formatBytes = (bytes: number) =>
   bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
@@ -193,11 +185,10 @@ type PreviewResult = Awaited<ReturnType<NonNullable<NonNullable<Window['orion'][
 type Preview = Extract<PreviewResult, { ok: true }>['value'];
 
 /**
- * Asks before installing a community theme. Opened by orion://theme/install
- * links (main.js keeps one that arrives before this mounts) and by
- * openCommunityInstall. Mounted once, next to ThemeLayer.
+ * Asks before installing a community theme. Loaded lazily by
+ * CommunityInstallDialogHost once a theme install slug is active.
  */
-export const CommunityInstallDialog: React.FC = () => {
+export const CommunityInstallDialogContent: React.FC = () => {
   const slug = useInstallDialog((state) => state.slug);
   const close = useInstallDialog((state) => state.close);
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -205,18 +196,6 @@ export const CommunityInstallDialog: React.FC = () => {
   const [installing, setInstalling] = useState(false);
   // A T3 Code theme with light and dark versions: which one to import.
   const [look, setLook] = useState<'dark' | 'light' | null>(null);
-
-  useEffect(() => {
-    const api = window.orion?.themes;
-    if (!api?.onInstallRequest) return undefined;
-    void api.takeInstallRequest?.().then((result) => {
-      if (result.ok && result.value) openCommunityInstall(result.value);
-    });
-    return api.onInstallRequest((next) => {
-      void api.takeInstallRequest?.();
-      openCommunityInstall(next);
-    });
-  }, []);
 
   useEffect(() => {
     setPreview(null);

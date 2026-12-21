@@ -1,5 +1,7 @@
 import net from 'node:net';
-import { Agent } from 'undici';
+import { getLoadedUndici, loadUndici } from './lib/mcp-sdk.js';
+
+export const preloadRelayTransport = () => loadUndici();
 
 // Transports for the remote-control wire protocol.
 //
@@ -200,41 +202,23 @@ const createWebSocketTransport = (
   } = {}
 ) => {
   const ownsDispatcher = !sharedDispatcher;
-  const dispatcher =
-    sharedDispatcher ??
-    new Agent({
-      webSocket: {
-        maxFragments: 16,
-        maxPayloadSize: RELAY_DATA_MAX_PAYLOAD_BYTES,
-      },
-    });
+  let dispatcher = sharedDispatcher;
   let dispatcherDestroyed = false;
   const destroyDispatcher = () => {
-    if (!ownsDispatcher || dispatcherDestroyed) return;
+    if (!ownsDispatcher || dispatcherDestroyed || !dispatcher) return;
     dispatcherDestroyed = true;
     void dispatcher.destroy().catch(() => {});
   };
   let socket = null;
-  let socketError = null;
-  try {
-    socket = new WebSocket(endpoint, { dispatcher });
-    socket.binaryType = 'arraybuffer';
-  } catch (error) {
-    socketError = error instanceof Error ? error : new Error(String(error));
-    destroyDispatcher();
-  }
-
   let opened = false;
-  // A constructor that threw is already terminal; the queued close below is
-  // what reports it, so nothing further may fire a second close.
-  let finished = Boolean(socketError);
+  let finished = false;
   let openHandler = null;
   let dataHandler = null;
   let closeHandler = null;
   const dataQueue = [];
   const writeQueue = [];
   let writeQueueBytes = 0;
-  let queuedClose = { pending: Boolean(socketError), error: socketError };
+  let queuedClose = { pending: false, error: null };
   let openTimer = null;
   let closeTimer = null;
 
@@ -290,15 +274,29 @@ const createWebSocketTransport = (
     }
   };
 
-  if (socket) {
-    openTimer = setTimeout(() => {
-      openTimer = null;
-      if (opened || finished) return;
-      abortSocket(new Error('The relay did not accept the connection in time.'));
-    }, openTimeoutMs);
-    openTimer.unref?.();
+  openTimer = setTimeout(() => {
+    openTimer = null;
+    if (opened || finished) return;
+    abortSocket(new Error('The relay did not accept the connection in time.'));
+  }, openTimeoutMs);
+  openTimer.unref?.();
+
+  const WebSocketCtor = globalThis.WebSocket;
+  const attachSocket = (activeDispatcher) => {
+    if (finished) {
+      destroyDispatcher();
+      return;
+    }
+    try {
+      socket = new WebSocketCtor(endpoint, { dispatcher: activeDispatcher });
+      socket.binaryType = 'arraybuffer';
+    } catch (error) {
+      abortSocket(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
 
     socket.addEventListener('open', () => {
+      if (finished) return;
       opened = true;
       if (openTimer) clearTimeout(openTimer);
       openTimer = null;
@@ -343,6 +341,47 @@ const createWebSocketTransport = (
         finish(null);
       }
     });
+  };
+
+  if (sharedDispatcher) {
+    attachSocket(sharedDispatcher);
+  } else {
+    const syncAgent = getLoadedUndici()?.Agent;
+    if (syncAgent) {
+      try {
+        dispatcher = new syncAgent({
+          webSocket: {
+            maxFragments: 16,
+            maxPayloadSize: RELAY_DATA_MAX_PAYLOAD_BYTES,
+          },
+        });
+      } catch (error) {
+        abortSocket(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      attachSocket(dispatcher);
+    } else {
+      void loadUndici().then(
+        ({ Agent }) => {
+          if (finished) return;
+          try {
+            dispatcher = new Agent({
+              webSocket: {
+                maxFragments: 16,
+                maxPayloadSize: RELAY_DATA_MAX_PAYLOAD_BYTES,
+              },
+            });
+          } catch (error) {
+            abortSocket(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          attachSocket(dispatcher);
+        },
+        (error) => {
+          abortSocket(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    }
   }
 
   return {
@@ -369,8 +408,8 @@ const createWebSocketTransport = (
       }
     },
     write(buffer) {
-      if (finished || !socket) return false;
-      if (!opened) {
+      if (finished) return false;
+      if (!opened || !socket) {
         if (buffer.length > maxPendingWriteBytes - writeQueueBytes) {
           abortSocket(slowPeerError());
           return false;
@@ -383,6 +422,10 @@ const createWebSocketTransport = (
     },
     close() {
       if (finished) return;
+      if (!socket) {
+        finish(null);
+        return;
+      }
       requestClose();
       if (finished) return;
       // A peer that never completes the closing handshake must not pin the
@@ -570,6 +613,8 @@ export const createRelayListener = ({
         endpoint = relayEndpoint(issued.relayUrl, '/v1/stream', { ticket: issued.ticket, stream: streamId });
       }
       if (stopped || generation !== connectGeneration) return;
+      await loadUndici();
+      if (stopped || generation !== connectGeneration) return;
       // Each host data WebSocket owns its own Agent dispatcher so aborting a
       // stalled CONNECTING/CLOSING stream tears down the underlying socket.
       const transport = createWebSocketTransport(endpoint);
@@ -666,6 +711,16 @@ export const createRelayListener = ({
     }
     if (stopped || control || generation !== connectGeneration) return;
     controlRelayUrl = issued.relayUrl;
+    let Agent;
+    try {
+      ({ Agent } = await loadUndici());
+    } catch (error) {
+      if (stopped || generation !== connectGeneration) return;
+      publish(false, error?.message ?? String(error));
+      scheduleReconnect();
+      return;
+    }
+    if (stopped || control || generation !== connectGeneration) return;
     const dispatcher = new Agent({
       webSocket: {
         maxFragments: 16,

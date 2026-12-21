@@ -634,7 +634,8 @@ if (role) {
   // crosses the cap. Otherwise streamed turn events can accumulate forever
   // when a controller stops reading.
   {
-    const { createRelayTransport, wrapTcpSocket } = await import('../src/main/remote-transport.js');
+    const { createRelayTransport, preloadRelayTransport, wrapTcpSocket } = await import('../src/main/remote-transport.js');
+    await preloadRelayTransport();
     class MockTcpSocket extends EventEmitter {
       connecting = false;
       destroyed = false;
@@ -726,7 +727,8 @@ if (role) {
   // transports own one dispatcher each so graceful-close expiry and destroy()
   // can abort the underlying Undici connection, not just release the wrapper.
   {
-    const { createRelayTransport } = await import('../src/main/remote-transport.js');
+    const { createRelayTransport, preloadRelayTransport } = await import('../src/main/remote-transport.js');
+    await preloadRelayTransport();
     const originalWebSocket = globalThis.WebSocket;
     const sockets = [];
     class StubbornWebSocket {

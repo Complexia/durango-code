@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
-/* Ordered feature stylesheets — preserve import order to keep cascade identical. */
+/* Ordered feature stylesheets — preserve import order to keep cascade identical.
+   settings.css is loaded lazily with SettingsPage.tsx. */
 @import './styles/tokens.css';
 @import './styles/shell.css';
-@import './styles/settings.css';
 @import './styles/sidebar.css';
 @import './styles/thread.css';
 @import './styles/markdown.css';

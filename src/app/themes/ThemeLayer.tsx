@@ -46,6 +46,26 @@ const BACKDROP_FADE_MS = 700;
 /** Settings' "Preview celebration" button. */
 export const previewThemeCelebration = () => broadcastScene({ event: 'celebrate', detail: {} });
 
+/**
+ * Re-anchors the active theme's <style> tags at the end of <head> after a
+ * lazy stylesheet (e.g. SettingsPage's settings.css) is injected by Vite.
+ */
+export const keepThemeStylesLastInHead = () => {
+  if (typeof document === 'undefined' || !document.head) return;
+  const head = document.head;
+  const style = document.getElementById(STYLE_ID);
+  const values = document.getElementById(VALUES_STYLE_ID);
+  if (style && style.parentNode === head) {
+    const alreadyInOrder = values
+      ? style.nextElementSibling === values && head.lastElementChild === values
+      : head.lastElementChild === style;
+    if (!alreadyInOrder) head.appendChild(style);
+  }
+  if (values && values.parentNode === head && head.lastElementChild !== values) {
+    head.appendChild(values);
+  }
+};
+
 /** Turn starts/ends, the pointer, focus and typing → every scene frame. */
 const useSceneEvents = (enabled: boolean) => {
   useEffect(() => {

@@ -27,6 +27,7 @@ import { EXEC_MAX_TIMEOUT_MS } from '../remote-exec.js';
 import { describeRelayHostUnavailable, sanitizeRelayHostStatus } from './unreachable-reason.js';
 import {
   createRelayTransport,
+  preloadRelayTransport,
   createTcpTransport,
   wrapTcpSocket,
 } from '../remote-transport.js';
@@ -234,7 +235,10 @@ const createControllerTransport = async (route, { host, port, machineId, machine
   if (session) session.relayHostStatus = null;
   // A controller ticket authorizes exactly one socket to exactly one machine.
   // It is not an account credential and is never shown to the peer.
-  const issued = await remoteState.deps.mintRelayTicket({ role: 'controller', machineId, signal });
+  const [issued] = await Promise.all([
+    remoteState.deps.mintRelayTicket({ role: 'controller', machineId, signal }),
+    preloadRelayTransport(),
+  ]);
   if (signal?.aborted) throw cancelledClientSessionError();
   const ticket = typeof issued === 'string' ? issued : issued?.ticket;
   const relayUrl = typeof issued === 'string' ? remoteState.deps.getRelayUrl?.() : issued?.relayUrl;

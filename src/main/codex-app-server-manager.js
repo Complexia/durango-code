@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
-import { Agent } from 'undici';
+import { loadUndici } from './lib/mcp-sdk.js';
 
 import { killAgentChild } from './run-registry.js';
 import { spawnCodexServerProcess } from './codex-server-process.js';
@@ -93,53 +93,78 @@ export class CodexAppServerClient extends EventEmitter {
 
 const defaultConnectClient = (endpoint, timeoutMs) =>
   new Promise((resolve, reject) => {
-    const dispatcher = new Agent();
+    let dispatcher = null;
     let dispatcherDestroyed = false;
     const abortTransport = () => {
-      if (dispatcherDestroyed) return;
+      if (dispatcherDestroyed || !dispatcher) return;
       dispatcherDestroyed = true;
       void dispatcher.destroy().catch(() => {});
     };
-    let socket;
-    try {
-      socket = new WebSocket(endpoint, { dispatcher });
-    } catch (error) {
-      abortTransport();
-      reject(error);
-      return;
-    }
+    let socket = null;
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       try {
-        socket.close();
+        socket?.close();
       } catch {}
       abortTransport();
       reject(new Error('Codex app-server connection timed out.'));
     }, timeoutMs);
-    const cleanup = () => clearTimeout(timer);
-    socket.addEventListener(
-      'open',
-      () => {
+
+    void loadUndici().then(
+      ({ Agent }) => {
+        if (settled) return;
+        try {
+          dispatcher = new Agent();
+          socket = new WebSocket(endpoint, { dispatcher });
+        } catch (error) {
+          clearTimeout(timer);
+          settled = true;
+          abortTransport();
+          reject(error);
+          return;
+        }
+        socket.addEventListener(
+          'open',
+          () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.addEventListener('close', abortTransport, { once: true });
+            resolve(new CodexAppServerClient(socket, { abortTransport }));
+          },
+          { once: true }
+        );
+        socket.addEventListener(
+          'error',
+          () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            abortTransport();
+            reject(new Error('Codex app-server connection failed.'));
+          },
+          { once: true }
+        );
+        socket.addEventListener(
+          'close',
+          () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            abortTransport();
+            reject(new Error('Codex app-server connection closed before opening.'));
+          },
+          { once: true }
+        );
+      },
+      (error) => {
         if (settled) return;
         settled = true;
-        cleanup();
-        socket.addEventListener('close', abortTransport, { once: true });
-        resolve(new CodexAppServerClient(socket, { abortTransport }));
+        clearTimeout(timer);
+        reject(error);
       },
-      { once: true }
-    );
-    socket.addEventListener(
-      'error',
-      () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        abortTransport();
-        reject(new Error('Codex app-server connection failed.'));
-      },
-      { once: true }
     );
   });
 

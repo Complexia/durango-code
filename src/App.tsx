@@ -116,7 +116,6 @@ import { classifySteerTurnResult, createThreadSteeringCoordinator } from './app/
 import { setSourceAttachmentAccount } from './app/sourceAttachments';
 import { activityRanWorkspaceCommand, workspaceCommandsFromActivities } from './app/durangoWorkspaceCommand';
 import { Toaster, toast } from 'sonner';
-import { CommandPalette } from './app/CommandPalette';
 import { isPreviewFilePath } from './app/codeFiles';
 import { guardDirtyFilesClose } from './app/dirtyFileGuard';
 import { saveEditorFile, startEditorRecovery } from './app/editorSession';
@@ -325,8 +324,6 @@ import {
   shouldShowWorkspaceSyncConsentPrompt,
 } from './app/workspaceSyncConsent';
 import { isMissingWorkspaceError } from './app/workspaceRecovery';
-import { WorkspaceSyncConsentDialog } from './app/WorkspaceSyncConsentDialog';
-import { OnboardingModal, OnboardingSettingsHint } from './app/OnboardingModal';
 import { pickDefaultModelForProviders } from './app/onboarding';
 import { DurangoCreditsOnRampCard } from './app/DurangoCreditsBanner';
 import {
@@ -345,9 +342,6 @@ import {
   collectAntigravityCleanupTargets,
   getLocalAntigravitySessionId,
 } from './antigravity-storage-helpers.js';
-import { TextGenerationModelPrompt } from './app/TextGenerationModelPrompt';
-import { ProviderAuthCodePrompt } from './app/ProviderAuthCodePrompt';
-import { AntigravityThreadOverrides } from './app/AntigravityThreadOverrides';
 import { hasAntigravityScopeOverrides } from './app/antigravityOverrides';
 import { addPromptContext, parseCodexCommand, parseCodexReviewCommand } from './app/slashCommands';
 import { implementCodexPlan, branchCodexThread, codexContextModeLabel, newCodexWorkspace, runCodexCommand } from './app/codexComposerActions';
@@ -397,11 +391,33 @@ const BrowserHandoffOverlay = React.lazy(() =>
   import('./app/BrowserPanel').then((module) => ({ default: module.BrowserHandoffOverlay }))
 );
 const ProjectPickerModal = React.lazy(() => import('./app/ProjectPickerModal'));
+// Rare modals/dialogs & popovers split out of the boot-critical renderer chunk.
+const CommandPalette = React.lazy(() =>
+  import('./app/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const OnboardingModal = React.lazy(() =>
+  import('./app/OnboardingModal').then((m) => ({ default: m.OnboardingModal }))
+);
+const OnboardingSettingsHint = React.lazy(() =>
+  import('./app/OnboardingModal').then((m) => ({ default: m.OnboardingSettingsHint }))
+);
+const WorkspaceSyncConsentDialog = React.lazy(() =>
+  import('./app/WorkspaceSyncConsentDialog').then((m) => ({ default: m.WorkspaceSyncConsentDialog }))
+);
+const TextGenerationModelPrompt = React.lazy(() =>
+  import('./app/TextGenerationModelPrompt').then((m) => ({ default: m.TextGenerationModelPrompt }))
+);
+const ProviderAuthCodePrompt = React.lazy(() =>
+  import('./app/ProviderAuthCodePrompt').then((m) => ({ default: m.ProviderAuthCodePrompt }))
+);
+const AntigravityThreadOverrides = React.lazy(() =>
+  import('./app/AntigravityThreadOverrides').then((m) => ({ default: m.AntigravityThreadOverrides }))
+);
 // The sidebar's Bots tab: loaded the first time it opens (or when the pointer
 // reaches its tab), so the Threads tab costs nothing extra.
 const BotsWorkspace = React.lazy(() => loadBotsWorkspace().then((module) => ({ default: module.BotsWorkspace })));
 import ThemeLayer from './app/themes/ThemeLayer';
-import { CommunityInstallDialog } from './app/themes/CommunityThemes';
+import { CommunityInstallDialogHost } from './app/themes/communityInstallStore';
 import { setBotsShellSlot } from './app/botsShellSlot';
 import {
   getBotFileDropHandler,
@@ -12147,22 +12163,24 @@ const App: React.FC = () => {
             <div className="codex-settings-divider" />
           </>
         )}
-        <AntigravityThreadOverrides
-          threadId={selectedThread.id}
-          globalOptions={normalizedProviderSettings.antigravity?.options}
-          projectOverrides={activeThreadProject?.antigravityOverrides}
-          threadOverrides={selectedThread.remote ? undefined : selectedThread.antigravityOverrides}
-          disabled={isNativeSubagentThread || Boolean(selectedThread.remote)}
-          disabledNotice={
-            selectedThread.remote
-              ? 'Per-thread Antigravity overrides apply to local threads only.'
-              : undefined
-          }
-          onChange={(nextOverrides) => {
-            if (selectedThread.remote) return;
-            updateSelectedThreadAgentSetting({ antigravityOverrides: nextOverrides });
-          }}
-        />
+        <React.Suspense fallback={null}>
+          <AntigravityThreadOverrides
+            threadId={selectedThread.id}
+            globalOptions={normalizedProviderSettings.antigravity?.options}
+            projectOverrides={activeThreadProject?.antigravityOverrides}
+            threadOverrides={selectedThread.remote ? undefined : selectedThread.antigravityOverrides}
+            disabled={isNativeSubagentThread || Boolean(selectedThread.remote)}
+            disabledNotice={
+              selectedThread.remote
+                ? 'Per-thread Antigravity overrides apply to local threads only.'
+                : undefined
+            }
+            onChange={(nextOverrides) => {
+              if (selectedThread.remote) return;
+              updateSelectedThreadAgentSetting({ antigravityOverrides: nextOverrides });
+            }}
+          />
+        </React.Suspense>
       </>
     ) : selectedAgentModel?.providerId === 'grok' ? (
       <div className="codex-settings-section">
@@ -13636,48 +13654,50 @@ const App: React.FC = () => {
     >
       <Toaster position="top-center" richColors closeButton />
       <ThemeLayer />
-      <CommunityInstallDialog />
+      <CommunityInstallDialogHost />
       {commandPaletteOpen && (
-        <CommandPalette
-          open={commandPaletteOpen}
-          onClose={() => setCommandPaletteOpen(false)}
-          projects={sortedProjects}
-          activeTab={activeTab}
-          settingsOpen={settingsOpen}
-          botsTabOpen={botsTabOpen}
-          sidebarCollapsed={sidebarCollapsed}
-          splitActive={paneThreadIds.length > 1}
-          canToggleSplit={threads.length > 1}
-          onSelectThread={(threadId) => {
-            setSettingsOpen(false);
-            if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
-            if (useOrionStore.getState().sidebarTab === 'bots') {
-              useOrionStore.getState().setSidebarTab('threads');
-            }
-            selectThread(threadId);
-          }}
-          onSelectProject={(projectId) => {
-            setSettingsOpen(false);
-            if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
-            if (useOrionStore.getState().sidebarTab === 'bots') {
-              useOrionStore.getState().setSidebarTab('threads');
-            }
-            stableAgentsSidebarActions.handleCreateThread(projectId);
-          }}
-          onNewThread={handleNewThreadGlobal}
-          onOpenProjectPicker={() => {
-            setSettingsOpen(false);
-            openProjectPicker();
-          }}
-          onToggleSettings={() => setSettingsOpen(!useOrionStore.getState().settingsOpen)}
-          onToggleSidebar={handleToggleSidebar}
-          onToggleAgentsCode={() => {
-            setSettingsOpen(false);
-            void handleSetActiveTab(activeTab === 'code' ? 'agents' : 'code');
-          }}
-          onToggleBotsThreads={handleToggleBotsThreads}
-          onToggleSplitView={handleToggleSplitView}
-        />
+        <React.Suspense fallback={null}>
+          <CommandPalette
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            projects={sortedProjects}
+            activeTab={activeTab}
+            settingsOpen={settingsOpen}
+            botsTabOpen={botsTabOpen}
+            sidebarCollapsed={sidebarCollapsed}
+            splitActive={paneThreadIds.length > 1}
+            canToggleSplit={threads.length > 1}
+            onSelectThread={(threadId) => {
+              setSettingsOpen(false);
+              if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+              if (useOrionStore.getState().sidebarTab === 'bots') {
+                useOrionStore.getState().setSidebarTab('threads');
+              }
+              selectThread(threadId);
+            }}
+            onSelectProject={(projectId) => {
+              setSettingsOpen(false);
+              if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+              if (useOrionStore.getState().sidebarTab === 'bots') {
+                useOrionStore.getState().setSidebarTab('threads');
+              }
+              stableAgentsSidebarActions.handleCreateThread(projectId);
+            }}
+            onNewThread={handleNewThreadGlobal}
+            onOpenProjectPicker={() => {
+              setSettingsOpen(false);
+              openProjectPicker();
+            }}
+            onToggleSettings={() => setSettingsOpen(!useOrionStore.getState().settingsOpen)}
+            onToggleSidebar={handleToggleSidebar}
+            onToggleAgentsCode={() => {
+              setSettingsOpen(false);
+              void handleSetActiveTab(activeTab === 'code' ? 'agents' : 'code');
+            }}
+            onToggleBotsThreads={handleToggleBotsThreads}
+            onToggleSplitView={handleToggleSplitView}
+          />
+        </React.Suspense>
       )}
       {projectPickerMounted && (
         <React.Suspense fallback={null}>
@@ -14139,63 +14159,71 @@ const App: React.FC = () => {
       )}
 
       {showOnboardingModal && (
-        <OnboardingModal
-          providers={detectedProvidersState?.providers ?? null}
-          checking={detectingProviders}
-          authenticatingProviderId={authenticatingProviderId}
-          onAuthenticateProvider={(providerId) => void handleAuthenticateProvider(providerId)}
-          onRecheck={handleRecheckOnboardingProviders}
-          onOpenProviderSettings={handleOnboardingOpenProviderSettings}
-          onContinue={() => handleCompleteOnboarding(false)}
-          onDismiss={() => handleCompleteOnboarding(true)}
-          accountAuthenticated={accountState.authenticated}
-          accountBusy={accountBusy}
-          fxInstalled={fxInstalled}
-          installError={fxInstall.error}
-          durangoCreditsDismissed={durangoCreditsOnRampDismissed}
-          recommendedValueModels={recommendedDurangoValueModels}
-          webOrigin={cloudState?.webUrl}
-          onSignInToDurango={() => void handleStartAccountAuth()}
-          onOpenDurangoCredits={handleOpenDurangoCredits}
-          onSelectStarterModel={(model) => void handleSelectDurangoStarterModel(model)}
-          onDismissDurangoCredits={handleDismissDurangoCreditsOnRamp}
-        />
+        <React.Suspense fallback={null}>
+          <OnboardingModal
+            providers={detectedProvidersState?.providers ?? null}
+            checking={detectingProviders}
+            authenticatingProviderId={authenticatingProviderId}
+            onAuthenticateProvider={(providerId) => void handleAuthenticateProvider(providerId)}
+            onRecheck={handleRecheckOnboardingProviders}
+            onOpenProviderSettings={handleOnboardingOpenProviderSettings}
+            onContinue={() => handleCompleteOnboarding(false)}
+            onDismiss={() => handleCompleteOnboarding(true)}
+            accountAuthenticated={accountState.authenticated}
+            accountBusy={accountBusy}
+            fxInstalled={fxInstalled}
+            installError={fxInstall.error}
+            durangoCreditsDismissed={durangoCreditsOnRampDismissed}
+            recommendedValueModels={recommendedDurangoValueModels}
+            webOrigin={cloudState?.webUrl}
+            onSignInToDurango={() => void handleStartAccountAuth()}
+            onOpenDurangoCredits={handleOpenDurangoCredits}
+            onSelectStarterModel={(model) => void handleSelectDurangoStarterModel(model)}
+            onDismissDurangoCredits={handleDismissDurangoCreditsOnRamp}
+          />
+        </React.Suspense>
       )}
 
       {showOnboardingSettingsHint && !showOnboardingModal && !settingsOpen && (
-        <OnboardingSettingsHint
-          onOpenProviderSettings={handleOnboardingOpenProviderSettings}
-          onDismiss={() => setShowOnboardingSettingsHint(false)}
-        />
+        <React.Suspense fallback={null}>
+          <OnboardingSettingsHint
+            onOpenProviderSettings={handleOnboardingOpenProviderSettings}
+            onDismiss={() => setShowOnboardingSettingsHint(false)}
+          />
+        </React.Suspense>
       )}
 
       {showTextGenerationModelPrompt && (
-        <TextGenerationModelPrompt
-          providers={utilityProviders}
-          models={utilityCandidateModels}
-          onSelect={(model) => setTextGenerationSettings({ modelId: model.id })}
-          onDismiss={() => setTextGenerationPromptDismissed(true)}
-        />
+        <React.Suspense fallback={null}>
+          <TextGenerationModelPrompt
+            providers={utilityProviders}
+            models={utilityCandidateModels}
+            onSelect={(model) => setTextGenerationSettings({ modelId: model.id })}
+            onDismiss={() => setTextGenerationPromptDismissed(true)}
+          />
+        </React.Suspense>
       )}
 
       {providerAuthCodePrompt && (
-        <ProviderAuthCodePrompt
-          key={providerAuthCodePrompt.attemptId || providerAuthCodePrompt.url}
-          providerId={providerAuthCodePrompt.providerId}
-          providerLabel={
-            agentProviders.find((provider) => provider.id === providerAuthCodePrompt.providerId)?.label ??
-            providerAuthCodePrompt.providerId
-          }
-          attemptId={providerAuthCodePrompt.attemptId}
-          url={providerAuthCodePrompt.url}
-          headless={providerAuthCodePrompt.headless}
-          noDisplay={providerAuthCodePrompt.noDisplay}
-          ssh={providerAuthCodePrompt.ssh}
-          onDone={(signedIn) => {
-            setProviderAuthCodePrompt(null);
-            if (signedIn) toast.success('Signed in');
-          }}
-        />
+        <React.Suspense fallback={null}>
+          <ProviderAuthCodePrompt
+            key={providerAuthCodePrompt.attemptId || providerAuthCodePrompt.url}
+            providerId={providerAuthCodePrompt.providerId}
+            providerLabel={
+              agentProviders.find((provider) => provider.id === providerAuthCodePrompt.providerId)?.label ??
+              providerAuthCodePrompt.providerId
+            }
+            attemptId={providerAuthCodePrompt.attemptId}
+            url={providerAuthCodePrompt.url}
+            headless={providerAuthCodePrompt.headless}
+            noDisplay={providerAuthCodePrompt.noDisplay}
+            ssh={providerAuthCodePrompt.ssh}
+            onDone={(signedIn) => {
+              setProviderAuthCodePrompt(null);
+              if (signedIn) toast.success('Signed in');
+            }}
+          />
+        </React.Suspense>
       )}
 
       {whatsNew?.unseen && !showOnboardingModal && !showWorkspaceSyncConsentPrompt && (
@@ -14212,15 +14240,17 @@ const App: React.FC = () => {
       )}
 
       {showWorkspaceSyncConsentPrompt && !showOnboardingModal && (
-        <WorkspaceSyncConsentDialog
-          onDecline={declineWorkspaceSyncConsent}
-          onAccept={acceptWorkspaceSyncConsent}
-        />
+        <React.Suspense fallback={null}>
+          <WorkspaceSyncConsentDialog
+            onDecline={declineWorkspaceSyncConsent}
+            onAccept={acceptWorkspaceSyncConsent}
+          />
+        </React.Suspense>
       )}
 
       {settingsOpen && settingsPageModel && (
         <PaneErrorBoundary name="Settings" resetKey={settingsTab}>
-          <React.Suspense fallback={<div className="settings-page" />}>
+          <React.Suspense fallback={<div className="settings-page flex-1 bg-[var(--bg-base)]" />}>
             <SettingsPage {...settingsPageModel} />
           </React.Suspense>
         </PaneErrorBoundary>

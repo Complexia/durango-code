@@ -3,10 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import { auth, discoverOAuthServerInfo, extractWWWAuthenticateParams } from '@modelcontextprotocol/sdk/client/auth.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { loadMcpAuthSdk, loadMcpClientSdk } from './lib/mcp-sdk.js';
 import { externalWebUrl } from './linked-navigation.js';
 import { MCP_APP_CLIENT_CAPABILITIES, registerMcpAppTools } from './mcp-apps.js';
 import { shellPathSyncPromise } from './shell-env.js';
@@ -755,6 +752,8 @@ const runInteractiveOAuth = async (server, { resourceMetadataUrl, scope, signal 
       ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
     };
     // Stored tokens that still refresh are enough; only a REDIRECT needs the browser.
+    const { auth, discoverOAuthServerInfo } = await loadMcpAuthSdk();
+    signal?.throwIfAborted();
     let first;
     try {
       // Discover once and reuse the validated metadata across grant/scope
@@ -822,6 +821,8 @@ const refreshAccessTokenForRun = async (server, signal) => {
     return token && expiresAt > Date.now() ? { token } : { needsSignIn: true };
   }
   try {
+    const { auth } = await loadMcpAuthSdk();
+    signal.throwIfAborted();
     const provider = new OrionOAuthProvider(server.id, { signal });
     const result = await auth(provider, { serverUrl: server.url, fetchFn: fetchWithAbort(signal) });
     const refreshed = await provider.tokens();
@@ -903,6 +904,7 @@ const probeHttpAuthRequirement = async (url, headers, signal) => {
   );
   response.body?.cancel().catch(() => {});
   if (response.status !== 401 && response.status !== 403) return { requiresAuth: false };
+  const { extractWWWAuthenticateParams } = await loadMcpAuthSdk();
   const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response);
   return { requiresAuth: true, resourceMetadataUrl, scope };
 };
@@ -943,6 +945,8 @@ export const readOrionMcpRegistryForMatching = async () => {
 // Connect a throwaway client and list tools: proof the server works with the
 // credentials Orion will hand to agents.
 const listServerTools = async (server, { headers = {}, env = {}, signal } = {}) => {
+  signal?.throwIfAborted();
+  const { Client, StdioClientTransport, StreamableHTTPClientTransport } = await loadMcpClientSdk();
   signal?.throwIfAborted();
   const client = new Client(
     { name: 'Durango Code', version: app.getVersion() },

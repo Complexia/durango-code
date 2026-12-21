@@ -4,10 +4,15 @@
 // 2. codeHighlightLangs keeps curated developer grammars + all EXTRA_ALIASES
 //    targets while excluding heavy exotic grammars that bloated dist/assets.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { extractLucideCatalog, durangoLucideIconsPlugin } from './lucide-icons-plugin.mjs';
 
+const codeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { EXTRA_ALIASES, resolveGrammar } = await import('../src/app/codeHighlightEngine.ts');
 const curatedLangs = await import('../src/app/codeHighlightLangs.ts');
+const { filenameLanguageMap, extensionLanguageMap } = await import('../src/app/language.ts');
 
 // 1. Lucide single-chunk catalog matches every dynamic icon import cleanly.
 const catalog = await extractLucideCatalog();
@@ -102,6 +107,43 @@ await Promise.all(
   }),
 );
 
+// 3. Every language mapped in src/app/language.ts (other than plaintext) has a
+//    lazy loader in src/MonacoEditor.tsx, and MonacoEditor does not statically
+//    import json/monaco.contribution or language definitions.
+const monacoSource = fs.readFileSync(path.join(codeRoot, 'src', 'MonacoEditor.tsx'), 'utf8');
+assert.equal(
+  /^\s*import\s+['"]monaco-editor\/(?:language|languages)\//m.test(monacoSource),
+  false,
+  'MonacoEditor.tsx must load Monaco language contributions lazily, not statically',
+);
+const mappedLanguages = new Set([
+  ...Object.values(filenameLanguageMap),
+  ...Object.values(extensionLanguageMap),
+]);
+mappedLanguages.delete('plaintext');
+for (const lang of mappedLanguages) {
+  const keyPattern = new RegExp(`(?:['"]${lang.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]|\\b${lang.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})\\s*:\\s*\\(\\)\\s*=>\\s*import\\(`);
+  assert.ok(keyPattern.test(monacoSource), `MonacoEditor.tsx missing lazy loader for language "${lang}"`);
+}
+
+// 4. Heavy main-process externals (undici, @modelcontextprotocol/sdk) stay lazy
+//    so they do not inflate the boot-critical main bundle.
+for (const rel of [
+  'src/main/orion-mcps.js',
+  'src/main/mcp-on-demand.js',
+  'src/main/mcp-apps.js',
+  'src/main/remote-transport.js',
+  'src/main/codex-app-server-manager.js',
+  'src/main/ui-themes-store.js',
+]) {
+  const src = fs.readFileSync(path.join(codeRoot, rel), 'utf8');
+  assert.equal(
+    /^\s*import\s+[^;]*from\s+['"](?:undici|@modelcontextprotocol\/sdk\/|\.\.\/ui-themes-builtin\.js)['"]/m.test(src),
+    false,
+    `${rel} must lazily import undici / @modelcontextprotocol/sdk / ui-themes-builtin`,
+  );
+}
+
 console.log(
-  `asar diet: ok (${catalog.iconNames.length} lucide names / ${Object.keys(catalog.icons).length} canonical icons, ${curatedLangs.bundledLanguagesInfo.length} curated shiki langs)`,
+  `asar diet: ok (${catalog.iconNames.length} lucide names / ${Object.keys(catalog.icons).length} canonical icons, ${curatedLangs.bundledLanguagesInfo.length} curated shiki langs, ${mappedLanguages.size} lazy monaco langs)`,
 );

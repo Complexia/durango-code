@@ -18,9 +18,7 @@ import { app } from 'electron';
 import { discoverAppTools } from './app-tool-discovery.js';
 import { createDurangoMedia } from './durango-media.js';
 import { durangoCallOptions, durangoMcpHint } from './durango-mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { loadMcpClientSdk } from './lib/mcp-sdk.js';
 import { shellPathSyncPromise } from './shell-env.js';
 import {
   computeMcpServerFingerprint,
@@ -97,6 +95,7 @@ export const onDemandMcpToolDefinitions = (names = [], { secretRefs = true, dura
       ];
 
 const defaultConnect = async (server) => {
+  const { Client, StdioClientTransport, StreamableHTTPClientTransport } = await loadMcpClientSdk();
   const client = new Client(
     { name: 'Durango Code', version: app.getVersion() },
     { capabilities: MCP_APP_CLIENT_CAPABILITIES }

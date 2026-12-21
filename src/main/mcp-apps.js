@@ -1,8 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { loadMcpClientSdk } from './lib/mcp-sdk.js';
 import { shellPathSyncPromise } from './shell-env.js';
 import { redactSecrets } from './secret-requests.js';
 import { unwrapAntigravityMcpCall } from '../shared/antigravity-tools.js';
@@ -948,6 +946,9 @@ export const extractHtmlFromMcpResourceResult = (
 };
 
 const withMcpClient = async (server, fn, { signal, clientVersion = '1.0.0' } = {}) => {
+  signal?.throwIfAborted();
+  const { Client, StdioClientTransport, StreamableHTTPClientTransport } = await loadMcpClientSdk();
+  signal?.throwIfAborted();
   const client = new Client(
     { name: 'Durango Code', version: clientVersion },
     { capabilities: MCP_APP_CLIENT_CAPABILITIES }

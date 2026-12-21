@@ -1,5 +1,12 @@
 import React from 'react';
+import '../styles/settings.css';
+import { keepThemeStylesLastInHead } from './themes/ThemeLayer';
 import { setSteerByDefault, useSteerByDefault } from './followUpBehavior';
+
+// Vite appends SettingsPage's lazy stylesheet to the end of <head>, after
+// #durango-theme-style. Re-anchor theme styles last so custom themes keep
+// winning equal-specificity rules inside Settings.
+keepThemeStylesLastInHead();
 import {
   ChartColumn,
   Cast,
@@ -60,25 +67,54 @@ import {
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { SelectMenu } from './SelectMenu';
 import { codexBrowserUseMode } from '../shared/browser-mode.js';
-import { InstructionsSetting } from './InstructionsSetting';
-import { BuiltinBrowserSettings } from './BrowserSettings';
-import { AntigravityProviderPanel, type AntigravityPanelInfo } from './AntigravityProviderPanel';
-import { FxConnectionsPanel } from './FxConnectionsPanel';
+import type { AntigravityPanelInfo } from './AntigravityProviderPanel';
 import { createFocusCooldown } from './focusCooldown';
-import { DurangoDispatchSettings } from './DurangoDispatchSettings';
-import { DurangoDeployWatcherSetting } from './DurangoDeployWatcherSetting';
-import { DurangoBotsSetting } from './DurangoBotsSetting';
-import { DurangoChatInferenceSetting } from './DurangoChatInferenceSetting';
 import { filterUtilityOneShotModels, filterUtilityOneShotProviders } from './utilityModels';
-import SkillsSettings from './SkillsSettings';
-import McpsSettings from './McpsSettings';
-import DeploymentsSettings from './DeploymentsSettings';
-import DevServersSettings from './DevServersSettings';
-import DevicesSettings from './DevicesSettings';
-import WorkspacesSettings from './WorkspacesSettings';
-import RemoteControlSettings from './RemoteControlSettings';
 
+const InstructionsSetting = React.lazy(() =>
+  import('./InstructionsSetting').then((m) => ({ default: m.InstructionsSetting }))
+);
+const BuiltinBrowserSettings = React.lazy(() =>
+  import('./BrowserSettings').then((m) => ({ default: m.BuiltinBrowserSettings }))
+);
+const AntigravityProviderPanel = React.lazy(() =>
+  import('./AntigravityProviderPanel').then((m) => ({ default: m.AntigravityProviderPanel }))
+);
+const FxConnectionsPanel = React.lazy(() =>
+  import('./FxConnectionsPanel').then((m) => ({ default: m.FxConnectionsPanel }))
+);
+const DurangoDispatchSettings = React.lazy(() =>
+  import('./DurangoDispatchSettings').then((m) => ({ default: m.DurangoDispatchSettings }))
+);
+const DurangoDeployWatcherSetting = React.lazy(() =>
+  import('./DurangoDeployWatcherSetting').then((m) => ({ default: m.DurangoDeployWatcherSetting }))
+);
+const DurangoBotsSetting = React.lazy(() =>
+  import('./DurangoBotsSetting').then((m) => ({ default: m.DurangoBotsSetting }))
+);
+const DurangoChatInferenceSetting = React.lazy(() =>
+  import('./DurangoChatInferenceSetting').then((m) => ({ default: m.DurangoChatInferenceSetting }))
+);
+const SkillsSettings = React.lazy(() => import('./SkillsSettings'));
+const McpsSettings = React.lazy(() => import('./McpsSettings'));
+const DeploymentsSettings = React.lazy(() => import('./DeploymentsSettings'));
+const DevServersSettings = React.lazy(() => import('./DevServersSettings'));
+const DevicesSettings = React.lazy(() => import('./DevicesSettings'));
+const WorkspacesSettings = React.lazy(() => import('./WorkspacesSettings'));
+const RemoteControlSettings = React.lazy(() => import('./RemoteControlSettings'));
 const UsageSettings = React.lazy(() => import('./UsageSettings'));
+const CompanionSettingsPanel = React.lazy(() =>
+  import('./CompanionSettings').then((m) => ({ default: m.CompanionSettingsPanel }))
+);
+const SnapShotSettingsPanel = React.lazy(() =>
+  import('./SnapShotSettings').then((m) => ({ default: m.SnapShotSettingsPanel }))
+);
+const DesktopControlSettingsPanel = React.lazy(() =>
+  import('./DesktopControlSettings').then((m) => ({ default: m.DesktopControlSettingsPanel }))
+);
+const CustomizationsSettings = React.lazy(() =>
+  import('./themes/CustomizationsSettings').then((m) => ({ default: m.CustomizationsSettings }))
+);
 import type {
   AppUpdateState,
   OrionAccountState,
@@ -90,10 +126,6 @@ import type {
   WorkspaceSyncStatus,
 } from './appTypes';
 import { ReleaseNotesList } from './AppUpdateUi';
-import { CompanionSettingsPanel } from './CompanionSettings';
-import { SnapShotSettingsPanel } from './SnapShotSettings';
-import { DesktopControlSettingsPanel } from './DesktopControlSettings';
-import { CustomizationsSettings } from './themes/CustomizationsSettings';
 import { WORKSPACE_SYNC_CONSENT_VERSION } from './workspaceSyncConsent';
 import {
   evaluateStorageThreshold,
@@ -953,7 +985,11 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
         <div
           className={`settings-panel${settingsTab === 'companion' || settingsTab === 'general' || settingsTab === 'experimental' || settingsTab === 'usage' || settingsTab === 'cosmetics' || settingsTab === 'workspaces' || settingsTab === 'skills' || settingsTab === 'dev-servers' || settingsTab === 'devices' || settingsTab === 'remote-control' ? ' settings-panel-grouped' : ''}`}
         >
-          {settingsTab === 'companion' && <CompanionSettingsPanel />}
+          {settingsTab === 'companion' && (
+            <React.Suspense fallback={null}>
+              <CompanionSettingsPanel />
+            </React.Suspense>
+          )}
           {settingsTab === 'account' && (
             <>
               <div className="account-row">
@@ -1215,13 +1251,15 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
               </div>
 
               <DurangoProfileMemorySetting authenticated={accountState.authenticated} />
-              <DurangoDispatchSettings
-                authenticated={accountState.authenticated}
-                modelGroups={agentModelGroups}
-              />
-              <DurangoBotsSetting />
-              <DurangoChatInferenceSetting authenticated={accountState.authenticated} />
-              <DurangoDeployWatcherSetting authenticated={accountState.authenticated} />
+              <React.Suspense fallback={null}>
+                <DurangoDispatchSettings
+                  authenticated={accountState.authenticated}
+                  modelGroups={agentModelGroups}
+                />
+                <DurangoBotsSetting />
+                <DurangoChatInferenceSetting authenticated={accountState.authenticated} />
+                <DurangoDeployWatcherSetting authenticated={accountState.authenticated} />
+              </React.Suspense>
             </>
           )}
 
@@ -1784,18 +1822,21 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                       {optionsExpanded && optionDefs.length > 0 && (
                         <div className="provider-options">
                           {provider.id === 'fx' && (
-                            <FxConnectionsPanel
-                              options={optionValues}
-                              setOptions={(patch) => setProviderOptions('fx', patch)}
-                              accountAuthenticated={accountState.authenticated}
-                              onSignInToDurango={() => void handleStartAccountAuth()}
-                              onOpenDurangoCredits={handleOpenDurangoCredits}
-                              installOnOpen={fxInstallOnOpen}
-                              onInstallStarted={clearFxInstallOnOpen}
-                            />
+                            <React.Suspense fallback={null}>
+                              <FxConnectionsPanel
+                                options={optionValues}
+                                setOptions={(patch) => setProviderOptions('fx', patch)}
+                                accountAuthenticated={accountState.authenticated}
+                                onSignInToDurango={() => void handleStartAccountAuth()}
+                                onOpenDurangoCredits={handleOpenDurangoCredits}
+                                installOnOpen={fxInstallOnOpen}
+                                onInstallStarted={clearFxInstallOnOpen}
+                              />
+                            </React.Suspense>
                           )}
                           {provider.id === 'antigravity' && (
-                            <AntigravityProviderPanel
+                            <React.Suspense fallback={null}>
+                              <AntigravityProviderPanel
                               options={optionValues}
                               setOptions={(patch) => setProviderOptions('antigravity', patch)}
                               models={antigravityModels}
@@ -1821,6 +1862,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                               onRefreshStatus={refreshProviderUpdates}
                               onRefreshInfo={refreshAntigravityInfo}
                             />
+                            </React.Suspense>
                           )}
                           {optionDefs.map((option) => {
                             if (option.type === 'boolean') {
@@ -1942,13 +1984,15 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 </div>
               </div>
 
-              <InstructionsSetting
-                settings={normalizedInstructionsSettings}
-                modelGroups={instructionModelGroups}
-                onChangeGlobal={setGeneralInstructions}
-                onChangeProvider={setProviderInstructions}
-                onChangeModel={setModelInstructions}
-              />
+              <React.Suspense fallback={null}>
+                <InstructionsSetting
+                  settings={normalizedInstructionsSettings}
+                  modelGroups={instructionModelGroups}
+                  onChangeGlobal={setGeneralInstructions}
+                  onChangeProvider={setProviderInstructions}
+                  onChangeModel={setModelInstructions}
+                />
+              </React.Suspense>
             </>
           )}
 
@@ -1974,49 +2018,63 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   MCPs
                 </button>
               </div>
-              {skillsAndMcpsSubtab === 'skills' ? (
-                <SkillsSettings
-                  formatBytes={formatBytes}
-                  onOpenInEditor={handleOpenSkillInEditor}
-                  onDraftSkillWithAgent={onDraftSkillWithAgent}
-                />
-              ) : (
-                <McpsSettings />
-              )}
+              <React.Suspense fallback={null}>
+                {skillsAndMcpsSubtab === 'skills' ? (
+                  <SkillsSettings
+                    formatBytes={formatBytes}
+                    onOpenInEditor={handleOpenSkillInEditor}
+                    onDraftSkillWithAgent={onDraftSkillWithAgent}
+                  />
+                ) : (
+                  <McpsSettings />
+                )}
+              </React.Suspense>
             </>
           )}
 
-          {settingsTab === 'devices' && <DevicesSettings />}
+          {settingsTab === 'devices' && (
+            <React.Suspense fallback={null}>
+              <DevicesSettings />
+            </React.Suspense>
+          )}
 
-          {settingsTab === 'dev-servers' && <DevServersSettings formatBytes={formatBytes} />}
+          {settingsTab === 'dev-servers' && (
+            <React.Suspense fallback={null}>
+              <DevServersSettings formatBytes={formatBytes} />
+            </React.Suspense>
+          )}
 
           {settingsTab === 'deployments' && (
-            <DeploymentsSettings
-              deploymentSettings={deploymentSettings}
-              setDeploymentSettings={setDeploymentSettings}
-              deploymentCandidateModels={utilityCandidateModels}
-              deploymentProviders={utilityProviders}
-              resolvedDeploymentModel={resolvedDeploymentModel}
-              resolvedDeploymentModelId={resolvedDeploymentModelId}
-              deploymentReasoningOptions={deploymentReasoningOptions}
-              resolvedDeploymentReasoningEffort={resolvedDeploymentReasoningEffort}
-              cloudApp={cloudApp}
-              onOpenCloudApp={handleOpenCloudApp}
-            />
+            <React.Suspense fallback={null}>
+              <DeploymentsSettings
+                deploymentSettings={deploymentSettings}
+                setDeploymentSettings={setDeploymentSettings}
+                deploymentCandidateModels={utilityCandidateModels}
+                deploymentProviders={utilityProviders}
+                resolvedDeploymentModel={resolvedDeploymentModel}
+                resolvedDeploymentModelId={resolvedDeploymentModelId}
+                deploymentReasoningOptions={deploymentReasoningOptions}
+                resolvedDeploymentReasoningEffort={resolvedDeploymentReasoningEffort}
+                cloudApp={cloudApp}
+                onOpenCloudApp={handleOpenCloudApp}
+              />
+            </React.Suspense>
           )}
 
           {settingsTab === 'remote-control' && (
-            <RemoteControlSettings
-              remoteControlSettings={remoteControlSettings}
-              setRemoteControlSettings={setRemoteControlSettings}
-              accountState={accountState}
-              formatCheckedTime={formatCheckedTime}
-              localAntigravityVersion={
-                providerUpdateState?.providers?.find((provider) => provider.id === 'antigravity')?.currentVersion ??
-                null
-              }
-              localAntigravityStorageThresholdBytes={antigravityStorageThresholdBytes}
-            />
+            <React.Suspense fallback={null}>
+              <RemoteControlSettings
+                remoteControlSettings={remoteControlSettings}
+                setRemoteControlSettings={setRemoteControlSettings}
+                accountState={accountState}
+                formatCheckedTime={formatCheckedTime}
+                localAntigravityVersion={
+                  providerUpdateState?.providers?.find((provider) => provider.id === 'antigravity')?.currentVersion ??
+                  null
+                }
+                localAntigravityStorageThresholdBytes={antigravityStorageThresholdBytes}
+              />
+            </React.Suspense>
           )}
 
           {settingsTab === 'split-view' && (
@@ -2141,19 +2199,23 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
               </div>
 
               {computerUseSubtab === 'desktop-control' && (
-                <DesktopControlSettingsPanel
-                  computerUsePerms={computerUsePerms}
-                  computerUseBusyKind={computerUseBusyKind}
-                  handleRequestComputerUsePermission={handleRequestComputerUsePermission}
-                />
+                <React.Suspense fallback={null}>
+                  <DesktopControlSettingsPanel
+                    computerUsePerms={computerUsePerms}
+                    computerUseBusyKind={computerUseBusyKind}
+                    handleRequestComputerUsePermission={handleRequestComputerUsePermission}
+                  />
+                </React.Suspense>
               )}
 
               {computerUseSubtab === 'snapshot' && (
-                <SnapShotSettingsPanel
-                  computerUsePerms={computerUsePerms}
-                  computerUseBusyKind={computerUseBusyKind}
-                  handleRequestComputerUsePermission={handleRequestComputerUsePermission}
-                />
+                <React.Suspense fallback={null}>
+                  <SnapShotSettingsPanel
+                    computerUsePerms={computerUsePerms}
+                    computerUseBusyKind={computerUseBusyKind}
+                    handleRequestComputerUsePermission={handleRequestComputerUsePermission}
+                  />
+                </React.Suspense>
               )}
 
               {computerUseSubtab === 'permissions' &&
@@ -2410,16 +2472,22 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     </div>
                   )}
 
-                <BuiltinBrowserSettings
-                  providerSettings={providerSettings}
-                  setProviderOptions={setProviderOptions}
-                />
+                <React.Suspense fallback={null}>
+                  <BuiltinBrowserSettings
+                    providerSettings={providerSettings}
+                    setProviderOptions={setProviderOptions}
+                  />
+                </React.Suspense>
                 </>
               )}
             </>
           )}
 
-          {settingsTab === 'workspaces' && <WorkspacesSettings onOpenThread={handleOpenThreadFromSettings} />}
+          {settingsTab === 'workspaces' && (
+            <React.Suspense fallback={null}>
+              <WorkspacesSettings onOpenThread={handleOpenThreadFromSettings} />
+            </React.Suspense>
+          )}
 
           {settingsTab === 'usage' && (
             <React.Suspense fallback={null}>
@@ -2429,11 +2497,13 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
 
           {settingsTab === 'cosmetics' && (
             <>
-              <CustomizationsSettings
-                onCustomizeWithAgent={handleCustomizeWithAgent}
-                onOpenThread={handleOpenThreadFromSettings}
-                hasThread={hasThread}
-              />
+              <React.Suspense fallback={null}>
+                <CustomizationsSettings
+                  onCustomizeWithAgent={handleCustomizeWithAgent}
+                  onOpenThread={handleOpenThreadFromSettings}
+                  hasThread={hasThread}
+                />
+              </React.Suspense>
               <div className="settings-group-label">Text</div>
               <div className="settings-group">
                 <TextSizeSetting />

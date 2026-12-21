@@ -10,7 +10,6 @@ import {
   resolveThemeValues,
   sanitizeTheme,
 } from '../ui-themes.js';
-import { BUILTIN_THEMES } from '../ui-themes-builtin.js';
 
 // Theme storage for Settings → Themes (src/ui-themes.js holds the
 // format). The main process owns it so agent tools (theme-tools.js), the
@@ -61,9 +60,22 @@ export const configureThemeStore = ({ dir, send }) => {
   animateStored = false;
 };
 
-const builtInById = new Map(
-  BUILTIN_THEMES.map((theme) => sanitizeTheme(theme)).filter(Boolean).map((theme) => [theme.id, theme])
-);
+let builtInById = new Map();
+let builtInsPromise = null;
+const ensureBuiltIns = () => {
+  builtInsPromise ??= import('../ui-themes-builtin.js')
+    .then(({ BUILTIN_THEMES }) => {
+      builtInById = new Map(
+        BUILTIN_THEMES.map((theme) => sanitizeTheme(theme)).filter(Boolean).map((theme) => [theme.id, theme])
+      );
+      return builtInById;
+    })
+    .catch((error) => {
+      builtInsPromise = null;
+      throw error;
+    });
+  return builtInsPromise;
+};
 
 const themeDir = (id) => path.join(themesDir, id);
 
@@ -101,6 +113,7 @@ const readJson = async (file) => {
 const ensureLoaded = () => {
   if (!themesDir) throw new Error('Theme storage is not configured.');
   loaded ??= (async () => {
+    await ensureBuiltIns();
     await fs.mkdir(themesDir, { recursive: true });
     const state = await readJson(path.join(themesDir, STATE_FILE));
     const entries = await fs.readdir(themesDir, { withFileTypes: true }).catch(() => []);
@@ -128,7 +141,10 @@ const ensureLoaded = () => {
         await fs.rm(themeDir(theme.id), { recursive: true, force: true }).catch(() => {});
       }
     }
-  })();
+  })().catch((error) => {
+    loaded = null;
+    throw error;
+  });
   return loaded;
 };
 
