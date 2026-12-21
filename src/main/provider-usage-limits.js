@@ -776,6 +776,7 @@ export const antigravityLimitsFromCliUsage = (body) => {
   }
 
   const windows = [];
+  const infoNotes = [];
   const seenIds = new Set();
   for (let groupIndex = 0; groupIndex < data.groups.length; groupIndex += 1) {
     const group = data.groups[groupIndex];
@@ -784,13 +785,44 @@ export const antigravityLimitsFromCliUsage = (body) => {
     const groupDetail =
       typeof group.description === 'string' && group.description.trim() ? group.description.trim() : undefined;
     const rawBuckets = Array.isArray(group.buckets) ? group.buckets : [];
+    if (rawBuckets.length === 0) {
+      const note = groupName && groupDetail ? `${groupName}: ${groupDetail}` : (groupDetail || groupName);
+      if (note) infoNotes.push(note);
+      continue;
+    }
     const groupWindows = [];
     for (let bucketIndex = 0; bucketIndex < rawBuckets.length; bucketIndex += 1) {
       const bucket = rawBuckets[bucketIndex];
       if (!bucket || typeof bucket !== 'object') continue;
       const remaining = bucket.remaining_fraction;
-      if (typeof remaining !== 'number' || !Number.isFinite(remaining)) continue;
-      const usedPercent = remaining >= 1 ? 0 : remaining <= 0 ? 100 : clampPercent((1 - remaining) * 100);
+      const hasFraction = typeof remaining === 'number' && Number.isFinite(remaining);
+      const remainingAmount = bucket.remaining_amount;
+      const hasAmount = typeof remainingAmount === 'number' && Number.isFinite(remainingAmount);
+      const totalAmount = bucket.total_amount ?? bucket.limit_amount ?? bucket.limit;
+      const hasTotalAmount = typeof totalAmount === 'number' && Number.isFinite(totalAmount) && totalAmount > 0;
+      const bucketDescription =
+        typeof bucket.description === 'string' && bucket.description.trim() ? bucket.description.trim() : undefined;
+
+      let usedPercent = null;
+      let status;
+      let valueText;
+      let normalizedRemainingAmount;
+      if (hasFraction) {
+        usedPercent = remaining >= 1 ? 0 : remaining <= 0 ? 100 : clampPercent((1 - remaining) * 100);
+      } else if (hasAmount) {
+        normalizedRemainingAmount = Math.max(0, Math.round(remainingAmount));
+        if (hasTotalAmount) {
+          usedPercent = clampPercent(((totalAmount - normalizedRemainingAmount) / totalAmount) * 100);
+        }
+        valueText = `${normalizedRemainingAmount.toLocaleString('en-US')} remaining`;
+      } else {
+        // agy 1.6.1+ omits remaining_fraction/remaining_amount when quota data
+        // is missing rather than reporting a misleading 0% remaining.
+        usedPercent = null;
+        status = 'unavailable';
+        valueText = 'Quota info unavailable';
+      }
+
       const { label: windowLabel, windowMinutes } = antigravityWindowMeta(bucket);
       const baseId =
         typeof bucket.id === 'string' && bucket.id.trim()
@@ -805,13 +837,17 @@ export const antigravityLimitsFromCliUsage = (body) => {
         suffix += 1;
       }
       seenIds.add(id);
+      const detail = groupDetail || bucketDescription;
       groupWindows.push({
         id,
         label: groupName ? `${groupName} · ${windowLabel}` : windowLabel,
         usedPercent,
         resetsAt: antigravityResetTime(bucket.reset_time),
         windowMinutes,
-        ...(groupDetail ? { detail: groupDetail } : {}),
+        ...(detail ? { detail } : {}),
+        ...(normalizedRemainingAmount !== undefined ? { remainingAmount: normalizedRemainingAmount } : {}),
+        ...(status ? { status } : {}),
+        ...(valueText ? { valueText } : {}),
         _order: bucketIndex,
       });
     }
@@ -822,7 +858,10 @@ export const antigravityLimitsFromCliUsage = (body) => {
     });
     for (const { _order, ...window } of groupWindows) windows.push(window);
   }
-  return { status: 'ok', windows };
+  const topDescription =
+    typeof data.description === 'string' && data.description.trim() ? data.description.trim() : '';
+  const extra = infoNotes.length > 0 ? infoNotes.join(' · ') : (windows.length === 0 && topDescription ? topDescription : undefined);
+  return { status: 'ok', windows, ...(extra ? { extra } : {}) };
 };
 
 const classifyAntigravityCliFailure = (output, env) => {

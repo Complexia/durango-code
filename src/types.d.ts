@@ -1015,10 +1015,13 @@ export type LiveProviderLimits = {
   windows?: Array<{
     id: string;
     label: string;
-    usedPercent: number;
+    usedPercent: number | null;
     resetsAt: number | null;
     windowMinutes: number | null;
     detail?: string;
+    remainingAmount?: number;
+    status?: string;
+    valueText?: string;
   }>;
 };
 export type LiveUsageLimits = {
@@ -3359,7 +3362,7 @@ type OrionCodexBrowserIntegrationStatus = {
       onAgentTurnEvent: (cb: (event: {
         runId: string;
         threadId: string;
-        type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title' | 'codexStats' | 'codexPlan';
+        type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title' | 'turn-stats' | 'codexStats' | 'codexPlan';
         codexCheckpoint?: { sessionId: string; turnId: string };
         planRevision?: { streamed: string; text: string };
         /** prompt-suggestion events only: the agent's predicted next user prompt for this thread. */

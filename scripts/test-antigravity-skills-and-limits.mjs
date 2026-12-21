@@ -121,6 +121,73 @@ await check('antigravityLimitsFromCliUsage parses multi-group buckets, orders 5h
   assert.equal(report.windows[0].detail, 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon');
 });
 
+await check('antigravityLimitsFromCliUsage handles agy 1.6.x counted buckets, unavailable buckets, and informational Workspace groups', () => {
+  const counted = providerUsageLimits.antigravityLimitsFromCliUsage({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'counted-only', name: 'Daily Requests', window: 'daily', remaining_amount: 42 },
+              {
+                id: 'counted-total',
+                name: 'Weekly Requests',
+                window: 'weekly',
+                remaining_amount: 25,
+                total_amount: 100,
+              },
+              { id: 'missing-data', name: 'Five Hour Limit Remaining', window: '5h' },
+            ],
+          },
+          {
+            name: 'Workspace Shared Pool',
+            description: 'Quota is shared across your organization.',
+            buckets: [],
+          },
+        ],
+      },
+    },
+  });
+
+  assert.equal(counted.status, 'ok');
+  assert.equal(counted.windows.length, 3);
+  assert.equal(counted.windows[0].id, 'missing-data');
+  assert.equal(counted.windows[0].usedPercent, null);
+  assert.equal(counted.windows[0].status, 'unavailable');
+  assert.equal(counted.windows[0].valueText, 'Quota info unavailable');
+  assert.equal(counted.windows[1].id, 'counted-only');
+  assert.equal(counted.windows[1].usedPercent, null);
+  assert.equal(counted.windows[1].remainingAmount, 42);
+  assert.equal(counted.windows[1].valueText, '42 remaining');
+  assert.equal(counted.windows[2].id, 'counted-total');
+  assert.equal(counted.windows[2].usedPercent, 75);
+  assert.equal(counted.windows[2].valueText, '25 remaining');
+  assert.equal(counted.extra, 'Workspace Shared Pool: Quota is shared across your organization.');
+
+  // Informational-only plan with zero metered buckets surfaces its note via extra.
+  const infoOnly = providerUsageLimits.antigravityLimitsFromCliUsage({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Google Workspace',
+            description: 'Managed shared-pool quota.',
+            buckets: [],
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(infoOnly.status, 'ok');
+  assert.deepEqual(infoOnly.windows, []);
+  assert.equal(infoOnly.extra, 'Google Workspace: Managed shared-pool quota.');
+});
+
 await check('readAntigravityLimits handles CLI states cleanly without calling fetch', async () => {
   const realFetch = globalThis.fetch;
   const urls = [];

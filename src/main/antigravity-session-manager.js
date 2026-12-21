@@ -1,15 +1,23 @@
+import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { killAgentChild, trackAgentShutdown } from './run-registry.js';
 import { spawnInShell } from './shell-env.js';
 import { ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS, closeAntigravitySession } from './antigravity-protocol.js';
 
-// Persistent per-thread `agy acp` process pool.
+// Persistent per-thread `agy acp` session pool with shared `--process-per-session`
+// router multiplexing.
 //
 // `agy` is a large standalone binary (~200 MB); cold-starting it and running
 // `session/load` on every turn wastes seconds and replays the whole history
-// over stdio just to discard it. Keeping the live ACP process warm per thread
+// over stdio just to discard it. Keeping the live ACP session warm per thread
 // lets follow-up turns skip initialize + session/load completely, switch
 // model/mode in-session, and use graceful `session/cancel` on Stop.
+//
+// When `--process-per-session` is enabled, compatible threads (matching CLI
+// flags and spawn environment) multiplex over a single shared front router
+// process while `agy` still isolates each session in its own worker process.
+// Stopping, evicting, or closing one thread sends `session/close` for that
+// session only without disrupting sibling threads on the same router.
 //
 // Each warm entry also owns its `orionMcp` bridge lease so the MCP connection
 // registered at `session/new` / `session/resume` stays valid across turns, and
@@ -27,7 +35,8 @@ const defaultSpawnProcess = ({ commandArgs, cwd, env }) =>
   }, spawn);
 
 // envKey: what of the spawn environment must match to reuse a warm process
-// (the run's DURANGO_MODEL), since a running process keeps its environment.
+// (the run's DURANGO_MODEL and AGY_CLI_AUTO_COMPACT_OVERRIDE), since a running
+// process keeps its environment.
 // agent & additionalDirectories are also included explicitly so a thread with
 // custom per-project / per-thread overrides never reuses a warm ACP worker
 // spawned or initialized with different agent / workspace directory roots.
@@ -42,6 +51,19 @@ const signatureFor = ({ cwd, accessMode, commandArgs, mcpKey, envKey, agent, add
     Array.isArray(additionalDirectories) ? additionalDirectories : [],
   ]);
 
+// Shared `--process-per-session` router key: only process-level launch
+// invariants belong here. Per-session properties (`cwd`, `mcpKey`,
+// `additionalDirectories`, `sessionId`) travel over ACP RPCs.
+const routerSignatureFor = ({ commandArgs, envKey, agent }) =>
+  JSON.stringify([
+    commandArgs || [],
+    envKey || '',
+    typeof agent === 'string' ? agent : '',
+  ]);
+
+const supportsSharedRouter = (commandArgs) =>
+  Array.isArray(commandArgs) && commandArgs.includes('--process-per-session');
+
 export const createAntigravitySessionManager = ({
   spawnProcess = defaultSpawnProcess,
   terminateProcess = killAgentChild,
@@ -54,6 +76,8 @@ export const createAntigravitySessionManager = ({
   const sessions = new Map();
   /** @type {Set<any>} */
   const retiringEntries = new Set();
+  /** @type {Map<string, any>} */
+  const routers = new Map();
   /** @type {Set<Promise<void>>} */
   const pendingDestroys = new Set();
   /** @type {Map<string, Set<{ promise: Promise<void>, entry: any }>>} */
@@ -79,6 +103,12 @@ export const createAntigravitySessionManager = ({
     const pending = normalizeSessionId(entry?.pendingResumeSessionId);
     if (active) ids.add(active);
     if (pending) ids.add(pending);
+    if (entry?.boundSessionIds) {
+      for (const boundId of entry.boundSessionIds) {
+        const normalized = normalizeSessionId(boundId);
+        if (normalized) ids.add(normalized);
+      }
+    }
     return [...ids];
   };
 
@@ -86,11 +116,15 @@ export const createAntigravitySessionManager = ({
     Boolean(
       entry &&
         (normalizeSessionId(entry.sessionId) === target ||
-          normalizeSessionId(entry.pendingResumeSessionId) === target)
+          normalizeSessionId(entry.pendingResumeSessionId) === target ||
+          entry.boundSessionIds?.has?.(target))
     );
 
   const isChildStillAlive = (child) =>
     Boolean(child && child.exitCode === null && child.signalCode === null && !child.killed);
+
+  const isRouterAlive = (router) =>
+    Boolean(router && !router.destroyed && isChildStillAlive(router.child));
 
   const trackPendingClose = (sessionIds, record) => {
     for (const id of sessionIds) {
@@ -118,13 +152,124 @@ export const createAntigravitySessionManager = ({
     entry.idleTimer = null;
   };
 
-  const clearExitTimer = (entry) => {
-    if (!entry?.exitFallbackTimer) return;
-    clearTimeout(entry.exitFallbackTimer);
-    entry.exitFallbackTimer = null;
+  const clearExitTimer = (target) => {
+    if (!target?.exitFallbackTimer) return;
+    clearTimeout(target.exitFallbackTimer);
+    target.exitFallbackTimer = null;
   };
 
-  const destroyEntry = (entry, { notifyClose = false, code = 1, signal = 'SIGTERM' } = {}) => {
+  const replyIdleRequestToChild = (targetChild, parsed) => {
+    if (parsed.id === undefined || !parsed.method) return;
+    const payload =
+      parsed.method === 'session/request_permission'
+        ? { jsonrpc: '2.0', id: parsed.id, result: { outcome: { outcome: 'cancelled' } } }
+        : parsed.method === 'elicitation/create'
+          ? { jsonrpc: '2.0', id: parsed.id, result: { action: 'cancel' } }
+          : { jsonrpc: '2.0', id: parsed.id, error: { code: -32601, message: 'Session idle' } };
+    try {
+      targetChild?.stdin?.write?.(`${JSON.stringify(payload)}\n`);
+    } catch {}
+  };
+
+  const replyIdleRequest = (entry, parsed) => {
+    replyIdleRequestToChild(entry?.router ? entry.router.child : entry?.child, parsed);
+  };
+
+  const deliverToEntry = (entry, parsed, rawLine) => {
+    if (!entry) return;
+    if (entry.onMessage) {
+      try {
+        entry.onMessage(parsed);
+      } catch (error) {
+        console.error('Antigravity ACP message handler error:', error);
+      }
+      return;
+    }
+    // During teardown (e.g. closeAntigravitySession({ child: entry.child })),
+    // `onMessage` is cleared while a temporary stdout listener awaits the
+    // `session/close` reply on the virtual child.
+    if (entry.router && entry.child?.stdout?.listenerCount?.('data') > 0) {
+      try {
+        entry.child.stdout.emit('data', `${rawLine ?? JSON.stringify(parsed)}\n`);
+      } catch {}
+    }
+  };
+
+  const bindRouterSessionId = (router, sessionId, entry) => {
+    const normalized = normalizeSessionId(sessionId);
+    if (!router || !normalized || !entry || entry.destroyed) return;
+    router.entriesBySessionId.set(normalized, entry);
+    entry.boundSessionIds?.add(normalized);
+  };
+
+  const unbindEntryFromRouter = (entry) => {
+    const router = entry?.router;
+    if (!router) return;
+    router.entries.delete(entry);
+    for (const [sid, owner] of router.entriesBySessionId.entries()) {
+      if (owner === entry) router.entriesBySessionId.delete(sid);
+    }
+    for (const [reqId, req] of router.pendingRequests.entries()) {
+      if (req.entry === entry && !req.isInit) {
+        router.pendingRequests.delete(reqId);
+      }
+    }
+    if (router.initState.waiters.length > 0) {
+      router.initState.waiters = router.initState.waiters.filter((waiter) => waiter.entry !== entry);
+    }
+  };
+
+  const destroyRouter = (router, { threadId = null } = {}) => {
+    if (!router) return Promise.resolve();
+    if (router.destroyPromise) return router.destroyPromise;
+    if (router.destroyed) return Promise.resolve();
+    router.destroyed = true;
+    clearExitTimer(router);
+    if (routers.get(router.signature) === router) {
+      routers.delete(router.signature);
+    }
+    const op = (async () => {
+      let teardownError = null;
+      if (router.child) {
+        try {
+          await Promise.resolve(terminateProcess(router.child, threadId));
+        } catch (error) {
+          teardownError = error instanceof Error ? error : new Error(String(error));
+        }
+      }
+      router.teardownError = teardownError;
+    })().finally(() => {
+      pendingDestroys.delete(op);
+    });
+    router.destroyPromise = op;
+    pendingDestroys.add(op);
+    if (typeof trackShutdown === 'function') {
+      trackShutdown(op);
+    }
+    return op;
+  };
+
+  const finalizeVirtualChild = (vChild, { code = 0, signal = null } = {}) => {
+    if (!vChild || vChild._finalized) return;
+    vChild._finalized = true;
+    vChild.killed = true;
+    vChild.exitCode = code;
+    vChild.signalCode = signal;
+    vChild.emit('exit', code, signal);
+    vChild.emit('close', code, signal);
+  };
+
+  const isAlive = (entry) =>
+    Boolean(
+      entry &&
+        !entry.destroyed &&
+        (entry.router ? isRouterAlive(entry.router) && isChildStillAlive(entry.child) : isChildStillAlive(entry.child))
+    );
+
+  const destroyEntry = (
+    entry,
+    { notifyClose = false, code = 1, signal = 'SIGTERM', requireCleanClose = false } = {}
+  ) => {
     if (!entry) return Promise.resolve();
     if (entry.destroyPromise) return entry.destroyPromise;
     if (entry.destroyed) return Promise.resolve();
@@ -144,29 +289,56 @@ export const createAntigravitySessionManager = ({
     retiringEntries.delete(entry);
     const closeRecord = { promise: null, entry };
     const op = (async () => {
+      let closeConfirmed = true;
       if (aliveBeforeDestroy && entry.sessionId) {
         try {
-          await closeAntigravitySession({
+          const requestId = entry.router ? entry.router.nextRequestId++ : entry.nextRequestId++;
+          closeConfirmed = await closeAntigravitySession({
             child: entry.child,
             sessionId: entry.sessionId,
-            requestId: entry.nextRequestId++,
+            requestId,
             timeoutMs: sessionCloseTimeoutMs,
           });
-        } catch {}
+        } catch {
+          closeConfirmed = false;
+        }
       }
       const mcp = entry.orionMcp;
       entry.orionMcp = null;
       try {
         mcp?.release?.();
       } catch {}
+
       let teardownError = null;
-      if (entry.child) {
+      if (entry.router) {
+        const router = entry.router;
+        unbindEntryFromRouter(entry);
+        const routerEmpty = router.entries.size === 0;
+        if (routerEmpty) {
+          await destroyRouter(router, { threadId: entry.threadId });
+          if (router.teardownError) teardownError = router.teardownError;
+          if (!teardownError && !isChildStillAlive(router.child)) {
+            finalizeVirtualChild(entry.child, { code: 0, signal: null });
+          } else if (!teardownError) {
+            // Router child stayed alive after terminateProcess; preserve live child
+            // signal so fail-closed storage cleanup detects it.
+            teardownError = new Error('Active Antigravity process did not exit cleanly before cleanup.');
+          }
+        } else if (requireCleanClose && aliveBeforeDestroy && entry.sessionId && !closeConfirmed) {
+          // Sibling sessions keep the shared router running; fail closed for
+          // storage cleanup if `session/close` did not confirm worker shutdown.
+          teardownError = new Error('Antigravity session/close did not confirm worker shutdown.');
+        } else {
+          finalizeVirtualChild(entry.child, { code: 0, signal: null });
+        }
+      } else if (entry.child) {
         try {
           await Promise.resolve(terminateProcess(entry.child, entry.threadId));
         } catch (error) {
           teardownError = error instanceof Error ? error : new Error(String(error));
         }
       }
+
       entry.teardownError = teardownError;
       if (closeHandler) {
         try {
@@ -210,35 +382,266 @@ export const createAntigravitySessionManager = ({
     evictOverflowIdleSessions();
   };
 
-  const replyIdleRequest = (entry, parsed) => {
-    if (parsed.id === undefined || !parsed.method) return;
-    const payload =
-      parsed.method === 'session/request_permission'
-        ? { jsonrpc: '2.0', id: parsed.id, result: { outcome: { outcome: 'cancelled' } } }
-        : parsed.method === 'elicitation/create'
-          ? { jsonrpc: '2.0', id: parsed.id, result: { action: 'cancel' } }
-          : { jsonrpc: '2.0', id: parsed.id, error: { code: -32601, message: 'Session idle' } };
+  const handleDedicatedEntryTermination = (entry, code, signal) => {
+    if (entry.destroyed) return;
+    const closeHandler = entry.onClose;
+    entry.onMessage = null;
+    entry.onStderr = null;
+    entry.onClose = null;
+    entry.busy = false;
+    clearIdleTimer(entry);
+    clearExitTimer(entry);
+    if (entry.threadId && sessions.get(entry.threadId) === entry) {
+      sessions.delete(entry.threadId);
+    }
+    retiringEntries.delete(entry);
+    const mcp = entry.orionMcp;
+    entry.orionMcp = null;
     try {
-      entry.child?.stdin?.write?.(`${JSON.stringify(payload)}\n`);
+      mcp?.release?.();
     } catch {}
+    entry.destroyed = true;
+    closeHandler?.(code, signal);
   };
 
-  const isAlive = (entry) =>
-    Boolean(
-      entry &&
-        !entry.destroyed &&
-        entry.child &&
-        entry.child.exitCode === null &&
-        entry.child.signalCode === null &&
-        !entry.child.killed
-    );
+  const acquireOrCreateRouter = ({ routerSignature, commandArgs, cwd, env }) => {
+    const existing = routers.get(routerSignature);
+    if (existing && isRouterAlive(existing)) {
+      return existing;
+    }
+    if (existing) {
+      void destroyRouter(existing);
+    }
+    const child = spawnProcess({ commandArgs, cwd, env });
+    const router = {
+      signature: routerSignature,
+      commandArgs,
+      child,
+      destroyed: false,
+      destroyPromise: null,
+      teardownError: null,
+      exitFallbackTimer: null,
+      nextRequestId: 1,
+      stdoutBuffer: '',
+      entries: new Set(),
+      entriesBySessionId: new Map(),
+      pendingRequests: new Map(),
+      initState: {
+        status: 'none', // 'none' | 'pending' | 'ready'
+        result: null,
+        waiters: [],
+      },
+    };
+    routers.set(routerSignature, router);
+
+    const handleRouterTermination = (code, signal) => {
+      if (router.destroyed && router.entries.size === 0) return;
+      router.destroyed = true;
+      clearExitTimer(router);
+      if (routers.get(routerSignature) === router) {
+        routers.delete(routerSignature);
+      }
+      // Fail any pending initialize waiters so callers do not hang.
+      if (router.initState.waiters.length > 0) {
+        const waiters = router.initState.waiters;
+        router.initState.waiters = [];
+        router.initState.status = 'none';
+        for (const waiter of waiters) {
+          deliverToEntry(waiter.entry, {
+            jsonrpc: '2.0',
+            id: waiter.id,
+            error: { message: 'Antigravity ACP router exited during initialize.' },
+          });
+        }
+      }
+      router.pendingRequests.clear();
+      router.entriesBySessionId.clear();
+      const attached = [...router.entries];
+      router.entries.clear();
+      for (const entry of attached) {
+        finalizeVirtualChild(entry.child, { code: code ?? (signal ? 1 : 0), signal: signal ?? null });
+        handleDedicatedEntryTermination(entry, code, signal);
+      }
+    };
+
+    child.stdout?.on?.('data', (data) => {
+      router.stdoutBuffer += data.toString();
+      const lines = router.stdoutBuffer.split(/\r?\n/);
+      router.stdoutBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (parsed.id !== undefined && !parsed.method) {
+          const req = router.pendingRequests.get(parsed.id);
+          if (!req) continue;
+          router.pendingRequests.delete(parsed.id);
+          if (req.isInit) {
+            const waiters = router.initState.waiters;
+            router.initState.waiters = [];
+            if (!parsed.error && parsed.result) {
+              router.initState.status = 'ready';
+              router.initState.result = parsed.result;
+              deliverToEntry(req.entry, parsed, trimmed);
+              for (const waiter of waiters) {
+                deliverToEntry(waiter.entry, {
+                  jsonrpc: '2.0',
+                  id: waiter.id,
+                  result: parsed.result,
+                });
+              }
+            } else {
+              router.initState.status = 'none';
+              deliverToEntry(req.entry, parsed, trimmed);
+              for (const waiter of waiters) {
+                deliverToEntry(waiter.entry, {
+                  jsonrpc: '2.0',
+                  id: waiter.id,
+                  error: parsed.error ?? { message: 'Antigravity ACP initialize failed.' },
+                });
+              }
+            }
+            continue;
+          }
+          if (!parsed.error && typeof parsed.result?.sessionId === 'string' && parsed.result.sessionId) {
+            bindRouterSessionId(router, parsed.result.sessionId, req.entry);
+          }
+          deliverToEntry(req.entry, parsed, trimmed);
+          continue;
+        }
+
+        const sid = typeof parsed.params?.sessionId === 'string' ? parsed.params.sessionId : null;
+        let targetEntry = sid ? router.entriesBySessionId.get(sid) ?? null : null;
+        if (!targetEntry && !sid && router.entries.size === 1) {
+          targetEntry = [...router.entries][0];
+        }
+        if (targetEntry && !targetEntry.destroyed) {
+          if (targetEntry.onMessage) {
+            deliverToEntry(targetEntry, parsed, trimmed);
+          } else {
+            replyIdleRequestToChild(router.child, parsed);
+            void destroyEntry(targetEntry);
+          }
+        } else if (parsed.id !== undefined && parsed.method) {
+          replyIdleRequestToChild(router.child, parsed);
+        }
+      }
+    });
+
+    child.stderr?.on?.('data', (data) => {
+      const text = data.toString();
+      for (const entry of router.entries) {
+        if (entry.busy && entry.onStderr) {
+          try {
+            entry.onStderr(text);
+          } catch {}
+        }
+      }
+    });
+
+    child.on?.('exit', (code, signal) => {
+      if (router.destroyed && router.entries.size === 0) return;
+      if (router.exitFallbackTimer) return;
+      router.exitFallbackTimer = setTimeout(() => {
+        router.exitFallbackTimer = null;
+        handleRouterTermination(code ?? (signal ? 1 : 0), signal ?? null);
+      }, 2000);
+      router.exitFallbackTimer.unref?.();
+    });
+    child.on?.('close', (code, signal) => handleRouterTermination(code, signal));
+    child.on?.('error', () => handleRouterTermination(1, null));
+
+    return router;
+  };
+
+  const createVirtualSessionChild = (router, getEntry) => {
+    const vChild = new EventEmitter();
+    vChild.pid = null;
+    vChild.socket = true;
+    vChild.exitCode = null;
+    vChild.signalCode = null;
+    vChild.killed = false;
+    vChild._finalized = false;
+    vChild.stdout = new EventEmitter();
+    vChild.stderr = new EventEmitter();
+    const stdin = new EventEmitter();
+    stdin.destroyed = false;
+    stdin.writableEnded = false;
+    stdin.write = (chunk) => {
+      const entry = getEntry();
+      if (!entry || !isRouterAlive(router)) return false;
+      const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      const lines = text.split(/\r?\n/);
+      let wroteAny = false;
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        let msg = null;
+        try {
+          msg = JSON.parse(trimmed);
+        } catch {}
+        if (msg && msg.method === 'initialize' && msg.id !== undefined) {
+          if (router.initState.status === 'ready') {
+            queueMicrotask(() => {
+              deliverToEntry(entry, {
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: router.initState.result,
+              });
+            });
+            wroteAny = true;
+            continue;
+          }
+          if (router.initState.status === 'pending') {
+            router.initState.waiters.push({ entry, id: msg.id });
+            wroteAny = true;
+            continue;
+          }
+          router.initState.status = 'pending';
+          router.pendingRequests.set(msg.id, { entry, method: 'initialize', isInit: true });
+        } else if (msg && msg.id !== undefined && msg.method) {
+          router.pendingRequests.set(msg.id, { entry, method: msg.method });
+          if (
+            (msg.method === 'session/resume' ||
+              msg.method === 'session/load' ||
+              msg.method === 'session/close') &&
+            typeof msg.params?.sessionId === 'string'
+          ) {
+            bindRouterSessionId(router, msg.params.sessionId, entry);
+          }
+        }
+        try {
+          router.child.stdin.write(`${trimmed}\n`);
+          wroteAny = true;
+        } catch {
+          return false;
+        }
+      }
+      return wroteAny;
+    };
+    vChild.stdin = stdin;
+    vChild.kill = () => {
+      const entry = getEntry();
+      if (entry && !entry.destroyed) {
+        void destroyEntry(entry, { notifyClose: entry.busy });
+      }
+      return true;
+    };
+    return vChild;
+  };
 
   /**
-   * Acquire a warm `agy acp` process for `threadId`, or spawn a new one.
+   * Acquire a warm `agy acp` session for `threadId`, or open a new one
+   * (multiplexed onto a shared `--process-per-session` router when enabled).
    *
-   * If an idle warm process already exists with a matching signature
+   * If an idle warm session already exists with a matching signature
    * (same cwd, accessMode, argv, MCP key) and compatible session id, it is
-   * reused without respawning. Otherwise any stale warm process for that
+   * reused without respawning. Otherwise any stale warm session for that
    * thread is torn down first.
    */
   const acquire = async ({
@@ -300,6 +703,63 @@ export const createAntigravitySessionManager = ({
       err.code = 'CLEANUP_RESERVED';
       throw err;
     }
+
+    if (supportsSharedRouter(commandArgs)) {
+      const routerSignature = routerSignatureFor({ commandArgs, envKey, agent });
+      let router;
+      try {
+        router = acquireOrCreateRouter({ routerSignature, commandArgs, cwd, env });
+      } catch (error) {
+        try {
+          orionMcp?.release?.();
+        } catch {}
+        throw error;
+      }
+      let entry = null;
+      const vChild = createVirtualSessionChild(router, () => entry);
+      entry = {
+        threadId: key,
+        signature,
+        cwd,
+        accessMode,
+        commandArgs,
+        router,
+        child: vChild,
+        orionMcp,
+        busy: true,
+        retireOnRelease: false,
+        destroyed: false,
+        recycleOnRelease: false,
+        idleTimer: null,
+        idleSince: 0,
+        exitFallbackTimer: null,
+        nextRequestId: 1,
+        initialized: null,
+        sessionId: null,
+        pendingResumeSessionId: normalizedResumeId,
+        boundSessionIds: new Set(),
+        teardownError: null,
+        currentModelKey: null,
+        currentModeId: null,
+        availableModes: [],
+        systemPromptAppendApplied: null,
+        onMessage: null,
+        onStderr: null,
+        onClose: null,
+        stdoutBuffer: '',
+      };
+      router.entries.add(entry);
+      if (normalizedResumeId) {
+        bindRouterSessionId(router, normalizedResumeId, entry);
+      }
+      if (key && !shuttingDown && !sessions.has(key)) {
+        sessions.set(key, entry);
+      } else {
+        retiringEntries.add(entry);
+      }
+      return makeLease(entry, false);
+    }
+
     let child;
     try {
       child = spawnProcess({ commandArgs, cwd, env });
@@ -315,6 +775,7 @@ export const createAntigravitySessionManager = ({
       cwd,
       accessMode,
       commandArgs,
+      router: null,
       child,
       orionMcp,
       busy: true,
@@ -328,6 +789,7 @@ export const createAntigravitySessionManager = ({
       initialized: null,
       sessionId: null,
       pendingResumeSessionId: normalizedResumeId,
+      boundSessionIds: new Set(),
       teardownError: null,
       currentModelKey: null,
       currentModeId: null,
@@ -380,27 +842,7 @@ export const createAntigravitySessionManager = ({
       } catch {}
     });
 
-    const handleTermination = (code, signal) => {
-      if (entry.destroyed) return;
-      const closeHandler = entry.onClose;
-      entry.onMessage = null;
-      entry.onStderr = null;
-      entry.onClose = null;
-      entry.busy = false;
-      clearIdleTimer(entry);
-      clearExitTimer(entry);
-      if (key && sessions.get(key) === entry) {
-        sessions.delete(key);
-      }
-      retiringEntries.delete(entry);
-      const mcp = entry.orionMcp;
-      entry.orionMcp = null;
-      try {
-        mcp?.release?.();
-      } catch {}
-      entry.destroyed = true;
-      closeHandler?.(code, signal);
-    };
+    const handleTermination = (code, signal) => handleDedicatedEntryTermination(entry, code, signal);
 
     // An agent-spawned daemon can inherit stdout/stderr pipes and keep 'close'
     // from firing after agy exits: mirror main.js's 2s 'exit' fallback timer.
@@ -425,7 +867,7 @@ export const createAntigravitySessionManager = ({
       entry,
       child: entry.child,
       orionMcp: entry.orionMcp,
-      nextRequestId: () => entry.nextRequestId++,
+      nextRequestId: () => (entry.router ? entry.router.nextRequestId++ : entry.nextRequestId++),
       attachHandlers({ onMessage, onStderr, onClose }) {
         entry.onMessage = onMessage ?? null;
         entry.onStderr = onStderr ?? null;
@@ -433,8 +875,8 @@ export const createAntigravitySessionManager = ({
       },
       /**
        * Release the lease after a turn finishes.
-       * `keepAlive: true` keeps the process warm for the next turn;
-       * `keepAlive: false` destroys the process and its MCP bridge lease.
+       * `keepAlive: true` keeps the session warm for the next turn;
+       * `keepAlive: false` closes the session and releases its MCP bridge lease.
        */
       release: async ({ keepAlive = false } = {}) => {
         if (released) return;
@@ -444,6 +886,9 @@ export const createAntigravitySessionManager = ({
         entry.onClose = null;
         entry.busy = false;
         const activeSessionId = normalizeSessionId(entry.sessionId);
+        if (entry.router && activeSessionId) {
+          bindRouterSessionId(entry.router, activeSessionId, entry);
+        }
         const canKeep =
           keepAlive &&
           !shuttingDown &&
@@ -483,7 +928,7 @@ export const createAntigravitySessionManager = ({
   };
 
   /**
-   * Closes and evicts any active warm `agy acp` process currently bound to
+   * Closes and evicts any active warm `agy acp` session currently bound to
    * `sessionId`, and awaits any already-in-flight close for `sessionId`, so
    * on-disk cleanup (`agy conversations clean`) never races an open handle.
    */
@@ -553,6 +998,11 @@ export const createAntigravitySessionManager = ({
       if (active && targetSet.has(active)) return true;
       const pending = normalizeSessionId(entry.pendingResumeSessionId);
       if (pending && targetSet.has(pending)) return true;
+      if (entry.boundSessionIds) {
+        for (const boundId of entry.boundSessionIds) {
+          if (targetSet.has(boundId)) return true;
+        }
+      }
       return false;
     };
 
@@ -621,7 +1071,7 @@ export const createAntigravitySessionManager = ({
           destroyEntries.add(entry);
           destroyOps.push({
             entry,
-            promise: destroyEntry(entry, { notifyClose: entry.busy }),
+            promise: destroyEntry(entry, { notifyClose: entry.busy, requireCleanClose: true }),
           });
         }
 
@@ -691,7 +1141,7 @@ export const createAntigravitySessionManager = ({
   };
 
   /**
-   * Recycle all idle warm `agy acp` processes immediately (and mark any
+   * Recycle all idle warm `agy acp` sessions immediately (and mark any
    * currently busy ones to recycle once their active turn finishes) so
    * changes to user skills take effect on the very next turn.
    */
@@ -729,6 +1179,10 @@ export const createAntigravitySessionManager = ({
       }
     }
     await Promise.all(toDestroy);
+    if (terminateBusy) {
+      const remainingRouters = [...routers.values()].filter((router) => !router.destroyed);
+      await Promise.all(remainingRouters.map((router) => destroyRouter(router)));
+    }
   };
 
   const shutdown = () => {
@@ -748,6 +1202,7 @@ export const createAntigravitySessionManager = ({
 
   const snapshot = () => ({
     count: sessions.size,
+    routerCount: routers.size,
     threads: [...sessions.entries()].map(([threadId, entry]) => ({
       threadId,
       busy: entry.busy,

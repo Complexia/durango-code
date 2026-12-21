@@ -1073,6 +1073,14 @@ const rawFallbackAgentModels: AgentModel[] = [
     favorite: true,
   },
   {
+    id: 'antigravity:gemini-pro-orchestrator',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Orchestrator (Carbon)',
+    slug: 'gemini-pro-orchestrator',
+    shortcut: '⌘6',
+  },
+  {
     id: 'antigravity:claude-sonnet-5-5',
     providerId: 'antigravity',
     providerLabel: 'Antigravity',
@@ -1080,7 +1088,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     slug: 'claude-sonnet-5-5',
     reasoningEfforts: ['low', 'medium', 'high'],
     defaultReasoningEffort: 'high',
-    shortcut: '⌘6',
+    shortcut: '⌘7',
   },
   {
     id: 'antigravity:claude-opus-5-5',
@@ -1090,7 +1098,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     slug: 'claude-opus-5-5',
     reasoningEfforts: ['low', 'medium', 'high'],
     defaultReasoningEffort: 'high',
-    shortcut: '⌘7',
+    shortcut: '⌘8',
   },
   // fx models are Durango catalog ids; each turn routes to a connected
   // subscription first, then Durango credits or Vercel AI Gateway. Mirrors

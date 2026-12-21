@@ -163,15 +163,27 @@ const EDIT_TOOL_NAMES = new Set([
 ]);
 
 // The prompt response's usage is this turn's own; input excludes cache reads.
-// Context fill (`contextTokens` / `contextWindow`) comes from ACP `usage_update`
-// (`used` / `size`).
+// Token counts come from `result.usage` or `_meta.antigravity.turnUsage`
+// (agy 1.6.x), while context fill (`contextTokens` / `contextWindow`) comes
+// from ACP `usage_update` (`used` / `size`).
 export const antigravityStatsFromPromptResult = (result) => {
-  const usage = result?.usage;
+  const rawUsage = result?.usage && typeof result.usage === 'object' ? result.usage : null;
+  const turnUsage =
+    result?._meta?.antigravity?.turnUsage && typeof result._meta.antigravity.turnUsage === 'object'
+      ? result._meta.antigravity.turnUsage
+      : null;
+  const usage =
+    rawUsage && turnUsage
+      ? { ...turnUsage, ...rawUsage }
+      : (rawUsage ?? turnUsage);
   const number = (value) => (Number.isFinite(value) ? value : 0);
-  const inputTokens = usage && typeof usage === 'object' ? number(usage.inputTokens) : 0;
-  const outputTokens = usage && typeof usage === 'object' ? number(usage.outputTokens) : 0;
-  const cachedReadTokens = usage && typeof usage === 'object' ? number(usage.cachedReadTokens) : 0;
-  const reasoningTokens = usage && typeof usage === 'object' ? number(usage.thoughtTokens) : 0;
+  const inputTokens = usage ? number(usage.inputTokens ?? usage.input_tokens) : 0;
+  const outputTokens = usage ? number(usage.outputTokens ?? usage.output_tokens) : 0;
+  const cachedReadTokens = usage ? number(usage.cachedReadTokens ?? usage.cacheReadTokens ?? usage.cache_read_tokens) : 0;
+  const reasoningTokens = usage
+    ? number(usage.thoughtTokens ?? usage.reasoningTokens ?? usage.thinking_tokens ?? usage.thought_tokens)
+    : 0;
+  const rawTotal = usage ? number(usage.totalTokens ?? usage.total_tokens) : 0;
   const contextTokens =
     typeof result?.contextTokens === 'number' && Number.isFinite(result.contextTokens) && result.contextTokens >= 0
       ? result.contextTokens
@@ -184,7 +196,7 @@ export const antigravityStatsFromPromptResult = (result) => {
       : typeof usage?.contextWindow === 'number' && Number.isFinite(usage.contextWindow) && usage.contextWindow > 0
         ? usage.contextWindow
         : undefined;
-  const hasTokens = Boolean(inputTokens || outputTokens || cachedReadTokens);
+  const hasTokens = Boolean(inputTokens || outputTokens || cachedReadTokens || reasoningTokens);
   const hasContext = contextTokens !== undefined && contextWindow !== undefined;
   if (!hasTokens && !hasContext) return null;
   return {
@@ -195,7 +207,7 @@ export const antigravityStatsFromPromptResult = (result) => {
           cachedReadTokens,
           reasoningTokens,
           totalTokens:
-            number(usage?.totalTokens) || inputTokens + outputTokens + cachedReadTokens + reasoningTokens,
+            rawTotal || inputTokens + outputTokens + cachedReadTokens + reasoningTokens,
         }
       : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
@@ -1988,9 +2000,20 @@ export const createAntigravityAcpDriver = ({
   };
 
   // Follow the ACP baseline: only emit media/embedded resource blocks that the
-  // runtime explicitly advertised in `initialize`.
-  const resolvePromptCapabilities = () =>
-    agentCapabilities?.promptCapabilities ?? { image: false, audio: false, embeddedContext: false };
+  // runtime explicitly advertised in `initialize`. `agy` 1.5.24+ advertises
+  // `promptCapabilities.audio` alongside embedded PDF and video resource blob
+  // support in `session/prompt`.
+  const resolvePromptCapabilities = () => {
+    const caps = agentCapabilities?.promptCapabilities ?? {
+      image: false,
+      audio: false,
+      embeddedContext: false,
+    };
+    return {
+      ...caps,
+      embeddedMedia: Boolean(caps.audio === true && caps.embeddedContext === true),
+    };
+  };
 
   const start = async () => {
     const handshake = { timeoutMs: handshakeTimeoutMs };
@@ -2058,8 +2081,8 @@ export const createAntigravityAcpDriver = ({
       }
       const planTier = extractAntigravityPlanTier(setupResult);
       if (planTier) {
-        setCachedAntigravityPlanTier(planTier, { expectedGeneration: authGeneration });
-        callbacks.onPlanTier?.(planTier);
+        const changed = setCachedAntigravityPlanTier(planTier, { expectedGeneration: authGeneration });
+        callbacks.onPlanTier?.(planTier, { changed });
       }
     };
     const createFreshSession = async () => {
@@ -2427,7 +2450,13 @@ export const createAntigravityAcpDriver = ({
   // Follows one accepted prompt to its response.
   const followPrompt = async (sequence, pending) => {
     const response = await pending;
-    addUsage(response.result?.usage);
+    const turnUsage = response.result?._meta?.antigravity?.turnUsage;
+    const rawUsage = response.result?.usage;
+    addUsage(
+      rawUsage && typeof rawUsage === 'object' && turnUsage && typeof turnUsage === 'object'
+        ? { ...turnUsage, ...rawUsage }
+        : (rawUsage ?? turnUsage)
+    );
     if (ended) return;
     if (inFlightSteer && sequence === inFlightSteer.prevSequence) {
       inFlightSteer.bufferedResponse = response;
@@ -2928,7 +2957,7 @@ export const createAntigravityAcpDriver = ({
     }
     // After the prompt ended, agy's own reply (to a subagent report) runs
     // until its closing usage_update. usage_update also carries context fill
-    // (`used` / `size`) for the turn's `% context` stat.
+    // (`used` / `size`) and optional turnUsage metadata for live mid-turn stats.
     if (kind === 'usage_update') {
       replyOpen = false;
       if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used >= 0) {
@@ -2937,6 +2966,18 @@ export const createAntigravityAcpDriver = ({
       if (typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0) {
         contextWindow = update.size;
         if (sessionState) sessionState.contextWindow = contextWindow;
+      }
+      const liveTurnUsage = update._meta?.antigravity?.turnUsage ?? update.usage ?? null;
+      const liveStats = antigravityStatsFromPromptResult({
+        usage:
+          liveTurnUsage && typeof liveTurnUsage === 'object'
+            ? { ...usageTotals, ...liveTurnUsage }
+            : usageTotals,
+        ...(contextTokens !== null ? { contextTokens } : {}),
+        ...(contextWindow !== null ? { contextWindow } : {}),
+      });
+      if (liveStats) {
+        callbacks.onStats?.(liveStats);
       }
       return;
     }

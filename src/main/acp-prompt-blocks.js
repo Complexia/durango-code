@@ -11,6 +11,8 @@ import { snapShotOutlinePromptText } from './snapshot-format.js';
 
 export const ACP_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const ACP_MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+export const ACP_MAX_PDF_BYTES = 20 * 1024 * 1024;
+export const ACP_MAX_VIDEO_BYTES = 20 * 1024 * 1024;
 export const ACP_MAX_TEXT_BYTES = 128 * 1024;
 export const ACP_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 
@@ -34,6 +36,19 @@ export const NATIVE_AUDIO_MIME_TYPES = new Set([
   'audio/wav',
   'audio/x-wav',
   'audio/webm',
+]);
+
+export const NATIVE_VIDEO_MIME_TYPES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/x-matroska',
+  'video/x-msvideo',
+  'video/mpeg',
+  'video/ogg',
+  'video/3gpp',
+  'video/x-m4v',
+  'video/x-ms-wmv',
 ]);
 
 const NATIVE_TEXT_MIME_TYPES = new Set([
@@ -70,6 +85,10 @@ const EXTRA_MIME_TYPE_BY_EXTENSION = {
   '.opus': 'audio/ogg',
   '.wav': 'audio/wav',
   '.webm': 'audio/webm',
+  '.mpeg': 'video/mpeg',
+  '.mpg': 'video/mpeg',
+  '.3gp': 'video/3gpp',
+  '.wmv': 'video/x-ms-wmv',
   '.txt': 'text/plain',
   '.log': 'text/plain',
   '.env': 'text/plain',
@@ -304,7 +323,69 @@ export const buildAcpPromptBlocks = async (
       try {
         const stat = await fs.stat(filePath);
         if (!stat.isFile()) continue;
+        if (
+          caps.embeddedMedia === true &&
+          stat.size > 0 &&
+          stat.size <= ACP_MAX_PDF_BYTES &&
+          totalBytes + stat.size <= ACP_MAX_TOTAL_BYTES
+        ) {
+          const data = await fs.readFile(filePath);
+          const hasPdfHeader =
+            data.length >= 5 && data.subarray(0, 5).toString('ascii') === '%PDF-';
+          if (
+            hasPdfHeader &&
+            data.length <= ACP_MAX_PDF_BYTES &&
+            totalBytes + data.length <= ACP_MAX_TOTAL_BYTES
+          ) {
+            totalBytes += data.length;
+            blocks.push({
+              type: 'resource',
+              resource: {
+                uri: pathToFileURL(filePath).href,
+                mimeType: 'application/pdf',
+                blob: data.toString('base64'),
+              },
+            });
+            continue;
+          }
+        }
         blocks.push(buildResourceLinkBlock(attachment, filePath, 'application/pdf', stat.size));
+      } catch {
+        // Keep the local path in the prompt so the agent can still inspect it.
+      }
+      continue;
+    }
+
+    if (NATIVE_VIDEO_MIME_TYPES.has(mimeType)) {
+      if (caps.embeddedContext !== true) continue;
+      try {
+        const stat = await fs.stat(filePath);
+        if (!stat.isFile()) continue;
+        if (
+          caps.embeddedMedia === true &&
+          stat.size > 0 &&
+          stat.size <= ACP_MAX_VIDEO_BYTES &&
+          totalBytes + stat.size <= ACP_MAX_TOTAL_BYTES
+        ) {
+          const data = await fs.readFile(filePath);
+          if (
+            data.length > 0 &&
+            data.length <= ACP_MAX_VIDEO_BYTES &&
+            totalBytes + data.length <= ACP_MAX_TOTAL_BYTES
+          ) {
+            totalBytes += data.length;
+            blocks.push({
+              type: 'resource',
+              resource: {
+                uri: pathToFileURL(filePath).href,
+                mimeType,
+                blob: data.toString('base64'),
+              },
+            });
+            continue;
+          }
+        }
+        blocks.push(buildResourceLinkBlock(attachment, filePath, mimeType, stat.size));
       } catch {
         // Keep the local path in the prompt so the agent can still inspect it.
       }

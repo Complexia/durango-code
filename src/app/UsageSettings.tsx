@@ -461,11 +461,13 @@ const resetLabel = (time: number | null | undefined) => {
   return `Resets ${left ?? relativeTime(time)} · ${clock}`;
 };
 
-const formatUsedPercent = (used: number | null, status?: string | null) => {
+const formatUsedPercent = (used: number | null, status?: string | null, valueText?: string | null) => {
+  if (typeof valueText === 'string' && valueText.trim()) return valueText.trim();
   if (used === null) {
     if (status === 'rejected') return 'Limit reached';
     if (status === 'allowed_warning') return 'Approaching limit';
     if (status === 'allowed') return 'Within limit';
+    if (status === 'unavailable') return 'Quota info unavailable';
     return '—';
   }
   if (used > 0 && used < 1) return '<1% used';
@@ -478,12 +480,14 @@ const LimitMeter = ({
   used,
   detail,
   status,
+  valueText,
 }: {
   name: string;
   nameTitle?: string;
   used: number | null;
   detail: string | null;
   status?: string | null;
+  valueText?: string | null;
 }) => {
   const level = used === null ? 'unknown' : used >= 90 ? 'critical' : used >= 70 ? 'warning' : 'ok';
   return (
@@ -492,7 +496,7 @@ const LimitMeter = ({
         <span className="usage-limit-name" title={nameTitle || undefined}>
           {name}
         </span>
-        <span className="usage-num">{formatUsedPercent(used, status)}</span>
+        <span className="usage-num">{formatUsedPercent(used, status, valueText)}</span>
       </div>
       <div className={`usage-limit-track ${level}`}>
         <span style={{ width: `${Math.min(100, Math.max(used ?? 0, used === null || used === 0 ? 0 : 1.5))}%` }} />
@@ -507,7 +511,9 @@ const LimitMeter = ({
 const LiveLimitsBody = ({ limits, loading, empty }: { limits: LiveProviderLimits | undefined; loading: boolean; empty: string }) => {
   if (!limits) return <p className="usage-empty-note">{loading ? 'Checking live limits…' : empty}</p>;
   if (limits.status !== 'ok') return <p className="usage-empty-note">{limits.detail || empty}</p>;
-  if (!limits.windows?.length) return <p className="usage-empty-note">{empty}</p>;
+  if (!limits.windows?.length) {
+    return <p className="usage-empty-note">{limits.extra || empty}</p>;
+  }
   return (
     <>
       {limits.windows.map((window) => (
@@ -516,6 +522,8 @@ const LiveLimitsBody = ({ limits, loading, empty }: { limits: LiveProviderLimits
           name={window.label}
           nameTitle={window.detail}
           used={window.usedPercent}
+          status={window.status}
+          valueText={window.valueText}
           detail={resetLabel(window.resetsAt)}
         />
       ))}

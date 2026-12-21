@@ -4615,6 +4615,13 @@ const App: React.FC = () => {
         return;
       }
 
+      if (event.type === 'turn-stats') {
+        if (tracked.threadId === event.threadId && event.stats) {
+          updateThreadMessage(tracked.threadId, tracked.messageId, { stats: event.stats });
+        }
+        return;
+      }
+
       if (event.type === 'codexStats' || event.type === 'codexPlan') {
         if (tracked.threadId === event.threadId && tracked.modelId?.startsWith('codex:')) {
           if (event.type === 'codexPlan') {

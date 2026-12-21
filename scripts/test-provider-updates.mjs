@@ -517,6 +517,96 @@ exit 0
   );
   providerUpdateCheckPromises.delete('antigravity|bg');
 
+  // Antigravity `login --status` fast local auth check (signed in with email,
+  // signed out exit 1, and automatic fallback to `models` on older CLIs).
+  const agyLoginStatusLog = path.join(fixtureDir, 'agy-login-status.log');
+  const agyLoginStatusCommand = path.join(fixtureDir, 'agy-login-status-fixture');
+  await writeFile(
+    agyLoginStatusCommand,
+    `#!/bin/sh
+printf '%s\n' "$*" >> '${agyLoginStatusLog}'
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  printf 'Signed in as dev@example.com (Google OAuth).\n'
+  exit 0
+fi
+exit 1
+`,
+    'utf8'
+  );
+  await chmod(agyLoginStatusCommand, 0o755);
+  const agyLoginStatusRes = await detectProvider({
+    id: 'antigravity',
+    label: 'Antigravity',
+    command: agyLoginStatusCommand,
+    statusCommand: ['login', '--status'],
+    statusFallbackCommand: ['models'],
+  });
+  assert.equal(agyLoginStatusRes.auth.authenticated, true);
+  assert.equal(agyLoginStatusRes.auth.label, 'Signed in');
+  assert.equal(agyLoginStatusRes.auth.detail, 'Signed in as dev@example.com (Google OAuth).');
+  assert.deepEqual(
+    (await readFile(agyLoginStatusLog, 'utf8')).trim().split(/\r?\n/),
+    ['login --status'],
+    'fast `login --status` avoids invoking `agy models`'
+  );
+
+  const agyLoginSignedOutCommand = path.join(fixtureDir, 'agy-login-signed-out-fixture');
+  await writeFile(
+    agyLoginSignedOutCommand,
+    `#!/bin/sh
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  printf 'Not signed in.\n' >&2
+  exit 1
+fi
+exit 1
+`,
+    'utf8'
+  );
+  await chmod(agyLoginSignedOutCommand, 0o755);
+  const agyLoginSignedOutRes = await detectProvider({
+    id: 'antigravity',
+    label: 'Antigravity',
+    command: agyLoginSignedOutCommand,
+    statusCommand: ['login', '--status'],
+    statusFallbackCommand: ['models'],
+  });
+  assert.equal(agyLoginSignedOutRes.auth.authenticated, false);
+  assert.equal(agyLoginSignedOutRes.auth.status, 'unauthenticated');
+
+  const agyLegacyFallbackLog = path.join(fixtureDir, 'agy-legacy-fallback.log');
+  const agyLegacyFallbackCommand = path.join(fixtureDir, 'agy-legacy-fallback-fixture');
+  await writeFile(
+    agyLegacyFallbackCommand,
+    `#!/bin/sh
+printf '%s\n' "$*" >> '${agyLegacyFallbackLog}'
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  printf 'flag provided but not defined: -status\n' >&2
+  exit 2
+fi
+if [ "$1" = "models" ]; then
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+  exit 0
+fi
+exit 1
+`,
+    'utf8'
+  );
+  await chmod(agyLegacyFallbackCommand, 0o755);
+  const agyLegacyFallbackRes = await detectProvider({
+    id: 'antigravity',
+    label: 'Antigravity',
+    command: agyLegacyFallbackCommand,
+    statusCommand: ['login', '--status'],
+    statusFallbackCommand: ['models'],
+  });
+  assert.equal(agyLegacyFallbackRes.auth.authenticated, true);
+  assert.deepEqual(
+    (await readFile(agyLegacyFallbackLog, 'utf8')).trim().split(/\r?\n/),
+    ['login --status', 'models'],
+    'falls back to `agy models` when older `agy` rejects `login --status`'
+  );
+  clearCachedAntigravityAcpInfo();
+
   const controller = new AbortController();
   const chunks = [];
   const result = await updateProviderTool(

@@ -422,13 +422,53 @@ export const extractAntigravityModelSelectConfig = (configOptions) => {
 };
 
 /**
+ * Derives per-family thinking levels (`{ efforts, defaultEffort }`) from flat
+ * `models.availableModels` rows (`<slug>-<effort>`), preserving the first
+ * listed variant as the model family's default when it differs from `high`
+ * (matching `agy`'s live ordering, e.g. `gemini-4-carbon-medium` listed first).
+ */
+export const extractAntigravityThinkingLevelsFromAvailableModels = (sessionSetup) => {
+  const available = Array.isArray(sessionSetup?.models?.availableModels)
+    ? sessionSetup.models.availableModels
+    : [];
+  const variantsByBase = new Map();
+  for (const item of available) {
+    const id = typeof item?.modelId === 'string' ? item.modelId.trim() : '';
+    if (!id) continue;
+    const match = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i.exec(id);
+    if (!match) continue;
+    const baseSlug = match[1];
+    const effort = normalizeEffortValue(match[2]);
+    if (!baseSlug || !effort) continue;
+    let list = variantsByBase.get(baseSlug);
+    if (!list) {
+      list = [];
+      variantsByBase.set(baseSlug, list);
+    }
+    if (!list.includes(effort)) list.push(effort);
+  }
+  const result = new Map();
+  for (const [baseSlug, rawEfforts] of variantsByBase.entries()) {
+    if (rawEfforts.length < 2) continue;
+    const firstEffort = rawEfforts[0];
+    const efforts = [...rawEfforts].sort((a, b) => effortRank(a) - effortRank(b));
+    result.set(baseSlug, {
+      efforts,
+      defaultEffort: firstEffort || (efforts.includes(DEFAULT_ANTIGRAVITY_EFFORT) ? DEFAULT_ANTIGRAVITY_EFFORT : efforts[0]),
+    });
+  }
+  return result;
+};
+
+/**
  * Converts a `session/new` response plus per-model probed `thought_level`
  * configs into Durango Code's Antigravity model catalog entries.
  *
  * When `configOptions` has a `model` select option, each model gets the exact
  * `reasoningEfforts` and `defaultReasoningEffort` observed from its own
- * `thought_level` config option. On older `agy` builds that only publish flat
- * `models.availableModels`, falls back to `fallbackGroupRows`.
+ * `thought_level` config option (or derived from flat `models.availableModels`
+ * variants when already advertised). On older `agy` builds that only publish
+ * flat `models.availableModels`, falls back to `fallbackGroupRows`.
  */
 export const buildAntigravityModelsFromAcpProbe = (
   sessionSetup,
@@ -438,6 +478,7 @@ export const buildAntigravityModelsFromAcpProbe = (
   const available = Array.isArray(sessionSetup?.models?.availableModels)
     ? sessionSetup.models.availableModels
     : [];
+  const derivedThinkingByModel = extractAntigravityThinkingLevelsFromAvailableModels(sessionSetup);
   const exactDescriptions = new Map();
   const familyDescriptions = new Map();
   for (const item of available) {
@@ -467,7 +508,7 @@ export const buildAntigravityModelsFromAcpProbe = (
         ? thinkingLevelsByModel.get(slug)
         : slug === modelSelect.currentModel
           ? initialThinking
-          : null;
+          : (derivedThinkingByModel.get(slug) ?? null);
 
       return {
         id: `antigravity:${slug}`,
@@ -698,6 +739,7 @@ export const probeAntigravityModelsOverAcp = async ({
 
       const modelSelect = extractAntigravityModelSelectConfig(sessionSetup.configOptions);
       const thinkingLevelsByModel = new Map();
+      const derivedThinkingByModel = extractAntigravityThinkingLevelsFromAvailableModels(sessionSetup);
 
       if (modelSelect && modelSelect.entries.length > 0) {
         if (modelSelect.currentModel) {
@@ -709,18 +751,23 @@ export const probeAntigravityModelsOverAcp = async ({
         for (const entry of modelSelect.entries) {
           if (isClosed() || generation !== antigravityAuthGeneration) return [];
           if (entry.value === modelSelect.currentModel) continue;
+          // Reuse complete `<slug>-<effort>` families already advertised in
+          // `session/new`'s `models.availableModels` to avoid redundant
+          // sequential model-switch RPCs during catalog discovery.
+          if (derivedThinkingByModel.has(entry.value)) {
+            thinkingLevelsByModel.set(entry.value, derivedThinkingByModel.get(entry.value));
+            continue;
+          }
           const switched = await rpc('session/set_config_option', {
             sessionId,
             configId: 'model',
             value: entry.value,
           });
-          if (
-            isClosed() ||
-            generation !== antigravityAuthGeneration ||
-            switched.error ||
-            !Array.isArray(switched.result?.configOptions)
-          ) {
-            return [];
+          if (isClosed() || generation !== antigravityAuthGeneration) return [];
+          // Tolerate single-model switch errors (e.g. temporarily unavailable or
+          // plan-restricted entries) instead of discarding the entire ACP catalog.
+          if (switched.error || !Array.isArray(switched.result?.configOptions)) {
+            continue;
           }
           thinkingLevelsByModel.set(
             entry.value,

@@ -5,8 +5,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   ACP_MAX_IMAGE_BYTES,
+  ACP_MAX_PDF_BYTES,
   ACP_MAX_TEXT_BYTES,
   ACP_MAX_TOTAL_BYTES,
+  ACP_MAX_VIDEO_BYTES,
   buildAcpPromptBlocks,
   normalizeMimeType,
   resolveAttachmentMimeType,
@@ -360,6 +362,75 @@ try {
   assert.equal(overTotalBlocks[0].text, 'Over 50M');
   assert.equal(overTotalBlocks[1].type, 'resource_link');
   assert.equal(overTotalBlocks[1].size, ACP_MAX_TOTAL_BYTES + 1);
+
+  // 8. Multimodal embeddedMedia (agy 1.6.x): embeds valid PDFs and video clips as base64
+  // resource blobs within caps, while falling back to resource_link for invalid/oversized files.
+  const embeddedPdfBlocks = await buildAcpPromptBlocks(
+    'Read inline PDF',
+    [{ path: pdfPath, name: 'Architecture Spec.pdf', mimeType: 'application/pdf' }],
+    { image: true, audio: true, embeddedContext: true, embeddedMedia: true }
+  );
+  assert.deepEqual(embeddedPdfBlocks, [
+    { type: 'text', text: 'Read inline PDF' },
+    {
+      type: 'resource',
+      resource: {
+        uri: pathToFileURL(pdfPath).href,
+        mimeType: 'application/pdf',
+        blob: pdfBytes.toString('base64'),
+      },
+    },
+  ]);
+
+  const badPdfPath = path.join(dir, 'not-a-pdf.pdf');
+  await fs.writeFile(badPdfPath, Buffer.from('plain text masquerading as pdf', 'utf8'));
+  const badPdfBlocks = await buildAcpPromptBlocks(
+    'Fallback bad PDF',
+    [{ path: badPdfPath, mimeType: 'application/pdf' }],
+    { embeddedContext: true, embeddedMedia: true }
+  );
+  assert.equal(badPdfBlocks[1].type, 'resource_link');
+
+  const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+  const mp4Path = path.join(dir, 'demo.mp4');
+  await fs.writeFile(mp4Path, mp4Bytes);
+  const videoEmbedded = await buildAcpPromptBlocks(
+    'Watch clip',
+    [{ path: mp4Path }],
+    { embeddedContext: true, embeddedMedia: true }
+  );
+  assert.deepEqual(videoEmbedded, [
+    { type: 'text', text: 'Watch clip' },
+    {
+      type: 'resource',
+      resource: {
+        uri: pathToFileURL(mp4Path).href,
+        mimeType: 'video/mp4',
+        blob: mp4Bytes.toString('base64'),
+      },
+    },
+  ]);
+
+  const videoLinkOnly = await buildAcpPromptBlocks(
+    'Link clip',
+    [{ path: mp4Path }],
+    { embeddedContext: true }
+  );
+  assert.equal(videoLinkOnly[1].type, 'resource_link');
+  assert.equal(videoLinkOnly[1].mimeType, 'video/mp4');
+
+  const oversizeVideoPath = path.join(dir, 'huge.mp4');
+  const oversizeVideoHandle = await fs.open(oversizeVideoPath, 'w');
+  await oversizeVideoHandle.truncate(ACP_MAX_VIDEO_BYTES + 1);
+  await oversizeVideoHandle.close();
+  const oversizeVideoBlocks = await buildAcpPromptBlocks(
+    'Oversize clip',
+    [{ path: oversizeVideoPath }],
+    { embeddedContext: true, embeddedMedia: true }
+  );
+  assert.equal(oversizeVideoBlocks[1].type, 'resource_link');
+  assert.equal(oversizeVideoBlocks[1].size, ACP_MAX_VIDEO_BYTES + 1);
+  assert.ok(ACP_MAX_PDF_BYTES > 0);
 
   console.log('ok  ACP prompt blocks & cross-provider MIME normalization tests passed');
 } finally {

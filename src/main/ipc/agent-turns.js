@@ -1833,6 +1833,24 @@ export function registerAgentTurnIpc({
                 ...(input.spawnedSubagent || input.aside
                   ? {}
                   : { onUserInput: emitDriverUserInput }),
+                onStats: (stats) => {
+                  if (!stats || finalized) return;
+                  runStats = stats;
+                  if (!input.aside) {
+                    emitAgentEvent(event.sender, {
+                      runId,
+                      threadId: input.threadId,
+                      type: 'turn-stats',
+                      stats,
+                    });
+                  }
+                },
+                onPlanTier: (_tier, meta) => {
+                  if (meta?.changed) {
+                    invalidateAgentModelsCache();
+                    void getAgentModels({ fresh: true }).catch(() => {});
+                  }
+                },
                 onTurnEnd: finishDriverWithStats(antigravityStatsFromPromptResult),
               },
             })

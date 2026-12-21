@@ -5114,6 +5114,310 @@ await check('unit + fake: Antigravity systemPromptAppend injects on-demand MCP a
   );
 });
 
+await check('shared --process-per-session router multiplexes threads, deduplicates initialize, and isolates stop/close', async () => {
+  let spawns = 0;
+  let kills = 0;
+  let initCalls = 0;
+  let routerChild = null;
+  const closedSessionIds = [];
+
+  const makeRouterChild = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    let nextSess = 1;
+    child.stdin = {
+      write: (line) => {
+        const msg = JSON.parse(line);
+        queueMicrotask(() => {
+          if (msg.method === 'initialize') {
+            initCalls += 1;
+            child.stdout.emit(
+              'data',
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { agentInfo: { version: '1.6.1' }, agentCapabilities: {} },
+              })}\n`
+            );
+          } else if (msg.method === 'session/new') {
+            const sid = `mux-s-${nextSess++}`;
+            child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } })}\n`);
+          } else if (msg.method === 'session/close') {
+            closedSessionIds.push(msg.params?.sessionId);
+            child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+          }
+        });
+        return true;
+      },
+    };
+    routerChild = child;
+    return child;
+  };
+
+  const manager = createAntigravitySessionManager({
+    spawnProcess: () => {
+      spawns += 1;
+      return makeRouterChild();
+    },
+    terminateProcess: async (child) => {
+      kills += 1;
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    },
+    idleTimeoutMs: 60_000,
+  });
+
+  const args = ['agy', 'acp', '--process-per-session', '--dangerously-skip-permissions'];
+  const leaseA = await manager.acquire({ threadId: 'mux-a', cwd: '/ws/a', accessMode: 'full-access', commandArgs: args });
+  const leaseB = await manager.acquire({ threadId: 'mux-b', cwd: '/ws/b', accessMode: 'full-access', commandArgs: args });
+
+  assert.equal(spawns, 1, 'compatible --process-per-session threads share one front router');
+  assert.equal(manager.snapshot().routerCount, 1);
+  assert.equal(leaseA.child.socket, true, 'pooled session exposes a virtual child');
+  assert.equal(leaseB.child.socket, true);
+
+  const recvA = [];
+  const recvB = [];
+  leaseA.attachHandlers({ onMessage: (m) => recvA.push(m) });
+  leaseB.attachHandlers({ onMessage: (m) => recvB.push(m) });
+
+  // Concurrent initialize calls coalesce into a single router RPC.
+  const idInitA = leaseA.nextRequestId();
+  const idInitB = leaseB.nextRequestId();
+  leaseA.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: idInitA, method: 'initialize', params: {} })}\n`);
+  leaseB.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: idInitB, method: 'initialize', params: {} })}\n`);
+  await tick(20);
+  assert.equal(initCalls, 1, 'initialize is sent only once per shared router');
+  assert.equal(recvA.find((m) => m.id === idInitA)?.result?.agentInfo?.version, '1.6.1');
+  assert.equal(recvB.find((m) => m.id === idInitB)?.result?.agentInfo?.version, '1.6.1');
+  leaseA.entry.initialized = { agentVersion: '1.6.1', agentCapabilities: {} };
+  leaseB.entry.initialized = { agentVersion: '1.6.1', agentCapabilities: {} };
+
+  // Create two distinct sessions and verify session/update demultiplexing.
+  const idNewA = leaseA.nextRequestId();
+  const idNewB = leaseB.nextRequestId();
+  leaseA.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: idNewA, method: 'session/new', params: { cwd: '/ws/a' } })}\n`);
+  leaseB.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: idNewB, method: 'session/new', params: { cwd: '/ws/b' } })}\n`);
+  await tick(20);
+  const sidA = recvA.find((m) => m.id === idNewA)?.result?.sessionId;
+  const sidB = recvB.find((m) => m.id === idNewB)?.result?.sessionId;
+  assert.ok(sidA && sidB && sidA !== sidB);
+  leaseA.entry.sessionId = sidA;
+  leaseB.entry.sessionId = sidB;
+
+  routerChild.stdout.emit(
+    'data',
+    `${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sidA, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'for-A' } } } })}\n`
+  );
+  routerChild.stdout.emit(
+    'data',
+    `${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sidB, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'for-B' } } } })}\n`
+  );
+  assert.equal(recvA.some((m) => m.params?.update?.content?.text === 'for-A'), true);
+  assert.equal(recvA.some((m) => m.params?.update?.content?.text === 'for-B'), false);
+  assert.equal(recvB.some((m) => m.params?.update?.content?.text === 'for-B'), true);
+  assert.equal(recvB.some((m) => m.params?.update?.content?.text === 'for-A'), false);
+
+  // Stopping/closing thread A closes only session A and leaves thread B & router alive.
+  await manager.disposeThread('mux-a');
+  assert.deepEqual(closedSessionIds, [sidA]);
+  assert.equal(kills, 0, 'router stays alive while sibling thread B is still attached');
+  assert.equal(manager.snapshot().routerCount, 1);
+
+  // Closing the last thread tears down the router cleanly.
+  await manager.disposeThread('mux-b');
+  assert.deepEqual(closedSessionIds, [sidA, sidB]);
+  assert.equal(kills, 1, 'router terminates once its last session closes');
+  assert.equal(manager.snapshot().routerCount, 0);
+});
+
+await check('ACP model probe: skips redundant set_config_option via availableModels and tolerates per-model switch errors', async () => {
+  const switchedModels = [];
+  const models = await probeAntigravityModelsOverAcp({
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stderr.resume = () => {};
+      child.stdin = {
+        write: (line) => {
+          const msg = JSON.parse(line);
+          queueMicrotask(() => {
+            if (msg.method === 'initialize') {
+              child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentInfo: { version: '1.6.1' } } })}\n`);
+            } else if (msg.method === 'session/new') {
+              child.stdout.emit(
+                'data',
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    sessionId: 'probe-fast-1',
+                    models: {
+                      availableModels: [
+                        { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+                        { modelId: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+                        { modelId: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)' },
+                        { modelId: 'gemini-4-carbon-high', name: 'Gemini Carbon (High)' },
+                        { modelId: 'gemini-4-carbon-low', name: 'Gemini Carbon (Low)' },
+                      ],
+                    },
+                    configOptions: [
+                      {
+                        id: 'model',
+                        category: 'model',
+                        type: 'select',
+                        currentValue: 'gemini-4-neon',
+                        options: [
+                          { value: 'gemini-4-neon', name: 'Gemini Neon' },
+                          { value: 'gemini-4-carbon', name: 'Gemini Carbon' },
+                          { value: 'restricted-model', name: 'Restricted Model' },
+                        ],
+                      },
+                      {
+                        id: 'thought_level',
+                        category: 'thought_level',
+                        type: 'select',
+                        currentValue: 'high',
+                        options: [{ value: 'high' }, { value: 'xhigh' }],
+                      },
+                    ],
+                  },
+                })}\n`
+              );
+            } else if (msg.method === 'session/set_config_option') {
+              switchedModels.push(msg.params?.value);
+              child.stdout.emit(
+                'data',
+                `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'restricted' } })}\n`
+              );
+            } else if (msg.method === 'session/close') {
+              child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+            }
+          });
+          return true;
+        },
+      };
+      return child;
+    },
+    terminateProcess: async () => {},
+    removeSessionFiles: async () => {},
+    fallbackGroupRows: groupAntigravityModelRows,
+  });
+
+  assert.deepEqual(
+    switchedModels,
+    ['restricted-model'],
+    'skips redundant set_config_option for families already present in availableModels'
+  );
+  assert.equal(models.length, 3, 'per-model switch error does not discard the whole ACP catalog');
+  assert.deepEqual(models[1].reasoningEfforts, ['low', 'medium', 'high']);
+  assert.equal(models[1].defaultReasoningEffort, 'medium', 'preserves first-listed default effort from availableModels');
+  clearCachedAntigravityAcpInfo();
+});
+
+await check('fake: live usage_update emits onStats mid-turn and turnUsage metadata populates prompt stats', async () => {
+  const fromTurnUsage = antigravityStatsFromPromptResult({
+    _meta: {
+      antigravity: {
+        turnUsage: {
+          inputTokens: 1200,
+          outputTokens: 350,
+          cachedReadTokens: 800,
+          thoughtTokens: 150,
+        },
+      },
+    },
+    contextTokens: 4000,
+    contextWindow: 1000000,
+  });
+  assert.deepEqual(fromTurnUsage, {
+    inputTokens: 1200,
+    outputTokens: 350,
+    cachedReadTokens: 800,
+    reasoningTokens: 150,
+    totalTokens: 2500,
+    contextTokens: 4000,
+    contextWindow: 1000000,
+  });
+
+  const liveStats = [];
+  const pLive = deferred();
+  const child = new EventEmitter();
+  child.stdin = { write: () => true };
+  let capturedDriver = null;
+  const sent = [];
+  child.stdin.write = (line) => {
+    const msg = JSON.parse(line);
+    sent.push(msg);
+    if (msg.id !== undefined && msg.method) {
+      queueMicrotask(async () => {
+        let result = {};
+        if (msg.method === 'initialize') {
+          result = {
+            agentInfo: { version: '1.6.1' },
+            agentCapabilities: {
+              promptCapabilities: { image: true, audio: true, embeddedContext: true },
+              _meta: { antigravity: { turnUsage: true } },
+            },
+          };
+        } else if (msg.method === 'session/new') {
+          result = { sessionId: 'sess-live-stats' };
+        } else if (msg.method === 'session/prompt') {
+          result = await pLive.promise;
+        }
+        capturedDriver.handleMessage({ jsonrpc: '2.0', id: msg.id, result });
+      });
+    }
+    return true;
+  };
+  let endedStats = null;
+  capturedDriver = createAntigravityAcpDriver({
+    child,
+    cwd: fakeWorkspace,
+    model: { slug: 'gemini-4-neon', reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'high' },
+    promptText: 'hi',
+    accessMode: 'full-access',
+    callbacks: {
+      onSessionId: () => {},
+      onReasoning: () => {},
+      onText: () => {},
+      onActivity: () => {},
+      onStats: (stats) => liveStats.push(stats),
+      onTurnEnd: (res) => {
+        endedStats = antigravityStatsFromPromptResult(res);
+      },
+      onFatal: () => {},
+    },
+  });
+  void capturedDriver.start();
+  await tick(20);
+  capturedDriver.handleMessage({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: 'sess-live-stats',
+      update: { sessionUpdate: 'usage_update', used: 24500, size: 1000000 },
+    },
+  });
+  assert.equal(liveStats.length, 1, 'emits live stats mid-turn on usage_update');
+  assert.equal(liveStats[0].contextTokens, 24500);
+  assert.equal(liveStats[0].contextWindow, 1000000);
+  pLive.resolve({
+    stopReason: 'end_turn',
+    _meta: { antigravity: { turnUsage: { inputTokens: 500, outputTokens: 100 } } },
+  });
+  await tick(20);
+  assert.equal(endedStats?.inputTokens, 500);
+  assert.equal(endedStats?.outputTokens, 100);
+  assert.equal(endedStats?.contextTokens, 24500);
+});
+
 if (process.env.AGY_LIVE === '1') {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-driver-')));
   const workspace = path.join(root, 'ws');

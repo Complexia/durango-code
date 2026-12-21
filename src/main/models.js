@@ -467,6 +467,16 @@ export const antigravityFallbackModels = [
     favorite: true,
   },
   {
+    id: 'antigravity:gemini-pro-orchestrator',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Orchestrator (Carbon)',
+    slug: 'gemini-pro-orchestrator',
+    command: 'agy',
+    shortcut: '⌘6',
+    favorite: false,
+  },
+  {
     id: 'antigravity:claude-sonnet-5-5',
     providerId: 'antigravity',
     providerLabel: 'Antigravity',
@@ -475,7 +485,7 @@ export const antigravityFallbackModels = [
     command: 'agy',
     reasoningEfforts: ['low', 'medium', 'high'],
     defaultReasoningEffort: 'high',
-    shortcut: '⌘6',
+    shortcut: '⌘7',
     favorite: false,
   },
   {
@@ -487,7 +497,7 @@ export const antigravityFallbackModels = [
     command: 'agy',
     reasoningEfforts: ['low', 'medium', 'high'],
     defaultReasoningEffort: 'high',
-    shortcut: '⌘7',
+    shortcut: '⌘8',
     favorite: false,
   },
 ];

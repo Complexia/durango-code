@@ -101,8 +101,11 @@ export const providerUpdaterConfigs = [
     updateCommands: [['update']],
     verifyAfterUpdate: true,
     // Sign-in is agy's paste-the-code flow (startAntigravityLogin), not a
-    // detached login command.
-    statusCommand: ['models'],
+    // detached login command. `agy login --status` checks local auth state
+    // without fetching the model catalog; fall back to `agy models` on older
+    // CLI builds that lack `login --status`.
+    statusCommand: ['login', '--status'],
+    statusFallbackCommand: ['models'],
   },
   {
     id: 'fx',
@@ -713,9 +716,10 @@ export const parseProviderAuthStatusOutput = (
 
   if (failed) {
     const message = String(errorMessage || output).trim();
-    const unauthenticated = /unauth|not logged|not authenticated|login required|sign in required/i.test(
-      message
-    );
+    const unauthenticated =
+      /unauth|not logged|not signed in|not authenticated|no active (?:sign-?in|session|account)|login required|sign in required|please sign in/i.test(
+        message
+      );
     return {
       authenticated: unauthenticated ? false : null,
       status: unauthenticated ? 'unauthenticated' : 'error',
@@ -773,7 +777,35 @@ export const parseProviderAuthStatusOutput = (
   }
 
   if (config.id === 'antigravity') {
-    const rows = parseAntigravityModelRows(output);
+    const cleanOutput = output.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+    const firstLine =
+      cleanOutput
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => Boolean(line) && !/^Fetching/i.test(line)) || '';
+    const explicitlySignedOut =
+      /\b(?:not signed in|not logged in|unauthenticated|no active (?:sign-?in|session|account)|login required|sign in required|please sign in)\b/i.test(
+        cleanOutput
+      );
+    if (explicitlySignedOut) {
+      return {
+        authenticated: false,
+        status: 'unauthenticated',
+        label: 'Not signed in',
+        detail: firstLine || 'Not signed in to Antigravity.',
+      };
+    }
+    const explicitlySignedIn =
+      !failed && /\b(?:signed in|logged in)\b/i.test(cleanOutput);
+    if (explicitlySignedIn) {
+      return {
+        authenticated: true,
+        status: 'authenticated',
+        label: 'Signed in',
+        detail: firstLine || 'Signed in',
+      };
+    }
+    const rows = parseAntigravityModelRows(cleanOutput);
     const ready = rows.length > 0;
     return {
       authenticated: ready,
@@ -781,7 +813,7 @@ export const parseProviderAuthStatusOutput = (
       label: ready ? 'Signed in' : 'Not signed in',
       detail: ready
         ? `Signed in — ${rows.length} model${rows.length === 1 ? '' : 's'} available`
-        : output.split(/\r?\n/).find((line) => line.trim() && !/^Fetching/i.test(line)) || output,
+        : firstLine || cleanOutput,
     };
   }
 
@@ -841,25 +873,51 @@ export const getProviderAuthStatus = async (config) => {
     };
   }
 
-  try {
-    // Run the resolved Claude binary directly on POSIX so shell profile noise
-    // (`~/.zprofile` / `~/.zshrc`) cannot mix into `claude auth status` JSON.
-    const { stdout, stderr } =
-      config.id === 'claude' && process.platform !== 'win32'
-        ? await execFileAsync(commandPath, config.statusCommand, {
-            timeout: 15000,
-            env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
-          })
-        : await runProviderCommand([config.command, ...config.statusCommand], 15000);
-    return parseProviderAuthStatusOutput(config, { stdout, stderr });
-  } catch (error) {
-    return parseProviderAuthStatusOutput(config, {
-      stdout: typeof error?.stdout === 'string' ? error.stdout : '',
-      stderr: typeof error?.stderr === 'string' ? error.stderr : '',
-      failed: true,
-      errorMessage: getProcessErrorMessage(error),
-    });
+  const runStatusArgs = async (args) => {
+    try {
+      // Run the resolved Claude binary directly on POSIX so shell profile noise
+      // (`~/.zprofile` / `~/.zshrc`) cannot mix into `claude auth status` JSON.
+      const { stdout, stderr } =
+        config.id === 'claude' && process.platform !== 'win32'
+          ? await execFileAsync(commandPath, args, {
+              timeout: 15000,
+              env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+            })
+          : await runProviderCommand([config.command, ...args], 15000);
+      return { ok: true, stdout, stderr, errorMessage: '' };
+    } catch (error) {
+      return {
+        ok: false,
+        stdout: typeof error?.stdout === 'string' ? error.stdout : '',
+        stderr: typeof error?.stderr === 'string' ? error.stderr : '',
+        errorMessage: getProcessErrorMessage(error),
+      };
+    }
+  };
+
+  const primary = await runStatusArgs(config.statusCommand);
+  if (!primary.ok && Array.isArray(config.statusFallbackCommand) && config.statusFallbackCommand.length > 0) {
+    const combinedError = `${primary.stdout}\n${primary.stderr}\n${primary.errorMessage}`;
+    const unsupportedStatusCommand =
+      /unknown (?:flag|option|subcommand|command)|unrecognized (?:flag|option|subcommand|command)|flag provided but not defined|unexpected argument/i.test(
+        combinedError
+      );
+    if (unsupportedStatusCommand) {
+      const fallback = await runStatusArgs(config.statusFallbackCommand);
+      return parseProviderAuthStatusOutput(config, {
+        stdout: fallback.stdout,
+        stderr: fallback.stderr,
+        failed: !fallback.ok,
+        errorMessage: fallback.errorMessage,
+      });
+    }
   }
+  return parseProviderAuthStatusOutput(config, {
+    stdout: primary.stdout,
+    stderr: primary.stderr,
+    failed: !primary.ok,
+    errorMessage: primary.errorMessage,
+  });
 };
 
 export const normalizeEnabledProviderIds = (input) => {

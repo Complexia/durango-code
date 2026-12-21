@@ -263,6 +263,7 @@ export const ANTIGRAVITY_BUILTIN_FALLBACK: SlashCommandInfo[] = [
   { name: 'compact', description: 'Summarize this conversation to free up context window', argumentHint: '' },
   { name: 'goal', description: 'Run a native Antigravity goal until the objective is achieved', argumentHint: '<objective>' },
   { name: 'plan', description: 'Plan the approach step-by-step before editing', argumentHint: '<task>' },
+  { name: 'usage', description: 'Show live session context usage, token counts, and account quota', argumentHint: '' },
 ];
 
 // Claude commands hidden on SDK threads because Orion overrides them with its
