@@ -3321,6 +3321,8 @@ type OrionCodexBrowserIntegrationStatus = {
         forkSession?: boolean;
         /** Orion's general instructions, appended to the CLI's system prompt at spawn. */
         generalInstructions?: string;
+        /** Mount-scoped client id for targeted terminal:data delivery. */
+        clientId?: string;
       }) => Promise<{
         ok: boolean;
         /** True when an already-running PTY was reattached instead of spawned. */
@@ -3336,6 +3338,7 @@ type OrionCodexBrowserIntegrationStatus = {
         exitCode?: number | null;
         error?: string;
       }>;
+      terminalDetach: (input: { threadId: string; clientId?: string }) => void;
       terminalInput: (input: { threadId: string; data: string }) => Promise<boolean>;
       terminalResize: (input: { threadId: string; cols: number; rows: number }) => Promise<boolean>;
       terminalSendPrompt: (input: { threadId: string; text: string }) => Promise<{ ok: boolean; error?: string }>;

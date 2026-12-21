@@ -175,15 +175,65 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
 }) => {
   const { cols, rows } = splitGridShape(paneCount);
   const gridRef = useRef<HTMLDivElement | null>(null);
+  const colHandleRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const rowHandleRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const cleanupDragRef = useRef<((restoreCommitted?: boolean) => void) | null>(null);
   const [colRatios, setColRatios] = useState<number[] | null>(null);
   const [rowRatios, setRowRatios] = useState<number[] | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<string | null>(null);
 
+  const applyHandleDomRatios = useCallback((axis: 'col' | 'row', ratios: number[]) => {
+    const count = ratios.length;
+    if (count <= 1) return;
+    const handles = axis === 'col' ? colHandleRefs.current : rowHandleRefs.current;
+    const totalGaps = (count - 1) * SPLIT_GAP_PX;
+    let cum = 0;
+    for (let i = 0; i < count - 1; i += 1) {
+      cum += ratios[i];
+      const el = handles[i];
+      if (!el) continue;
+      const pos = `calc(${SPLIT_PADDING_PX}px + (100% - ${SPLIT_PADDING_PX * 2 + totalGaps}px) * ${cum} + ${i * SPLIT_GAP_PX}px)`;
+      if (axis === 'col') el.style.left = pos;
+      else el.style.top = pos;
+      el.setAttribute('aria-valuenow', String(Math.round(ratios[i] * 100)));
+    }
+  }, []);
+
+  const clearImperativeGridStyles = useCallback((axis?: 'col' | 'row') => {
+    const grid = gridRef.current;
+    if (!grid) return;
+    if (!axis || axis === 'col') grid.style.gridTemplateColumns = '';
+    if (!axis || axis === 'row') grid.style.gridTemplateRows = '';
+  }, []);
+
+  const resetRatios = useCallback(
+    (axis: 'col' | 'row') => {
+      cleanupDragRef.current?.(false);
+      clearImperativeGridStyles(axis);
+      if (axis === 'col') {
+        if (cols > 1) applyHandleDomRatios('col', equalRatios(cols));
+        setColRatios(null);
+      } else {
+        if (rows > 1) applyHandleDomRatios('row', equalRatios(rows));
+        setRowRatios(null);
+      }
+      setDraggingHandle(null);
+    },
+    [applyHandleDomRatios, clearImperativeGridStyles, cols, rows]
+  );
+
   // Reset custom proportions when the grid shape changes.
   useEffect(() => {
+    cleanupDragRef.current?.(false);
+    clearImperativeGridStyles();
+    if (cols > 1) applyHandleDomRatios('col', equalRatios(cols));
+    if (rows > 1) applyHandleDomRatios('row', equalRatios(rows));
+    setDraggingHandle(null);
     setColRatios(null);
     setRowRatios(null);
-  }, [cols, rows]);
+  }, [applyHandleDomRatios, clearImperativeGridStyles, cols, rows]);
+
+  useEffect(() => () => cleanupDragRef.current?.(false), []);
 
   const activeColRatios = cols > 1 ? (colRatios && colRatios.length === cols ? colRatios : equalRatios(cols)) : null;
   const activeRowRatios = rows > 1 ? (rowRatios && rowRatios.length === rows ? rowRatios : equalRatios(rows)) : null;
@@ -195,6 +245,8 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
       if (!grid) return;
       event.preventDefault();
       event.stopPropagation();
+      cleanupDragRef.current?.(true);
+
       const rect = grid.getBoundingClientRect();
       const startPos = axis === 'col' ? event.clientX : event.clientY;
       const count = axis === 'col' ? cols : rows;
@@ -208,25 +260,62 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
       document.body.style.cursor = axis === 'col' ? 'col-resize' : 'row-resize';
       document.body.style.userSelect = 'none';
 
+      // Apply grid tracks and resizer handle positions directly via DOM refs in
+      // rAF during drag, committing React state once on pointerup so split panes
+      // never re-render at 60-120 Hz while dragging.
+      let latestRatios = startRatios;
+      let dragRaf = 0;
+      const applyDomRatios = (ratios: number[]) => {
+        const template = ratios.map((ratio) => `minmax(0, ${ratio}fr)`).join(' ');
+        if (axis === 'col') grid.style.gridTemplateColumns = template;
+        else grid.style.gridTemplateRows = template;
+        applyHandleDomRatios(axis, ratios);
+      };
+
       const onPointerMove = (moveEvent: PointerEvent) => {
         const delta = ((axis === 'col' ? moveEvent.clientX : moveEvent.clientY) - startPos) / totalSpan;
-        const next = adjustSplitRatios(startRatios, index, delta);
-        if (axis === 'col') setColRatios(next);
-        else setRowRatios(next);
+        latestRatios = adjustSplitRatios(startRatios, index, delta);
+        if (dragRaf) return;
+        dragRaf = window.requestAnimationFrame(() => {
+          dragRaf = 0;
+          applyDomRatios(latestRatios);
+        });
       };
-      const onPointerUp = () => {
-        setDraggingHandle(null);
+      const teardown = (commit: boolean, restoreCommitted = true) => {
+        if (dragRaf) {
+          window.cancelAnimationFrame(dragRaf);
+          dragRaf = 0;
+        }
+        cleanupDragRef.current = null;
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         window.removeEventListener('pointercancel', onPointerUp);
+        if (commit) {
+          applyDomRatios(latestRatios);
+          if (axis === 'col') setColRatios(latestRatios);
+          else setRowRatios(latestRatios);
+          setDraggingHandle(null);
+        } else if (restoreCommitted) {
+          // Restore prior committed ratios (and handle positions/aria) when a
+          // drag is superseded on the same grid shape.
+          const committed = axis === 'col' ? colRatios : rowRatios;
+          if (committed && committed.length === count) {
+            applyDomRatios(committed);
+          } else {
+            clearImperativeGridStyles(axis);
+            applyHandleDomRatios(axis, equalRatios(count));
+          }
+        }
       };
+      const onPointerUp = () => teardown(true);
+      cleanupDragRef.current = (restoreCommitted = true) => teardown(false, restoreCommitted);
       window.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerUp);
     },
-    [activeColRatios, activeRowRatios, cols, rows]
+    [activeColRatios, activeRowRatios, applyHandleDomRatios, clearImperativeGridStyles, colRatios, cols, rowRatios, rows]
   );
 
   const nudgeRatio = useCallback(
@@ -266,6 +355,9 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
           return (
             <div
               key={handleId}
+              ref={(el) => {
+                colHandleRefs.current[index] = el;
+              }}
               role="separator"
               aria-orientation="vertical"
               aria-label={`Resize split columns ${index + 1} and ${index + 2}`}
@@ -277,7 +369,7 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
               style={{ left }}
               title="Drag to resize panes (double-click to reset)"
               onPointerDown={(event) => startDrag('col', index, event)}
-              onDoubleClick={() => setColRatios(null)}
+              onDoubleClick={() => resetRatios('col')}
               onKeyDown={(event) => {
                 if (event.key === 'ArrowLeft') {
                   event.preventDefault();
@@ -287,7 +379,7 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
                   nudgeRatio('col', index, 0.04);
                 } else if (event.key === 'Home' || event.key === '0') {
                   event.preventDefault();
-                  setColRatios(null);
+                  resetRatios('col');
                 }
               }}
             />
@@ -302,6 +394,9 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
           return (
             <div
               key={handleId}
+              ref={(el) => {
+                rowHandleRefs.current[index] = el;
+              }}
               role="separator"
               aria-orientation="horizontal"
               aria-label={`Resize split rows ${index + 1} and ${index + 2}`}
@@ -313,7 +408,7 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
               style={{ top }}
               title="Drag to resize rows (double-click to reset)"
               onPointerDown={(event) => startDrag('row', index, event)}
-              onDoubleClick={() => setRowRatios(null)}
+              onDoubleClick={() => resetRatios('row')}
               onKeyDown={(event) => {
                 if (event.key === 'ArrowUp') {
                   event.preventDefault();
@@ -323,7 +418,7 @@ export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.React
                   nudgeRatio('row', index, 0.04);
                 } else if (event.key === 'Home' || event.key === '0') {
                   event.preventDefault();
-                  setRowRatios(null);
+                  resetRatios('row');
                 }
               }}
             />

@@ -1,8 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebglAddon } from '@xterm/addon-webgl';
 import { RotateCcw, Sparkles } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
+
+// Replay large scrollback snapshots in slices yielded via requestAnimationFrame
+// so reattaching a 400 KB terminal does not stall the renderer for 100-300 ms.
+const TERMINAL_REPLAY_CHUNK_CHARS = 32 * 1024;
 
 // Embedded terminal hosting the interactive `claude` TUI for a thread
 // ("Claude Code CLI" overlay on the Claude model picker tab). The PTY lives in the main process
@@ -77,6 +82,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     if (!host || !projectPath || !window.orion?.terminalEnsure) return undefined;
 
     let disposed = false;
+    const clientId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `tv-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const term = new Terminal({
       fontSize: 12.5,
       fontFamily:
@@ -89,6 +98,22 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    // Use WebGL rendering when available, falling back cleanly to the DOM
+    // renderer on context loss or unsupported software/headless GPUs.
+    let webglAddon: WebglAddon | null = null;
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        try {
+          addon.dispose();
+        } catch {}
+        if (webglAddon === addon) webglAddon = null;
+      });
+      term.loadAddon(addon);
+      webglAddon = addon;
+    } catch {
+      webglAddon = null;
+    }
     terminalRef.current = term;
     try {
       fit.fit();
@@ -96,10 +121,17 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       // host not measurable yet; the ResizeObserver below will fit it
     }
 
-    // Events arriving before the ensure snapshot resolves are queued and
-    // replayed after it, dropping the ones the snapshot already covers.
+    // Events arriving before the ensure snapshot finishes replaying are queued
+    // and applied afterward, dropping any already covered by the snapshot.
     let attached = false;
     let ensureAttempt = 0;
+    let replayRaf = 0;
+    const cancelReplay = () => {
+      if (replayRaf) {
+        window.cancelAnimationFrame(replayRaf);
+        replayRaf = 0;
+      }
+    };
     const pending: Array<{ data: string; seq: number }> = [];
     let pendingExit: { exitCode: number | null } | null = null;
     const offData = window.orion.onTerminalData?.((event) => {
@@ -121,9 +153,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       forkSession?: boolean;
     }) => {
       const attempt = ++ensureAttempt;
+      cancelReplay();
       // Every respawn has the same invoke-vs-push ordering race as the initial
-      // mount. Queue its events until the matching snapshot arrives so output
-      // included in that snapshot is never written twice.
+      // mount. Queue its events until the matching snapshot finishes replaying
+      // so output included in that snapshot is never written twice.
       attached = false;
       pending.length = 0;
       pendingExit = null;
@@ -135,6 +168,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         accessMode,
         cols: term.cols,
         rows: term.rows,
+        clientId,
         ...(options.fresh ? { fresh: true } : {}),
         ...(options.restart ? { restart: true } : {}),
         ...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}),
@@ -145,31 +179,88 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           ? { generalInstructions: generalInstructionsRef.current.trim() }
           : {}),
       });
-      if (disposed || attempt !== ensureAttempt) return;
+      if (disposed) {
+        if (result?.ok) window.orion.terminalDetach?.({ threadId, clientId });
+        return;
+      }
+      if (attempt !== ensureAttempt) return;
       if (!result.ok) {
         setError(result.error ?? 'Failed to start the Claude Code terminal.');
         return;
       }
-      // An exit push can beat the invoke reply just like terminal:data can.
-      // Prefer an exit observed during this ensure attempt over the reply's
-      // spawn-time snapshot so a fast failure cannot lose its restart UI.
-      const observedExit = pendingExit;
-      const exited = Boolean(observedExit) || result.exited === true;
-      setExitInfo(
-        observedExit ?? (result.exited ? { exitCode: result.exitCode ?? null } : null)
-      );
-      if (result.snapshot) term.write(result.snapshot);
       const snapshotSeq = result.seq ?? 0;
-      for (const event of pending) {
-        if (event.seq > snapshotSeq) term.write(event.data);
+      const finishAttach = () => {
+        if (disposed || attempt !== ensureAttempt) return;
+        // An exit push can beat the invoke reply or arrive while replaying.
+        const observedExit = pendingExit;
+        const exited = Boolean(observedExit) || result.exited === true;
+        setExitInfo(
+          observedExit ?? (result.exited ? { exitCode: result.exitCode ?? null } : null)
+        );
+        for (const event of pending) {
+          if (event.seq > snapshotSeq) term.write(event.data);
+        }
+        pending.length = 0;
+        pendingExit = null;
+        attached = true;
+        if (exited) return;
+        // The PTY may have spawned at a different size than the fitted view.
+        void window.orion.terminalResize?.({ threadId, cols: term.cols, rows: term.rows });
+        if (focusedRef.current) term.focus();
+      };
+
+      const startReplay = () => {
+        if (disposed || attempt !== ensureAttempt) return;
+        const snapshot = result.snapshot ?? '';
+        if (!snapshot) {
+          finishAttach();
+          return;
+        }
+        if (snapshot.length <= TERMINAL_REPLAY_CHUNK_CHARS) {
+          term.write(snapshot);
+          finishAttach();
+          return;
+        }
+        // Show exit state promptly if already exited while replaying scrollback.
+        if (pendingExit || result.exited) {
+          setExitInfo(
+            pendingExit ?? (result.exited ? { exitCode: result.exitCode ?? null } : null)
+          );
+        }
+        let offset = 0;
+        const writeNextChunk = () => {
+          if (disposed || attempt !== ensureAttempt) return;
+          const end = Math.min(snapshot.length, offset + TERMINAL_REPLAY_CHUNK_CHARS);
+          const slice = snapshot.slice(offset, end);
+          offset = end;
+          if (offset >= snapshot.length) {
+            term.write(slice, () => {
+              finishAttach();
+            });
+          } else {
+            term.write(slice, () => {
+              if (disposed || attempt !== ensureAttempt) return;
+              replayRaf = window.requestAnimationFrame(() => {
+                replayRaf = 0;
+                writeNextChunk();
+              });
+            });
+          }
+        };
+        writeNextChunk();
+      };
+
+      // If `fresh` interrupted an in-flight chunked replay, wait for any
+      // already-buffered xterm writes to drain before clearing the screen.
+      if (options.fresh) {
+        term.write('', () => {
+          if (disposed || attempt !== ensureAttempt) return;
+          term.reset();
+          startReplay();
+        });
+      } else {
+        startReplay();
       }
-      pending.length = 0;
-      pendingExit = null;
-      attached = true;
-      if (exited) return;
-      // The PTY may have spawned at a different size than the fitted view.
-      void window.orion.terminalResize?.({ threadId, cols: term.cols, rows: term.rows });
-      if (focusedRef.current) term.focus();
     };
     ensureRef.current = (options) => void ensure(options);
     void ensure({ resumeSessionId: resumeSessionIdRef.current, forkSession });
@@ -206,12 +297,17 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     return () => {
       disposed = true;
       ensureRef.current = null;
+      cancelReplay();
       if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
       observer.disconnect();
       inputDisposable.dispose();
       offData?.();
       offExit?.();
+      window.orion.terminalDetach?.({ threadId, clientId });
+      webglAddon = null;
       if (terminalRef.current === term) terminalRef.current = null;
+      // Calling term.dispose() disposes loaded addons while `_isDisposed` is
+      // true, avoiding WebglAddon instantiating a throwaway DOM renderer.
       term.dispose();
     };
   }, [threadId, projectPath, accessMode, forkSession]);

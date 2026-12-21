@@ -71,6 +71,68 @@ export function registerTerminalManager({
     session.scrollbackLength = 0;
   };
 
+  // Single manager-level destroyed tracker (at most one listener per
+  // WebContents) so opening many terminals never leaks disposed session
+  // closures or trips MaxListenersExceededWarning.
+  const watchedSenders = new Set();
+  const subscribeTerminalClient = (session, sender, rawClientId) => {
+    if (!session || !sender || typeof sender.send !== 'function') return;
+    if (typeof sender.isDestroyed === 'function' && sender.isDestroyed()) return;
+    if (!session.subscribers) session.subscribers = new Map();
+    session.hasTrackedSubscribers = true;
+    const clientId =
+      typeof rawClientId === 'string' && rawClientId.trim()
+        ? rawClientId.trim().slice(0, 128)
+        : `wc:${sender.id ?? 'default'}`;
+    session.subscribers.set(clientId, sender);
+    if (!watchedSenders.has(sender) && typeof sender.once === 'function') {
+      watchedSenders.add(sender);
+      sender.once('destroyed', () => {
+        watchedSenders.delete(sender);
+        for (const active of terminalSessions.values()) {
+          if (!active?.subscribers) continue;
+          for (const [id, wc] of active.subscribers) {
+            if (wc === sender) active.subscribers.delete(id);
+          }
+        }
+      });
+    }
+  };
+
+  const unsubscribeTerminalClient = (session, sender, rawClientId) => {
+    if (!session?.subscribers) return;
+    const clientId = typeof rawClientId === 'string' && rawClientId.trim() ? rawClientId.trim().slice(0, 128) : '';
+    if (clientId) {
+      session.subscribers.delete(clientId);
+      return;
+    }
+    if (!sender) return;
+    for (const [id, wc] of session.subscribers) {
+      if (wc === sender) session.subscribers.delete(id);
+    }
+  };
+
+  const sendToTerminalSubscribers = (session, channel, payload) => {
+    if (!session?.hasTrackedSubscribers) {
+      sendToAllWindows(channel, payload);
+      return;
+    }
+    if (!session.subscribers || session.subscribers.size === 0) return;
+    const targets = new Set();
+    for (const [id, wc] of session.subscribers) {
+      if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) {
+        session.subscribers.delete(id);
+        continue;
+      }
+      targets.add(wc);
+    }
+    for (const wc of targets) {
+      try {
+        wc.send(channel, payload);
+      } catch {}
+    }
+  };
+
   const flushPendingTerminalData = (threadId, session) => {
     if (session.dataFlushTimer) {
       clearTimeout(session.dataFlushTimer);
@@ -85,7 +147,7 @@ export function registerTerminalManager({
     session.pendingDataChars = 0;
     if (terminalSessions.get(threadId) !== session) return;
     session.seq += 1;
-    sendToAllWindows('terminal:data', { threadId, data, seq: session.seq });
+    sendToTerminalSubscribers(session, 'terminal:data', { threadId, data, seq: session.seq });
   };
 
   const queueTerminalData = (threadId, session, data) => {
@@ -127,6 +189,7 @@ export function registerTerminalManager({
       session.exitedScrollbackTimer = null;
     }
     clearTerminalScrollback(session);
+    session.subscribers?.clear();
     if (!session.exited) {
       let terminating = terminatingTerminalSessions.get(threadId);
       if (!terminating) {
@@ -469,7 +532,7 @@ export function registerTerminalManager({
 
   // Spawn (or reattach to) the thread's claude TUI. Composer-sent prompts let
   // the watcher discover the CLI's persisted session id for restart/resume.
-  ipcMain.handle('terminal:ensure', async (_event, input) => {
+  ipcMain.handle('terminal:ensure', async (event, input) => {
     let hookFiles = null;
     let hookFilesOwnedBySession = false;
     try {
@@ -504,6 +567,7 @@ export function registerTerminalManager({
         session = null;
       }
       if (session) {
+        subscribeTerminalClient(session, event?.sender, input?.clientId);
         flushPendingTerminalData(threadId, session);
         if (!session.exited) {
           sendToAllWindows('terminal:activity', { threadId, kind: 'started' });
@@ -631,9 +695,12 @@ export function registerTerminalManager({
         settingsPath: hookFiles?.settingsPath ?? null,
         signalReadOffset: 0,
         signalWatcher: null,
+        subscribers: new Map(),
+        hasTrackedSubscribers: false,
         exitPromise,
         resolveExit,
       };
+      subscribeTerminalClient(session, event?.sender, input?.clientId);
       hookFilesOwnedBySession = true;
       terminalSessions.set(threadId, session);
       startTerminalSessionWatcher(threadId, session, projectPath);
@@ -716,6 +783,8 @@ export function registerTerminalManager({
           }
         }, TERMINAL_EXITED_SCROLLBACK_TTL_MS);
         session.exitedScrollbackTimer.unref?.();
+        // Broadcast terminal:exit to all windows: App.tsx updates thread status
+        // and completion notifications even when the terminal pane is unmounted.
         sendToAllWindows('terminal:exit', { threadId, exitCode: exitCode ?? null });
       });
 
@@ -735,6 +804,16 @@ export function registerTerminalManager({
         if (hookFiles.settingsPath) void fs.unlink(hookFiles.settingsPath).catch(() => {});
       }
     }
+  });
+
+  // Renderer unmount detaches this mount's subscription so unmounted terminals
+  // stop shipping terminal:data over IPC while scrollback still records in main.
+  ipcMain.on('terminal:detach', (event, input) => {
+    const threadId = typeof input?.threadId === 'string' ? input.threadId : '';
+    if (!threadId) return;
+    const session = terminalSessions.get(threadId);
+    if (!session) return;
+    unsubscribeTerminalClient(session, event?.sender, input?.clientId);
   });
 
   // Raw keystrokes from the embedded xterm.

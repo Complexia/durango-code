@@ -1010,14 +1010,26 @@ const findStreamingCut = (text: string): number => {
   let fenceLen = 0;
   let offset = 0;
   let cut = -1;
+  let lastNonBlankWasList = false;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+    const trimmed = line.trim();
     if (!inFence) {
-      const opener = line.match(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/);
-      if (opener && !(opener[1][0] === '`' && opener[2].includes('`'))) {
+      const opener = line.match(/^( {0,3})(`{3,}|~{3,})([^\r\n]*)$/);
+      if (opener && !(opener[2][0] === '`' && opener[3].includes('`'))) {
         inFence = true;
-        fenceChar = opener[1][0];
-        fenceLen = opener[1].length;
+        fenceChar = opener[2][0];
+        fenceLen = opener[2].length;
+        // Preserve list context across 1-3 space indented fences nested in a list item.
+        if (opener[1].length === 0) lastNonBlankWasList = false;
+      } else if (trimmed !== '') {
+        // Track whether the preceding non-blank block could be an active list
+        // (bullet/ordered item or indented continuation inside a list).
+        if (/^\s*([-*+]\s|\d{1,9}[.)]\s)/.test(line)) {
+          lastNonBlankWasList = true;
+        } else if (!/^(?: {2,}|\t)/.test(line)) {
+          lastNonBlankWasList = false;
+        }
       }
     } else {
       const closer = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
@@ -1025,13 +1037,25 @@ const findStreamingCut = (text: string): number => {
         inFence = false;
       }
     }
-    if (!inFence && i > 0 && line.trim() === '') {
+    if (!inFence && i > 0 && trimmed === '') {
       let next = i + 1;
       while (next < lines.length && lines[next].trim() === '') next += 1;
       // The final line may still be mid-stream; never cut directly before it.
       if (next < lines.length - 1) {
         const opener = lines[next];
-        const continuesPriorBlock = /^(\s{4,}|\s*([-*+]\s|\d{1,9}[.)]\s|>|\|))/.test(opener);
+        // A blank line always terminates a preceding GFM table (`|`) or
+        // blockquote (`>`), and a new list after a non-list block starts fresh.
+        // Preserve 2+ space/tab list continuations, nested list items, ordered
+        // list auto-numbering, and short loose unordered lists (< 4 KiB).
+        const isIndentedContinuation =
+          /^(\s{4,}|\s+([-*+]\s|\d{1,9}[.)]\s))/.test(opener) ||
+          (lastNonBlankWasList && /^(?: {2,}|\t)/.test(opener));
+        const isCol0Unordered = /^[-*+]\s/.test(opener);
+        const isCol0Ordered = /^\d{1,9}[.)]\s/.test(opener);
+        const continuesPriorBlock =
+          isIndentedContinuation ||
+          (lastNonBlankWasList && isCol0Ordered) ||
+          (lastNonBlankWasList && isCol0Unordered && offset < 4096);
         if (!continuesPriorBlock) {
           let start = offset + lines[i].length + 1;
           for (let j = i + 1; j < next; j += 1) start += lines[j].length + 1;
@@ -1051,6 +1075,8 @@ type OpenTrailingFence = {
   codeStart: number;
   fenceChar: '`' | '~';
   fenceLen: number;
+  /** Leading spaces (0..3) on the opening fence line (stripped per CommonMark §4.5). */
+  fenceIndent: number;
   language: string;
   /** Length of `tail` the last time we confirmed the fence was still open. */
   checkedLen: number;
@@ -1063,9 +1089,8 @@ const isFenceClosingLine = (line: string, fenceChar: '`' | '~', fenceLen: number
 };
 
 /**
- * Checks whether `tail` ends inside a top-level (column-0) unclosed fenced
- * code block. Only matches fences starting at offset 0 or after a blank line
- * so nested fences in lists/blockquotes still go through ReactMarkdown.
+ * Checks whether `tail` ends inside a top-level (0..3 leading spaces, not
+ * nested inside a list/blockquote) unclosed fenced code block.
  */
 const detectOpenTrailingFence = (tail: string): OpenTrailingFence | null => {
   if (!tail.includes('```') && !tail.includes('~~~')) return null;
@@ -1078,6 +1103,8 @@ const detectOpenTrailingFence = (tail: string): OpenTrailingFence | null => {
   let fenceInfo = '';
   let fenceIndent = 0;
   let prevLineBlank = true;
+  let prevNonBlankWasList = false;
+  let fenceFollowsList = false;
   let pos = 0;
   const len = tail.length;
 
@@ -1103,18 +1130,31 @@ const detectOpenTrailingFence = (tail: string): OpenTrailingFence | null => {
         fenceStart = pos;
         codeStart = nextPos;
         fenceInfo = opener[3];
+        fenceFollowsList = prevNonBlankWasList;
       } else {
-        prevLineBlank = line.trim().length === 0;
+        const trimmed = line.trim();
+        prevLineBlank = trimmed.length === 0;
+        if (!prevLineBlank) {
+          if (/^\s*([-*+]\s|\d{1,9}[.)]\s)/.test(line)) {
+            prevNonBlankWasList = true;
+          } else if (!/^(?: {2,}|\t)/.test(line)) {
+            prevNonBlankWasList = false;
+          }
+        }
       }
     } else if (isFenceClosingLine(line, fenceChar, fenceLen)) {
       inFence = false;
       prevLineBlank = false;
+      // Preserve list context after closing an indented fence inside a list.
+      if (fenceIndent === 0) prevNonBlankWasList = false;
     }
     pos = nextPos;
   }
 
-  if (!inFence || fenceIndent !== 0) return null;
+  if (!inFence || fenceIndent > 3) return null;
   if (fenceStart > 0 && !prevLineBlank) return null;
+  // Indented fences after a list item belong inside that list item, not top-level.
+  if (fenceIndent > 0 && fenceFollowsList) return null;
   // Wait until at least the opening fence line has ended so a partial fence header isn't split mid-word.
   if (codeStart <= fenceStart || codeStart > len) return null;
   const infoWord = fenceInfo.trim().split(/\s+/, 1)[0] ?? '';
@@ -1124,6 +1164,7 @@ const detectOpenTrailingFence = (tail: string): OpenTrailingFence | null => {
     codeStart,
     fenceChar,
     fenceLen,
+    fenceIndent,
     language,
     checkedLen: len,
   };
@@ -1207,10 +1248,13 @@ export const StreamingMarkdownContent: React.FC<{ content: string; refLinks?: bo
     }
   }
 
+  // Adaptively back off retry scans when a single long uncuttable block
+  // (such as a giant tight GFM table or numbered list) is streaming.
+  const retryStep = Math.max(STREAMING_RETRY_STEP, Math.min(8_192, tail.length >> 2));
   if (
     !openFence &&
     tail.length > STREAMING_FREEZE_THRESHOLD &&
-    tail.length - frozen.lastFailedTailLen >= STREAMING_RETRY_STEP
+    tail.length - frozen.lastFailedTailLen >= retryStep
   ) {
     const cut = findStreamingCut(tail);
     if (cut > 0) {
@@ -1242,7 +1286,11 @@ export const StreamingMarkdownContent: React.FC<{ content: string; refLinks?: bo
   if (openFence) {
     const prefix = openFence.fenceStart > 0 ? tail.slice(0, openFence.fenceStart) : '';
     const rawCode = tail.slice(openFence.codeStart);
-    const normalizedCode = rawCode.includes('\r') ? rawCode.replace(/\r\n?/g, '\n') : rawCode;
+    let normalizedCode = rawCode.includes('\r') ? rawCode.replace(/\r\n?/g, '\n') : rawCode;
+    if (openFence.fenceIndent > 0) {
+      const stripRe = new RegExp(`^ {1,${openFence.fenceIndent}}`, 'gm');
+      normalizedCode = normalizedCode.replace(stripRe, '');
+    }
     tailNode = (
       <>
         {prefix.trim() ? <MarkdownBlocks content={prefix} refLinks={refLinks} /> : null}

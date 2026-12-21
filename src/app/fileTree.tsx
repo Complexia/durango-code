@@ -107,7 +107,7 @@ export const InlineRenameInput: React.FC<{
   );
 };
 
-export const FileTreeNode: React.FC<{
+type FileTreeNodeProps = {
   item: FileTreeItem;
   depth?: number;
   onFileClick: (path: string) => void;
@@ -117,7 +117,36 @@ export const FileTreeNode: React.FC<{
   refreshToken?: number;
   onRequestDelete: (item: FileTreeItem) => void;
   onRenamed: (oldPath: string, newPath: string, isDirectory: boolean) => void;
-}> = ({
+};
+
+const pathAffectsTreeNode = (item: FileTreeItem, candidate: string | null | undefined): boolean => {
+  if (!candidate) return false;
+  if (candidate === item.path) return true;
+  if (!item.isDirectory) return false;
+  if (item.path.endsWith('/') || item.path.endsWith('\\')) {
+    return candidate.startsWith(item.path);
+  }
+  return candidate.startsWith(`${item.path}/`) || candidate.startsWith(`${item.path}\\`);
+};
+
+const areFileTreeNodePropsEqual = (prev: FileTreeNodeProps, next: FileTreeNodeProps): boolean => {
+  if (
+    prev.item !== next.item ||
+    prev.depth !== next.depth ||
+    prev.onFileClick !== next.onFileClick ||
+    prev.loadChildren !== next.loadChildren ||
+    prev.rootPath !== next.rootPath ||
+    prev.refreshToken !== next.refreshToken ||
+    prev.onRequestDelete !== next.onRequestDelete ||
+    prev.onRenamed !== next.onRenamed
+  ) {
+    return false;
+  }
+  if (prev.activePath === next.activePath) return true;
+  return !pathAffectsTreeNode(prev.item, prev.activePath) && !pathAffectsTreeNode(next.item, next.activePath);
+};
+
+const FileTreeNodeInner: React.FC<FileTreeNodeProps> = ({
   item,
   depth = 0,
   onFileClick,
@@ -356,3 +385,5 @@ export const FileTreeNode: React.FC<{
     </div>
   );
 };
+
+export const FileTreeNode = React.memo(FileTreeNodeInner, areFileTreeNodePropsEqual);

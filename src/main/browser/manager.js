@@ -905,6 +905,10 @@ export const createBrowserManager = ({
       },
       onNetworkResponse: (params, sessionId = null) => {
         tab.telemetry.recordNetworkResponse(params, sessionId);
+        // Skip proactive response-body buffering on manual user-controlled or
+        // sleeping tabs; agent tabs still capture JSON/text passively, and
+        // on-demand `browser_network({ includeBody: true })` fetches as needed.
+        if (tab.controller === 'user' || tab.asleep) return;
         const reqId = String(params?.requestId ?? '');
         if (!reqId) return;
         let responseContentType = '';
@@ -951,6 +955,7 @@ export const createBrowserManager = ({
         const kind = typeof pending === 'object' && pending ? pending.kind : 'json';
         const reqSessionId = (typeof pending === 'object' && pending?.sessionId) || sessionId || null;
         const encodedLen = Number(params?.encodedDataLength);
+        if (tab.controller === 'user' || tab.asleep) return;
         if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) {
           tab.telemetry.recordNetworkBodyStatus?.(
             reqId,
@@ -1092,11 +1097,12 @@ export const createBrowserManager = ({
     wc.once('destroyed', () => {
       if (tabs.get(tab.id) === tab) closeTab(tab);
     });
-    // Give the tab a document (and renderer) right away, then attach CDP so a
-    // dialog the page opens on load is tracked. Adopted popups and pre-warmed
-    // tabs already have a document & renderer.
+    // Give agent-controlled tabs a document (and renderer) right away, then
+    // attach CDP so boot-time network/console/dialog events are tracked.
+    // Pure user-opened tabs defer CDP attachment until an agent interacts with
+    // or adopts them (`guestDialogs` already intercepts JS dialogs natively).
     if (!adoptWebContents && !warmEntry) wc.loadURL('about:blank').catch(() => {});
-    void tab.cdp.attach().catch(() => {});
+    if (controller !== 'user') void tab.cdp.attach().catch(() => {});
     tabs.set(id, tab);
     attachToWindow(tab);
     scheduleSleep(tab);
@@ -1109,6 +1115,7 @@ export const createBrowserManager = ({
 
   const setFocusEmulation = async (tab, enabled) => {
     tab.focusEmulated = enabled;
+    if (!enabled && !tab.cdp?.isAttached?.()) return;
     await tab.cdp.send('Emulation.setFocusEmulationEnabled', { enabled }).catch(() => {});
   };
 
@@ -1128,6 +1135,21 @@ export const createBrowserManager = ({
     void stopCompositorStream(tab).catch(() => {});
     // Focus emulation also keeps a hidden page rendering on its own.
     if (tab.focusEmulated) void setFocusEmulation(tab, false);
+    // Detach CDP on hidden sleeping user-owned tabs to free debugger overhead
+    // (thread-owned tabs keep CDP attached even during temporary "Take control"
+    // so refs & captured JSON survive for the owning agent).
+    if (
+      tab.asleep &&
+      tab.ownerKey === USER_OWNER &&
+      tab.controller === 'user' &&
+      !tab.dialog &&
+      !tab.pendingDownload &&
+      tab.cdp?.isAttached?.()
+    ) {
+      try {
+        tab.cdp.detach();
+      } catch {}
+    }
   };
 
   const scheduleSleep = (tab) => {
@@ -2243,7 +2265,7 @@ export const createBrowserManager = ({
     clearIdleCloseTimer(tab);
     void stopCompositorStream(tab).catch(() => {});
     if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
-    void setFocusEmulation(tab, false);
+    if (tab.focusEmulated) void setFocusEmulation(tab, false);
 
     // Restore native hit testing and keyboard focus together. Reattach the
     // existing view, preserving the page, form state and navigation history.
@@ -2437,6 +2459,7 @@ export const createBrowserManager = ({
       const tab = findTab(tabId);
       if (!tab || tab.ownerKey === USER_OWNER) return { ok: false };
       tab.controller = 'agent';
+      if (!tab.dialog) void tab.cdp.attach().catch(() => {});
       const now = Date.now();
       tab.lastUsedAt = now;
       if (tab.visible) tab.lastViewedAt = now;
@@ -2454,6 +2477,7 @@ export const createBrowserManager = ({
       tab.threadId = threadId;
       tab.agentId = null;
       tab.controller = 'agent';
+      if (!tab.dialog) void tab.cdp.attach().catch(() => {});
       if (typeof projectPath === 'string' && projectPath) tab.projectPath = projectPath;
       lastTabByOwner.set(threadId, tab.id);
       scheduleState();

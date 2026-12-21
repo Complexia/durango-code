@@ -13,23 +13,35 @@ type UseSidebarResizeOptions = {
 
 /**
  * Drag-and-keyboard resizing for a `.sidebar` that sits inside `.app-container`.
- * The width is written to the container's `--sidebar-width` custom property so
- * the shell bar and main grid follow it. Attach `sidebarRef` to the sidebar root
- * and render `resizeHandle` as its last child.
+ * The width is written directly to `--sidebar-width` on `.sidebar` and
+ * `.app-shellbar` (the only two consumers) rather than `.app-container`,
+ * avoiding full-DOM custom-property style invalidation during drag. Attach
+ * `sidebarRef` to the sidebar root and render `resizeHandle` as its last child.
  */
 export const useSidebarResize = ({ storageKey, label }: UseSidebarResizeOptions) => {
   const sidebarRef = useRef<HTMLDivElement>(null);
+  const shellbarRef = useRef<HTMLElement | null>(null);
   const handleRef = useRef<HTMLButtonElement>(null);
   const widthRef = useRef(SIDEBAR_DEFAULT_WIDTH);
   const preferredWidthRef = useRef(SIDEBAR_DEFAULT_WIDTH);
   const pointerIdRef = useRef<number | null>(null);
   const startXRef = useRef(0);
   const startWidthRef = useRef(SIDEBAR_DEFAULT_WIDTH);
+  const dragRafRef = useRef(0);
+  const pendingDragWidthRef = useRef<number | null>(null);
+
+  const resolveShellbar = (sidebar: HTMLDivElement): HTMLElement | null => {
+    if (shellbarRef.current && shellbarRef.current.isConnected) return shellbarRef.current;
+    const container = sidebar.closest<HTMLElement>('.app-container');
+    const found = container?.querySelector<HTMLElement>(':scope > .app-shellbar') ?? null;
+    shellbarRef.current = found;
+    return found;
+  };
 
   const applyWidth = useCallback((requestedWidth: number, remember = false) => {
     const sidebar = sidebarRef.current;
     if (!sidebar) return;
-    const appContainer = sidebar.closest<HTMLElement>('.app-container');
+    const shellbar = resolveShellbar(sidebar);
     const availableWidth = sidebar.parentElement?.clientWidth ?? window.innerWidth;
     const preferredWidth = Math.min(
       SIDEBAR_MAX_WIDTH,
@@ -39,7 +51,9 @@ export const useSidebarResize = ({ storageKey, label }: UseSidebarResizeOptions)
     const maximumWidth = clampSidebarWidth(SIDEBAR_MAX_WIDTH, availableWidth);
     if (remember) preferredWidthRef.current = preferredWidth;
     widthRef.current = nextWidth;
-    appContainer?.style.setProperty('--sidebar-width', `${nextWidth}px`);
+    const value = `${nextWidth}px`;
+    sidebar.style.setProperty('--sidebar-width', value);
+    shellbar?.style.setProperty('--sidebar-width', value);
     handleRef.current?.setAttribute('aria-valuenow', String(nextWidth));
     handleRef.current?.setAttribute('aria-valuemax', String(maximumWidth));
   }, []);
@@ -66,11 +80,19 @@ export const useSidebarResize = ({ storageKey, label }: UseSidebarResizeOptions)
     const handleWindowResize = () => applyWidth(preferredWidthRef.current);
     window.addEventListener('resize', handleWindowResize);
 
-    const appContainer = sidebarRef.current?.closest<HTMLElement>('.app-container');
+    const sidebar = sidebarRef.current;
+    const appContainer = sidebar?.closest<HTMLElement>('.app-container');
     return () => {
+      if (dragRafRef.current) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = 0;
+      }
+      pendingDragWidthRef.current = null;
       window.removeEventListener('resize', handleWindowResize);
       appContainer?.classList.remove(RESIZING_CLASS);
-      appContainer?.style.removeProperty('--sidebar-width');
+      sidebar?.style.removeProperty('--sidebar-width');
+      shellbarRef.current?.style.removeProperty('--sidebar-width');
+      shellbarRef.current = null;
     };
   }, [applyWidth, storageKey]);
 
@@ -88,7 +110,16 @@ export const useSidebarResize = ({ storageKey, label }: UseSidebarResizeOptions)
   const handlePointerMove = useCallback(
     (event: React.PointerEvent<HTMLButtonElement>) => {
       if (pointerIdRef.current !== event.pointerId) return;
-      applyWidth(startWidthRef.current + event.clientX - startXRef.current, true);
+      pendingDragWidthRef.current = startWidthRef.current + event.clientX - startXRef.current;
+      if (dragRafRef.current) return;
+      dragRafRef.current = window.requestAnimationFrame(() => {
+        dragRafRef.current = 0;
+        if (pendingDragWidthRef.current !== null) {
+          const target = pendingDragWidthRef.current;
+          pendingDragWidthRef.current = null;
+          applyWidth(target, true);
+        }
+      });
     },
     [applyWidth]
   );
@@ -97,10 +128,19 @@ export const useSidebarResize = ({ storageKey, label }: UseSidebarResizeOptions)
     (pointerId: number) => {
       if (pointerIdRef.current !== pointerId) return;
       pointerIdRef.current = null;
+      if (dragRafRef.current) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = 0;
+      }
+      if (pendingDragWidthRef.current !== null) {
+        const target = pendingDragWidthRef.current;
+        pendingDragWidthRef.current = null;
+        applyWidth(target, true);
+      }
       sidebarRef.current?.closest('.app-container')?.classList.remove(RESIZING_CLASS);
       persistWidth();
     },
-    [persistWidth]
+    [applyWidth, persistWidth]
   );
 
   const handleKeyDown = useCallback(

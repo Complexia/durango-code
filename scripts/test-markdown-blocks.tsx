@@ -85,6 +85,42 @@ assert.match(streamingClosed, /<p>Intro<\/p>/);
 assert.match(streamingClosed, /class="code-block-header" data-label="py"/);
 assert.match(streamingClosed, /<p>Done\.<\/p>/);
 
+// Top-level indented (1..3 spaces) open trailing fence strips up to fenceIndent leading spaces per CommonMark.
+const indentedOpen = renderToStaticMarkup(<StreamingMarkdownContent content={'Intro\n\n  ```ts\n  const x = 1;\n    const y = 2;\n'} />);
+assert.match(indentedOpen, /class="code-block-header" data-label="ts"/);
+assert.deepEqual(codeLines(indentedOpen), ['const x = 1;', '  const y = 2;']);
+
+// Long prose (> 3,000 char STREAMING_FREEZE_THRESHOLD) followed by a GFM table or blockquote freezes prose and renders intact.
+const longIntro = 'Paragraph sentence with enough words to cross the streaming freeze threshold. '.repeat(45);
+assert.ok(longIntro.length > 3_000);
+const streamingTable = renderToStaticMarkup(
+  <StreamingMarkdownContent content={`${longIntro}\n\n| Col A | Col B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |`} />
+);
+assert.match(streamingTable, /<div class="markdown-table"><table>/);
+assert.match(streamingTable, /<td>4<\/td>/);
+const streamingQuote = renderToStaticMarkup(
+  <StreamingMarkdownContent content={`${longIntro}\n\n> Quoted line one\n> Quoted line two\n`} />
+);
+assert.match(streamingQuote, /<blockquote>/);
+assert.match(streamingQuote, /Quoted line two/);
+
+// Auto-numbered loose ordered lists (> 3,000 chars, `1. ...`) keep continuous numbering without splitting mid-list.
+const looseOrdered = Array.from({ length: 65 }, (_, i) => `1. Ordered item number ${i + 1} with extra detail to grow past threshold.`).join('\n\n');
+assert.ok(looseOrdered.length > 4_096);
+const streamingOrdered = renderToStaticMarkup(<StreamingMarkdownContent content={looseOrdered} />);
+assert.equal([...streamingOrdered.matchAll(/<ol>/g)].length, 1, 'loose ordered list stays a single <ol> to preserve auto-numbering');
+
+// Long loose unordered lists (> 4 KiB) split cleanly at column-0 bullets without losing items.
+const looseUnordered = Array.from({ length: 70 }, (_, i) => `- Unordered item number ${i + 1} with enough detail to exceed four kilobytes.`).join('\n\n');
+assert.ok(looseUnordered.length > 4_096);
+const streamingUnordered = renderToStaticMarkup(<StreamingMarkdownContent content={looseUnordered} />);
+assert.equal([...streamingUnordered.matchAll(/<li>/g)].length, 70);
+
+// 2-space list continuations and multiple indented fences inside a list stay inside <li> past the freeze threshold.
+const listWithCont = `${longIntro}\n\n- List item with long continuation.\n\n  Second paragraph inside the list item.\n\n  \`\`\`ts\n  const first = 1;\n  \`\`\`\n\n  \`\`\`ts\n  const second = 2;\n`;
+const streamingListWithCont = renderToStaticMarkup(<StreamingMarkdownContent content={listWithCont} />);
+assert.match(streamingListWithCont, /<li>[\s\S]*Second paragraph inside the list item\.[\s\S]*const first = 1;[\s\S]*const second = 2;[\s\S]*<\/li>/);
+
 // Diagrams draw only complete lines while streaming.
 assert.equal(streamingDiagramSource('flowchart LR\n  A --> B\n  B --> C'), 'flowchart LR\n  A --> B\n');
 assert.equal(streamingDiagramSource('flowchart LR\n  A -'), '');

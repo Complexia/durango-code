@@ -249,6 +249,7 @@ const orionApi: OrionBridgeApi = {
 
   // Claude Code CLI embedded terminal (one PTY per thread, lives in main)
   terminalEnsure: (input) => ipcRenderer.invoke(IPC_CHANNELS.terminal.ensure, input),
+  terminalDetach: (input) => ipcRenderer.send(IPC_CHANNELS.terminal.detach, input),
   terminalInput: (input) => ipcRenderer.invoke(IPC_CHANNELS.terminal.input, input),
   terminalResize: (input) => ipcRenderer.invoke(IPC_CHANNELS.terminal.resize, input),
   terminalSendPrompt: (input) => ipcRenderer.invoke(IPC_CHANNELS.terminal.sendPrompt, input),

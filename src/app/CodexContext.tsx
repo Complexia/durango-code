@@ -1,7 +1,7 @@
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, CircleDashed, ListChecks, X } from 'lucide-react';
-import { useOrionStore, type Thread } from '../store';
+import { useOrionStore, type Message, type Thread } from '../store';
 import type { LiveUsageLimits } from '../types';
 import { formatTokenCount } from './activity';
 
@@ -78,31 +78,70 @@ export const CodexContext = React.forwardRef<CodexContextHandle, {
   const providerName = provider === 'claude' ? 'Claude' : 'Codex';
   const modelPrefix = `${provider}:`;
   const session = thread.pendingForkProviders?.includes(provider) ? undefined : thread.agentSessionIds?.[provider];
+  // Cache selector output by messages array reference so unrelated store
+  // updates do an O(1) ref check AND active-thread text-only chunks skip
+  // re-rendering CodexContext when stats/compactedAt haven't changed.
+  const statsCacheRef = useRef<{
+    messages: unknown;
+    session: string | undefined;
+    provider: string;
+    value: Message['stats'] | undefined;
+  } | null>(null);
   const stats = useOrionStore((state) => {
-    if (!session) return;
-    const messages = state.transcripts[thread.id]?.messages ?? [];
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i];
-      if (provider === 'claude' && message.role === 'system' && /^Context cleared\b/.test(message.content)) return;
-      if (!message.modelId?.startsWith(modelPrefix)) continue;
-      if (provider === 'codex' && message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
-      if (message.stats?.contextTokens !== undefined) return message.stats;
-      // A manual compaction can complete before the provider reports a fresh
-      // usage snapshot. Don't keep displaying the pre-compaction meter.
-      if (message.activities?.some((activity) => activity.kind === 'context' && activity.status === 'done')) return;
+    if (!session) return undefined;
+    const messages = state.transcripts[thread.id]?.messages;
+    const cached = statsCacheRef.current;
+    if (cached && cached.messages === messages && cached.session === session && cached.provider === provider) {
+      return cached.value;
     }
+    let value: Message['stats'] | undefined = undefined;
+    if (messages?.length) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i];
+        if (provider === 'claude' && message.role === 'system' && /^Context cleared\b/.test(message.content)) break;
+        if (!message.modelId?.startsWith(modelPrefix)) continue;
+        if (provider === 'codex' && message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) break;
+        if (message.stats?.contextTokens !== undefined) {
+          value = message.stats;
+          break;
+        }
+        // A manual compaction can complete before the provider reports a fresh
+        // usage snapshot. Don't keep displaying the pre-compaction meter.
+        if (message.activities?.some((activity) => activity.kind === 'context' && activity.status === 'done')) break;
+      }
+    }
+    statsCacheRef.current = { messages, session, provider, value };
+    return value;
   });
+  const compactedCacheRef = useRef<{
+    messages: unknown;
+    session: string | undefined;
+    provider: string;
+    value: string | undefined;
+  } | null>(null);
   const compactedAt = useOrionStore((state) => {
-    if (!open || !session) return;
-    const messages = state.transcripts[thread.id]?.messages ?? [];
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i];
-      if (provider === 'claude' && message.role === 'system' && /^Context cleared\b/.test(message.content)) return;
-      if (!message.modelId?.startsWith(modelPrefix)) continue;
-      if (provider === 'codex' && message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) return;
-      const compact = message.activities?.findLast((a) => a.kind === 'context' && a.status === 'done');
-      if (compact) return compact.ts;
+    if (!open || !session) return undefined;
+    const messages = state.transcripts[thread.id]?.messages;
+    const cached = compactedCacheRef.current;
+    if (cached && cached.messages === messages && cached.session === session && cached.provider === provider) {
+      return cached.value;
     }
+    let value: string | undefined = undefined;
+    if (messages?.length) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i];
+        if (provider === 'claude' && message.role === 'system' && /^Context cleared\b/.test(message.content)) break;
+        if (!message.modelId?.startsWith(modelPrefix)) continue;
+        if (provider === 'codex' && message.codexCheckpoint && message.codexCheckpoint.sessionId !== session) break;
+        const compact = message.activities?.findLast((a) => a.kind === 'context' && a.status === 'done');
+        if (compact) {
+          value = compact.ts;
+          break;
+        }
+      }
+    }
+    compactedCacheRef.current = { messages, session, provider, value };
+    return value;
   });
   useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), []);
   useLayoutEffect(() => {

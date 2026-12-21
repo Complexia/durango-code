@@ -220,6 +220,7 @@ export const IPC_CHANNELS = {
   },
   terminal: {
     ensure: 'terminal:ensure',
+    detach: 'terminal:detach',
     input: 'terminal:input',
     resize: 'terminal:resize',
     sendPrompt: 'terminal:sendPrompt',
