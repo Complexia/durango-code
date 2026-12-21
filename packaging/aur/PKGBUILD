@@ -23,7 +23,7 @@ source=("durango-code-${pkgver}.deb::https://durango.sh/api/download/linux?versi
 sha256sums=('ae816f473979332aa94c1539b5264ecf4adb9396db1d2f1daee1235c91f07e4d')
 
 package() {
-  bsdtar -xf data.tar.zst -C "${pkgdir}"
+  bsdtar -xf data.tar.* -C "${pkgdir}"
 
   # The .deb tells the app to update itself with dpkg. Packages from the AUR
   # are updated by pacman (yay, paru), so leave the app's updater inactive.

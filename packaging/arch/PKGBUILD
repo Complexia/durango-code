@@ -25,7 +25,7 @@ source=('durango-code.deb')
 sha256sums=('SKIP')
 
 package() {
-  bsdtar -xf data.tar.zst -C "${pkgdir}"
+  bsdtar -xf data.tar.* -C "${pkgdir}"
 
   # The .deb marks itself for dpkg updates; this package updates with pacman.
   printf 'pacman\n' > "${pkgdir}/usr/lib/durango-code/resources/package-type"
