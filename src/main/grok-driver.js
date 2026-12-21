@@ -218,7 +218,7 @@ export const grokStatsFromPromptMeta = (meta) => {
   return Object.keys(stats).length ? stats : null;
 };
 
-export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], resumeSessionId, accessMode, callbacks }) => {
+export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], validatedImages = null, beforePrompt = null, resumeSessionId, accessMode, callbacks }) => {
   let nextRequestId = 1;
   const pendingRequests = new Map();
   const toolCalls = new Map();
@@ -625,6 +625,7 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
     if (disposed) return;
     disposed = true;
     turnActive = false;
+    validatedImages?.clear?.();
     clearToolEmitTimers();
     for (const resolve of pendingRequests.values()) {
       resolve({ error: { message: 'Grok agent process exited.' } });
@@ -680,7 +681,15 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
       if (disposed) return;
     }
 
-    const prompt = await buildAcpPromptBlocks(promptText, attachments, promptCapabilities);
+    let prompt;
+    try {
+      [prompt] = await Promise.all([
+        buildAcpPromptBlocks(promptText, attachments, promptCapabilities, { validatedImages }),
+        typeof beforePrompt === 'function' ? beforePrompt() : null,
+      ]);
+    } finally {
+      validatedImages?.clear?.();
+    }
     if (disposed) return;
     turnActive = true;
     const response = await request('session/prompt', {

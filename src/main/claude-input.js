@@ -22,7 +22,8 @@ export const CLAUDE_IMAGE_MIME_TYPES = new Set([
 
 // Preserve the original files for Read/crop tools while also delivering vision
 // inputs on the user turn, as Claude Code does for pasted images and PDFs.
-export const claudeUserContent = async (text, attachments = []) => {
+export const claudeUserContent = async (text, attachments = [], options = {}) => {
+  const validatedImages = options?.validatedImages instanceof Map ? options.validatedImages : null;
   const content = [{ type: 'text', text }];
   const seen = new Set();
   for (const attachment of Array.isArray(attachments) ? attachments : []) {
@@ -41,6 +42,19 @@ export const claudeUserContent = async (text, attachments = []) => {
     if (!isImage && mime !== 'application/pdf') continue;
     seen.add(file);
     if (isImage) {
+      const cached = validatedImages?.get(path.resolve(file));
+      if (
+        cached &&
+        Buffer.isBuffer(cached.buffer) &&
+        CLAUDE_IMAGE_MIME_TYPES.has(cached.mimeType) &&
+        cached.buffer.length <= DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES
+      ) {
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: cached.mimeType, data: cached.buffer.toString('base64') },
+        });
+        continue;
+      }
       const fileName = attachment?.name || path.basename(file);
       const read = await readBoundedFile(file, DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES);
       if (!read.ok) {

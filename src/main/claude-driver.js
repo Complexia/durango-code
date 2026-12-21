@@ -3296,7 +3296,7 @@ export const createClaudeSdkSession = ({
   return session;
 };
 
-export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSnapshot }) => {
+export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSnapshot, validatedImages = null }) => {
   const threadId = input.threadId;
   // A slash command must be the very start of the prompt or the CLI won't
   // expand it, so the ultrathink keyword is skipped for command prompts.
@@ -3305,7 +3305,12 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
       ? `ultrathink\n\n${input.prompt}`
       : input.prompt;
 
-  const content = await claudeUserContent(prompt, input.attachments);
+  let content;
+  try {
+    content = await claudeUserContent(prompt, input.attachments, { validatedImages });
+  } finally {
+    validatedImages?.clear?.();
+  }
 
   // The window can close and reopen (macOS keeps the app alive) while
   // sessions persist; a session bound to the old, destroyed webContents would
@@ -3875,44 +3880,59 @@ const deliverClaudeDetachedReport = (session, label, result, { passive = false }
   flushClaudeUserActionNotices(session);
 };
 
-export const steerClaudeSdkRun = async (runId, text, attachments, { humanOrigin = false } = {}) => {
-  const content = await claudeUserContent(text, attachments);
+export const steerClaudeSdkRun = async (
+  runId,
+  text,
+  attachments,
+  { humanOrigin = false, validatedImages = null } = {}
+) => {
   const origin = humanOrigin ? { kind: 'human' } : null;
+  let targetSession = null;
   for (const session of claudeSdkSessions.values()) {
-    const activeOwner = session.activeTurns.find((turn) => turn.runId === runId);
-    const retainedOwner = session.backgroundRunId === runId;
-    const ownsRun = Boolean(activeOwner) || retainedOwner;
+    const ownsRun =
+      session.activeTurns.some((turn) => turn.runId === runId) ||
+      session.backgroundRunId === runId;
     if (!ownsRun) continue;
     if (session.ended || session.disposed || !session.query) return false;
-    if (activeOwner) {
-      session.lastActivityAt = Date.now();
-      // Waiting on the user: the message is the answer, delivered now.
-      if (activeOwner === session.activeTurns[0] && session.userInputs?.declineMainLoop?.(claudeSteerText([{ text, content }]))) {
-        emitAgentEvent(session.sender, {
-          runId,
-          threadId: session.threadId,
-          type: 'activity',
-          activity: claudeSteerActivity([{ text }]),
-        });
-        return true;
-      }
-      session.steerInbox ??= [];
-      session.steerInbox.push({ runId, text, content, ...(origin ? { origin } : {}) });
-      releaseClaudeBlockingCalls(session);
+    targetSession = session;
+    break;
+  }
+  if (!targetSession) return false;
+
+  const content = await claudeUserContent(text, attachments, { validatedImages });
+  // Re-verify ownership and liveness after awaiting content preparation.
+  if (targetSession.ended || targetSession.disposed || !targetSession.query) return false;
+  const activeOwner = targetSession.activeTurns.find((turn) => turn.runId === runId);
+  const retainedOwner = targetSession.backgroundRunId === runId;
+  if (!activeOwner && !retainedOwner) return false;
+
+  if (activeOwner) {
+    targetSession.lastActivityAt = Date.now();
+    // Waiting on the user: the message is the answer, delivered now.
+    if (activeOwner === targetSession.activeTurns[0] && targetSession.userInputs?.declineMainLoop?.(claudeSteerText([{ text, content }]))) {
+      emitAgentEvent(targetSession.sender, {
+        runId,
+        threadId: targetSession.threadId,
+        type: 'activity',
+        activity: claudeSteerActivity([{ text }]),
+      });
       return true;
     }
-    openClaudeBackgroundTurn(session, runId, 'claude — steered background work');
-    // Its next turn's prompt: read now, like a steer at a turn's end.
-    emitAgentEvent(session.sender, {
-      runId,
-      threadId: session.threadId,
-      type: 'activity',
-      activity: claudeSteerActivity([{ text }]),
-    });
-    session.pushUserMessage(text, { content, ...(origin ? { origin } : {}) });
+    targetSession.steerInbox ??= [];
+    targetSession.steerInbox.push({ runId, text, content, ...(origin ? { origin } : {}) });
+    releaseClaudeBlockingCalls(targetSession);
     return true;
   }
-  return false;
+  openClaudeBackgroundTurn(targetSession, runId, 'claude — steered background work');
+  // Its next turn's prompt: read now, like a steer at a turn's end.
+  emitAgentEvent(targetSession.sender, {
+    runId,
+    threadId: targetSession.threadId,
+    type: 'activity',
+    activity: claudeSteerActivity([{ text }]),
+  });
+  targetSession.pushUserMessage(text, { content, ...(origin ? { origin } : {}) });
+  return true;
 };
 
 // The renderer offers this only after a Claude turn has produced its final

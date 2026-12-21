@@ -443,6 +443,8 @@ export const createCodexAppServerDriver = ({
   review,
   resumeSessionId,
   accessMode,
+  beforePrompt = null,
+  preValidatedImages = false,
   callbacks,
 }) => {
   const progress = createCodexProgress(activity => callbacks.onActivity(activity));
@@ -483,6 +485,7 @@ export const createCodexAppServerDriver = ({
   let userTurnHadSubstantiveActivity = false;
   let nativeCompactionObserved = false;
   let lastTerminalTurnError = null;
+  let skipNextImageValidation = preValidatedImages === true;
   let contextRecoveryAttempted = false;
   let contextRecoveryActive = false;
   let failedTurnText = null;
@@ -794,7 +797,9 @@ export const createCodexAppServerDriver = ({
     userTurnHadSubstantiveActivity = false;
     nativeCompactionObserved = false;
     lastTerminalTurnError = null;
-    if (Array.isArray(input.attachments) && input.attachments.length > 0) {
+    const skipValidation = skipNextImageValidation;
+    skipNextImageValidation = false;
+    if (!skipValidation && Array.isArray(input.attachments) && input.attachments.length > 0) {
       await validateAttachmentImages(input.attachments, {
         nativeImageMimeTypes: CODEX_IMAGE_MIME_TYPES,
         maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
@@ -1483,6 +1488,10 @@ export const createCodexAppServerDriver = ({
       }
     }
     callbacks.onSessionId(threadId);
+    if (typeof beforePrompt === 'function') {
+      await beforePrompt();
+      if (ended) return;
+    }
 
     if (manualCompact) {
       // Like turn/start, compaction can start before its acknowledgement.
@@ -1648,7 +1657,7 @@ export const createCodexAppServerDriver = ({
     if (ended || review || manualCompact || contextRecoveryActive ||
         !threadId || !activeTurnId || typeof text !== 'string' || !text) return false;
     const expectedTurnId = activeTurnId;
-    if (Array.isArray(attachments) && attachments.length > 0) {
+    if (options.preValidatedImages !== true && Array.isArray(attachments) && attachments.length > 0) {
       await validateAttachmentImages(attachments, {
         nativeImageMimeTypes: CODEX_IMAGE_MIME_TYPES,
         maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,

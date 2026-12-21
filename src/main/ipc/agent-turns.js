@@ -21,9 +21,9 @@ import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriv
 import { antigravityEnvForOptions, commandForModel, resolveAntigravityLayeredOptions } from '../command-for-model.js';
 import { durangoAgentEnv } from '../durango-agent-env.js';
 import { NO_PROJECT_ID, prepareAgentWorkspace } from '../agent-run-preflight.js';
-import { ACP_MAX_IMAGE_BYTES, NATIVE_IMAGE_MIME_TYPES } from '../acp-prompt-blocks.js';
+import { ACP_MAX_IMAGE_BYTES, ACP_MAX_TOTAL_BYTES, NATIVE_IMAGE_MIME_TYPES } from '../acp-prompt-blocks.js';
 import { CLAUDE_IMAGE_MIME_TYPES } from '../claude-input.js';
-import { DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES, ImageValidationError, SUPPORTED_IMAGE_MIME_TYPES, validateAttachmentImages } from '../image-validation.js';
+import { DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES, ImageValidationError, SUPPORTED_IMAGE_MIME_TYPES, buildValidatedImageCache, validateAttachmentImages } from '../image-validation.js';
 import { captureGitChangeSnapshot, summarizeChangedFiles } from '../git-utils.js';
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from '../fx-driver.js';
 import { prepareFxLaunch } from '../fx-provider.js';
@@ -369,6 +369,7 @@ export function registerAgentTurnIpc({
       registerRunInitialActivities(runId, input.threadId, initialActivities);
     }
     let turnStarted = false;
+    let validatedImages = null;
     try {
       if (
         !input?.threadId ||
@@ -392,6 +393,15 @@ export function registerAgentTurnIpc({
       if (preparedWorkspace.projectPath !== input.projectPath) {
         input = { ...input, projectPath: preparedWorkspace.projectPath };
       }
+
+      // Kick off the git baseline snapshot at the top of startup so `git status`
+      // overlaps with CLI checks, image validation, MCP discovery, session
+      // acquisition, and driver handshake instead of sitting on the TTFT path.
+      // Protocol drivers await it right before `turn/start` / `session/prompt`;
+      // Claude awaits it in parallel with connector readiness; one-shot CLIs
+      // await it right before spawn; `summarizeChangedFiles` awaits it safely on
+      // early failure.
+      const beforeSnapshot = captureGitChangeSnapshot(input.projectPath).catch(() => null);
 
       // A newly opened window can submit a turn while startup cleanup is still
       // running. Do not let a provider load the stale persistent MCP entries
@@ -435,14 +445,28 @@ export function registerAgentTurnIpc({
       // Pre-flight image validation before resolving MCPs, spawning any provider
       // CLI, or touching persistent sessions (Antigravity/Claude/Codex). A corrupt,
       // truncated, empty, or disguised image fails cleanly up front instead of
-      // poisoning the active session or subsequent turns.
+      // poisoning the active session or subsequent turns. Retain validated
+      // buffers only for providers that inline base64 images so prompt builders
+      // avoid a second disk read and decode/hash pass.
+      const isAcpImageProvider =
+        model.providerId === 'antigravity' ||
+        model.providerId === 'fx' ||
+        model.providerId === 'grok' ||
+        model.providerId === 'kimi';
+      const needsImageBuffers =
+        (model.providerId === 'claude' && !input.aside) || isAcpImageProvider;
       if (Array.isArray(input.attachments) && input.attachments.length > 0) {
         const validationOptions = imageValidationOptionsForProvider(model.providerId);
         try {
-          await validateAttachmentImages(input.attachments, {
+          const validatedResults = await validateAttachmentImages(input.attachments, {
             ...validationOptions,
             nativeImage,
+            retainBuffer: needsImageBuffers,
+            ...(isAcpImageProvider ? { maxRetainTotalBytes: ACP_MAX_TOTAL_BYTES } : {}),
           });
+          if (needsImageBuffers && validatedResults.length > 0) {
+            validatedImages = buildValidatedImageCache(validatedResults);
+          }
         } catch (error) {
           if (error instanceof ImageValidationError) {
             return { ok: false, error: error.message };
@@ -454,10 +478,6 @@ export function registerAgentTurnIpc({
       // MCP servers connected to Orion: every enabled one plus any the thread
       // attached with an @-mention. One-shot asides and reviews keep the
       // provider's own configuration only.
-      // Git only reads the working tree. Overlap it with independent connector
-      // discovery, keeping the baseline before any provider can start editing.
-      const beforeSnapshotPromise = model.providerId === 'claude' && !input.aside
-        ? null : captureGitChangeSnapshot(input.projectPath);
       const orionMcps =
         input.aside || input.codexReview
           ? { servers: [], needsSignIn: [] }
@@ -511,12 +531,13 @@ export function registerAgentTurnIpc({
           },
           model,
           runId,
+          initialSnapshot: beforeSnapshot,
+          validatedImages,
         });
         if (claudeResult?.ok) turnStarted = true;
         return claudeResult;
       }
 
-      const beforeSnapshot = await beforeSnapshotPromise;
       const jsonMode = sendsJsonEvents(model.providerId);
       const adapter = jsonAdapterForProvider(model.providerId);
       const REASONING_EMIT_INTERVAL_MS = 150;
@@ -1696,6 +1717,8 @@ export function registerAgentTurnIpc({
               cwd: input.projectPath,
               promptText: input.prompt,
               attachments: input.attachments,
+              validatedImages,
+              beforePrompt: () => beforeSnapshot,
               resumeSessionId,
               accessMode: input.accessMode || 'full-access',
               routes: fxLaunch?.routes ?? [],
@@ -1749,6 +1772,8 @@ export function registerAgentTurnIpc({
                 attemptOptions.attachmentsOverride !== undefined
                   ? attemptOptions.attachmentsOverride
                   : input.attachments,
+              validatedImages: attemptOptions.attachmentsOverride !== undefined ? null : validatedImages,
+              beforePrompt: () => beforeSnapshot,
               resumeSessionId,
               forkSession:
                 attemptOptions.forkOverride === false
@@ -1872,6 +1897,8 @@ export function registerAgentTurnIpc({
               model,
               promptText: input.prompt,
               attachments: input.attachments,
+              validatedImages,
+              beforePrompt: () => beforeSnapshot,
               resumeSessionId,
               accessMode: input.accessMode || 'full-access',
               mcpServers: orionAcpMcpServers(orionMcp),
@@ -1902,6 +1929,8 @@ export function registerAgentTurnIpc({
             cwd: input.projectPath,
             promptText: input.prompt,
             attachments: input.attachments,
+            validatedImages,
+            beforePrompt: () => beforeSnapshot,
             resumeSessionId,
             accessMode: input.accessMode || 'full-access',
             callbacks: {
@@ -1958,6 +1987,8 @@ export function registerAgentTurnIpc({
               review: input.codexReview,
               resumeSessionId,
               accessMode: input.accessMode || 'full-access',
+              beforePrompt: () => beforeSnapshot,
+              preValidatedImages: true,
               callbacks: {
                 ...sharedDriverCallbacks,
                 onWriterConflict: (sessionId) => {
@@ -2251,6 +2282,14 @@ export function registerAgentTurnIpc({
       }
       };
 
+      // One-shot CLIs begin executing immediately on spawn, so finish the
+      // baseline snapshot here before spawning (still overlapped with all setup
+      // above). Protocol drivers (Codex app-server / ACP) await it right before
+      // `turn/start` / `session/prompt`, overlapping handshake too.
+      if (!useAcp && !useCodexAppServer) {
+        await beforeSnapshot;
+      }
+
       // A stop/steer raced the startup above and aborted the run before any
       // process existed — honor it instead of launching a run the renderer
       // already settled and untracked.
@@ -2298,6 +2337,7 @@ export function registerAgentTurnIpc({
       return { ok: false, error: error?.message ?? String(error) };
     } finally {
       if (!turnStarted) {
+        validatedImages?.clear?.();
         forgetAgentRunOutputMessage(runId);
         if (!startupController.signal.aborted && !isAppShutdownRequested()) {
           flushRunInitialActivities(event.sender, runId);
@@ -2355,13 +2395,23 @@ export function registerAgentTurnIpc({
   // blocking SDK loop and immediately continues it. False preserves the message as an ordinary queued follow-up.
   ipcMain.handle('agent:steerTurn', async (_event, runId, text, attachments, options) => {
     if (typeof runId !== 'string' || typeof text !== 'string' || !text) return false;
+    const isCodexSteer = codexSteerableRunDrivers.has(runId) || codexGoalRunDrivers.has(runId);
+    const isFxSteer = fxSteerableRunDrivers.has(runId);
+    const isAntigravitySteer = antigravityRunDrivers.has(runId);
+    const isAcpSteer = isFxSteer || isAntigravitySteer;
     const validationOptions = steerImageValidationOptionsForRun(runId);
+    let steerValidatedImages = null;
     try {
       if (Array.isArray(attachments) && attachments.length > 0) {
-        await validateAttachmentImages(attachments, {
+        const validatedResults = await validateAttachmentImages(attachments, {
           ...validationOptions,
           nativeImage,
+          retainBuffer: !isCodexSteer,
+          ...(isAcpSteer ? { maxRetainTotalBytes: ACP_MAX_TOTAL_BYTES } : {}),
         });
+        if (!isCodexSteer && validatedResults.length > 0) {
+          steerValidatedImages = buildValidatedImageCache(validatedResults);
+        }
       }
       // A steered turn may continue in a new transcript message.
       forgetAgentRunOutputMessage(runId);
@@ -2369,19 +2419,32 @@ export function registerAgentTurnIpc({
         ...(typeof options?.clientUserMessageId === 'string' && options.clientUserMessageId.length <= 128
           ? { clientUserMessageId: options.clientUserMessageId } : {}),
         ...(typeof options?.rawText === 'string' ? { rawText: options.rawText } : {}),
+        preValidatedImages: isCodexSteer,
       });
       if (codexResult) return codexResult;
-      if (codexSteerableRunDrivers.has(runId) || codexGoalRunDrivers.has(runId)) return false;
-      if (await steerFxRun(runId, text, attachments)) return true;
-      if (await steerAntigravityRun(runId, text, attachments, { sameTurnOnly: options?.sameTurnOnly === true })) return true;
+      if (isCodexSteer || codexSteerableRunDrivers.has(runId) || codexGoalRunDrivers.has(runId)) return false;
+      if (isFxSteer || fxSteerableRunDrivers.has(runId)) {
+        return Boolean(await steerFxRun(runId, text, attachments, { validatedImages: steerValidatedImages }));
+      }
+      if (isAntigravitySteer || antigravityRunDrivers.has(runId)) {
+        return Boolean(
+          await steerAntigravityRun(runId, text, attachments, {
+            sameTurnOnly: options?.sameTurnOnly === true,
+            validatedImages: steerValidatedImages,
+          })
+        );
+      }
       return await steerClaudeSdkRun(runId, text, attachments, {
         humanOrigin: options?.humanOrigin === true,
+        validatedImages: steerValidatedImages,
       });
     } catch (error) {
       if (error instanceof ImageValidationError) {
         return { ok: false, validationError: true, error: error.message };
       }
       throw error;
+    } finally {
+      steerValidatedImages?.clear?.();
     }
   });
 

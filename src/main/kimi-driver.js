@@ -339,6 +339,8 @@ export const createKimiAcpDriver = ({
   model,
   promptText,
   attachments = [],
+  validatedImages = null,
+  beforePrompt = null,
   resumeSessionId,
   accessMode,
   mcpServers = [],
@@ -353,6 +355,17 @@ export const createKimiAcpDriver = ({
   let replayingSession = false;
   let textSeen = false;
   let pendingTextBreak = false;
+  let disposed = false;
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    validatedImages?.clear?.();
+    for (const resolve of pendingRequests.values()) {
+      resolve({ error: { message: 'Kimi agent process exited.' } });
+    }
+    pendingRequests.clear();
+  };
 
   const write = (message) => {
     try {
@@ -739,7 +752,16 @@ export const createKimiAcpDriver = ({
     }
 
     const failureLogCursor = await kimiTurnFailureLogCursor(sessionId);
-    const prompt = await buildAcpPromptBlocks(promptText, attachments, promptCapabilities);
+    let prompt;
+    try {
+      [prompt] = await Promise.all([
+        buildAcpPromptBlocks(promptText, attachments, promptCapabilities, { validatedImages }),
+        typeof beforePrompt === 'function' ? beforePrompt() : null,
+      ]);
+    } finally {
+      validatedImages?.clear?.();
+    }
+    if (disposed) return;
     const response = await request('session/prompt', {
       sessionId,
       prompt,
@@ -826,7 +848,7 @@ export const createKimiAcpDriver = ({
     // are session bookkeeping — nothing to surface.
   };
 
-  return { start, handleMessage };
+  return { start, handleMessage, dispose };
 };
 
 // One-shot, tool-free kimi text turn over ACP, used for title generation.

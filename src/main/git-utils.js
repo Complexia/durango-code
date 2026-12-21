@@ -47,6 +47,7 @@ export const parseGitStatusOutput = (stdout, gitRoot) => {
 
 export const readGitStatusEntries = async (gitRoot) => {
   const { stdout } = await execFileAsync('git', [
+    '--no-optional-locks',
     '-C',
     gitRoot,
     'status',
@@ -151,12 +152,49 @@ const inspectFileForSnapshot = async (
 export const getFileSignature = async (filePath, { maxHashBytes = GIT_MAX_HASH_FILE_BYTES } = {}) =>
   (await inspectFileForSnapshot(filePath, { maxHashBytes })).signature;
 
+// Bounded cache of the most recent post-turn snapshot / gitRoot per directory
+// (recorded automatically by summarizeChangedFilesWithSnapshot across all
+// drivers). Used to skip redundant `git rev-parse --show-toplevel` spawns when
+// the directory itself is already a known git root (verified via `.git` stat)
+// and to let callers explicitly reuse a fresh afterSnapshot for back-to-back
+// harness-initiated turns.
+const RECENT_SNAPSHOTS_MAX_DIRS = 64;
+const recentTurnSnapshots = new Map(); // resolvedDir -> { snapshot, capturedAt }
+
+export const getRecentGitSnapshot = (dirPath, { maxAgeMs = Infinity } = {}) => {
+  if (typeof dirPath !== 'string' || !dirPath) return null;
+  const entry = recentTurnSnapshots.get(path.resolve(dirPath));
+  if (!entry) return null;
+  if (Number.isFinite(maxAgeMs) && Date.now() - entry.capturedAt > maxAgeMs) return null;
+  return entry.snapshot;
+};
+
+export const clearRecentGitSnapshots = () => {
+  recentTurnSnapshots.clear();
+};
+
+const resolveGitRootForSnapshot = async (dirPath, gitRootHint = null) => {
+  const resolvedDir = path.resolve(dirPath);
+  const candidate = gitRootHint ?? recentTurnSnapshots.get(resolvedDir)?.snapshot?.gitRoot ?? null;
+  // When dirPath itself is the previously verified git root and `.git` still
+  // exists directly inside it, skip spawning `git rev-parse --show-toplevel`.
+  if (candidate && path.resolve(candidate) === resolvedDir) {
+    try {
+      await fs.stat(path.join(candidate, '.git'));
+      return candidate;
+    } catch {
+      recentTurnSnapshots.delete(resolvedDir);
+    }
+  }
+  return getGitRoot(dirPath);
+};
+
 export const captureGitChangeSnapshot = async (
   dirPath,
-  { maxHashBytes = GIT_MAX_HASH_FILE_BYTES, concurrency = GIT_FILE_READ_CONCURRENCY } = {}
+  { maxHashBytes = GIT_MAX_HASH_FILE_BYTES, concurrency = GIT_FILE_READ_CONCURRENCY, gitRootHint = null } = {}
 ) => {
   try {
-    const gitRoot = await getGitRoot(dirPath);
+    const gitRoot = await resolveGitRootForSnapshot(dirPath, gitRootHint);
     const entries = await readGitStatusEntries(gitRoot);
     const signatures = new Map();
 
@@ -202,7 +240,7 @@ export const readNumstatMap = async (gitRoot) => {
   }
 
   try {
-    const { stdout } = await execFileAsync('git', ['-C', gitRoot, 'diff', '--numstat', '-z', 'HEAD'],
+    const { stdout } = await execFileAsync('git', ['--no-optional-locks', '-C', gitRoot, 'diff', '--numstat', '-z', 'HEAD'],
       { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 });
     const fields = stdout.split('\0');
     for (let i = 0; i < fields.length; i++) {
@@ -249,7 +287,8 @@ export const summarizeChangedFilesWithSnapshot = async (
   { toolWrittenPaths, maxHashBytes = GIT_MAX_HASH_FILE_BYTES, concurrency = GIT_FILE_READ_CONCURRENCY } = {}
 ) => {
   try {
-    const gitRoot = beforeSnapshot?.gitRoot ?? (await getGitRoot(dirPath));
+    const resolvedBefore = await beforeSnapshot;
+    const gitRoot = resolvedBefore?.gitRoot ?? (await resolveGitRootForSnapshot(dirPath));
     const [entries, numstat] = await Promise.all([readGitStatusEntries(gitRoot), readNumstatMap(gitRoot)]);
     const claimed = attributedSignatures.get(gitRoot);
     const nextClaimed = new Map();
@@ -279,7 +318,7 @@ export const summarizeChangedFilesWithSnapshot = async (
     for (const { entry, signature, lineCount } of inspected) {
       afterSignatures.set(entry.relativePath, signature);
       const priorClaim = claimed?.get(entry.relativePath);
-      if (beforeSnapshot?.signatures.get(entry.relativePath) === signature) {
+      if (resolvedBefore?.signatures.get(entry.relativePath) === signature) {
         if (priorClaim !== undefined) nextClaimed.set(entry.relativePath, priorClaim);
         continue;
       }
@@ -309,9 +348,15 @@ export const summarizeChangedFilesWithSnapshot = async (
 
     setBoundedMapEntry(attributedSignatures, gitRoot, nextClaimed, ATTRIBUTED_SIGNATURES_MAX_ROOTS);
     summaries.sort((a, b) => a.path.localeCompare(b.path));
+    const afterSnapshot = { gitRoot, signatures: afterSignatures };
+    const snapshotRecord = { snapshot: afterSnapshot, capturedAt: Date.now() };
+    setBoundedMapEntry(recentTurnSnapshots, path.resolve(dirPath), snapshotRecord, RECENT_SNAPSHOTS_MAX_DIRS);
+    if (path.resolve(gitRoot) !== path.resolve(dirPath)) {
+      setBoundedMapEntry(recentTurnSnapshots, path.resolve(gitRoot), snapshotRecord, RECENT_SNAPSHOTS_MAX_DIRS);
+    }
     return {
       summaries,
-      afterSnapshot: { gitRoot, signatures: afterSignatures },
+      afterSnapshot,
     };
   } catch {
     return { summaries: [], afterSnapshot: null };

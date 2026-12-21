@@ -693,7 +693,7 @@ await check('fake: sameTurnOnly steer succeeds on accept and returns false clean
     'utf8'
   );
   assert.doesNotMatch(agentTurnsSrc, /if\s*\(\s*codexResult\s*\|\|\s*options\?\.sameTurnOnly\s*\)/);
-  assert.match(agentTurnsSrc, /steerAntigravityRun\(runId,\s*text,\s*attachments,\s*\{\s*sameTurnOnly:\s*options\?\.sameTurnOnly === true\s*\}\)/);
+  assert.match(agentTurnsSrc, /steerAntigravityRun\(runId,\s*text,\s*attachments,\s*\{\s*sameTurnOnly:\s*options\?\.sameTurnOnly === true(?:,\s*[^}]*)?\s*\}\)/);
 });
 
 await check('fake: /goal marker split across chunks is hidden', async () => {

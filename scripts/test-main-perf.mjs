@@ -7,8 +7,10 @@ import path from 'node:path';
 import { createAgentChunkBatcher } from '../src/main/chunk-batcher.js';
 import {
   captureGitChangeSnapshot,
+  clearRecentGitSnapshots,
   getFileSignature,
   getLineCount,
+  getRecentGitSnapshot,
   parseGitStatusOutput,
   readNumstatMap,
   readGitStatusEntries,
@@ -154,6 +156,24 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       maxHashBytes: 1024,
     });
     assert.deepEqual(nextTurn.summaries, []);
+
+    // Recent snapshot cache records afterSnapshot across all drivers and Promise beforeSnapshot is awaited cleanly.
+    const cachedSnap = getRecentGitSnapshot(repoDir);
+    assert.ok(cachedSnap, 'records recent afterSnapshot for directory');
+    assert.equal(cachedSnap.gitRoot, afterSnapshot.gitRoot);
+    const settledBefore = await captureGitChangeSnapshot(repoDir, { maxHashBytes: 1024 });
+    await fs.writeFile(path.join(repoDir, 'promise-after.txt'), 'world\n', 'utf8');
+    const promiseSummary = await summarizeChangedFilesWithSnapshot(
+      repoDir,
+      Promise.resolve(settledBefore),
+      { maxHashBytes: 1024 }
+    );
+    assert.ok(
+      promiseSummary.summaries.some((item) => item.path === 'promise-after.txt'),
+      'summarizeChangedFilesWithSnapshot awaits Promise beforeSnapshot cleanly'
+    );
+    clearRecentGitSnapshots();
+    assert.equal(getRecentGitSnapshot(repoDir), null);
   } finally {
     await fs.rm(repoDir, { recursive: true, force: true });
   }

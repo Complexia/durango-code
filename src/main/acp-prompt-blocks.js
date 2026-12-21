@@ -238,12 +238,14 @@ const buildResourceLinkBlock = (attachment, filePath, mimeType, size) => ({
 export const buildAcpPromptBlocks = async (
   promptText,
   attachments = [],
-  promptCapabilities = { image: true }
+  promptCapabilities = { image: true },
+  options = {}
 ) => {
   const caps =
     promptCapabilities && typeof promptCapabilities === 'object'
       ? promptCapabilities
       : { image: true };
+  const validatedImages = options?.validatedImages instanceof Map ? options.validatedImages : null;
   const text = typeof promptText === 'string' ? promptText : '';
   const blocks = [];
   if (text.length > 0) blocks.push({ type: 'text', text });
@@ -280,6 +282,16 @@ export const buildAcpPromptBlocks = async (
       const remainingBytes = ACP_MAX_TOTAL_BYTES - totalBytes;
       if (remainingBytes <= 0) continue;
       const maxImageBytes = Math.min(ACP_MAX_IMAGE_BYTES, remainingBytes);
+      const cached = validatedImages?.get(filePath);
+      if (cached && Buffer.isBuffer(cached.buffer) && NATIVE_IMAGE_MIME_TYPES.has(cached.mimeType)) {
+        if (cached.buffer.length > maxImageBytes) {
+          // Over per-image or total prompt cap: stay path-only.
+          continue;
+        }
+        totalBytes += cached.buffer.length;
+        blocks.push({ type: 'image', data: cached.buffer.toString('base64'), mimeType: cached.mimeType });
+        continue;
+      }
       const fileName = attachment?.name || path.basename(filePath);
       const read = await readBoundedFile(filePath, maxImageBytes);
       if (!read.ok) {

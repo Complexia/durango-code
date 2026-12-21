@@ -411,6 +411,8 @@ export const createAntigravityAcpDriver = ({
   promptText,
   systemPromptAppend = '',
   attachments = [],
+  validatedImages = null,
+  beforePrompt = null,
   resumeSessionId,
   forkSession = false,
   requireFork = false,
@@ -1943,6 +1945,7 @@ export const createAntigravityAcpDriver = ({
     if (ended) return;
     ended = true;
     turnActive = false;
+    validatedImages?.clear?.();
     cancelPendingRetry();
     clearInactivityTimer();
     clearStaleCommandTimer();
@@ -2401,9 +2404,19 @@ export const createAntigravityAcpDriver = ({
       const recoveredPromptText = appliedSystemPromptNatively
         ? promptText
         : mergeFallbackSystemPrompt(promptText, systemPromptAppend);
-      await sendPrompt(
-        await buildAcpPromptBlocks(recoveredPromptText, attachments, resolvePromptCapabilities())
-      );
+      let recoveredBlocks;
+      try {
+        [recoveredBlocks] = await Promise.all([
+          buildAcpPromptBlocks(recoveredPromptText, attachments, resolvePromptCapabilities(), {
+            validatedImages,
+          }),
+          typeof beforePrompt === 'function' ? beforePrompt() : null,
+        ]);
+      } finally {
+        validatedImages?.clear?.();
+      }
+      if (ended || cancelling) return true;
+      await sendPrompt(recoveredBlocks);
       return true;
     };
     recoverWarmSessionFn = recoverWarmSession;
@@ -2427,7 +2440,19 @@ export const createAntigravityAcpDriver = ({
     const effectivePromptText = appliedSystemPromptNatively
       ? promptText
       : mergeFallbackSystemPrompt(promptText, systemPromptAppend);
-    await sendPrompt(await buildAcpPromptBlocks(effectivePromptText, attachments, resolvePromptCapabilities()));
+    let promptBlocks;
+    try {
+      [promptBlocks] = await Promise.all([
+        buildAcpPromptBlocks(effectivePromptText, attachments, resolvePromptCapabilities(), {
+          validatedImages,
+        }),
+        typeof beforePrompt === 'function' ? beforePrompt() : null,
+      ]);
+    } finally {
+      validatedImages?.clear?.();
+    }
+    if (ended || cancelling) return;
+    await sendPrompt(promptBlocks);
   };
 
   // Every session/prompt of the turn, the steers included: agy answers the
@@ -2467,7 +2492,7 @@ export const createAntigravityAcpDriver = ({
   };
 
   const sendPrompt = async (prompt) => {
-    if (ended) return;
+    if (ended || cancelling) return;
     lastSentPromptBlocks = prompt;
     const sequence = ++promptSequence;
     turnActive = true;
@@ -2481,7 +2506,7 @@ export const createAntigravityAcpDriver = ({
     stepCursor = await antigravityStepCursor(activeSessionId);
     dbIdentity = antigravitySnapshotDbIdentity(activeSessionId);
     runStepCursor ??= stepCursor;
-    if (ended) return;
+    if (ended || cancelling) return;
     await followPrompt(sequence, request('session/prompt', { sessionId: activeSessionId, prompt }));
   };
 
@@ -2864,9 +2889,15 @@ export const createAntigravityAcpDriver = ({
   // refused steer at once; an accepted one only when the turn ends. False
   // when there is no running turn to take it (or agy keeps refusing it), so
   // the caller sends it as the next turn instead.
-  const runSteer = async (text, steerAttachments = [], { internal = false, sameTurnOnly = false } = {}) => {
+  const runSteer = async (
+    text,
+    steerAttachments = [],
+    { internal = false, sameTurnOnly = false, validatedImages: steerValidatedImages = null } = {}
+  ) => {
     if (!steeringSupported || !turnActive || ended || cancelling || !activeSessionId) return false;
-    const prompt = await buildAcpPromptBlocks(text, steerAttachments, resolvePromptCapabilities());
+    const prompt = await buildAcpPromptBlocks(text, steerAttachments, resolvePromptCapabilities(), {
+      validatedImages: steerValidatedImages,
+    });
     const wasSettling = settling;
     const priorSettleResult = settleResult;
     let bufferedPrior = null;

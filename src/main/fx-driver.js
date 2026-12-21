@@ -30,9 +30,9 @@ import { prepareFxLaunch } from './fx-provider.js';
 // Live fx drivers by runId, for agent:steerTurn. Cleaned up in finalizeRun.
 export const fxSteerableRunDrivers = new Map();
 
-export const steerFxRun = (runId, text, attachments) => {
+export const steerFxRun = (runId, text, attachments, options) => {
   const driver = fxSteerableRunDrivers.get(runId);
-  return driver ? driver.steer(text, attachments) : false;
+  return driver ? driver.steer(text, attachments, options) : false;
 };
 
 // How long a steer waits for fx to reject it outright. fx only answers an
@@ -112,6 +112,8 @@ export const createFxAcpDriver = ({
   cwd,
   promptText,
   attachments = [],
+  validatedImages = null,
+  beforePrompt = null,
   resumeSessionId,
   accessMode,
   routes,
@@ -360,6 +362,7 @@ export const createFxAcpDriver = ({
     if (disposed) return;
     disposed = true;
     turnActive = false;
+    validatedImages?.clear?.();
     for (const state of toolCalls.values()) {
       if (state.emitTimer) {
         clearTimeout(state.emitTimer);
@@ -465,7 +468,15 @@ export const createFxAcpDriver = ({
       return fail(setMode.error.message ?? `fx could not enable ${accessMode} permission mode.`);
     }
 
-    const prompt = await buildAcpPromptBlocks(promptText, attachments, promptCapabilities);
+    let prompt;
+    try {
+      [prompt] = await Promise.all([
+        buildAcpPromptBlocks(promptText, attachments, promptCapabilities, { validatedImages }),
+        typeof beforePrompt === 'function' ? beforePrompt() : null,
+      ]);
+    } finally {
+      validatedImages?.clear?.();
+    }
     if (disposed) return;
     activeSessionId = sessionId;
     turnActive = true;
@@ -549,10 +560,12 @@ export const createFxAcpDriver = ({
   // the caller sends it as the next turn instead. The steer's own response
   // only arrives with the end of the turn; one that wasn't absorbed is
   // reported so the message isn't silently dropped.
-  const steer = async (text, steerAttachments = []) => {
+  const steer = async (text, steerAttachments = [], { validatedImages: steerValidatedImages = null } = {}) => {
     if (disposed || !steeringSupported || !turnActive || !activeSessionId) return false;
     if (typeof text !== 'string' || !text) return false;
-    const prompt = await buildAcpPromptBlocks(text, steerAttachments, promptCapabilities);
+    const prompt = await buildAcpPromptBlocks(text, steerAttachments, promptCapabilities, {
+      validatedImages: steerValidatedImages,
+    });
     if (disposed || !turnActive) return false;
     const absorbed = (reply) => !reply.error && reply.result?._meta?.fx?.steering === 'absorbed';
     const response = request('session/prompt', {

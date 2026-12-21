@@ -1883,7 +1883,32 @@ export const validateImageFile = async (filePath, options = {}) => {
     return { ok: true, skipped: true, reason: 'unreadable' };
   }
 
-  return validateImageBuffer(read.buffer, { ...options, fileName, filePath });
+  const validated = await validateImageBuffer(read.buffer, { ...options, fileName, filePath });
+  if (validated.ok && options.retainBuffer === true) {
+    return { ...validated, buffer: read.buffer };
+  }
+  return validated;
+};
+
+/**
+ * Builds a short-lived lookup map from `validateAttachmentImages(..., { retainBuffer: true })`
+ * results so prompt builders can reuse already-read, already-validated buffers
+ * without reading from disk or decoding images a second time.
+ */
+export const buildValidatedImageCache = (results) => {
+  const cache = new Map();
+  for (const entry of Array.isArray(results) ? results : []) {
+    if (
+      entry &&
+      entry.ok &&
+      typeof entry.path === 'string' &&
+      Buffer.isBuffer(entry.buffer) &&
+      typeof entry.mimeType === 'string'
+    ) {
+      cache.set(entry.path, { buffer: entry.buffer, mimeType: entry.mimeType });
+    }
+  }
+  return cache;
 };
 
 /**
@@ -1911,6 +1936,11 @@ export const validateAttachmentImages = async (attachments, options = {}) => {
 
   const seen = new Set();
   const results = [];
+  const maxRetainTotalBytes =
+    typeof options.maxRetainTotalBytes === 'number' && options.maxRetainTotalBytes > 0
+      ? options.maxRetainTotalBytes
+      : Infinity;
+  let retainedBytes = 0;
 
   for (const attachment of list) {
     const rawPath = typeof attachment?.path === 'string' ? attachment.path.trim() : '';
@@ -1934,11 +1964,14 @@ export const validateAttachmentImages = async (attachments, options = {}) => {
     const effectiveRejectOversize = nativeSet
       ? isNativeCandidate && options.rejectOversize === true
       : options.rejectOversize === true;
+    const shouldRetain =
+      options.retainBuffer === true && isNativeCandidate && retainedBytes < maxRetainTotalBytes;
 
     const result = await validateImageFile(filePath, {
       ...options,
       allowedMimeTypes: effectiveAllowedMimeTypes,
       rejectOversize: effectiveRejectOversize,
+      retainBuffer: shouldRetain,
       fileName: attachment?.name || path.basename(filePath),
       mimeType,
     });
@@ -1946,6 +1979,13 @@ export const validateAttachmentImages = async (attachments, options = {}) => {
       throw new ImageValidationError(result.message, result);
     }
     if (!result.skipped) {
+      if (Buffer.isBuffer(result.buffer)) {
+        if (retainedBytes + result.buffer.length <= maxRetainTotalBytes) {
+          retainedBytes += result.buffer.length;
+        } else {
+          delete result.buffer;
+        }
+      }
       results.push({ path: filePath, ...result });
     }
   }

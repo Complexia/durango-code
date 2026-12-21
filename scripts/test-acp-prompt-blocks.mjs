@@ -9,10 +9,13 @@ import {
   ACP_MAX_TEXT_BYTES,
   ACP_MAX_TOTAL_BYTES,
   ACP_MAX_VIDEO_BYTES,
+  NATIVE_IMAGE_MIME_TYPES,
   buildAcpPromptBlocks,
   normalizeMimeType,
   resolveAttachmentMimeType,
 } from '../src/main/acp-prompt-blocks.js';
+import { claudeUserContent } from '../src/main/claude-input.js';
+import { buildValidatedImageCache, validateAttachmentImages } from '../src/main/image-validation.js';
 
 // --- normalizeMimeType & resolveAttachmentMimeType -------------------------
 
@@ -431,6 +434,75 @@ try {
   assert.equal(oversizeVideoBlocks[1].type, 'resource_link');
   assert.equal(oversizeVideoBlocks[1].size, ACP_MAX_VIDEO_BYTES + 1);
   assert.ok(ACP_MAX_PDF_BYTES > 0);
+
+  // --- Validated image buffer reuse (no second disk read or decode) ----------
+  const cachedPngPath = path.join(dir, 'cached-once.png');
+  await fs.copyFile(pngPath, cachedPngPath);
+  const validatedResults = await validateAttachmentImages(
+    [{ path: cachedPngPath, mimeType: 'image/png' }],
+    { nativeImageMimeTypes: NATIVE_IMAGE_MIME_TYPES, maxBytes: ACP_MAX_IMAGE_BYTES, retainBuffer: true }
+  );
+  assert.equal(validatedResults.length, 1);
+  assert.ok(Buffer.isBuffer(validatedResults[0].buffer), 'retainBuffer returns validated Buffer');
+  const validatedCache = buildValidatedImageCache(validatedResults);
+  assert.equal(validatedCache.size, 1);
+  // Remove the file from disk to prove neither ACP nor Claude re-reads it.
+  await fs.unlink(cachedPngPath);
+  const acpFromCache = await buildAcpPromptBlocks(
+    'From cache',
+    [{ path: cachedPngPath, mimeType: 'image/png' }],
+    { image: true },
+    { validatedImages: validatedCache }
+  );
+  assert.equal(acpFromCache.length, 2);
+  assert.equal(acpFromCache[1].type, 'image');
+  assert.equal(acpFromCache[1].mimeType, 'image/png');
+  assert.equal(acpFromCache[1].data, validatedResults[0].buffer.toString('base64'));
+
+  const claudeFromCache = await claudeUserContent(
+    'Claude from cache',
+    [{ path: cachedPngPath, mimeType: 'image/png' }],
+    { validatedImages: validatedCache }
+  );
+  assert.equal(claudeFromCache.length, 2);
+  assert.equal(claudeFromCache[1].type, 'image');
+  assert.equal(claudeFromCache[1].source.media_type, 'image/png');
+  assert.equal(claudeFromCache[1].source.data, validatedResults[0].buffer.toString('base64'));
+
+  // Over-cap cached buffer must still fall back to path-only in buildAcpPromptBlocks.
+  const oversizeCachePath = path.join(dir, 'cached-over-cap.png');
+  const oversizeCache = new Map([
+    [oversizeCachePath, { buffer: Buffer.alloc(ACP_MAX_IMAGE_BYTES + 1), mimeType: 'image/png' }],
+  ]);
+  const acpOverCap = await buildAcpPromptBlocks(
+    'Over cap cache',
+    [{ path: oversizeCachePath, mimeType: 'image/png' }],
+    { image: true },
+    { validatedImages: oversizeCache }
+  );
+  assert.deepEqual(acpOverCap, [{ type: 'text', text: 'Over cap cache' }]);
+
+  // maxRetainTotalBytes caps total retained buffers while still validating all images.
+  const capPngA = path.join(dir, 'cap-a.png');
+  const capPngB = path.join(dir, 'cap-b.png');
+  await fs.copyFile(pngPath, capPngA);
+  await fs.copyFile(pngPath, capPngB);
+  const pngSize = (await fs.stat(capPngA)).size;
+  const cappedRetain = await validateAttachmentImages(
+    [
+      { path: capPngA, mimeType: 'image/png' },
+      { path: capPngB, mimeType: 'image/png' },
+    ],
+    {
+      nativeImageMimeTypes: NATIVE_IMAGE_MIME_TYPES,
+      maxBytes: ACP_MAX_IMAGE_BYTES,
+      retainBuffer: true,
+      maxRetainTotalBytes: pngSize,
+    }
+  );
+  assert.equal(cappedRetain.length, 2, 'validates all images even when retain cap is reached');
+  assert.ok(Buffer.isBuffer(cappedRetain[0].buffer), 'first image retained within budget');
+  assert.equal(cappedRetain[1].buffer, undefined, 'second image omits retained buffer past maxRetainTotalBytes');
 
   console.log('ok  ACP prompt blocks & cross-provider MIME normalization tests passed');
 } finally {
