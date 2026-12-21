@@ -557,6 +557,7 @@ export const createDurangoWorkspace = async ({
   expectedRepoId,
   defaultTarget = false,
   targetBaseOid,
+  fetchImpl,
   fast = false,
   replenishSpare,
   env,
@@ -567,6 +568,7 @@ export const createDurangoWorkspace = async ({
   if (!project.eligible) {
     return { ok: false, error: 'This project is not in a Durango repository (no durango.toml at its root).' };
   }
+  let legacyDefaultOid;
   if (targetBranch !== undefined || targetBaseOid !== undefined || expectedRepoId !== undefined) {
     if (!isSourceBranch(targetBranch) || from != null || (targetBaseOid !== undefined && !isCommitOid(targetBaseOid))) {
       return { ok: false, error: 'Invalid Source workspace target or base.' };
@@ -576,7 +578,15 @@ export const createDurangoWorkspace = async ({
       return { ok: false, error: 'Source repository changed. Choose the correct project and branch again.' };
     }
     const caps = await sourceCapabilities(cliRunner, { cwd: project.baseRoot, env });
-    if (caps.targetBranch !== true || (targetBaseOid && caps.workspaceTargetBase !== true)) {
+    if (caps.targetBranch !== true && defaultTarget && expectedRepoId && !targetBaseOid) {
+      // Legacy ws new follows the repository default. Recheck it at creation
+      // (possibly a later turn) and reject a CLI fallback to stale local HEAD.
+      const tip = await sourceDefaultBranch(expectedRepoId, { env, fetchImpl });
+      if (tip.name !== targetBranch || !tip.canWrite) {
+        return { ok: false, error: 'The default branch or access changed. Refresh the workspace target.' };
+      }
+      legacyDefaultOid = tip.oid;
+    } else if (caps.targetBranch !== true || (targetBaseOid && caps.workspaceTargetBase !== true)) {
       return { ok: false, error: targetCliError };
     }
   }
@@ -613,7 +623,7 @@ export const createDurangoWorkspace = async ({
       '--repo',
       project.baseRoot,
       ...(fromRev ? ['--from', fromRev] : []),
-      ...(targetBranch ? ['--target-branch', targetBranch] : []),
+      ...(targetBranch && !legacyDefaultOid ? ['--target-branch', targetBranch] : []),
       ...(targetBaseOid ? ['--base', targetBaseOid] : []),
       ...(withTargets && targets.length > 0 ? ['--target', targets.join(',')] : []),
       ...(withLazyDeps ? ['--lazy-deps'] : []),
@@ -642,6 +652,7 @@ export const createDurangoWorkspace = async ({
     if (result.json?.ok && result.json.workspace) {
       const workspace = workspaceFromCli(result.json.workspace, project.relativeDir);
       if ((targetBranch && workspace.targetBranch !== targetBranch && !(defaultTarget && !workspace.targetBranch)) ||
+          (legacyDefaultOid && workspace.baseOid !== legacyDefaultOid) ||
           (targetBaseOid && workspace.baseOid !== targetBaseOid)) {
         const cleanup = await removeDurangoWorkspace({
           name: workspace.name, repo: workspace.repo, path: workspace.path,
@@ -1789,6 +1800,23 @@ const showSourceChange = async ({ cwd, repoPath, changeId, env, fetchImpl, cliRu
   return {
     repoId: detail.repoId, url: detail.url ?? null, status: detail.change.status ?? null, branch: detail.change.branch,
   };
+};
+
+export const sourceDefaultBranch = async (repoId, { env, fetchImpl = globalThis.fetch } = {}) => {
+  const creds = readDirectCliCredentials(env);
+  if (!creds) throw new Error('Sign in to Durango Code to use Source branches.');
+  const response = await fetchImpl(`${creds.origin}/api/git/repos/${encodeURIComponent(repoId)}`, {
+    headers: { authorization: `Bearer ${creds.token}`, accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error || `Could not load the Source repository (${response.status}).`);
+  const name = data?.repo?.defaultBranch;
+  const ref = Array.isArray(data?.refs) && data.refs.find((item) => item?.name === `refs/heads/${name}` || item?.name === name);
+  if (data?.repo?.id !== repoId || !isSourceBranch(name) || !isCommitOid(ref?.oid) || ref.oid === '0'.repeat(40)) {
+    throw new Error('Could not verify the default Source branch. Refresh before continuing.');
+  }
+  return { name, oid: ref.oid, canWrite: data.repo.role !== 'read' };
 };
 
 const verifyDefaultBranch = async ({ cwd, branch, repoId, env, fetchImpl = globalThis.fetch }) => {

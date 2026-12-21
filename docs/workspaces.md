@@ -75,6 +75,10 @@ With automatic workspaces enabled, use **Target** to choose the branch before
 your first message. This choice belongs to this thread and clears when changing
 projects. The local Git picker continues to manage the checkout’s local branch.
 
+If the server or bundled CLI lacks branch support, the picker offers only the
+repository’s verified default branch. An existing selection on another branch
+stays in place until you change or clear it.
+
 **Create change from checkout** opens a change from the project’s working tree.
 The workspace menu has its own **Create change** action. Both use the bundled
 CLI, run fast checks and keep the change open for review. A workspace pinned

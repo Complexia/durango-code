@@ -918,6 +918,58 @@ try {
       assert.ok(readonly.writeNotice);
     }
 
+    // A missing branch API must not prevent a regular default workspace,
+    // or authorize writes, handovers, or a silent switch from a pinned branch.
+    const picker = { ...checkout, forWorkspace: true };
+    const legacyRepo = {
+      repo: { id: repoId, role: 'owner', defaultBranch: 'trunk' },
+      refs: [{ name: 'refs/heads/' + targetBranch, oid: 'a'.repeat(40) }, { name: 'refs/heads/trunk', oid: baseOid }],
+    };
+    const legacyFetch = async (url) => {
+      if (url.endsWith('/branches')) return new Response('Not found', { status: 404 });
+      assert.ok(url.endsWith('/api/git/repos/' + repoId));
+      return Response.json(legacyRepo);
+    };
+    const legacy = { env, fetchImpl: legacyFetch, cliRunner: async () => ({ code: 1 }) };
+    const fallback = await source.sourceBranches(picker, legacy);
+    assert.equal(fallback.defaultOnly, true);
+    assert.deepEqual(fallback.branches, [{ name: 'trunk', oid: baseOid }]);
+    assert.equal(fallback.canTarget, false);
+    assert.equal(fallback.canIntegrate, false);
+    await assert.rejects(source.sourceBranches(checkout, legacy), /404/);
+    await assert.rejects(source.verifyPendingSourceTarget(repo, { branch: targetBranch, repoId }, legacy), /404/);
+    for (const status of [401, 403, 500]) {
+      await assert.rejects(source.sourceBranches(picker, {
+        ...legacy, fetchImpl: async () => new Response('', { status }),
+      }), new RegExp(String(status)));
+    }
+    await assert.rejects(source.sourceBranches(picker, {
+      ...legacy, fetchImpl: async (url) => url.endsWith('/branches') ? legacyFetch(url) : Response.json({ ...legacyRepo, refs: [] }),
+    }), /verify the default/);
+    const defaultRequest = {
+      ...legacy, name: 'default-only', projectPath: repo, expectedRepoId: repoId, defaultTarget: true, targetBranch: 'trunk',
+      cliRunner: async (args) => {
+        if (args[0] === 'branch') return { code: 1 };
+        assert.deepEqual(args.slice(0, 2), ['ws', 'new']);
+        assert.ok(!args.includes('--target-branch') && !args.includes('--base'));
+        return { code: 0, json: { ok: true, workspace: { ...workspace, baseOid } } };
+      },
+    };
+    assert.equal((await workspaces.createDurangoWorkspace(defaultRequest)).ok, true);
+    assert.equal((await workspaces.createDurangoWorkspace({ ...defaultRequest, targetBranch })).ok, false);
+    assert.equal((await workspaces.createDurangoWorkspace({ ...defaultRequest, targetBaseOid: baseOid })).ok, false);
+    legacyRepo.refs[1].oid = 'b'.repeat(40);
+    const stale = await workspaces.createDurangoWorkspace({
+      ...defaultRequest,
+      cliRunner: async (args) => args[1] === 'rm' ? { code: 0, json: { ok: true } } : defaultRequest.cliRunner(args),
+    });
+    assert.equal(stale.ok, false, 'a legacy CLI cannot start on stale local HEAD');
+    legacyRepo.refs[1].oid = baseOid;
+    legacyRepo.repo.role = 'read';
+    assert.equal((await source.sourceBranches(picker, legacy)).defaultOnly, false);
+    assert.equal((await workspaces.createDurangoWorkspace(defaultRequest)).ok, false);
+    assert.equal((await source.sourceBranches(picker, { env, fetchImpl, cliRunner })).defaultOnly, false);
+
     const reg = JSON.parse(origRegSnapshot);
     const item = reg.workspaces.find((ws) => ws.path === realTargetWs1.workspace.path);
     item.targetBranch = targetBranch;

@@ -86,12 +86,15 @@ export function SourceTargetDialog({ projectPath, repoId, initialBranch, automat
       const bridge = window.orion!;
       const checkout = repoId ? { ok: true as const, repoId } : await bridge.durangoSourceCheckout({ projectPath });
       if (!checkout.ok) throw new Error(checkout.error);
-      const result = await bridge.durangoSourceBranches({ projectPath, repoId: checkout.repoId });
+      const result = await bridge.durangoSourceBranches({ projectPath, repoId: checkout.repoId, forWorkspace: choosingWorkspace });
       if (!result.ok) throw new Error(result.error);
       if (!choosingWorkspace && initialBranch && result.targetBranch !== initialBranch) {
         throw new Error('The workspace target has changed. Check the workspace before opening a change.');
       }
-      if (active) setRefs(result);
+      if (active) {
+        if (result.defaultOnly) setChange(false);
+        setRefs(result);
+      }
     })().catch((e) => { if (active) setError(errorMessage(e)); });
     return () => { active = false; };
   }, [projectPath, repoId, reload, initialBranch, choosingWorkspace]);
@@ -99,10 +102,11 @@ export function SourceTargetDialog({ projectPath, repoId, initialBranch, automat
   const locked = change ? refs?.targetBranch : undefined;
   const target = locked ?? selection ?? refs?.defaultBranch;
   const selected = refs?.branches.find((item) => item.name === target);
-  const matches = refs?.branches.filter((item) => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const canSubmit = refs?.canTarget || (refs?.defaultOnly && !change && !creatingBranch && target === refs.defaultBranch);
+  const matches = refs?.branches.filter((item) => refs.defaultOnly || item.name.toLowerCase().includes(query.trim().toLowerCase()));
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy || !refs || !selected || !refs.canTarget) return;
+    if (busy || !refs || !selected || !canSubmit) return;
     setError('');
     setBusy(true);
     const checkout = { projectPath, repoId: refs.repoId };
@@ -148,7 +152,7 @@ export function SourceTargetDialog({ projectPath, repoId, initialBranch, automat
         <header className="flex items-center gap-2">
           <GitPullRequest size={17} />
           <h2 className="flex-1 text-sm font-semibold">{change ? 'Create change' : 'Workspace target'}</h2>
-          {refs && <button type="button" aria-haspopup="dialog" disabled={busy} onClick={() => setBrowsing(true)}>
+          {refs && !refs.defaultOnly && <button type="button" aria-haspopup="dialog" disabled={busy} onClick={() => setBrowsing(true)}>
             <GitBranch size={14} /> Branches
           </button>}
           <button type="button" disabled={busy} aria-label="Refresh branches" title="Refresh branches" onClick={() => setReload((n) => n + 1)}><RefreshCw size={14} /></button>
@@ -157,10 +161,11 @@ export function SourceTargetDialog({ projectPath, repoId, initialBranch, automat
         <p className="break-all text-xs text-[var(--text-secondary)]">{refs?.gitRoot ?? projectPath}</p>
         {!refs && !error && <p role="status">Loading Source branches…</p>}
         {refs && <>
-          {!refs.canTarget && <p role="status">{refs.writeNotice}</p>}
+          {refs.defaultOnly ? <p role="status">Only the default branch is available for this workspace.</p>
+            : !refs.canTarget && <p role="status">{refs.writeNotice}</p>}
           {change && refs.changeId ? <p role="status">This checkout already holds {refs.changeId}. Open another workspace to target a different branch.</p> : <>
             {!locked && <>
-              <input type="search" aria-label="Find a Source branch" autoFocus placeholder="Find a Source branch" value={query} onChange={(e) => setQuery(e.target.value)} />
+              {!refs.defaultOnly && <input type="search" aria-label="Find a Source branch" autoFocus placeholder="Find a Source branch" value={query} onChange={(e) => setQuery(e.target.value)} />}
               <div className="overflow-y-auto max-h-40" role="group" aria-label="Source branches">
                 {matches?.map((item) => (
                   <button className="branch-picker-item" key={item.name} title={item.name} type="button" disabled={busy}
@@ -174,12 +179,12 @@ export function SourceTargetDialog({ projectPath, repoId, initialBranch, automat
                 ))}
                 {!matches?.length && <p className="branch-picker-empty">No matching branches.</p>}
               </div>
-              {!creatingBranch && <button type="button" className="branch-picker-item" disabled={busy || !selected || !refs.canTarget}
+              {!refs.defaultOnly && !creatingBranch && <button type="button" className="branch-picker-item" disabled={busy || !selected || !refs.canTarget}
                 onClick={() => { setCreatingBranch(true); setName(query.trim()); setError(''); }}>
                 <Plus size={14} /> New Source branch
               </button>}
             </>}
-            {selected ? <p className="break-all">
+            {selected ? !refs.defaultOnly && <p className="break-all">
               {creatingBranch ? 'Start from' : 'Land on'} <strong>{selected.name}</strong> · <code title={selected.oid}>{selected.oid.slice(0, 10)}</code>
               {!creatingBranch && target !== refs.defaultBranch && <span className="block text-[var(--text-secondary)]">Landing here does not deploy.</span>}
             </p> : <p role="alert">Branch “{target}” is unavailable. Refresh or choose another branch.</p>}
@@ -194,13 +199,13 @@ export function SourceTargetDialog({ projectPath, repoId, initialBranch, automat
         </>}
         {error && <p role="alert" className="break-words text-[var(--danger)]">{error}</p>}
         <footer className="flex items-center justify-end flex-wrap gap-2">
-          {onSelect && !creatingBranch && <button type="button" className="mr-auto" disabled={busy} onClick={() => {
+          {onSelect && refs && !refs.defaultOnly && !creatingBranch && <button type="button" className="mr-auto" disabled={busy} onClick={() => {
             setChange(!change); setError(''); setQuery('');
           }}>{change ? 'Back to workspace' : 'Create change from checkout'}</button>}
           {initialBranch && onSelect && !change && !creatingBranch && <button type="button" disabled={busy}
             onClick={() => void onSelect(undefined, false).then(onClose).catch((e) => setError(errorMessage(e)))}>Clear target</button>}
           {creatingBranch && <button type="button" disabled={busy} onClick={() => { setCreatingBranch(false); setError(''); }}>Cancel</button>}
-          {refs && !(change && refs.changeId) && <button type="submit" disabled={busy || !selected || !refs.canTarget ||
+          {refs && !(change && refs.changeId) && <button type="submit" disabled={busy || !selected || !canSubmit ||
             (creatingBranch ? !name.trim() : change && (!title.trim() || !description.trim()))}>
             {busy && <Loader2 size={13} className="animate-spin" />}
             {creatingBranch ? 'Create branch' : change ? busy ? 'Running checks…' : 'Create change' : automatic ? 'Use branch' : busy ? 'Creating…' : 'Create workspace'}

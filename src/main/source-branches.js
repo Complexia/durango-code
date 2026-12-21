@@ -4,6 +4,7 @@ import {
   lookupWorkspaceDestination,
   readDirectCliCredentials,
   resolveCloudRepoId,
+  sourceDefaultBranch,
 } from './durango-workspaces.js';
 import { checkedTarget, isCommitOid, isSourceBranch, sourceCapabilities, targetCliError } from './source-target.js';
 
@@ -60,15 +61,23 @@ export const sourceRequest = async (repoId, route, body, { env, fetchImpl = glob
     if (body && data?.code !== 'branch_operations_unavailable' && (response.status >= 500 || !data)) {
       throw new Error(`${message} Check Source before retrying. The request may still finish.`);
     }
-    throw new Error(conflicts ? `${message} Conflicting files include ${conflicts}.` : message);
+    throw Object.assign(new Error(conflicts ? `${message} Conflicting files include ${conflicts}.` : message), {
+      status: response.status,
+    });
   }
   return data;
 };
 
-export const sourceBranches = async ({ projectPath, repoId: expectedRepoId }, options = {}) => {
+export const sourceBranches = async ({ projectPath, repoId: expectedRepoId, forWorkspace }, options = {}) => {
   const { gitRoot, repoId, eligible } = await sourceCheckout(projectPath, expectedRepoId);
   const [data, capabilities] = await Promise.all([
-    sourceRequest(repoId, 'branches', null, options),
+    sourceRequest(repoId, 'branches', null, options).catch(async (error) => {
+      if (!forWorkspace || !eligible || error.status !== 404) throw error;
+      // The old repository API also returns tags and secondary heads. Only
+      // its verified default is safe for a workspace without branch support.
+      const { name, oid, canWrite } = await sourceDefaultBranch(repoId, options);
+      return { defaultBranch: name, branches: [{ name, oid }], canWrite };
+    }),
     sourceCapabilities(options.cliRunner ?? runBundledCli, { cwd: gitRoot, env: options.env }),
   ]);
   if (!isSourceBranch(data.defaultBranch) || !Array.isArray(data.branches)) {
@@ -76,17 +85,21 @@ export const sourceBranches = async ({ projectPath, repoId: expectedRepoId }, op
   }
   const { targetBranch, local } = lookupWorkspaceDestination(gitRoot);
   const writable = data.canWrite !== false && data.branchOperations === true;
+  const canTarget = writable && capabilities.targetBranch === true;
+  const defaultOnly = Boolean(forWorkspace && eligible && data.canWrite !== false && !canTarget);
   const writeNotice = data.canWrite === false ? 'This repository is read-only.'
     : !writable ? 'Source branch writes are unavailable on this server.'
       : capabilities.targetBranch !== true || capabilities.branchIntegrations !== true ? targetCliError : undefined;
   return {
     ok: true, repoId, gitRoot, eligible,
     defaultBranch: data.defaultBranch,
-    branches: data.branches.filter((ref) => isSourceBranch(ref?.name) && isCommitOid(ref.oid)),
+    branches: data.branches.filter((ref) => isSourceBranch(ref?.name) && isCommitOid(ref.oid) &&
+      (!defaultOnly || ref.name === data.defaultBranch)),
     targetBranch,
     changeId: local?.changeId || undefined,
     writeNotice,
-    canTarget: writable && capabilities.targetBranch === true,
+    defaultOnly,
+    canTarget,
     canIntegrate: writable && capabilities.branchIntegrations === true,
     canCheckout: capabilities.targetBranch === true,
   };

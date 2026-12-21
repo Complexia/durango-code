@@ -326,6 +326,7 @@ export type SourceBranches = {
   branches: SourceBranch[];
   writeNotice?: string;
   canIntegrate: boolean;
+  defaultOnly: boolean;
   canTarget: boolean;
   targetBranch?: string;
   changeId?: string;
@@ -2369,7 +2370,7 @@ type OrionCodexBrowserIntegrationStatus = {
       }) => SourceResult<{
         eligible: boolean; repoId: string; gitRoot: string;
       }>;
-      durangoSourceBranches: (input: SourceCheckout) => SourceResult<SourceBranches>;
+      durangoSourceBranches: (input: SourceCheckout & { forWorkspace?: boolean }) => SourceResult<SourceBranches>;
       durangoSourceActivity: (input: SourceCheckout & {
         branch: string; view: SourceActivityView; cursor?: string | number;
       }) => SourceResult<SourceActivityPage>;
