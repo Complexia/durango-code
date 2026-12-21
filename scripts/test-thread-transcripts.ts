@@ -211,6 +211,11 @@ assert.equal(
 
 // --- Streaming touches only its own transcript: no shell, no store file.
 await flushOrionThreadsSave();
+assert.equal(
+  disk.get('interrupted')!.status,
+  'idle',
+  'startup shell recovery persists idle status to disk without waiting to open the thread'
+);
 // The first update after launch writes the store file once (migrations).
 store().setActiveTab('agents');
 await flushOrionStoreSave();

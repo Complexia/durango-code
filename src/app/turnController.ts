@@ -32,6 +32,7 @@ import {
   type ActiveRunTracking,
 } from './modelPrefs';
 import { pendingRemoteSteers, queueAfterSteer, remoteSteerContent, steeredMessageIds } from './pendingRemoteSteers';
+import { isRemoteTurnAlreadyStoppedError } from './remoteThreads';
 import { loadedMessages, REMOTE_STEER_ECHO_TIMEOUT_MS } from './threadHelpers';
 export type ThreadSteeringCoordinator = {
   enqueue: <T>(threadId: string, run: (cancelled: () => boolean) => Promise<T>) => Promise<T>;
@@ -502,7 +503,12 @@ export function createSteerHelpers(deps: {
             prompt: message.text,
             attachments: message.attachments ?? [],
           })
-          .catch((error: unknown) => ({ ok: false, deliveryUnconfirmed: true, error: error instanceof Error ? error.message : undefined }));
+          .catch((error: unknown) => ({
+            ok: false as const,
+            deliveryUnconfirmed: true,
+            notRunning: false,
+            error: error instanceof Error ? error.message : undefined,
+          }));
         if (result?.ok) {
           pendingRemoteSteers.markSent(threadId, message.id);
           deps.remoteThreadSyncRef.current?.refreshSoon(threadId, { force: true });
@@ -514,7 +520,21 @@ export function createSteerHelpers(deps: {
           restore(cancelled(), true);
           return;
         }
+        const turnEndedOnHost = result.notRunning === true || isRemoteTurnAlreadyStoppedError(result.error);
         restore(cancelled());
+        if (turnEndedOnHost && !cancelled()) {
+          // The host turn already finished or died in a host restart: flip the
+          // mirror to idle and refresh immediately so the restored follow-up
+          // dispatches as a resumed turn instead of stranding in the queue.
+          deps.remoteActiveRunsRef.current.delete(threadId);
+          deps.remoteThreadSyncRef.current?.clearStarted(threadId);
+          deps.updateThread(threadId, { status: 'idle' });
+          deps.remoteThreadSyncRef.current?.refreshSoon(threadId, { force: true, immediate: true });
+          return;
+        }
+        // Always refresh on steer rejection so an older host whose turn ended
+        // (returning "That turn cannot be steered.") still reconciles promptly.
+        deps.remoteThreadSyncRef.current?.refreshSoon(threadId, { force: true, immediate: true });
         if (!cancelled()) {
           toast.info(
             `Couldn't steer the turn on ${target.machineName}${result?.error ? ` (${result.error})` : ''} — the message will send when it ends.`

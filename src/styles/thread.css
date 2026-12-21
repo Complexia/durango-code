@@ -1331,6 +1331,13 @@
   background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 6%, transparent), rgb(139 124 246 / 4%));
 }
 
+.agent-status-line.agent-interrupted-resume {
+  margin-top: 10px;
+  margin-bottom: 0;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
 .agent-status-line.running > span:not(.working-dots) {
   overflow: hidden;
   text-overflow: ellipsis;

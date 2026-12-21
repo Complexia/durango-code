@@ -484,8 +484,32 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
     .sort()
     .join('|');
 
+  const prevConnectedMachinesRef = React.useRef<Set<string>>(new Set());
   React.useEffect(() => {
     unavailableRef.current.clear();
+    const currentConnected = new Set(connectedKey ? connectedKey.split('|') : []);
+    const changedMachines = new Set<string>();
+    for (const id of prevConnectedMachinesRef.current) {
+      if (!currentConnected.has(id)) changedMachines.add(id);
+    }
+    for (const id of currentConnected) {
+      if (!prevConnectedMachinesRef.current.has(id)) changedMachines.add(id);
+    }
+    prevConnectedMachinesRef.current = currentConnected;
+    if (changedMachines.size === 0) return;
+    // A host that disconnected or reconnected may have restarted: drop any
+    // pre-disconnect streamed messages and cached versions so the reconnect
+    // refresh always adopts the host's authoritative copy (and never pins a
+    // restarted idle thread back to 'running' via keepStreamedMessages).
+    for (const thread of useOrionStore.getState().threads) {
+      const machineId = thread.remote?.machineId;
+      if (!machineId || !changedMachines.has(machineId)) continue;
+      liveRef.current.delete(thread.id);
+      versionsRef.current.delete(thread.id);
+    }
+    for (const machineId of changedMachines) {
+      if (currentConnected.has(machineId)) lastListedRef.current.delete(machineId);
+    }
   }, [connectedKey, enabled]);
 
   // Connect to their machines and refresh them whenever the set changes or a

@@ -4106,11 +4106,12 @@ type OrionCodexBrowserIntegrationStatus = {
         hopDepth?: number;
         remoteOriginChain?: string[];
         fromAgent?: boolean;
-      }) => Promise<{ ok: boolean; error?: string; deliveryUnconfirmed?: boolean }>;
+      }) => Promise<{ ok: boolean; error?: string; deliveryUnconfirmed?: boolean; notRunning?: boolean }>;
       remoteRendererReady: () => Promise<{ ok: boolean }>;
       remoteClaimCommand: (input: { commandId: string; threadId?: string }) => Promise<{ ok: boolean }>;
       reportRemoteCommandResult: (payload: {
         deliveryUnconfirmed?: boolean;
+        notRunning?: boolean;
         commandId: string;
         ok: boolean;
         threadId?: string;

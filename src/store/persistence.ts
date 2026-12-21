@@ -11,8 +11,12 @@ import {
 import {
   sameThreadSummary,
   summarizeThreadMessages,
-  WAITING_ON_BACKGROUND_CAPTION,
 } from '../thread-shell.js';
+import {
+  isResumableRestartThread,
+  restoreShellFromPreviousRun as restoreShellFromPreviousRunCore,
+  restoreTranscriptFromPreviousRun,
+} from '../restart-recovery.js';
 import { migrateWorkspaceSyncSettings } from '../app/workspaceSyncConsent';
 import { resolveOnboardingCompletedOnMerge } from '../app/onboarding';
 import type {
@@ -522,116 +526,10 @@ let sessionStartedAt = new Date().toISOString();
 // session. Its transcript is corrected when it loads
 // (restoreTranscriptFromPreviousRun).
 const restoreShellFromPreviousRun = (input: Thread): Thread => {
-  let thread = input;
-  // Epics were removed; drop the grouping older builds persisted.
-  if ('epicId' in thread) {
-    const { epicId: _epicId, ...rest } = thread as Thread & { epicId?: unknown };
-    thread = rest;
-  }
-  if (!thread.summary) thread = { ...thread, summary: summarizeThreadMessages([]) };
-  // A thread running on another machine kept running there: its mirror is
-  // brought up to date from that machine (useRemoteThreadSync), not here.
-  if (thread.remote) return thread;
-  // A summary stored while a run was going still counts it as running (the
-  // sidebar's "Worked" time would keep growing); its transcript says
-  // 'stopped' once loaded.
-  const { summary } = thread;
-  if (
-    summary.runningRunStarts.length > 0 ||
-    summary.lastMessage?.status === 'running' ||
-    summary.lastAgentRun?.status === 'running'
-  ) {
-    thread = {
-      ...thread,
-      summary: {
-        ...summary,
-        runningRunStarts: [],
-        lastMessage:
-          summary.lastMessage?.status === 'running'
-            ? { ...summary.lastMessage, status: 'stopped' }
-            : summary.lastMessage,
-        lastAgentRun:
-          summary.lastAgentRun?.status === 'running'
-            ? { ...summary.lastAgentRun, status: 'stopped' }
-            : summary.lastAgentRun,
-      },
-    };
-  }
-  if (thread.status !== 'running') return thread;
-  interruptedAtStartup.add(thread.id);
-  return { ...thread, status: 'idle' };
-};
-
-// The transcript side of the cleanup above, run once per stored transcript
-// this session loads (and never on one it has written).
-const restoreTranscriptFromPreviousRun = (
-  transcript: ThreadTranscript,
-  wasRunning: boolean,
-  restartedAt: string
-): ThreadTranscript => {
-  let result = transcript;
-  const stale = wasRunning || result.messages.some((message) => message.status === 'running');
-  if (stale) {
-    const lastAgentRun = wasRunning
-      ? [...result.messages].reverse().find((message) => message.kind === 'agent-run')
-      : undefined;
-    const liveWaitId =
-      lastAgentRun &&
-      lastAgentRun.status !== 'running' &&
-      lastAgentRun.statusText != null &&
-      WAITING_ON_BACKGROUND_CAPTION.test(lastAgentRun.statusText)
-        ? lastAgentRun.id
-        : undefined;
-    let changed = false;
-    const messages = result.messages.map((message) => {
-      if (
-        message.kind === 'claude-background-intervention' &&
-        message.claudeBackgroundIntervention &&
-        (message.claudeBackgroundIntervention.status === 'pending' ||
-          message.claudeBackgroundIntervention.status === 'stopping')
-      ) {
-        changed = true;
-        return {
-          ...message,
-          claudeBackgroundIntervention: {
-            ...message.claudeBackgroundIntervention,
-            status: 'settled' as const,
-            error: undefined,
-          },
-        };
-      }
-      if (message.status === 'running') {
-        changed = true;
-        return {
-          ...message,
-          status: 'stopped' as const,
-          completedAt: message.completedAt ?? restartedAt,
-          statusText: 'Interrupted by app restart.',
-        };
-      }
-      if (message.id === liveWaitId) {
-        changed = true;
-        return {
-          ...message,
-          statusText: 'Background tasks interrupted by app restart.',
-        };
-      }
-      return message;
-    });
-    if (changed) result = { ...result, messages };
-  }
-  // A /btw aside can't outlive the app either.
-  if (result.btwExchanges?.some((exchange) => exchange.status === 'running')) {
-    result = {
-      ...result,
-      btwExchanges: result.btwExchanges.map((exchange) =>
-        exchange.status === 'running'
-          ? { ...exchange, status: 'error' as const, error: 'Interrupted before Durango Code received the answer.' }
-          : exchange
-      ),
-    };
-  }
-  return result;
+  const { shell, wasRunning, changed } = restoreShellFromPreviousRunCore(input);
+  if (wasRunning) interruptedAtStartup.add(shell.id);
+  if (changed) dirtyShells.add(shell.id);
+  return shell;
 };
 
 /**
@@ -1011,21 +909,26 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
     }
     return shell;
   });
-  const liveIds = new Set(merged.threads.map((thread) => thread.id));
-  const remoteIds = new Set(merged.threads.filter((thread) => Boolean(thread.remote)).map((thread) => thread.id));
+  const shellsById = new Map(merged.threads.map((thread) => [thread.id, thread]));
   for (const id of Object.keys(transcripts)) {
-    if (!liveIds.has(id)) {
+    const shell = shellsById.get(id);
+    if (!shell) {
       delete transcripts[id];
       continue;
     }
     // A thread running on another machine kept running there: never stamp
     // "Interrupted by app restart." onto its mirrored transcript.
-    if (remoteIds.has(id)) continue;
-    transcripts[id] = restoreTranscriptFromPreviousRun(
+    if (shell.remote) continue;
+    const restored = restoreTranscriptFromPreviousRun(
       transcripts[id],
       interruptedAtStartup.has(id),
-      sessionStartedAt
+      sessionStartedAt,
+      { resumable: isResumableRestartThread(shell) }
     );
+    if (restored !== transcripts[id]) {
+      transcripts[id] = restored;
+      dirtyTranscripts.add(id);
+    }
   }
   // Summaries of the transcripts at hand reflect the cleanup.
   merged.threads = merged.threads.map((thread) => {
@@ -1284,7 +1187,12 @@ const resolveLoadedThread = (
   let transcript: ThreadTranscript = record ? transcriptOfRecord(record) : { messages: [] };
   let changed = false;
   if (record && !shell.remote && !transcriptsWrittenThisSession.has(threadId)) {
-    const restored = restoreTranscriptFromPreviousRun(transcript, interruptedAtStartup.has(threadId), sessionStartedAt);
+    const restored = restoreTranscriptFromPreviousRun(
+      transcript,
+      interruptedAtStartup.has(threadId),
+      sessionStartedAt,
+      { resumable: isResumableRestartThread(shell) }
+    );
     if (restored !== transcript) {
       transcript = restored;
       changed = true;

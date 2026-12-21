@@ -15,6 +15,7 @@ try {
     readAllThreads,
     readThreadById,
     readThreadsIndex,
+    reconcileInterruptedThreadsOnDisk,
     readThreadsBatch,
     readThreadRawSync,
     readThreadRecovery,
@@ -862,6 +863,121 @@ try {
     assert.equal((await fs.stat(shellFile2)).ino, shell2StatBefore.ino, 'transcript-only change skips rewriting shell');
     assert.equal((await fs.stat(shellFile2)).mtimeMs, shell2StatBefore.mtimeMs);
     assert.deepEqual(await readThreadById(baseThread.id), withReply);
+
+    await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+  }
+
+  // Startup on-disk reconciliation settles threads left 'running' by a previous
+  // app process (update restart / crash) so remote control and hydration never
+  // serve stale running state from disk.
+  {
+    const restartedAt = '2026-12-21T07:05:00.000Z';
+    const localRunning = {
+      id: 'restart-local',
+      projectId: 'p1',
+      title: 'Running before restart',
+      status: 'running',
+      modelId: 'claude:claude-opus-5-5',
+      createdAt: '2026-12-21T06:00:00.000Z',
+      messages: [
+        {
+          id: 'rl-m1',
+          role: 'agent',
+          kind: 'agent-run',
+          content: 'Working on it...',
+          status: 'running',
+          statusText: "I'm working on this now.",
+          ts: '2026-12-21T06:01:00.000Z',
+          startedAt: '2026-12-21T06:01:00.000Z',
+        },
+      ],
+      btwExchanges: [
+        { id: 'btw-r', question: 'Status?', answer: '', status: 'running', createdAt: '2026-12-21T06:02:00.000Z' },
+      ],
+    };
+    const subRunning = {
+      id: 'restart-sub',
+      projectId: 'p1',
+      parentThreadId: 'restart-local',
+      subagent: { id: 'sa-r', providerId: 'claude', kind: 'general-purpose' },
+      title: 'Subagent before restart',
+      status: 'running',
+      modelId: 'claude:claude-opus-5-5',
+      createdAt: '2026-12-21T06:01:30.000Z',
+      messages: [
+        {
+          id: 'rs-m1',
+          role: 'agent',
+          kind: 'agent-run',
+          content: 'Running subagent...',
+          status: 'running',
+          ts: '2026-12-21T06:01:31.000Z',
+          startedAt: '2026-12-21T06:01:31.000Z',
+        },
+      ],
+    };
+    const remoteMirror = {
+      id: 'restart-remote',
+      projectId: 'p1',
+      title: 'Remote mirror stays running',
+      status: 'running',
+      modelId: 'claude:claude-opus-5-5',
+      createdAt: '2026-12-21T06:00:00.000Z',
+      remote: { machineId: 'm-1', machineName: 'omarchy', threadId: 'host-1' },
+      messages: [
+        {
+          id: 'rr-m1',
+          role: 'agent',
+          kind: 'agent-run',
+          content: 'Still running on host',
+          status: 'running',
+          ts: '2026-12-21T06:01:00.000Z',
+          startedAt: '2026-12-21T06:01:00.000Z',
+        },
+      ],
+    };
+    const alreadyIdle = {
+      id: 'restart-idle',
+      projectId: 'p1',
+      title: 'Idle thread',
+      status: 'done',
+      modelId: 'claude:claude-opus-5-5',
+      createdAt: '2026-12-21T05:00:00.000Z',
+      messages: [{ id: 'ri-m1', role: 'agent', kind: 'agent-run', content: 'Done', status: 'done', ts: '2026-12-21T05:01:00.000Z' }],
+    };
+    await writeThreadsPatch({ version: 2, upserts: [localRunning, subRunning, remoteMirror, alreadyIdle], deletes: [] });
+    // Simulate a fresh process boot reading the manifest from disk.
+    resetThreadStorageStateForTests();
+    const reconciled = await reconcileInterruptedThreadsOnDisk(restartedAt);
+    assert.deepEqual(reconciled.sort(), ['restart-local', 'restart-sub']);
+
+    const index = await readThreadsIndex();
+    const localEntry = index.entries.find((e) => e.id === 'restart-local');
+    const subEntry = index.entries.find((e) => e.id === 'restart-sub');
+    const remoteEntry = index.entries.find((e) => e.id === 'restart-remote');
+    assert.equal(localEntry.shell.status, 'idle');
+    assert.deepEqual(localEntry.summary.runningRunStarts, []);
+    assert.equal(localEntry.summary.lastAgentRun.status, 'stopped');
+    assert.equal(subEntry.shell.status, 'idle');
+    assert.deepEqual(subEntry.summary.runningRunStarts, []);
+    assert.equal(remoteEntry.shell.status, 'running', 'remote mirror keeps running status on restart');
+
+    const storedLocal = await readThreadById('restart-local');
+    assert.equal(storedLocal.status, 'idle');
+    assert.equal(storedLocal.messages[0].status, 'stopped');
+    assert.equal(storedLocal.messages[0].statusText, 'Interrupted by app restart.');
+    assert.equal(storedLocal.messages[0].retryable, true);
+    assert.equal(storedLocal.messages[0].resumeWith, 'continue');
+    assert.equal(storedLocal.btwExchanges[0].status, 'error');
+
+    const storedSub = await readThreadById('restart-sub');
+    assert.equal(storedSub.status, 'idle');
+    assert.equal(storedSub.messages[0].status, 'stopped');
+    assert.equal(storedSub.messages[0].retryable, undefined);
+
+    // Calling reconciliation a second time is a fast no-op.
+    assert.deepEqual(await reconcileInterruptedThreadsOnDisk(restartedAt), []);
 
     await clearThreadsStorage();
     resetThreadStorageStateForTests();

@@ -2155,6 +2155,7 @@ export const steerRemoteTurn = async ({
         ok: false,
         ...(response.deliveryUnconfirmed || /did not confirm the remote command|changed the host, but/i.test(response.error ?? '')
           ? { deliveryUnconfirmed: true } : {}),
+        ...(response.notRunning === true ? { notRunning: true } : {}),
         error: unsupportedMessage(response, 'take steering messages') ?? response.error ?? 'Steer failed.',
       };
     }

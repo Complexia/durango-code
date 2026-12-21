@@ -69,7 +69,7 @@ import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBr
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
-import { readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
+import { readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
@@ -1896,7 +1896,11 @@ app.whenReady().then(async () => {
   });
   ensureBundledSkillsReady = () => bundledSkillsTask.run();
 
-  const remoteControlTask = createLazyTask(() => {
+  const remoteControlTask = createLazyTask(async () => {
+    if (appShutdownRequested) return undefined;
+    // Settle any threads left running on disk by a prior app process before
+    // remote control serves listings or transcripts to paired machines.
+    await ensureInterruptedThreadsReconciled();
     if (appShutdownRequested) return undefined;
     remoteAntigravityHealthCollector = createAntigravityHealthCollector({
       getStorageThresholdBytes: async () => {
@@ -2853,8 +2857,25 @@ const readAndSanitizeStore = async () => {
   }
 };
 
+let interruptedThreadsReconciledPromise = null;
+const ensureInterruptedThreadsReconciled = () => {
+  if (!interruptedThreadsReconciledPromise) {
+    const run = threadsSaveQueue
+      .catch(() => {})
+      .then(() => reconcileInterruptedThreadsOnDisk())
+      .catch((error) => {
+        console.warn('Could not reconcile interrupted Orion threads on startup', error);
+        return [];
+      });
+    threadsSaveQueue = run;
+    interruptedThreadsReconciledPromise = run;
+  }
+  return interruptedThreadsReconciledPromise;
+};
+
 const readThreadShellsOnly = async (ids) => {
   try {
+    await ensureInterruptedThreadsReconciled();
     const value = await readThreadShells({ ids });
     return { ok: true, value };
   } catch (error) {

@@ -30,6 +30,7 @@ import {
   transcriptExcerpt,
   withSubagentDetails,
 } from '../thread-shell.js';
+import { reconcileInterruptedThreadRecord, threadNeedsRestartRecovery } from '../restart-recovery.js';
 
 // On-disk format (version 3). Every thread is two content-addressed files
 // plus its manifest entry:
@@ -1924,6 +1925,37 @@ export const writeThreadsPatchSync = (patch) => {
 // Readers.
 
 export const readThreadsIndex = async () => (await ensureManifest()) ?? emptyManifest();
+
+/**
+ * Settles any local threads left in a running state on disk from a previous
+ * app session (e.g. an app update restart or crash) before remote control or
+ * the renderer reads them. On a clean startup with no interrupted threads this
+ * scans only the already-loaded manifest and performs no extra disk I/O.
+ */
+export const reconcileInterruptedThreadsOnDisk = async (restartedAt = new Date().toISOString()) => {
+  const manifest = await ensureManifest();
+  if (!manifest?.entries?.length) return [];
+  const candidates = manifest.entries.filter((entry) =>
+    threadNeedsRestartRecovery(entry?.shell, entry?.summary)
+  );
+  if (candidates.length === 0) return [];
+  const upserts = [];
+  for (const entry of candidates) {
+    let record = null;
+    try {
+      record = await readEntry(entry);
+    } catch (error) {
+      console.warn(`Could not read interrupted Orion thread ${entry.id}`, error);
+      continue;
+    }
+    if (!record) continue;
+    const { thread, changed } = reconcileInterruptedThreadRecord(record, restartedAt);
+    if (changed) upserts.push(thread);
+  }
+  if (upserts.length === 0) return [];
+  await writeThreadsPatch({ version: 2, upserts });
+  return upserts.map((thread) => thread.id);
+};
 
 export const readThreadById = async (id) => {
   const manifest = await ensureManifest();

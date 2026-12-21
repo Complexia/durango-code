@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom';
 import { CodexQuestions, asyncAnswerText, questionAnswersComplete, type CodexQuestionRequest } from './app/CodexQuestions';
 import type { ExplainApproval } from './app/ApprovalCard';
 import { localCodexSessionId } from './shared/codex-thread.js';
+import { isRestartInterruptedMessage, restartResumePromptForMessage } from './restart-recovery.js';
 import { openRemoteLinkedFileInCode } from './app/remoteLinkedFiles';
 import {
   Plus,
@@ -5793,6 +5794,13 @@ const App: React.FC = () => {
       // continuation run's work log instead of polluting the main chat area.
       const shownTurn = omitUserMessage ? undefined : pendingTurns.take(threadId);
       const clientUserMessageId = turnOptions?.queuedMessageId ?? shownTurn?.userMessage.id ?? crypto.randomUUID();
+      // Clear any stale restart-interrupted Resume prompts once the user or
+      // system moves the thread forward with a new turn.
+      for (const prior of loadedMessages(threadId) ?? []) {
+        if (prior.retryable && isRestartInterruptedMessage(prior)) {
+          updateThreadMessage(threadId, prior.id, { retryable: undefined, resumeWith: undefined });
+        }
+      }
       if (!omitUserMessage) {
         addMessageToThread(threadId, {
           id: clientUserMessageId,
@@ -6211,7 +6219,10 @@ const App: React.FC = () => {
           mode,
         });
         if (remoteResult?.ok) {
-          remoteThreadSyncRef.current?.refreshSoon(threadId);
+          updateThread(threadId, { status: 'running' });
+          remoteThreadSyncRef.current?.clearStarted(threadId);
+          remoteThreadSyncRef.current?.markStarted(threadId);
+          remoteThreadSyncRef.current?.refreshSoon(threadId, { force: true, immediate: true });
           return { ok: true };
         }
         if (!remoteResult?.unsupported) {
@@ -6238,7 +6249,10 @@ const App: React.FC = () => {
       updateThreadMessage(threadId, messageId, { retryable: undefined, resumeWith: undefined });
       const failedMessage = transcript[failedIndex];
       const reportRefs = failedMessage?.subagentReports;
-      let promptText = 'Continue.';
+      let promptText =
+        mode === 'continue' && isRestartInterruptedMessage(failedMessage)
+          ? restartResumePromptForMessage(failedMessage)
+          : 'Continue.';
       let attachments: FileAttachment[] = [];
       let retryTurnOptions:
         | {
@@ -10605,13 +10619,21 @@ const App: React.FC = () => {
         }
         if (thread && remoteThreadRuntime(thread.modelId) === 'terminal') {
           if (thread.status !== 'running') {
+            void flushOrionThreadsSave();
             return { ok: false, error: 'No running turn on that thread.' };
           }
           if (!window.orion?.terminalKill) {
             return { ok: false, error: 'The Claude Code terminal runtime is unavailable.' };
           }
           const stopped = await window.orion.terminalKill(threadId);
-          if (!stopped) return { ok: false, error: 'No running turn on that thread.' };
+          if (!stopped) {
+            if (!command.stopDispatchId) {
+              updateThread(threadId, { status: 'idle' });
+              await flushOrionThreadsSave();
+              return { ok: true, threadId };
+            }
+            return { ok: false, error: 'No running turn on that thread.' };
+          }
           updateThread(threadId, { status: 'idle' });
           return { ok: true, threadId };
         }
@@ -10626,7 +10648,32 @@ const App: React.FC = () => {
           stoppedText,
           spawnStoppedText: 'Subagent run was stopped by a paired remote machine before completing.',
         });
-        if (!stopped) return { ok: false, error: 'No running turn on that thread.' };
+        if (!stopped) {
+          const latest = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+          if (
+            !command.stopDispatchId &&
+            latest?.status === 'running' &&
+            !activeRunsByThreadRef.current[threadId] &&
+            !pendingTurnStartsRef.current.has(threadId) &&
+            !mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).has(threadId)
+          ) {
+            const stoppedAt = new Date().toISOString();
+            for (const message of loadedMessages(threadId) ?? []) {
+              if (message.status === 'running') {
+                updateThreadMessage(threadId, message.id, {
+                  status: 'stopped',
+                  completedAt: message.completedAt ?? stoppedAt,
+                  statusText: stoppedText,
+                });
+              }
+            }
+            updateThread(threadId, { status: 'idle' });
+            await flushOrionThreadsSave();
+            return { ok: true, threadId };
+          }
+          void flushOrionThreadsSave();
+          return { ok: false, error: 'No running turn on that thread.' };
+        }
         if (command.handoverTargetName && !(await flushOrionThreadsSave())) {
           return { ok: false, error: 'Could not save the paused thread. Retry after saving.' };
         }
@@ -10682,6 +10729,31 @@ const App: React.FC = () => {
             isActiveDispatch(thread, current.transcripts[threadId]?.messages ?? [], command.liveDispatchId,
               runOutputMessages.current.get(run.runId)?.messageId);
         };
+        if (!command.liveDispatchId) {
+          const hasLiveTurn = Boolean(
+            activeRunsByThreadRef.current[threadId] ||
+              pendingTurnStartsRef.current.has(threadId) ||
+              mergeSynchronouslyTrackedRuns(activeRunsByThreadRef.current, runOutputMessages.current).has(threadId) ||
+              (remoteThreadRuntime(targetThread.modelId) === 'terminal' && targetThread.status === 'running')
+          );
+          if (!hasLiveTurn) {
+            if (targetThread.status === 'running') {
+              const now = new Date().toISOString();
+              for (const message of loadedMessages(threadId) ?? []) {
+                if (message.status === 'running') {
+                  updateThreadMessage(threadId, message.id, {
+                    status: 'stopped',
+                    completedAt: message.completedAt ?? now,
+                    statusText: 'Interrupted by app restart.',
+                  });
+                }
+              }
+              updateThread(threadId, { status: 'idle' });
+            }
+            void flushOrionThreadsSave();
+            return { ok: false, threadId, notRunning: true, error: 'No running turn on that thread.' };
+          }
+        }
         if (!steerTargetForThread(threadId) || !matchesDispatch()) {
           return { ok: false, threadId, error: 'That turn cannot be steered.' };
         }

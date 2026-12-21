@@ -19,6 +19,7 @@ import { AttachmentThumb } from './attachments';
 import { BtwControls, type ContinueBtw } from './BtwControls';
 import { FollowUpControls } from './FollowUpControls';
 import { REMOTE_ONLY_PATH_PREFIX, REMOTE_COPY_LIMIT_MIB, remoteAttachmentTooLarge } from './remoteThreads';
+import { isRestartInterruptedMessage } from '../restart-recovery.js';
 import { useRemoteReadFailures } from './remoteThreadErrors';
 import { RemoteUploadStatus } from './remoteUploads';
 import {
@@ -722,6 +723,19 @@ const AgentRunPart = React.memo(function AgentRunPart({
         ) : null
       )}
       {thinking && !lastSegment && <ThinkingRow label={message.preparationStage} />}
+      {!message.error && message.retryable && onContinueRetryableError && isRestartInterruptedMessage(message) && (
+        <div className="agent-status-line agent-interrupted-resume" data-testid="interrupted-resume-prompt">
+          <span>{message.statusText || 'Interrupted by app restart.'}</span>
+          <button
+            type="button"
+            className="provider-auth-button compact"
+            onClick={() => onContinueRetryableError(message.id, message.resumeWith ?? 'continue')}
+            disabled={retryBusy}
+          >
+            {retryBusy ? 'Resuming…' : 'Resume'}
+          </button>
+        </div>
+      )}
       {message.error &&
         (() => {
           if (message.authProviderId && onAuthenticateProvider) {
@@ -1047,9 +1061,24 @@ export const AgentRunGroup = React.memo(
     const folded = foldable && !stepsOpen;
     // The split parts carry the steer caption; the run's own outcome
     // (stopped, failed, waiting on background tasks) is its last part's.
+    // Suppress the top status banner when the bottom interrupted-run Resume
+    // banner already shows the same restart notice alongside its Resume action.
     const statusText = lastRun?.statusText;
+    const showsInterruptedResumeBanner = Boolean(
+      lastRun &&
+        !lastRun.error &&
+        lastRun.retryable &&
+        onContinueRetryableError &&
+        isRestartInterruptedMessage(lastRun)
+    );
     const statusLine =
-      statusText && !running && statusText !== 'Finished.' && statusText !== STEERED_RUN_CAPTION ? statusText : undefined;
+      statusText &&
+      !running &&
+      !showsInterruptedResumeBanner &&
+      statusText !== 'Finished.' &&
+      statusText !== STEERED_RUN_CAPTION
+        ? statusText
+        : undefined;
     const header = !!firstRun && (running || !!firstRun.startedAt);
     let steerNumber = 0;
 

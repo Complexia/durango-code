@@ -1098,6 +1098,7 @@ export const resolveRemoteCommand = (payload) => {
   settlePendingRendererCommand(payload.commandId, pending, {
     ok: payload?.ok === true,
     ...(payload?.deliveryUnconfirmed === true ? { deliveryUnconfirmed: true } : {}),
+    ...(payload?.notRunning === true ? { notRunning: true } : {}),
     threadId: typeof payload?.threadId === 'string' ? payload.threadId : undefined,
     projectId: typeof payload?.projectId === 'string' ? payload.projectId : undefined,
     error: typeof payload?.error === 'string' ? payload.error : undefined,
