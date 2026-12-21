@@ -1463,6 +1463,7 @@ await server.connect(new StdioServerTransport());
     const shellQuote = (value) => value;
     const spawnSpecForArgv = (argv) => ({ command: argv[0], args: argv.slice(1), options: {} });
     const withClaudeEnv = (value) => value;
+    const withLoginShellEnv = (value, opts) => ({ ...value, ...(opts?.overrides ?? {}) });
     const spawnCodexServerProcess = (_command, _args, options) => ({ kind: 'codex', options, once() {} });
     const spawn = (_command, _args, options) => ({ kind: 'exec', options });
     ${runTurnSource.slice(shellContextStart, shellContextEnd)}

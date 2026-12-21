@@ -5,8 +5,11 @@
 //
 //   node scripts/run-electron-test.mjs scripts/test-mcp-http-bridge.mjs
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
@@ -14,6 +17,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 import { EventEmitter } from 'node:events';
+import { codexMcpBridgeConfig, foldCodexMcpServers, isCodexHttpMcpTransportError } from '../src/main/codex-config.js';
+import { codexAppServerConfig } from '../src/main/codex-driver.js';
 import {
   UNIX_SOCKET_MAX_PATH_BYTES,
   cancelPendingSubagentRequests,
@@ -746,6 +751,287 @@ try {
     assert.match(await stopQuit, /no longer available/i);
     assert.equal(pendingSubagentSpawns.size, 0);
     assert.equal(pendingSubagentStops.size, 0);
+  }
+
+  // --- Codex HTTP MCP bridge config & folding -----------------------------------------
+  const wave24Reg = await registerMcpBridgeForRun({
+    getSender: () => fakeSender,
+    threadId: 'thread-wave24-codex',
+    runId: 'run-wave24-codex',
+    projectPath: testRoot,
+    providerId: 'codex',
+    accessMode: 'full-access',
+    browserMode: 'off',
+    userServers: [],
+  });
+  assert.ok(wave24Reg?.httpUrl, 'wave24 codex bridge registered with httpUrl');
+  try {
+    const httpConfig = codexMcpBridgeConfig('orion', wave24Reg, {
+      toolTimeoutSec: 7200,
+      defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
+    });
+    assert.equal(httpConfig['mcp_servers.orion.enabled'], true);
+    assert.equal(httpConfig['mcp_servers.orion.url'], wave24Reg.httpUrl);
+    assert.deepEqual(httpConfig['mcp_servers.orion.http_headers'], {
+      Authorization: `Bearer ${wave24Reg.token}`,
+    });
+    assert.equal(httpConfig['mcp_servers.orion.command'], undefined, 'HTTP mode omits stdio command');
+
+    const stdioFallback = codexMcpBridgeConfig(
+      'orion',
+      { command: '/orion', args: ['shim.cjs'] },
+      { toolTimeoutSec: 3600, defaultEnv: { ELECTRON_RUN_AS_NODE: '1' } }
+    );
+    assert.equal(stdioFallback['mcp_servers.orion.enabled'], true);
+    assert.equal(stdioFallback['mcp_servers.orion.command'], '/orion');
+    assert.deepEqual(stdioFallback['mcp_servers.orion.env'], { ELECTRON_RUN_AS_NODE: '1' });
+    assert.equal(stdioFallback['mcp_servers.orion.url'], undefined);
+
+    // Folding an HTTP bridge onto an existing stdio table entry must strip opposing transport keys.
+    const mixedFold = foldCodexMcpServers({
+      mcp_servers: {
+        orion: { command: '/old-shim', args: ['old.cjs'], env: { FOO: '1' }, cwd: '/tmp' },
+        linear: { enabled: true, url: 'https://linear.test/mcp' },
+      },
+      ...httpConfig,
+    });
+    assert.equal(mixedFold.mcp_servers.orion.url, wave24Reg.httpUrl);
+    assert.equal(mixedFold.mcp_servers.orion.command, undefined, 'strips stale stdio command');
+    assert.equal(mixedFold.mcp_servers.orion.args, undefined, 'strips stale stdio args');
+    assert.equal(mixedFold.mcp_servers.orion.env, undefined, 'strips stale stdio env');
+    assert.equal(mixedFold.mcp_servers.orion.cwd, undefined, 'strips stale stdio cwd');
+    assert.equal(
+      isCodexHttpMcpTransportError({ message: 'invalid transport in mcp_servers.orion' }, ['orion']),
+      true
+    );
+    assert.equal(
+      isCodexHttpMcpTransportError({ message: 'invalid transport in mcp_servers.other' }, ['orion']),
+      false
+    );
+
+    const dottedAppCfg = codexAppServerConfig(
+      { providerId: 'codex', slug: 'gpt-6-luna' },
+      { orionMcp: wave24Reg, threadId: 't-http-codex' }
+    );
+    assert.equal(dottedAppCfg['mcp_servers.orion.url'], wave24Reg.httpUrl);
+    assert.deepEqual(dottedAppCfg['mcp_servers.orion.http_headers'], {
+      Authorization: `Bearer ${wave24Reg.token}`,
+    });
+    assert.equal(dottedAppCfg['mcp_servers.orion.command'], undefined);
+
+    const foldedAppCfg = codexAppServerConfig(
+      { providerId: 'codex', slug: 'gpt-6-luna' },
+      {
+        orionMcp: wave24Reg,
+        threadId: 't-http-codex-folded',
+        mcpRuntimeConfig: { mcp_servers: { linear: { enabled: true, url: 'https://linear.test/mcp' } } },
+      }
+    );
+    assert.equal(foldedAppCfg['mcp_servers.orion.url'], undefined, 'folded into mcp_servers table');
+    assert.equal(foldedAppCfg.mcp_servers.orion.url, wave24Reg.httpUrl);
+    assert.deepEqual(foldedAppCfg.mcp_servers.orion.http_headers, {
+      Authorization: `Bearer ${wave24Reg.token}`,
+    });
+    assert.equal(foldedAppCfg.mcp_servers.orion.default_tools_approval_mode, 'approve');
+
+    // --- Streamable HTTP SSE notification for on-demand Desktop Control -----------------
+    const odToken = crypto.randomUUID();
+    mcpBridgeSessions.set(odToken, {
+      token: odToken,
+      getSender: () => fakeSender,
+      threadId: 't-http-od',
+      runId: 'run-http-od',
+      projectPath: testRoot,
+      providerId: 'codex',
+      accessMode: 'full-access',
+      browserMode: 'off',
+      desktopControl: {
+        enabled: true,
+        scopeMode: 'all',
+        allowedApps: [],
+        showHud: true,
+        pauseOnTakeover: true,
+        toolLoading: 'on-demand',
+      },
+      abortController: new AbortController(),
+      released: false,
+      turnGeneration: 1,
+    });
+    try {
+      const initRes = await postRpc(wave24Reg.httpUrl, odToken, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18' },
+      });
+      assert.deepEqual(initRes.json.result.capabilities.tools, { listChanged: true });
+
+      const sseRes = await fetch(wave24Reg.httpUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+          Authorization: `Bearer ${odToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'load_tools', arguments: { tools: ['computer_repl'] } },
+        }),
+      });
+      assert.equal(sseRes.status, 200);
+      assert.match(sseRes.headers.get('content-type') || '', /^text\/event-stream/i);
+      const sseText = await sseRes.text();
+      const events = sseText
+        .split('\n\n')
+        .map((frame) => frame.trim())
+        .filter(Boolean)
+        .map((frame) => {
+          const dataLine = frame.split('\n').find((l) => l.startsWith('data: '));
+          return JSON.parse(dataLine.slice(6));
+        });
+      assert.equal(events.length, 2, 'emits list_changed notification followed by tools/call reply');
+      assert.deepEqual(events[0], { jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      assert.equal(events[1].id, 2);
+      assert.equal(events[1].result.isError, false);
+    } finally {
+      mcpBridgeSessions.delete(odToken);
+    }
+
+    // --- Stdio shim multiplexes calls over a single persistent Unix socket --------------
+    const muxSocketPath = path.join(testRoot, 'mux-shim.sock');
+    let connectionCount = 0;
+    const activeSockets = new Set();
+    const cancelledIds = [];
+    const deferredReplies = new Map();
+    const muxServer = net.createServer((socket) => {
+      connectionCount += 1;
+      activeSockets.add(socket);
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.cancel) {
+            cancelledIds.push(msg.id);
+            deferredReplies.delete(msg.id);
+            continue;
+          }
+          if (msg.tool === '__tools') {
+            socket.write(
+              `${JSON.stringify({
+                id: msg.id,
+                ok: true,
+                text: '',
+                tools: [
+                  { name: 'echo_fast', description: 'fast', inputSchema: { type: 'object', properties: { tag: { type: 'string' } } } },
+                  { name: 'slow_wait', description: 'slow', inputSchema: { type: 'object', properties: { tag: { type: 'string' } } } },
+                ],
+              })}\n`
+            );
+            continue;
+          }
+          if (msg.tool === 'slow_wait') {
+            deferredReplies.set(msg.id, { socket, msg });
+            continue;
+          }
+          socket.write(`${JSON.stringify({ id: msg.id, ok: true, text: `ok:${msg.args?.tag || ''}` })}\n`);
+        }
+      });
+      socket.on('close', () => activeSockets.delete(socket));
+    });
+    await new Promise((resolve) => muxServer.listen(muxSocketPath, resolve));
+    const shimProc = spawn(
+      process.execPath,
+      [wave24Reg.shimPath, '--socket', muxSocketPath, '--token', 'mux-token'],
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['pipe', 'pipe', 'inherit'] }
+    );
+    const pendingRpc = new Map();
+    let stdoutBuf = '';
+    shimProc.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined) {
+          pendingRpc.get(msg.id)?.(msg);
+          pendingRpc.delete(msg.id);
+        }
+      }
+    });
+    let rpcSeq = 1;
+    const rpc = (method, params) =>
+      new Promise((resolve) => {
+        const id = rpcSeq++;
+        pendingRpc.set(id, resolve);
+        shimProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    try {
+      const list = await rpc('tools/list', {});
+      assert.ok(list.result.tools.some((t) => t.name === 'echo_fast'));
+      const first = await rpc('tools/call', { name: 'echo_fast', arguments: { tag: 'a' } });
+      const second = await rpc('tools/call', { name: 'echo_fast', arguments: { tag: 'b' } });
+      assert.equal(first.result.content[0].text, 'ok:a');
+      assert.equal(second.result.content[0].text, 'ok:b');
+      assert.equal(connectionCount, 1, 'sequential calls reuse a single persistent socket');
+
+      // Start two concurrent slow calls, cancel only the first, and verify the sibling finishes on the same socket.
+      const slowAId = rpcSeq++;
+      let slowAReceived = false;
+      pendingRpc.set(slowAId, () => {
+        slowAReceived = true;
+      });
+      shimProc.stdin.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: slowAId, method: 'tools/call', params: { name: 'slow_wait', arguments: { tag: 'A' } } })}\n`
+      );
+      const slowBId = rpcSeq++;
+      const slowBPromise = new Promise((resolve) => pendingRpc.set(slowBId, resolve));
+      shimProc.stdin.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: slowBId, method: 'tools/call', params: { name: 'slow_wait', arguments: { tag: 'B' } } })}\n`
+      );
+      for (let i = 0; i < 40 && deferredReplies.size < 2; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(deferredReplies.size, 2);
+      assert.equal(connectionCount, 1, 'concurrent calls share the single persistent socket');
+
+      shimProc.stdin.write(
+        `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: slowAId, reason: 'abort A' } })}\n`
+      );
+      for (let i = 0; i < 40 && cancelledIds.length < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(cancelledIds.length, 1, 'server received per-call cancel frame');
+      assert.equal(slowAReceived, false, 'cancelled MCP request does not emit a JSON-RPC reply');
+      // Now reply to slowB on the still-open shared socket.
+      const remaining = [...deferredReplies.values()][0];
+      remaining.socket.write(`${JSON.stringify({ id: remaining.msg.id, ok: true, text: 'slow-B-done' })}\n`);
+      const slowBRes = await slowBPromise;
+      assert.equal(slowBRes.result.isError, false);
+      assert.equal(slowBRes.result.content[0].text, 'slow-B-done');
+      assert.equal(connectionCount, 1, 'cancelling one call did not drop the shared socket');
+
+      // Dropping the server socket reconnects cleanly on the next call.
+      for (const s of [...activeSockets]) s.destroy();
+      await new Promise((r) => setTimeout(r, 20));
+      const afterDrop = await rpc('tools/call', { name: 'echo_fast', arguments: { tag: 'reconnected' } });
+      assert.equal(afterDrop.result.content[0].text, 'ok:reconnected');
+      assert.equal(connectionCount, 2, 'reconnected once after socket drop');
+    } finally {
+      shimProc.kill();
+      for (const s of [...activeSockets]) s.destroy();
+      muxServer.close();
+    }
+  } finally {
+    wave24Reg.release();
   }
 
   console.log('mcp http bridge: ok');

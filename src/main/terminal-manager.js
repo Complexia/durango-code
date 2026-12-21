@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import { watch as watchFsPath } from 'node:fs';
 import os from 'node:os';
 import { withClaudeEnv } from './claude-env.js';
-import { checkCommandAvailable, shellQuote, spawnSpecForArgv } from './shell-env.js';
+import { checkCommandAvailable, shellQuote, spawnSpecForArgv, withLoginShellEnv } from './shell-env.js';
 import { sendToAllWindows } from './events.js';
 
 export function registerTerminalManager({
@@ -586,7 +586,10 @@ export function registerTerminalManager({
         return { ok: false, error: 'Terminal start was cancelled.' };
       }
 
-      const ptySpec = spawnSpecForArgv(args);
+      const ptyEnv = withClaudeEnv(
+        withLoginShellEnv(process.env, { overrides: { TERM: 'xterm-256color', COLORTERM: 'truecolor' } })
+      );
+      const ptySpec = spawnSpecForArgv(args, { env: ptyEnv });
       const cols = Math.max(20, Math.floor(Number(input?.cols)) || 120);
       const rows = Math.max(5, Math.floor(Number(input?.rows)) || 30);
       const ptyProcess = ptyModule.spawn(ptySpec.command, ptySpec.args, {
@@ -594,7 +597,7 @@ export function registerTerminalManager({
         cols,
         rows,
         cwd: projectPath,
-        env: withClaudeEnv({ ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' }),
+        env: ptyEnv,
       });
 
       let resolveExit;

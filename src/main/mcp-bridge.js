@@ -928,6 +928,10 @@ export const invalidateMcpBridgeExtraTools = () => {
 
 const getHttpMcpHandler = (session) => {
   if (!session.httpMcpHandler) {
+    const desktopControl = session.bot ? null : (session.desktopControl ?? computerSettingsForRuntime());
+    const hasOnDemandComputerTools = Boolean(
+      desktopControl?.enabled && desktopControl?.toolLoading === 'on-demand'
+    );
     session.httpMcpHandler = createOrionMcpBridgeHandler({
       botTools: Boolean(session.bot),
       devicesEnabled: session.devicesEnabled === true,
@@ -944,6 +948,7 @@ const getHttpMcpHandler = (session) => {
           ? session.backgroundSubagents === true
           : spawnsSubagentsInBackground(session.providerId),
       cacheExtraTools: true,
+      listChanged: hasOnDemandComputerTools,
       callOrion: (tool, args, { signal } = {}) => {
         if (session.released || session.abortController?.signal?.aborted) {
           return Promise.resolve({ ok: false, text: 'This agent turn has already ended.' });
@@ -959,6 +964,22 @@ const sendHttpJson = (res, status, payload, extraHeaders = {}) => {
   if (res.writableEnded || res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
   res.end(JSON.stringify(payload));
+};
+
+const acceptsEventStream = (acceptHeader) =>
+  typeof acceptHeader === 'string' && /(?:^|,)\s*text\/event-stream\b/i.test(acceptHeader);
+
+const sendHttpSseMessages = (res, messages) => {
+  if (res.writableEnded || res.destroyed) return;
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache',
+  });
+  let body = '';
+  for (const message of messages) {
+    body += `event: message\ndata: ${JSON.stringify(message)}\n\n`;
+  }
+  res.end(body);
 };
 
 const readHttpRequestBody = (req, maxBytes = MCP_HTTP_MAX_BODY_BYTES) =>
@@ -990,7 +1011,7 @@ const readHttpRequestBody = (req, maxBytes = MCP_HTTP_MAX_BODY_BYTES) =>
     req.on('error', fail);
   });
 
-const handleMcpHttpJsonRpcMessage = async (handler, message) => {
+const handleMcpHttpJsonRpcMessage = async (handler, message, options) => {
   if (!isPlainRecord(message)) {
     return {
       jsonrpc: '2.0',
@@ -1010,7 +1031,7 @@ const handleMcpHttpJsonRpcMessage = async (handler, message) => {
       error: { code: -32600, message: 'Invalid Request' },
     };
   }
-  return handler.handleMessage(message);
+  return handler.handleMessage(message, options);
 };
 
 const handleMcpHttpRequest = async (req, res, expectedPort) => {
@@ -1084,6 +1105,10 @@ const handleMcpHttpRequest = async (req, res, expectedPort) => {
       return;
     }
     const handler = getHttpMcpHandler(session);
+    const emittedNotifications = [];
+    const onNotification = (notification) => {
+      if (isPlainRecord(notification)) emittedNotifications.push(notification);
+    };
     const dispatchGuarded = (entry) => {
       if (!isSessionStillValid()) {
         return Promise.resolve({
@@ -1092,7 +1117,7 @@ const handleMcpHttpRequest = async (req, res, expectedPort) => {
           error: { code: -32001, message: 'Session ended.' },
         });
       }
-      return handleMcpHttpJsonRpcMessage(handler, entry);
+      return handleMcpHttpJsonRpcMessage(handler, entry, { onNotification });
     };
     if (Array.isArray(payload)) {
       if (payload.length === 0) {
@@ -1110,6 +1135,10 @@ const handleMcpHttpRequest = async (req, res, expectedPort) => {
         if (!res.writableEnded && !res.destroyed) res.writeHead(202).end();
         return;
       }
+      if (emittedNotifications.length > 0 && acceptsEventStream(req.headers.accept)) {
+        sendHttpSseMessages(res, [...emittedNotifications, ...replies]);
+        return;
+      }
       sendHttpJson(res, 200, replies);
       return;
     }
@@ -1124,6 +1153,10 @@ const handleMcpHttpRequest = async (req, res, expectedPort) => {
     const reply = await dispatchGuarded(payload);
     if (reply === null) {
       if (!res.writableEnded && !res.destroyed) res.writeHead(202).end();
+      return;
+    }
+    if (emittedNotifications.length > 0 && acceptsEventStream(req.headers.accept)) {
+      sendHttpSseMessages(res, [...emittedNotifications, reply]);
       return;
     }
     sendHttpJson(res, 200, reply);

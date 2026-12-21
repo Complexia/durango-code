@@ -7,15 +7,18 @@ import path from 'node:path';
 
 import {
   commandPathCache,
+  diffLoginShellEnv,
   disposeActiveProbeProcesses,
   execFileAsync,
   findExecutableInPath,
+  findExecutableInPathSync,
   getActiveProbeCount,
   guardShellCommandForMise,
   isMiseLazyWrapper,
   isMisePathDir,
   isProcessGroupAlive,
   launchPathInTerminal,
+  parseShellEnvOutput,
   resolveCommandPath,
   resolveLoginShell,
   resyncShellPath,
@@ -27,6 +30,8 @@ import {
   spawnSpecForArgv,
   startShellPathSync,
   waitForPendingProbeShutdowns,
+  withLoginShellEnv,
+  withLoopbackNoProxy,
 } from '../src/main/shell-env.js';
 import { killAgentChild } from '../src/main/run-registry.js';
 import { createFocusCooldown, isSameGitState } from '../src/app/focusCooldown.ts';
@@ -749,6 +754,102 @@ process.exit(1);
       path.join(coldtoolInstallBin, 'coldtool'),
       'once installed, subsequent resolution prefers the real mise binary'
     );
+
+    // Direct POSIX spawn resolution & login-shell env delta helpers
+    const nulEnv = parseShellEnvOutput('CODEX_HOME=/custom/codex\0HTTPS_PROXY=http://proxy:8080\0MULTILINE=line1\nline2\0');
+    assert.deepEqual(nulEnv, {
+      CODEX_HOME: '/custom/codex',
+      HTTPS_PROXY: 'http://proxy:8080',
+      MULTILINE: 'line1\nline2',
+    });
+    const nlEnv = parseShellEnvOutput(
+      'CODEX_HOME=/mac/codex\nBASH_FUNC_foo%%=() {\n  echo hi\n}\nNOTE=hello\nworld\nfoo-bar=ignored\nHTTPS_PROXY=http://p:1\n'
+    );
+    assert.deepEqual(
+      nlEnv,
+      {
+        CODEX_HOME: '/mac/codex',
+        NOTE: 'hello\nworld',
+        HTTPS_PROXY: 'http://p:1',
+      },
+      'non-identifier keys like BASH_FUNC_foo%% do not corrupt the preceding variable'
+    );
+    const envDelta = diffLoginShellEnv(
+      {
+        CODEX_HOME: '/custom/codex',
+        SHLVL: '2',
+        PWD: '/tmp',
+        PATH: '/x',
+        DISABLE_AUTO_UPDATE: 'true',
+        UNCHANGED: 'same',
+      },
+      { UNCHANGED: 'same', SHLVL: '1' }
+    );
+    assert.deepEqual(envDelta, { CODEX_HOME: '/custom/codex' }, 'filters volatile keys and unchanged baseline vars');
+
+    const overlaid = withLoginShellEnv(
+      { EXISTING: 'base', OVERRIDDEN: 'caller', FORCE_COLOR: '0' },
+      {
+        delta: { CODEX_HOME: '/custom/codex', OVERRIDDEN: 'profile', DELETED_KEY: 'profile', FORCE_COLOR: '1' },
+        baseline: { EXISTING: 'base', OVERRIDDEN: 'base', DELETED_KEY: 'base', FORCE_COLOR: '0' },
+        overrides: { FORCE_COLOR: '0', NO_COLOR: '1' },
+        platform: 'linux',
+      }
+    );
+    assert.equal(overlaid.CODEX_HOME, '/custom/codex', 'applies login-shell exports missing from caller env');
+    assert.equal(overlaid.OVERRIDDEN, 'caller', 'preserves explicit caller overrides');
+    assert.equal(overlaid.DELETED_KEY, undefined, 'respects intentional deletions from baseline env');
+    assert.equal(overlaid.FORCE_COLOR, '0', 'explicit overrides beat login-shell delta even when matching baseline');
+    assert.equal(overlaid.NO_COLOR, '1');
+
+    const proxied = withLoopbackNoProxy({ HTTP_PROXY: 'http://corp:8080', NO_PROXY: '*.internal', no_proxy: '*.internal' });
+    assert.equal(proxied.NO_PROXY, '*.internal,127.0.0.1,localhost', 'appends loopback hosts to NO_PROXY');
+    assert.equal(proxied.no_proxy, '*.internal,127.0.0.1,localhost', 'appends loopback hosts to lowercase no_proxy');
+    const noProxyUntouched = withLoopbackNoProxy({ HOME: '/tmp' });
+    assert.equal(noProxyUntouched.NO_PROXY, undefined, 'leaves env untouched when no proxy is configured');
+
+    assert.equal(
+      findExecutableInPathSync('mytool', { PATH: hazardousPath }, 'linux', { allowMiseWrapper: false }),
+      realMytool,
+      'sync lookup prefers real mise binary over lazy wrapper'
+    );
+    assert.equal(
+      findExecutableInPathSync('coldtool', { PATH: `${localBin}:${miseShims}:${fakeSysBin}` }, 'linux', { allowMiseWrapper: false }),
+      null,
+      'sync direct lookup declines un-bypassed mise lazy wrapper so spawnSpecForArgv falls back to shell'
+    );
+
+    const directPosix = spawnSpecForArgv(['mytool', '--version'], {
+      platform: 'linux',
+      env: { PATH: hazardousPath },
+      direct: true,
+    });
+    assert.equal(directPosix.command, realMytool);
+    assert.deepEqual(directPosix.args, ['--version']);
+    assert.equal(directPosix.options.shell, false);
+
+    const wrapperFallback = spawnSpecForArgv(['coldtool', '--version'], {
+      platform: 'linux',
+      env: { PATH: `${localBin}:${miseShims}:${fakeSysBin}` },
+      direct: true,
+    });
+    assert.equal(wrapperFallback.args[0], '-lc', 'un-bypassed mise lazy wrapper falls back to login shell');
+
+    const aliasFallback = spawnSpecForArgv(['not-a-real-binary-xyz', '--flag'], {
+      platform: 'linux',
+      env: { PATH: hazardousPath },
+      direct: true,
+    });
+    assert.equal(aliasFallback.args[0], '-lc', 'missing binary/shell alias falls back to login shell');
+
+    const customShellFallback = spawnSpecForArgv(['mytool', '--version'], {
+      platform: 'linux',
+      env: { PATH: hazardousPath },
+      shell: '/bin/bash',
+      direct: true,
+    });
+    assert.equal(customShellFallback.command, '/bin/bash', 'explicit custom shell is honored');
+    assert.equal(customShellFallback.args[0], '-lc');
 
     // runShellCommand with hazardous PATH in login shell also avoids recursion via inline guard.
     const shellRun = await runShellCommand(

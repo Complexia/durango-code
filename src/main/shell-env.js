@@ -1,4 +1,4 @@
-import { constants as fsConstants, existsSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,6 +43,19 @@ export const isMiseLazyWrapper = async (filePath) => {
     const stats = await fs.stat(filePath);
     if (!stats.isFile() || stats.size <= 0 || stats.size > MISE_WRAPPER_MAX_BYTES) return false;
     const content = await fs.readFile(filePath, 'utf8');
+    if (!content.startsWith('#!')) return false;
+    return MISE_LAZY_WRAPPER_EXEC_PATTERN.test(content);
+  } catch {
+    return false;
+  }
+};
+
+const isMiseLazyWrapperSync = (filePath) => {
+  if (process.platform === 'win32' || typeof filePath !== 'string' || !filePath) return false;
+  try {
+    const stats = statSync(filePath);
+    if (!stats.isFile() || stats.size <= 0 || stats.size > MISE_WRAPPER_MAX_BYTES) return false;
+    const content = readFileSync(filePath, 'utf8');
     if (!content.startsWith('#!')) return false;
     return MISE_LAZY_WRAPPER_EXEC_PATTERN.test(content);
   } catch {
@@ -251,7 +264,7 @@ export const shellInvocationForCommand = (
 
 export const spawnSpecForArgv = (
   argv,
-  { platform = process.platform, env = process.env, shell = loginShell } = {}
+  { platform = process.platform, env = process.env, shell, direct } = {}
 ) => {
   const list = Array.isArray(argv) ? argv.map(String) : [];
   if (platform === 'win32') {
@@ -269,6 +282,21 @@ export const spawnSpecForArgv = (
       options: { windowsVerbatimArguments: true, windowsHide: true },
     };
   }
+  // On POSIX, spawn directly (shell: false) once login-shell PATH & env delta
+  // are synced and the executable resolves cleanly on PATH (skipping a wrapper
+  // login shell and rc sourcing per spawn). Fall back to `loginShell -lc` when
+  // a custom shell was requested, sync hasn't completed, or the target is a
+  // shell builtin/alias/relative path/un-bypassed mise lazy wrapper.
+  if (!shell && direct !== false && (direct === true || shellPathSynced) && list.length > 0) {
+    const resolved = findExecutableInPathSync(list[0], env, platform, { allowMiseWrapper: false });
+    if (resolved) {
+      return {
+        command: resolved,
+        args: list.slice(1),
+        options: { shell: false },
+      };
+    }
+  }
   return {
     command: shell || loginShell,
     args: ['-lc', list.map(shellQuote).join(' ')],
@@ -278,11 +306,13 @@ export const spawnSpecForArgv = (
 
 export const spawnInShell = (argv, options = {}, spawnImpl = spawn) => {
   const { shell: customShell, ...restOptions } = options ?? {};
-  const sanitizedOptions = restOptions.env
-    ? { ...restOptions, env: sanitizeEnvForMiseWrappers(restOptions.env) }
-    : restOptions;
-  const spec = spawnSpecForArgv(argv, { shell: customShell });
-  return spawnImpl(spec.command, spec.args, { ...spec.options, ...sanitizedOptions });
+  const effectiveEnv = withLoginShellEnv(restOptions.env ?? process.env);
+  const spec = spawnSpecForArgv(argv, { shell: customShell, env: effectiveEnv });
+  return spawnImpl(spec.command, spec.args, {
+    ...spec.options,
+    ...restOptions,
+    env: effectiveEnv,
+  });
 };
 
 export const LINUX_TERMINALS = Object.freeze([
@@ -338,18 +368,180 @@ export const launchPathInTerminal = async (
 
 const SHELL_PATH_RETRY_COOLDOWN_MS = 30_000;
 const MAX_INTERACTIVE_SYNC_RETRIES = 2;
+const SHELL_ENV_EXCLUDED_KEYS = new Set([
+  '_',
+  'SHLVL',
+  'PWD',
+  'OLDPWD',
+  'PPID',
+  'UID',
+  'EUID',
+  'GROUPS',
+  'RANDOM',
+  'SECONDS',
+  'LINENO',
+  'EPOCHSECONDS',
+  'EPOCHREALTIME',
+  'PS1',
+  'PS2',
+  'PS3',
+  'PS4',
+  'PROMPT',
+  'RPROMPT',
+  'PROMPT_COMMAND',
+  'PROMPT_EOL_MARK',
+  'HISTFILE',
+  'HISTSIZE',
+  'SAVEHIST',
+  'HISTCONTROL',
+  'HISTIGNORE',
+  'TERM',
+  'TERM_PROGRAM',
+  'TERM_PROGRAM_VERSION',
+  'TERM_SESSION_ID',
+  'COLORTERM',
+  'COLUMNS',
+  'LINES',
+  'ELECTRON_RUN_AS_NODE',
+  'ELECTRON_NO_ATTACH_CONSOLE',
+  'NODE_CHANNEL_FD',
+  'NODE_CHANNEL_SERIALIZATION_MODE',
+  'DISABLE_AUTO_UPDATE',
+  'PATH',
+]);
 let shellPathSynced = process.platform === 'win32';
 let shellPathInteractiveSynced = process.platform === 'win32';
 let shellPathInteractiveRetries = 0;
 let shellPathSyncInFlight = false;
 let lastShellPathSyncAttemptAt = 0;
 let commandPathCacheEpoch = 0;
+let loginShellEnvDelta = {};
+
+export const isShellPathSynced = () => shellPathSynced;
+
+export const parseShellEnvOutput = (raw) => {
+  const result = {};
+  if (typeof raw !== 'string' || !raw) return result;
+  const keyPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  if (raw.includes('\0')) {
+    for (const entry of raw.split('\0')) {
+      if (!entry) continue;
+      const eq = entry.indexOf('=');
+      if (eq <= 0) continue;
+      const key = entry.slice(0, eq);
+      if (keyPattern.test(key)) result[key] = entry.slice(eq + 1);
+    }
+    return result;
+  }
+  let currentKey = null;
+  for (const line of raw.replace(/\r?\n$/, '').split(/\r?\n/)) {
+    const eq = line.indexOf('=');
+    if (eq > 0) {
+      const candidateKey = line.slice(0, eq);
+      if (keyPattern.test(candidateKey)) {
+        currentKey = candidateKey;
+        result[currentKey] = line.slice(eq + 1);
+        continue;
+      }
+      // Non-identifier env keys (such as exported bash functions `BASH_FUNC_foo%%=() { ... }`
+      // or keys with `%`/`-`/`.`) start a skipped entry; reset `currentKey` so
+      // neither this line nor its continuation lines corrupt the preceding variable.
+      if (/^[^\s=]+$/.test(candidateKey) && (candidateKey.startsWith('BASH_FUNC_') || /[%:.-]/.test(candidateKey) || line.slice(eq + 1).startsWith('() {'))) {
+        currentKey = null;
+        continue;
+      }
+    }
+    if (currentKey !== null) {
+      result[currentKey] += `\n${line}`;
+    }
+  }
+  return result;
+};
+
+export const diffLoginShellEnv = (captured, baseline = process.env) => {
+  const delta = {};
+  if (!captured || typeof captured !== 'object') return delta;
+  for (const [key, value] of Object.entries(captured)) {
+    if (SHELL_ENV_EXCLUDED_KEYS.has(key) || typeof value !== 'string') continue;
+    if (baseline?.[key] !== value) delta[key] = value;
+  }
+  return delta;
+};
+
+const appendLoopbackToNoProxy = (rawValue) => {
+  const entries = String(rawValue || '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const lower = new Set(entries.map((entry) => entry.toLowerCase()));
+  if (lower.has('*')) return rawValue;
+  let changed = false;
+  for (const host of ['127.0.0.1', 'localhost']) {
+    if (!lower.has(host)) {
+      entries.push(host);
+      lower.add(host);
+      changed = true;
+    }
+  }
+  return changed ? entries.join(',') : rawValue;
+};
+
+/**
+ * Ensures loopback addresses bypass HTTP/ALL proxies so local MCP HTTP bridges
+ * (`http://127.0.0.1:<port>/mcp`) and Bearer tokens never route through an
+ * external proxy imported from the user's shell profile.
+ */
+export const withLoopbackNoProxy = (env) => {
+  if (!env || typeof env !== 'object') return env;
+  const hasProxy = Boolean(env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy);
+  if (!hasProxy) return env;
+  const nextNoProxy = appendLoopbackToNoProxy(env.NO_PROXY ?? env.no_proxy ?? '');
+  const nextLower = env.no_proxy !== undefined ? appendLoopbackToNoProxy(env.no_proxy) : undefined;
+  const upperChanged = env.NO_PROXY !== nextNoProxy;
+  const lowerChanged = env.no_proxy !== undefined && env.no_proxy !== nextLower;
+  if (!upperChanged && !lowerChanged) return env;
+  return {
+    ...env,
+    NO_PROXY: nextNoProxy,
+    ...(env.no_proxy !== undefined ? { no_proxy: nextLower } : {}),
+  };
+};
+
+/**
+ * Overlays login-shell env exports captured once during `syncPathFromUserShell`
+ * (e.g. `CODEX_HOME`, proxies, API keys from `~/.zprofile` on Finder-launched
+ * macOS) without overwriting explicit caller overrides or intentional deletions.
+ * Pass `overrides` to guarantee mandatory caller values always win even when
+ * they happen to equal `process.env[key]`.
+ */
+export const withLoginShellEnv = (
+  env = process.env,
+  { delta = loginShellEnvDelta, baseline = process.env, platform = process.platform, overrides = null } = {}
+) => {
+  if (!env || typeof env !== 'object') return env;
+  if (platform === 'win32') {
+    const mergedWin = overrides ? { ...env, ...overrides } : env;
+    return withLoopbackNoProxy(mergedWin);
+  }
+  const deltaKeys = delta ? Object.keys(delta) : [];
+  let merged = null;
+  for (const key of deltaKeys) {
+    if (env[key] === baseline?.[key]) {
+      if (!merged) merged = { ...env };
+      merged[key] = delta[key];
+    }
+  }
+  if (overrides && typeof overrides === 'object') {
+    merged = { ...(merged ?? env), ...overrides };
+  }
+  return withLoopbackNoProxy(sanitizeEnvForMiseWrappers(merged ?? env, { platform }));
+};
 
 export const shellPathProbeCommand = (shell = loginShell) => {
   const name = path.basename(String(shell || '')).toLowerCase();
   if (name === 'fish') {
     // fish stores $PATH as a list; "$PATH" would expand space-separated.
-    return `printf '__ORION_PATH__'; string join : -- $PATH; printf '__ORION_PATH__'`;
+    return `printf '__ORION_PATH__'; string join : -- $PATH; printf '__ORION_PATH____ORION_ENV__'; command env -0 2>/dev/null; or command env; printf '__ORION_ENV__'`;
   }
   if (
     name === 'zsh' ||
@@ -359,18 +551,23 @@ export const shellPathProbeCommand = (shell = loginShell) => {
     name === 'ksh' ||
     name === 'ash'
   ) {
-    return `printf '__ORION_PATH__%s__ORION_PATH__' "$PATH"`;
+    return `printf '__ORION_PATH__%s__ORION_PATH____ORION_ENV__' "$PATH"; command env -0 2>/dev/null || command env; printf '__ORION_ENV__'`;
   }
-  return `printf '__ORION_PATH__'; printenv PATH; printf '__ORION_PATH__'`;
+  return `printf '__ORION_PATH__'; printenv PATH; printf '__ORION_PATH____ORION_ENV__'; env; printf '__ORION_ENV__'`;
 };
 
-const readShellPath = async (flags, timeout = 8000, shell = loginShell) => {
+const readShellSnapshot = async (flags, timeout = 8000, shell = loginShell) => {
+  const probeBaseEnv = { ...process.env, DISABLE_AUTO_UPDATE: 'true' };
   const { stdout } = await execFileAsync(shell, [flags, shellPathProbeCommand(shell)], {
     timeout,
-    env: { ...process.env, DISABLE_AUTO_UPDATE: 'true' },
+    maxBuffer: 4 * 1024 * 1024,
+    env: probeBaseEnv,
   });
-  const match = stdout.match(/__ORION_PATH__([\s\S]*)__ORION_PATH__/);
-  return match?.[1]?.trim() || '';
+  const pathMatch = stdout.match(/__ORION_PATH__([\s\S]*?)__ORION_PATH__/);
+  const envMatch = stdout.match(/__ORION_ENV__([\s\S]*)__ORION_ENV__/);
+  const shellPath = pathMatch?.[1]?.trim() || '';
+  const envDelta = envMatch ? diffLoginShellEnv(parseShellEnvOutput(envMatch[1]), probeBaseEnv) : {};
+  return { shellPath, envDelta };
 };
 
 const needsShellPathRetry = () =>
@@ -380,8 +577,10 @@ const needsShellPathRetry = () =>
 
 // Finder-launched apps inherit launchd's minimal PATH, and most CLI
 // installers (nvm, bun, grok, ...) export PATH from ~/.zshrc, which only
-// interactive shells source. Capture the interactive login shell's PATH once
-// at startup so provider detection and agent runs can find the CLIs.
+// interactive shells source. Capture the interactive login shell's PATH and
+// exported env delta once at startup so provider detection and direct POSIX
+// agent spawns find the CLIs and user profile exports without re-running the
+// login shell on every spawn.
 export const syncPathFromUserShell = async () => {
   if (process.platform === 'win32') {
     shellPathSynced = true;
@@ -391,30 +590,31 @@ export const syncPathFromUserShell = async () => {
   lastShellPathSyncAttemptAt = Date.now();
   shellPathSyncInFlight = true;
   try {
-    let shellPath = '';
+    let snapshot = { shellPath: '', envDelta: {} };
     try {
-      shellPath = await readShellPath('-ilc', 8000);
-      if (shellPath) shellPathInteractiveSynced = true;
+      snapshot = await readShellSnapshot('-ilc', 8000);
+      if (snapshot.shellPath) shellPathInteractiveSynced = true;
     } catch {
       // Interactive init files (e.g. a slow or broken ~/.zshrc) can fail or time
       // out; fall back once to a non-interactive login shell so ~/.zprofile /
       // Homebrew paths are still captured.
     }
-    if (!shellPath) {
+    if (!snapshot.shellPath) {
       shellPathInteractiveRetries += 1;
       try {
-        shellPath = await readShellPath('-lc', 4000);
+        snapshot = await readShellSnapshot('-lc', 4000);
       } catch {
         // Keep the inherited PATH; a rate-limited retry runs on subsequent misses.
       }
     }
-    if (!shellPath) return false;
+    if (!snapshot.shellPath) return false;
     const merged = [
-      ...new Set([...shellPath.split(':'), ...String(process.env.PATH || '').split(':')]),
+      ...new Set([...snapshot.shellPath.split(':'), ...String(process.env.PATH || '').split(':')]),
     ]
       .filter(Boolean)
       .join(':');
     process.env.PATH = sanitizePathForMiseWrappers(merged);
+    loginShellEnvDelta = snapshot.envDelta;
     shellPathSynced = true;
     return true;
   } finally {
@@ -474,6 +674,75 @@ const isExecutableFile = async (filePath, platform = process.platform) => {
   } catch {
     return false;
   }
+};
+
+const isExecutableFileSync = (filePath, platform = process.platform) => {
+  try {
+    if (platform !== 'win32') accessSync(filePath, fsConstants.X_OK);
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Synchronous POSIX PATH lookup used by `spawnSpecForArgv` to spawn resolved
+ * executables directly (`shell: false`) instead of wrapping in a login shell.
+ */
+export const findExecutableInPathSync = (
+  command,
+  env = process.env,
+  platform = process.platform,
+  { allowMiseWrapper = true, checkExecutable = isExecutableFileSync, checkMiseWrapper } = {}
+) => {
+  if (platform === 'win32' || typeof command !== 'string') return null;
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+
+  const isMiseWrapperFn =
+    checkMiseWrapper ?? (checkExecutable === isExecutableFileSync ? isMiseLazyWrapperSync : null);
+
+  if (trimmed.includes('/')) {
+    if (!path.posix.isAbsolute(trimmed)) return null;
+    if (!checkExecutable(trimmed, platform)) return null;
+    if (!allowMiseWrapper && isMiseWrapperFn && isMiseWrapperFn(trimmed)) return null;
+    return trimmed;
+  }
+
+  if (/\s/.test(trimmed)) return null;
+
+  const rawPath = env?.PATH || '';
+  const dirs = [];
+  const seen = new Set();
+  for (const dir of String(rawPath).split(':')) {
+    if (!dir || !path.posix.isAbsolute(dir) || seen.has(dir)) continue;
+    seen.add(dir);
+    dirs.push(dir);
+  }
+
+  let lastMiseIndex = -1;
+  for (let index = 0; index < dirs.length; index += 1) {
+    if (isMisePathDir(dirs[index])) lastMiseIndex = index;
+  }
+
+  let miseWrapperFallback = null;
+  for (let index = 0; index < dirs.length; index += 1) {
+    const dir = dirs[index];
+    const candidate = path.posix.join(dir, trimmed);
+    if (!checkExecutable(candidate, platform)) continue;
+    if (miseWrapperFallback) {
+      if (isMisePathDir(dir)) return candidate;
+      continue;
+    }
+    if (isMiseWrapperFn && !isMisePathDir(dir) && (index < lastMiseIndex || !allowMiseWrapper)) {
+      if (isMiseWrapperFn(candidate)) {
+        miseWrapperFallback = candidate;
+        continue;
+      }
+    }
+    return candidate;
+  }
+  return allowMiseWrapper ? miseWrapperFallback : null;
 };
 
 // npm installs an extensionless POSIX shim next to the Windows .cmd file.

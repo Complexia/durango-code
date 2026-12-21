@@ -4,7 +4,7 @@ import { loadUndici } from './lib/mcp-sdk.js';
 
 import { killAgentChild } from './run-registry.js';
 import { spawnCodexServerProcess } from './codex-server-process.js';
-import { spawnSpecForArgv } from './shell-env.js';
+import { spawnSpecForArgv, withLoginShellEnv } from './shell-env.js';
 
 export const CODEX_APP_SERVER_IDLE_MS = 10 * 60 * 1000;
 export const CODEX_APP_SERVER_MAX_CLIENTS = 100;
@@ -13,10 +13,11 @@ export const CODEX_APP_SERVER_START_TIMEOUT_MS = 5000;
 export const CODEX_APP_SERVER_CONNECT_TIMEOUT_MS = 3000;
 
 const defaultSpawnServer = () => {
-  const spec = spawnSpecForArgv(['codex', 'app-server', '--listen', 'ws://127.0.0.1:0']);
+  const env = withLoginShellEnv(process.env, { overrides: { FORCE_COLOR: '0', NO_COLOR: '1' } });
+  const spec = spawnSpecForArgv(['codex', 'app-server', '--listen', 'ws://127.0.0.1:0'], { env });
   return spawnCodexServerProcess(spec.command, spec.args, {
     cwd: os.homedir(),
-    env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+    env,
   });
 };
 

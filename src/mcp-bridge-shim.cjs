@@ -791,10 +791,11 @@ const createOrionMcpBridgeHandler = ({
   const inFlightCalls = new Map();
   const supportsListChanged = listChanged === true || typeof onNotification === 'function';
 
-  const emitNotification = (notification) => {
-    if (typeof onNotification !== 'function') return;
+  const emitNotification = (notification, override = null) => {
+    const sink = typeof override === 'function' ? override : onNotification;
+    if (typeof sink !== 'function') return;
     try {
-      onNotification(notification);
+      sink(notification);
     } catch {
       // ignore transport notification failures
     }
@@ -841,7 +842,7 @@ const createOrionMcpBridgeHandler = ({
   const reply = (id, result) => ({ jsonrpc: '2.0', id, result });
   const replyError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
-  const handleMessage = async (message) => {
+  const handleMessage = async (message, { onNotification: callOnNotification = null } = {}) => {
     if (!message || typeof message !== 'object') return null;
     const method = message.method;
     const hasId = Object.prototype.hasOwnProperty.call(message, 'id') && message.id !== undefined;
@@ -880,7 +881,7 @@ const createOrionMcpBridgeHandler = ({
           (loadedName) => !prevLoaded.has(loadedName) && all.some((t) => t.name === loadedName && t.onDemandOnly === true)
         );
         if (addedOnDemand) {
-          emitNotification({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+          emitNotification({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, callOnNotification);
         }
         return reply(message.id, { content: [{ type: 'text', text: result.text }], isError: !result.ok });
       }
@@ -969,10 +970,96 @@ const startStdioShim = () => {
     } catch {}
   };
 
-  // One socket connection per call; a spawned subagent can run for a long time,
-  // so there is deliberately no client-side timeout. On per-request cancellation
-  // (`notifications/cancelled`), we send a cancel frame on that call's own socket
-  // and close it so the bridge aborts only this call without ending the turn.
+  // Multiplex tool calls over a single lazily opened Unix/pipe socket for this
+  // shim process (avoiding a fresh net.connect per call). A spawned subagent
+  // can run for a long time, so there is deliberately no client-side timeout.
+  // On per-request cancellation (`notifications/cancelled`), we send a cancel
+  // frame for that call's id on the shared socket so sibling calls continue.
+  let activeConn = null;
+  let nextBridgeId = 1;
+
+  const failConnection = (conn, text) => {
+    if (conn.closed) return;
+    conn.closed = true;
+    if (activeConn === conn) activeConn = null;
+    const entries = [...conn.pending.values()];
+    conn.pending.clear();
+    for (const entry of entries) {
+      if (entry.signal && entry.onAbort) {
+        entry.signal.removeEventListener('abort', entry.onAbort);
+      }
+      entry.resolve({ ok: false, text });
+    }
+  };
+
+  const ensureBridgeConnection = () => {
+    if (activeConn && !activeConn.closed && !activeConn.socket.destroyed && activeConn.socket.writable) {
+      return activeConn;
+    }
+    const socket = net.connect(socketPath);
+    socket.setEncoding('utf8');
+    const conn = {
+      socket,
+      buffer: '',
+      pending: new Map(),
+      closed: false,
+      lastError: null,
+    };
+    activeConn = conn;
+
+    socket.on('data', (chunk) => {
+      conn.buffer += chunk;
+      let newline;
+      while ((newline = conn.buffer.indexOf('\n')) !== -1) {
+        const line = conn.buffer.slice(0, newline).trim();
+        conn.buffer = conn.buffer.slice(newline + 1);
+        if (!line) continue;
+        let reply;
+        try {
+          reply = JSON.parse(line);
+        } catch {
+          failConnection(conn, 'Received an invalid response from Durango Code.');
+          try {
+            socket.destroy();
+          } catch {}
+          return;
+        }
+        const entry = conn.pending.get(reply?.id);
+        if (!entry) continue;
+        conn.pending.delete(reply.id);
+        if (entry.signal && entry.onAbort) {
+          entry.signal.removeEventListener('abort', entry.onAbort);
+        }
+        entry.resolve({
+          ok: reply.ok !== false,
+          text: String(reply.text ?? ''),
+          // Optional MCP content blocks (e.g. images), passed through as-is.
+          ...(Array.isArray(reply.content) && reply.content.length > 0 ? { content: reply.content } : {}),
+          ...(Array.isArray(reply.tools) ? { tools: reply.tools } : {}),
+        });
+      }
+    });
+
+    socket.on('error', (error) => {
+      conn.lastError = error;
+      failConnection(
+        conn,
+        `Could not reach the Durango Code desktop app (${error.message}). Is Durango Code running?`
+      );
+    });
+
+    socket.on('close', () => {
+      failConnection(
+        conn,
+        conn.lastError
+          ? `Could not reach the Durango Code desktop app (${conn.lastError.message}). Is Durango Code running?`
+          : 'The connection to Durango Code closed before a result arrived.'
+      );
+    });
+
+    return conn;
+  };
+
   const callOrion = (tool, args, { signal } = {}) =>
     new Promise((resolve) => {
       if (!socketPath) {
@@ -983,26 +1070,16 @@ const startStdioShim = () => {
         resolve({ ok: false, text: 'The tool call was cancelled.' });
         return;
       }
-      let settled = false;
-      let buffer = '';
-      const socket = net.connect(socketPath);
-      const finish = (value, { endGracefully = false } = {}) => {
-        if (settled) return;
-        settled = true;
-        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-        resolve(value);
-        try {
-          if (endGracefully) socket.end();
-          else socket.destroy();
-        } catch {}
-      };
+      const conn = ensureBridgeConnection();
+      const id = nextBridgeId++;
       const onAbort = () => {
+        if (!conn.pending.delete(id)) return;
         const reason = signal?.reason?.message;
         try {
-          if (!socket.destroyed && socket.writable) {
-            socket.write(
+          if (!conn.closed && !conn.socket.destroyed && conn.socket.writable) {
+            conn.socket.write(
               `${JSON.stringify({
-                id: 1,
+                id,
                 token,
                 cancel: true,
                 ...(typeof reason === 'string' && reason ? { reason } : {}),
@@ -1010,39 +1087,22 @@ const startStdioShim = () => {
             );
           }
         } catch {}
-        finish({ ok: false, text: 'The tool call was cancelled.' }, { endGracefully: true });
+        resolve({ ok: false, text: 'The tool call was cancelled.' });
       };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
-
-      socket.on('connect', () => {
-        socket.write(`${JSON.stringify({ id: 1, token, tool, args })}\n`);
-      });
-      socket.on('data', (chunk) => {
-        buffer += chunk.toString();
-        const newline = buffer.indexOf('\n');
-        if (newline === -1) return;
+      conn.pending.set(id, { resolve, signal, onAbort });
+      try {
+        conn.socket.write(`${JSON.stringify({ id, token, tool, args })}\n`);
+      } catch (error) {
+        conn.lastError = error;
+        failConnection(
+          conn,
+          `Could not reach the Durango Code desktop app (${error.message}). Is Durango Code running?`
+        );
         try {
-          const reply = JSON.parse(buffer.slice(0, newline));
-          finish({
-            ok: reply.ok !== false,
-            text: String(reply.text ?? ''),
-            // Optional MCP content blocks (e.g. images), passed through as-is.
-            ...(Array.isArray(reply.content) && reply.content.length > 0 ? { content: reply.content } : {}),
-            ...(Array.isArray(reply.tools) ? { tools: reply.tools } : {}),
-          });
-        } catch {
-          finish({ ok: false, text: 'Received an invalid response from Durango Code.' });
-        }
-      });
-      socket.on('error', (error) => {
-        finish({
-          ok: false,
-          text: `Could not reach the Durango Code desktop app (${error.message}). Is Durango Code running?`,
-        });
-      });
-      socket.on('close', () => {
-        finish({ ok: false, text: 'The connection to Durango Code closed before a result arrived.' });
-      });
+          conn.socket.destroy();
+        } catch {}
+      }
     });
 
   const handler = createOrionMcpBridgeHandler({
@@ -1077,7 +1137,12 @@ const startStdioShim = () => {
       }
     }
   });
-  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('end', () => {
+    try {
+      activeConn?.socket?.destroy();
+    } catch {}
+    process.exit(0);
+  });
   process.stdin.resume();
 };
 

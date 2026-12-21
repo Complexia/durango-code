@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { codexMcpBridgeConfig, foldCodexMcpServers } from './codex-config.js';
 import {
   BOT_FINAL_INBOX_MAX_ROUNDS,
   BOT_REPLY_MESSAGES_MAX,
@@ -573,30 +574,13 @@ export const createCodexBotHarness = ({
       ...(effort ? { model_reasoning_effort: effort } : {}),
       'tools.web_search': true,
       ...(runtimeMcpConfig && typeof runtimeMcpConfig === 'object' ? runtimeMcpConfig : {}),
-      ...(mcp
-        ? {
-            [`mcp_servers.${BOT_TOOLS_SERVER}.command`]: mcp.command,
-            [`mcp_servers.${BOT_TOOLS_SERVER}.args`]: mcp.args,
-            [`mcp_servers.${BOT_TOOLS_SERVER}.env`]: mcp.env ?? {},
-            [`mcp_servers.${BOT_TOOLS_SERVER}.startup_timeout_sec`]: 30,
-            [`mcp_servers.${BOT_TOOLS_SERVER}.tool_timeout_sec`]: 3600,
-            // The bot's own tools: nobody is there to approve them.
-            [`mcp_servers.${BOT_TOOLS_SERVER}.default_tools_approval_mode`]: 'approve',
-          }
-        : {}),
+      // Prefer the loopback HTTP bridge when available; the bot's own tools are
+      // pre-approved because nobody is present to answer approval prompts.
+      ...codexMcpBridgeConfig(BOT_TOOLS_SERVER, mcp, { toolTimeoutSec: 3600 }),
     };
     // Codex rejects a config map mixing an `mcp_servers` table with dotted
-    // `mcp_servers.<name>.<key>` entries (codex-driver.js). Fold them together.
-    if (config.mcp_servers && typeof config.mcp_servers === 'object' && !Array.isArray(config.mcp_servers)) {
-      const merged = { ...config.mcp_servers };
-      for (const key of Object.keys(config)) {
-        const match = key.match(/^mcp_servers\.([^.]+)\.(.+)$/);
-        if (!match) continue;
-        merged[match[1]] = { ...merged[match[1]], [match[2]]: config[key] };
-        delete config[key];
-      }
-      config.mcp_servers = merged;
-    }
+    // `mcp_servers.<name>.<key>` entries or mixed stdio/HTTP keys. Fold safely.
+    foldCodexMcpServers(config);
     const threadParams = {
       cwd,
       model: model.slug,

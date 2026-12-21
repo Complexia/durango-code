@@ -38,7 +38,7 @@ import { createDeployWatcher, createSourceConfigFetcher, createSourceDeploysFetc
 import { readThreadById, readThreadsIndex } from '../thread-storage.js';
 import { antigravityReasoningEffortForModel, antigravityWireModelId, clampReasoningEffort, codexReasoningEffortForModel, getAgentModels, listAgentModelsWithAvailability, onAgentModelsChanged } from '../models.js';
 import { killAgentChild } from '../run-registry.js';
-import { execFileAsync, shellPathSyncPromise, spawnSpecForArgv } from '../shell-env.js';
+import { execFileAsync, shellPathSyncPromise, spawnSpecForArgv, withLoginShellEnv } from '../shell-env.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
 import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js';
 import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
@@ -429,10 +429,13 @@ export function registerDurangoIpc({
   // binary behind a JS launcher, the bot tools' MCP shim) and reaps it when the
   // reply ends, and also when this app quits or is killed (its IPC lease closes).
   const spawnBotHarness = (argv, { cwd, env } = {}) => {
-    const spec = spawnSpecForArgv(argv);
+    const childEnv = withClaudeEnv(
+      withLoginShellEnv(process.env, { overrides: { FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) } })
+    );
+    const spec = spawnSpecForArgv(argv, { env: childEnv });
     const child = spawnCodexServerProcess(spec.command, spec.args, {
       cwd: cwd || os.homedir(),
-      env: withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) }),
+      env: childEnv,
     });
     // SIGTERM to the supervisor (it reaps the group), SIGKILL if it lingers (run-registry.js).
     const kill = child.kill.bind(child);
@@ -1042,10 +1045,15 @@ export function registerDurangoIpc({
   const spawnChatInferenceHarness = (argv, { cwd, env } = {}, subscriptionEnv = null) => {
     // The macOS Companion already has Durango's synced PATH. Don't reload a
     // login shell that might re-introduce an API key or gateway override.
-    const spec = subscriptionEnv ? { command: argv[0], args: argv.slice(1) } : spawnSpecForArgv(argv);
+    const childEnv =
+      subscriptionEnv ??
+      withClaudeEnv(
+        withLoginShellEnv(process.env, { overrides: { FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) } })
+      );
+    const spec = subscriptionEnv ? { command: argv[0], args: argv.slice(1) } : spawnSpecForArgv(argv, { env: childEnv });
     const child = spawnCodexServerProcess(spec.command, spec.args, {
       cwd: cwd || (subscriptionEnv ? os.tmpdir() : os.homedir()),
-      env: subscriptionEnv ?? withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) }),
+      env: childEnv,
     });
     const kill = child.kill.bind(child);
     child.kill = (signal) => (signal ? kill(signal) : (killAgentChild(child), true));

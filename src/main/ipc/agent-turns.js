@@ -50,7 +50,7 @@ import { readThreadsIndex } from '../thread-storage.js';
 import { clearDiscoveredProviderModels, codexReasoningEffortForModel, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, resolveLegacyAntigravityModelId } from '../models.js';
 import { getNoProjectDirectoryPath } from '../paths.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns } from '../run-registry.js';
-import { checkCommandAvailable, spawnInShell, spawnSpecForArgv } from '../shell-env.js';
+import { checkCommandAvailable, spawnInShell, spawnSpecForArgv, withLoginShellEnv } from '../shell-env.js';
 import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvider, sendsJsonEvents, stringifySummary } from '../stream-adapters.js';
 import { recordCodexLimitUpdate } from '../provider-usage-limits.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
@@ -849,7 +849,22 @@ export function registerAgentTurnIpc({
         forkSession: forkWithNativeFlag && Boolean(resumeSessionId),
         orionMcp,
       });
-      const spawnSpec = spawnSpecForArgv(args);
+      const childEnv = withClaudeEnv(
+        withLoginShellEnv(process.env, {
+          overrides: {
+            FORCE_COLOR: '0',
+            NO_COLOR: '1',
+            ...(openCodeConfig ? { OPENCODE_CONFIG_CONTENT: openCodeConfig } : {}),
+            ...(museConfigRoot ? { XDG_CONFIG_HOME: museConfigRoot } : {}),
+            ...(fxLaunch ? fxLaunch.env : {}),
+            ...antigravityEnv,
+            // A per-run process; the shared Codex app-server gets these as
+            // per-thread config instead (codexAgentEnvConfig).
+            ...(useCodexAppServer ? {} : runAgentEnv),
+          },
+        })
+      );
+      const spawnSpec = spawnSpecForArgv(args, { env: childEnv });
       const child = persistentCodexAppServer
         ? codexAppServerLease.child
         : persistentAntigravity
@@ -861,18 +876,7 @@ export function registerAgentTurnIpc({
             // driver's thread/start or thread/resume supplies the project cwd.
             cwd: useCodexAppServer ? codexShellCwd : input.projectPath,
             ...(browserHost ? { browserHost } : {}),
-            env: withClaudeEnv({
-              ...process.env,
-              FORCE_COLOR: '0',
-              NO_COLOR: '1',
-              ...(openCodeConfig ? { OPENCODE_CONFIG_CONTENT: openCodeConfig } : {}),
-              ...(museConfigRoot ? { XDG_CONFIG_HOME: museConfigRoot } : {}),
-              ...(fxLaunch ? fxLaunch.env : {}),
-              ...antigravityEnv,
-              // A per-run process; the shared Codex app-server gets these as
-              // per-thread config instead (codexAgentEnvConfig).
-              ...(useCodexAppServer ? {} : runAgentEnv),
-            }),
+            env: childEnv,
             // Own process group on POSIX so killAgentChild can reap descendants.
             ...(useCodexAppServer ? {} : { detached: process.platform !== 'win32' }),
             // ACP and app-server runs speak JSON-RPC over stdin; one-shot CLIs

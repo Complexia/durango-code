@@ -1,10 +1,10 @@
 import { app } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFileAsync, guardShellCommandForMise, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
+import { execFileAsync, guardShellCommandForMise, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv, withLoginShellEnv } from './shell-env.js';
 
 const settingsFileName = 'mcp-settings.json';
-const reservedServerNames = new Set(['orion']);
+const reservedServerNames = new Set(['orion', 'durango_bot', 'durango_chat']);
 let settingsMutationQueue = Promise.resolve();
 
 export const mcpSettingsPath = () =>
@@ -127,7 +127,9 @@ export const readConfiguredMcps = async (options = {}) => {
       const script = runOptions?.cwd && shellCwd !== runOptions.cwd
         ? `cd -- ${shellQuote(runOptions.cwd)} && ${invocation}`
         : invocation;
-      const env = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...options.env };
+      const env = withLoginShellEnv(process.env, {
+        overrides: { FORCE_COLOR: '0', NO_COLOR: '1', ...options.env },
+      });
       // Match the app-server supervisor's environment cleanup.
       delete env.ELECTRON_RUN_AS_NODE;
       if (process.platform === 'win32') {
@@ -139,6 +141,17 @@ export const readConfiguredMcps = async (options = {}) => {
           timeout: 15000,
           maxBuffer: 8 * 1024 * 1024,
         });
+      }
+      if (!options.shell) {
+        const directSpec = spawnSpecForArgv([command, ...args], { env });
+        if (directSpec.options?.shell === false) {
+          return execFileAsync(directSpec.command, directSpec.args, {
+            env,
+            cwd: runOptions?.cwd ?? shellCwd,
+            timeout: 15000,
+            maxBuffer: 8 * 1024 * 1024,
+          });
+        }
       }
       const shell = options.shell || loginShell;
       return execFileAsync(shell, ['-lc', guardShellCommandForMise(script, { shell })], {

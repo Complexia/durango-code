@@ -213,3 +213,102 @@ export const codexBrowserEnvironmentNote = (
   }
   return '';
 };
+
+/**
+ * Builds dotted `mcp_servers.<name>.*` Codex app-server config entries for a
+ * Durango Code MCP bridge (`orion`, `durango_bot`, `durango_chat`). Prefers
+ * the loopback Streamable HTTP endpoint (`bridge.httpUrl`) so Codex connects
+ * directly without spawning an `ELECTRON_RUN_AS_NODE` stdio shim per turn,
+ * falling back to stdio when `httpUrl` is unavailable.
+ */
+export const codexMcpBridgeConfig = (
+  serverName,
+  bridge,
+  { toolTimeoutSec = 7200, defaultEnv = null } = {}
+) => {
+  if (!bridge || typeof bridge !== 'object' || !serverName) return {};
+  const prefix = `mcp_servers.${serverName}`;
+  if (typeof bridge.httpUrl === 'string' && bridge.httpUrl.trim()) {
+    const httpHeaders = {};
+    if (Array.isArray(bridge.httpHeaders)) {
+      for (const header of bridge.httpHeaders) {
+        if (header && typeof header.name === 'string' && header.name && typeof header.value === 'string') {
+          httpHeaders[header.name] = header.value;
+        }
+      }
+    } else if (bridge.httpHeaders && typeof bridge.httpHeaders === 'object') {
+      for (const [name, value] of Object.entries(bridge.httpHeaders)) {
+        if (name && typeof value === 'string') httpHeaders[name] = value;
+      }
+    }
+    return {
+      [`${prefix}.enabled`]: true,
+      [`${prefix}.url`]: bridge.httpUrl.trim(),
+      ...(Object.keys(httpHeaders).length > 0 ? { [`${prefix}.http_headers`]: httpHeaders } : {}),
+      [`${prefix}.startup_timeout_sec`]: 30,
+      [`${prefix}.tool_timeout_sec`]: toolTimeoutSec,
+      [`${prefix}.default_tools_approval_mode`]: 'approve',
+    };
+  }
+  if (typeof bridge.command === 'string' && bridge.command && Array.isArray(bridge.args)) {
+    return {
+      [`${prefix}.enabled`]: true,
+      [`${prefix}.command`]: bridge.command,
+      [`${prefix}.args`]: bridge.args,
+      [`${prefix}.env`]: defaultEnv ? { ...defaultEnv, ...(bridge.env ?? {}) } : (bridge.env ?? {}),
+      [`${prefix}.startup_timeout_sec`]: 30,
+      [`${prefix}.tool_timeout_sec`]: toolTimeoutSec,
+      [`${prefix}.default_tools_approval_mode`]: 'approve',
+    };
+  }
+  return {};
+};
+
+const CODEX_STDIO_MCP_FIELDS = ['command', 'args', 'env', 'env_vars', 'cwd'];
+const CODEX_HTTP_MCP_FIELDS = ['url', 'http_headers', 'bearer_token_env_var', 'env_http_headers'];
+
+/**
+ * Codex rejects config maps that mix an `mcp_servers` table with dotted
+ * `mcp_servers.<name>.<key>` entries, and also rejects any server table that
+ * mixes stdio (`command`) and HTTP (`url`) transport keys. Fold dotted entries
+ * into `config.mcp_servers` while stripping opposing transport fields.
+ */
+export const foldCodexMcpServers = (config) => {
+  if (!config || typeof config !== 'object') return config;
+  const servers = config.mcp_servers;
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return config;
+  const merged = { ...servers };
+  const dottedByServer = new Map();
+  for (const key of Object.keys(config)) {
+    const match = key.match(/^mcp_servers\.([^.]+)\.(.+)$/);
+    if (!match) continue;
+    const [, serverName, field] = match;
+    if (!dottedByServer.has(serverName)) dottedByServer.set(serverName, {});
+    dottedByServer.get(serverName)[field] = config[key];
+    delete config[key];
+  }
+  for (const [serverName, patch] of dottedByServer.entries()) {
+    const base =
+      merged[serverName] && typeof merged[serverName] === 'object' && !Array.isArray(merged[serverName])
+        ? { ...merged[serverName] }
+        : {};
+    if ('url' in patch) {
+      for (const field of CODEX_STDIO_MCP_FIELDS) delete base[field];
+    } else if ('command' in patch) {
+      for (const field of CODEX_HTTP_MCP_FIELDS) delete base[field];
+    }
+    merged[serverName] = { ...base, ...patch };
+  }
+  config.mcp_servers = merged;
+  return config;
+};
+
+/**
+ * Recognizes a Codex `invalid transport` error caused when an HTTP bridge entry
+ * collides with a pre-existing stdio `[mcp_servers.<name>]` in `~/.codex/config.toml`.
+ */
+export const isCodexHttpMcpTransportError = (error, serverNames = ['orion']) => {
+  const message = typeof error === 'string' ? error : String(error?.message ?? '');
+  if (!/invalid transport/i.test(message)) return false;
+  return serverNames.some((name) => new RegExp(`mcp_servers\\.${name}\\b`, 'i').test(message));
+};

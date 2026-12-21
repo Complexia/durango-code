@@ -327,11 +327,19 @@ const start = (registry, spawnId, driverThreadId = 'driver', title = spawnId) =>
   const socketPath = path.join(root, 'bridge.sock');
   const calls = [];
   const bridge = net.createServer((socket) => {
+    let pending = '';
     socket.on('data', (chunk) => {
-      const message = JSON.parse(chunk.toString().trim());
-      calls.push(message);
-      const reply = message.tool === '__tools' ? { id: message.id, ok: true, text: '', tools: [] } : { id: message.id, ok: true, text: `ran ${message.tool}` };
-      socket.write(`${JSON.stringify(reply)}\n`);
+      pending += chunk.toString();
+      let newline;
+      while ((newline = pending.indexOf('\n')) !== -1) {
+        const line = pending.slice(0, newline).trim();
+        pending = pending.slice(newline + 1);
+        if (!line) continue;
+        const message = JSON.parse(line);
+        calls.push(message);
+        const reply = message.tool === '__tools' ? { id: message.id, ok: true, text: '', tools: [] } : { id: message.id, ok: true, text: `ran ${message.tool}` };
+        socket.write(`${JSON.stringify(reply)}\n`);
+      }
     });
   });
   await new Promise((resolve) => bridge.listen(socketPath, resolve));

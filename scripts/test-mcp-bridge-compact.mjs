@@ -64,20 +64,22 @@ const bridge = net.createServer((socket) => {
   let pending = '';
   socket.on('data', (chunk) => {
     pending += chunk;
-    const newline = pending.indexOf('\n');
-    if (newline === -1) return;
-    const line = pending.slice(0, newline);
-    pending = pending.slice(newline + 1);
-    const request = JSON.parse(line);
-    forwarded.push(request);
-    if (request.tool === 'device_screenshot') {
-      socket.write(`${JSON.stringify({ id: request.id, ok: true, text: 'shot', content: [fakeImage, { type: 'text', text: 'shot' }] })}\n`);
-      return;
+    let newline;
+    while ((newline = pending.indexOf('\n')) !== -1) {
+      const line = pending.slice(0, newline).trim();
+      pending = pending.slice(newline + 1);
+      if (!line) continue;
+      const request = JSON.parse(line);
+      forwarded.push(request);
+      if (request.tool === 'device_screenshot') {
+        socket.write(`${JSON.stringify({ id: request.id, ok: true, text: 'shot', content: [fakeImage, { type: 'text', text: 'shot' }] })}\n`);
+        continue;
+      }
+      const proxy = new EventEmitter();
+      proxy.write = (data) => socket.write(data);
+      handleMcpBridgeConnection(proxy);
+      proxy.emit('data', Buffer.from(`${line}\n`));
     }
-    const proxy = new EventEmitter();
-    proxy.write = (data) => socket.write(data);
-    handleMcpBridgeConnection(proxy);
-    proxy.emit('data', Buffer.from(`${line}\n`));
   });
   socket.on('error', () => {});
 });
@@ -219,7 +221,11 @@ try {
   // Valid calls run, loaded or not, with their arguments unchanged.
   const spawned = await compact.call('tools/call', { name: 'spawn_subagent', arguments: { model: 'codex:gpt-6-sol', prompt: 'x' } });
   assert.match(text(spawned), /window is no longer available/, `reached the real handler: ${text(spawned)}`);
-  assert.deepEqual(forwarded.at(-1), { id: 1, token: 'tok', tool: 'spawn_subagent', args: { model: 'codex:gpt-6-sol', prompt: 'x' } });
+  assert.equal(typeof forwarded.at(-1).id, 'number');
+  assert.deepEqual(
+    { token: forwarded.at(-1).token, tool: forwarded.at(-1).tool, args: forwarded.at(-1).args },
+    { token: 'tok', tool: 'spawn_subagent', args: { model: 'codex:gpt-6-sol', prompt: 'x' } }
+  );
   // An optional null is forwarded as sent: the tool decides what it means.
   const nullEffort = await compact.call('tools/call', { name: 'spawn_subagent', arguments: { model: 'codex:gpt-6-sol', prompt: 'x', effort: null } });
   assert.deepEqual(forwarded.at(-1).args, { model: 'codex:gpt-6-sol', prompt: 'x', effort: null });

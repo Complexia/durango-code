@@ -8,13 +8,13 @@ import { codexThreadOperation } from './codex-thread-operations.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromeDevtoolsMcpPackage, codexReasoningEffortForModel, codexServiceTierForModel } from './models.js';
-import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexModelConfig, codexPersonalizationConfig } from './codex-config.js';
+import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexMcpBridgeConfig, codexModelConfig, codexPersonalizationConfig, foldCodexMcpServers, isCodexHttpMcpTransportError } from './codex-config.js';
 import { computerSettingsForRuntime, computerToolTips } from './computer-tools.js';
 import { isChromeBridgeConnected } from './browser-tools.js';
 import { killAgentChild } from './run-registry.js';
 import { codexAgentEnvConfig, durangoAgentEnv } from './durango-agent-env.js';
 import { spawnCodexServerProcess } from './codex-server-process.js';
-import { spawnSpecForArgv } from './shell-env.js';
+import { spawnSpecForArgv, withLoginShellEnv } from './shell-env.js';
 import {
   formatToolInput,
   formatToolOutput,
@@ -70,30 +70,23 @@ export const codexAppServerConfig = (model, input) => {
   // Full resolved definitions are required for plugin-provided MCPs. They are
   // kept off argv and passed only across this local JSON-RPC connection.
   Object.assign(config, input.mcpRuntimeConfig);
-  // Orion's spawn_subagent bridge — same overrides as the exec path builds.
+  // Orion's MCP bridge — prefer the in-process loopback HTTP endpoint so Codex
+  // does not spawn an ELECTRON_RUN_AS_NODE stdio shim process on every turn,
+  // falling back to stdio when httpUrl is unavailable.
   if (input.orionMcp) {
-    config['mcp_servers.orion.command'] = input.orionMcp.command;
-    config['mcp_servers.orion.args'] = input.orionMcp.args;
-    config['mcp_servers.orion.env'] = { ELECTRON_RUN_AS_NODE: '1' };
-    config['mcp_servers.orion.startup_timeout_sec'] = 30;
-    config['mcp_servers.orion.tool_timeout_sec'] = 7200;
-    config['mcp_servers.orion.default_tools_approval_mode'] = 'approve';
+    Object.assign(
+      config,
+      codexMcpBridgeConfig('orion', input.orionMcp, {
+        toolTimeoutSec: 7200,
+        defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
+      })
+    );
   }
   // Codex fails to load a config map that mixes an `mcp_servers` table
   // (Orion MCPs, toggle overrides) with dotted `mcp_servers.<name>.<key>`
   // entries ("invalid transport in mcp_servers.orion"). Fold the dotted
-  // entries into the table so both shapes can coexist.
-  const servers = config.mcp_servers;
-  if (servers && typeof servers === 'object' && !Array.isArray(servers)) {
-    const merged = { ...servers };
-    for (const key of Object.keys(config)) {
-      const match = key.match(/^mcp_servers\.([^.]+)\.(.+)$/);
-      if (!match) continue;
-      merged[match[1]] = { ...merged[match[1]], [match[2]]: config[key] };
-      delete config[key];
-    }
-    config.mcp_servers = merged;
-  }
+  // entries into the table and strip opposing transport keys.
+  foldCodexMcpServers(config);
   // Thread + model for `durango-code change create|amend` in this thread's
   // commands: the app-server is shared by every thread, so its own
   // environment can't carry them (durango-agent-env.js).
@@ -1383,12 +1376,31 @@ export const createCodexAppServerDriver = ({
         : {}),
     };
 
-    // Older app-servers may reject granular policies at JSON-RPC decoding.
-    // Retry only that invalid-params error, before submitting any user turn.
+    // Older app-servers may reject granular policies at JSON-RPC decoding, and
+    // users with a legacy stdio `[mcp_servers.orion]` in `~/.codex/config.toml`
+    // can hit an additive transport conflict when sending `mcp_servers.orion.url`.
+    // Retry only these pre-turn config rejections before submitting any turn.
     const openThread = async (method, params) => {
-      const response = await request(method, params);
+      let currentParams = params;
+      let response = await request(method, currentParams);
+      if (
+        !ended &&
+        input.orionMcp?.httpUrl &&
+        input.orionMcp?.command &&
+        Array.isArray(input.orionMcp?.args) &&
+        isCodexHttpMcpTransportError(response.error, ['orion'])
+      ) {
+        currentParams = {
+          ...currentParams,
+          config: codexAppServerConfig(model, {
+            ...input,
+            orionMcp: { ...input.orionMcp, httpUrl: undefined },
+          }),
+        };
+        response = await request(method, currentParams);
+      }
       if (!ended && canElicit && response.error?.code === -32602 && /granular|mcp_elicitations/.test(response.error.message)) {
-        return request(method, { ...params, approvalPolicy: 'never' });
+        response = await request(method, { ...currentParams, approvalPolicy: 'never' });
       }
       return response;
     };
@@ -2044,12 +2056,13 @@ export const runCodexGoalOp = ({
     return Promise.resolve({ ok: false, error: 'Codex goal operation was cancelled.' });
   }
   return new Promise((resolve) => {
-    const codexSpec = spawnSpecForArgv(['codex', 'app-server']);
+    const codexEnv = withLoginShellEnv(process.env, { overrides: { FORCE_COLOR: '0', NO_COLOR: '1' } });
+    const codexSpec = spawnSpecForArgv(['codex', 'app-server'], { env: codexEnv });
     const child =
       appServerChild ??
       spawnCodexServerProcess(codexSpec.command, codexSpec.args, {
         cwd,
-        env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+        env: codexEnv,
       });
     let nextId = 1;
     let buffer = '';

@@ -2016,14 +2016,18 @@ try {
       let pending = '';
       socket.on('data', (chunk) => {
         pending += chunk;
-        const newline = pending.indexOf('\n');
-        if (newline === -1) return;
-        const request = JSON.parse(pending.slice(0, newline));
-        const reply =
-          request.tool === 'device_screenshot'
-            ? { id: request.id, ok: true, text: 'shot', content: [fakeImage, { type: 'text', text: 'shot' }] }
-            : { id: request.id, ok: false, text: `no ${request.tool}` };
-        socket.write(`${JSON.stringify(reply)}\n`);
+        let newline;
+        while ((newline = pending.indexOf('\n')) !== -1) {
+          const line = pending.slice(0, newline).trim();
+          pending = pending.slice(newline + 1);
+          if (!line) continue;
+          const request = JSON.parse(line);
+          const reply =
+            request.tool === 'device_screenshot'
+              ? { id: request.id, ok: true, text: 'shot', content: [fakeImage, { type: 'text', text: 'shot' }] }
+              : { id: request.id, ok: false, text: `no ${request.tool}` };
+          socket.write(`${JSON.stringify(reply)}\n`);
+        }
       });
     });
     await new Promise((resolve) => deviceBridge.listen(deviceSocketPath, resolve));

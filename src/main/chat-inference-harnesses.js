@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv } from './claude-env.js';
-import { codexPersonalizationConfig, codexUtilityPrivacyOptions } from './codex-config.js';
+import { codexMcpBridgeConfig, codexPersonalizationConfig, codexUtilityPrivacyOptions, foldCodexMcpServers } from './codex-config.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
 import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError } from './antigravity-driver.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
@@ -560,21 +560,7 @@ const codexSandboxForAccessMode = (accessMode) => {
   return 'danger-full-access';
 };
 
-const mergeDottedMcpServers = (config) => {
-  if (!config.mcp_servers || typeof config.mcp_servers !== 'object' || Array.isArray(config.mcp_servers)) {
-    return config;
-  }
-  const merged = { ...config.mcp_servers };
-  for (const key of Object.keys(config)) {
-    const match = key.match(/^mcp_servers\.([^.]+)\.(.+)$/);
-    if (!match) continue;
-    const [, serverName, field] = match;
-    merged[serverName] = { ...(merged[serverName] ?? {}), [field]: config[key] };
-    delete config[key];
-  }
-  config.mcp_servers = merged;
-  return config;
-};
+const mergeDottedMcpServers = foldCodexMcpServers;
 
 const buildClaudeMcpServersMap = ({ orionMcp, chatMcp, userMcpServers }) => {
   const servers = { ...(userMcpServers && typeof userMcpServers === 'object' ? userMcpServers : {}) };
@@ -1195,26 +1181,14 @@ const runCodexChatTurn = async ({
           ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
           model_reasoning_summary: 'detailed',
           tools: { web_search: true },
-          ...(orionMcp?.command && Array.isArray(orionMcp.args)
-            ? {
-                'mcp_servers.orion.command': orionMcp.command,
-                'mcp_servers.orion.args': orionMcp.args,
-                'mcp_servers.orion.env': { ELECTRON_RUN_AS_NODE: '1', ...(orionMcp.env ?? {}) },
-                'mcp_servers.orion.startup_timeout_sec': 30,
-                'mcp_servers.orion.tool_timeout_sec': 3600,
-                'mcp_servers.orion.default_tools_approval_mode': 'approve',
-              }
-            : {}),
-          ...(chatMcp?.command && Array.isArray(chatMcp.args)
-            ? {
-                [`mcp_servers.${chatMcp.name || 'durango_chat'}.command`]: chatMcp.command,
-                [`mcp_servers.${chatMcp.name || 'durango_chat'}.args`]: chatMcp.args,
-                [`mcp_servers.${chatMcp.name || 'durango_chat'}.env`]: { ELECTRON_RUN_AS_NODE: '1', ...(chatMcp.env ?? {}) },
-                [`mcp_servers.${chatMcp.name || 'durango_chat'}.startup_timeout_sec`]: 30,
-                [`mcp_servers.${chatMcp.name || 'durango_chat'}.tool_timeout_sec`]: 3600,
-                [`mcp_servers.${chatMcp.name || 'durango_chat'}.default_tools_approval_mode`]: 'approve',
-              }
-            : {}),
+          ...codexMcpBridgeConfig('orion', orionMcp, {
+            toolTimeoutSec: 3600,
+            defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
+          }),
+          ...codexMcpBridgeConfig(chatMcp?.name || 'durango_chat', chatMcp, {
+            toolTimeoutSec: 3600,
+            defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
+          }),
         });
 
     const sandbox = isolatedTextOnly ? 'read-only' : codexSandboxForAccessMode(accessMode);
