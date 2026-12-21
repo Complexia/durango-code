@@ -7,6 +7,7 @@ import { DurangoError } from './durango-client.js';
 import { answeredRequestSummary } from './durango-dispatch.js';
 import { selectFinalMessage } from '../report-clip.js';
 import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv } from './claude-env.js';
+import { createClaudeProcessSpawner } from './claude-process.js';
 import {
   CLAUDE_CONNECTORS_MAX,
   CLAUDE_CONNECTOR_WAIT_MS as BOT_CONNECTOR_WAIT_MS,
@@ -713,6 +714,7 @@ export const createClaudeOneShot = ({
         persistSession: false,
         settingSources: [],
         ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
+        spawnClaudeCodeProcess: createClaudeProcessSpawner(),
         abortController,
         env: env(),
       },
@@ -1225,6 +1227,7 @@ export const createClaudeLaneRunner = ({
         abortController.abort();
       } catch {}
     };
+    const onStderr = (data) => current()?.stderr(data);
     try {
       query = sdk.query({
         prompt: inputQueue.stream(),
@@ -1258,8 +1261,9 @@ export const createClaudeLaneRunner = ({
           ...(attemptPlan.mode === 'resume' ? { resume: attemptPlan.sessionId } : {}),
           ...(attemptPlan.keep ? {} : { persistSession: false }),
           ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
+          spawnClaudeCodeProcess: createClaudeProcessSpawner({ stderr: onStderr }),
           abortController,
-          stderr: (data) => current()?.stderr(data),
+          stderr: onStderr,
           env: botClaudeEnv(baseEnv),
         },
       });

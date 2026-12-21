@@ -2,6 +2,7 @@ import path from 'node:path';
 import { durangoAgentEnv } from './durango-agent-env.js';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from './claude-input.js';
 import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv } from './claude-env.js';
+import { createClaudeProcessSpawner } from './claude-process.js';
 import { CLAUDE_CHROME_BROWSER_TIPS, claudeChromeLeaseHooks } from './claude-chrome.js';
 import { claudeForegroundWaitHooks } from './claude-foreground-wait.js';
 import {
@@ -2055,6 +2056,7 @@ export const harvestClaudeSlashCommands = ({ sender, projectPath }) => {
           settingSources: ['user', 'project', 'local'],
           strictMcpConfig: true,
           ...(claudeBinary ? { pathToClaudeCodeExecutable: claudeBinary } : {}),
+          spawnClaudeCodeProcess: createClaudeProcessSpawner(),
           abortController,
           env: withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' }),
         },
@@ -3155,6 +3157,9 @@ export const createClaudeSdkSession = ({
                 : []),
             ]),
           ];
+    const onStderr = (data) => {
+      session.stderrTail = `${session.stderrTail}${data}`.slice(-2000);
+    };
     session.query = sdk.query({
       prompt: inputQueue.stream(),
       options: {
@@ -3265,10 +3270,9 @@ export const createClaudeSdkSession = ({
         ...(resumeSessionId ? { resume: resumeSessionId } : {}),
         ...(forkSession ? { forkSession: true } : {}),
         ...(claudeBinary ? { pathToClaudeCodeExecutable: claudeBinary } : {}),
+        spawnClaudeCodeProcess: createClaudeProcessSpawner({ stderr: onStderr }),
         abortController,
-        stderr: (data) => {
-          session.stderrTail = `${session.stderrTail}${data}`.slice(-2000);
-        },
+        stderr: onStderr,
         // DURANGO_THREAD_ID / DURANGO_MODEL(_LABEL): `durango-code change
         // create|amend` records the thread and model on the change (a Durango
         // task linked to the thread follows it; Source shows the models). Mid-

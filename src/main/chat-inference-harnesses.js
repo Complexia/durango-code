@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv } from './claude-env.js';
+import { createClaudeProcessSpawner } from './claude-process.js';
 import { codexMcpBridgeConfig, codexPersonalizationConfig, codexUtilityPrivacyOptions, foldCodexMcpServers } from './codex-config.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
 import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError } from './antigravity-driver.js';
@@ -745,6 +746,9 @@ const runClaudeChatTurn = async ({
           ...(resumeSessionId ? { resume: resumeSessionId } : {}),
         };
 
+    const onStderr = (chunk) => {
+      stderrTail = `${stderrTail}${chunk}`.slice(-STDERR_TAIL_CHARS);
+    };
     try {
       query = sdk.query({
         prompt: companion ? input() : promptText,
@@ -762,10 +766,9 @@ const runClaudeChatTurn = async ({
           ...permOptions,
           ...(companion ? { strictMcpConfig: true, permissionMode: 'dontAsk' } : {}),
           ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
+          spawnClaudeCodeProcess: createClaudeProcessSpawner({ stderr: onStderr }),
           abortController,
-          stderr: (chunk) => {
-            stderrTail = `${stderrTail}${chunk}`.slice(-STDERR_TAIL_CHARS);
-          },
+          stderr: onStderr,
           env: companion ? env : withClaudeEnv({ ...env, FORCE_COLOR: '0', NO_COLOR: '1' }),
         },
       });

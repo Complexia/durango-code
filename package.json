@@ -141,6 +141,7 @@
     "test:handover-source-sync": "bun scripts/test-handover-source-sync.ts",
     "test:steering": "node scripts/run-electron-test.mjs scripts/test-steering.mjs",
     "test:claude-chrome": "node --no-warnings scripts/test-claude-chrome.mjs",
+    "test:claude-process": "node --no-warnings scripts/test-claude-process.mjs",
     "test:claude-capabilities": "node scripts/run-electron-test.mjs scripts/test-claude-capabilities.mjs",
     "test:attachments": "bun scripts/test-attachments.tsx",
     "test:root-file-drop": "bun scripts/test-root-file-drop.tsx",
