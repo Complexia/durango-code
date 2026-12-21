@@ -220,10 +220,16 @@ export function registerRemoteIpc({
       await getRemoteControlReady();
       return handler(...args);
     };
+  let remoteControlConfigureSeq = 0;
+
   // State reads never wait: before the engine has started they report
   // `starting`, and the engine broadcasts 'remote:state' once it has.
   ipcMain.handle('remote:getState', () => getRemoteControlState());
-  ipcMain.handle('remote:configure', afterRemoteControlInit((_event, value) => configureRemoteControl(value)));
+  ipcMain.handle('remote:configure', async (_event, value) => {
+    remoteControlConfigureSeq += 1;
+    await getRemoteControlReady();
+    return configureRemoteControl(value);
+  });
   ipcMain.handle('remote:startPairing', afterRemoteControlInit(() => startRemotePairing()));
   ipcMain.handle('remote:cancelPairing', afterRemoteControlInit(() => cancelRemotePairing()));
   ipcMain.handle('remote:revokeDevice', afterRemoteControlInit((_event, input) => revokeRemoteDevice(input)));
@@ -485,6 +491,7 @@ export function registerRemoteIpc({
 
 
   return {
+    getRemoteControlConfigureSeq: () => remoteControlConfigureSeq,
     projectRepoIds,
     remoteThreadGitState,
     resolveCallerProjectOnMachine,

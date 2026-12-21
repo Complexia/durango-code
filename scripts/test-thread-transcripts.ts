@@ -436,4 +436,61 @@ assert.equal(disk.has('interrupted'), false);
   );
 }
 
+// --- Single-IPC hydrateStore: mid-hydration removeItem cancels stale hydration and health updates.
+{
+  const { orionStorage } = await import('../src/store/persistence');
+  const { getStorageHealth } = await import('../src/store/storageHealth');
+  const orionBridge = (globalThis.window as unknown as { orion: Record<string, unknown> }).orion;
+  let releaseHydrate: ((value: unknown) => void) | null = null;
+  orionBridge.hydrateStore = () =>
+    new Promise((resolve) => {
+      releaseHydrate = resolve;
+    });
+  orionBridge.clearStore = async () => true;
+
+  const hydratePromise = orionStorage.getItem('orion-storage');
+  // Clear storage while hydrateStore is still in flight.
+  await orionStorage.removeItem('orion-storage');
+  // Now resolve the stale hydrateStore with a failing store + shells payload.
+  releaseHydrate!({
+    store: { ok: false, value: null },
+    shells: { ok: false },
+  });
+  const staleResult = await hydratePromise;
+  assert.equal(staleResult, null, 'mid-hydration removeItem discards stale hydrateStore result');
+  assert.equal(getStorageHealth().settingsUnavailable, false, 'stale hydrateStore failure does not flip settingsUnavailable after clear');
+  assert.equal(getStorageHealth().historyUnavailable, false, 'stale hydrateStore failure does not flip historyUnavailable after clear');
+
+  // Verify single-IPC hydrateStore succeeds without calling loadStore / loadThreadShells.
+  const prevLoadStore = orionBridge.loadStore;
+  const prevLoadShells = orionBridge.loadThreadShells;
+  orionBridge.loadStore = () => {
+    throw new Error('hydrateStore should not call loadStore');
+  };
+  orionBridge.loadThreadShells = () => {
+    throw new Error('hydrateStore should not call loadThreadShells');
+  };
+  const h1 = thread('h1');
+  orionBridge.hydrateStore = async () => ({
+    store: { ok: true, value: JSON.stringify({ version: 1, state: { selectedThreadId: 'h1', paneThreadIds: ['h1'] } }) },
+    shells: {
+      ok: true,
+      value: JSON.stringify({
+        version: 2,
+        present: true,
+        shells: [manifestShell(h1)],
+        threads: [h1],
+      }),
+      recovery: null,
+    },
+  });
+  const singleIpc = (await orionStorage.getItem('orion-storage')) as { state: { threads: Array<{ id: string }>; transcripts: Record<string, unknown> } } | null;
+  assert.ok(singleIpc, 'single-IPC hydrateStore returns hydrated state');
+  assert.deepEqual(singleIpc.state.threads.map((t) => t.id), ['h1']);
+  assert.ok('h1' in singleIpc.state.transcripts, 'open-pane transcript grafted from single IPC');
+  orionBridge.loadStore = prevLoadStore;
+  orionBridge.loadThreadShells = prevLoadShells;
+  delete orionBridge.hydrateStore;
+}
+
 console.log('Thread shell hydration, lazy transcripts, eviction and save safety checks passed.');

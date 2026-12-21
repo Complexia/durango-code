@@ -141,6 +141,7 @@ import { createComputerManager, setComputerManager } from './main/computer-tools
 import { createHelperClient } from './main/computer/helper-client.js';
 import { createComputerHud } from './main/computer/hud.js';
 import { registerCompanion } from './main/companion/window.js';
+import { createHydrationPreload, createLazyTask, createStartupGate } from './main/startup-gate.js';
 import { normalizeDesktopControlSettings } from './main/computer/policy.js';
 import computerReplWorkerSource from './main/computer/repl-worker.cjs?raw';
 
@@ -290,6 +291,8 @@ let threadsSyncSnapshot = null; // { seq, patch } from the latest sync flush
 // synchronously, so a queued or in-flight async save of an older snapshot
 // must neither overwrite it nor survive it.
 let storageWriteSeq = 0;
+let storageExternalWriteSeq = 0;
+let recoveryWriteSeq = 0;
 let storageCommittedSeq = 0;
 let storageSyncSnapshot = null; // { seq, value } from the latest sync flush
 // A BrowserWindow can exist while its renderer is still loading or has
@@ -1333,6 +1336,11 @@ const attachMainWindowCsp = (mainWindow) => {
 };
 
 const createWindow = ({ show = true } = {}) => {
+  // Overlap reading orion-store.json + thread manifest/open-pane transcripts
+  // with BrowserWindow creation and renderer JS boot.
+  if (!hydrationPreload.hasPending()) {
+    void hydrationPreload.start();
+  }
   const macWindowChrome =
     process.platform === 'darwin'
       ? {
@@ -1796,9 +1804,10 @@ ipcMain.handle('browser:promoteRunToPlaybook', async (_event, input = {}) => {
 
 // First-party skills install in the background; only the skills list and
 // agent runs (whose CLI reads the skills folder at launch) wait for them.
-let bundledSkillsReady = Promise.resolve();
-// Remote control initializes after the window opens (see whenReady).
-let remoteControlReady = Promise.resolve();
+let ensureBundledSkillsReady = () => Promise.resolve();
+// Remote control initializes after the window hydrates (or on first remote IPC).
+let ensureRemoteControlReady = () => Promise.resolve();
+let startupGate = null;
 let remoteAntigravityHealthCollector = null;
 let unsubscribeAntigravityPlanTier = null;
 
@@ -1817,6 +1826,12 @@ app.whenReady().then(async () => {
     dir: path.join(app.getPath('userData'), 'themes'),
     send: (snapshot) => sendToAllWindows('themes:changed', snapshot),
   });
+  // Load the cached model catalog from disk (no CLI spawns) so the renderer's
+  // mount-time agent:listModels answers immediately; background CLI
+  // revalidation runs after renderer hydration.
+  const agentModelsCacheReady = configureAgentModelsCache(
+    path.join(app.getPath('userData'), 'agent-models-cache.json')
+  );
   setAntigravityClientVersion(app.getVersion?.());
   onAgentModelsChanged(() => sendToAllWindows('agent:modelsChanged'));
   // Register lazy browser manager factory so the browser subsystem initializes
@@ -1824,7 +1839,6 @@ app.whenReady().then(async () => {
   setBrowserManager(() => getBrowserManagerInstance(), {
     screenshotsDirectory: browserScreenshotsDirectory(),
   });
-  void ensureChromeBridge();
   // Register lightweight sync deps before the window opens so renderer
   // hydration IPC (`sync:configure`) never races initialization.
   initWorkspaceSync({
@@ -1861,31 +1875,29 @@ app.whenReady().then(async () => {
       getAttachmentDirectoryPath,
       getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
       resolveRemoteMedia: async (input) => {
-        await remoteControlReady;
+        await ensureRemoteControlReady();
         return fetchRemoteLinkedMedia(input);
       },
     })
   );
 
-  // Expose deferred promises immediately so any IPC handler invoked while the
-  // window is loading awaits the real background initialization.
-  let triggerDeferredInit = null;
-  const deferredInitStarted = new Promise((resolve) => {
-    triggerDeferredInit = resolve;
-  });
-
-  bundledSkillsReady = deferredInitStarted.then(() =>
-    ensureBundledSkills()
+  // Lazy single-run tasks: early IPC callers can trigger them on demand before
+  // hydration finishes, while the post-hydration gate shares the same promise.
+  const bundledSkillsTask = createLazyTask(() => {
+    if (appShutdownRequested) return undefined;
+    return ensureBundledSkills()
       .then((result) => {
         if (result?.installed?.length || result?.updated?.length || result?.mirrored) {
           return notifySkillChange();
         }
         return undefined;
       })
-      .catch((error) => console.error('Could not install bundled agent skills', error))
-  );
+      .catch((error) => console.error('Could not install bundled agent skills', error));
+  });
+  ensureBundledSkillsReady = () => bundledSkillsTask.run();
 
-  remoteControlReady = deferredInitStarted.then(() => {
+  const remoteControlTask = createLazyTask(() => {
+    if (appShutdownRequested) return undefined;
     remoteAntigravityHealthCollector = createAntigravityHealthCollector({
       getStorageThresholdBytes: async () => {
         const state = await readPersistedStoreState().catch(() => null);
@@ -2065,10 +2077,14 @@ app.whenReady().then(async () => {
       verifyPendingSourceTarget,
       lookupDurangoWorkspaceTargets: (workspacePath) => lookupDurangoWorkspaceTargets(workspacePath),
       getAppVersion: () => app.getVersion(),
-    }).catch((error) => console.error('Could not start remote control', error));
+    })
+      .then(() => {
+        // read_thread reads threads of other machines from them.
+        setThreadReaderRemoteFetch(fetchRemoteThread);
+      })
+      .catch((error) => console.error('Could not start remote control', error));
   });
-  // read_thread reads threads of other machines from them.
-  void remoteControlReady.then(() => setThreadReaderRemoteFetch(fetchRemoteThread));
+  ensureRemoteControlReady = () => remoteControlTask.run();
   // Quietly pre-warm 1 spare workspace per eligible Durango project shortly after
   // startup so machine handovers and new workspaces claim in ~1s instead of
   // waiting for on-demand dependency clones.
@@ -2091,17 +2107,176 @@ app.whenReady().then(async () => {
   warmSpareStartupTimer.unref?.();
   // Agents reach the user's other machines through it (machine-tools.js).
   configureMachineTools({
-    ready: remoteControlReady,
+    ready: () => ensureRemoteControlReady(),
     resolveCallerProject: ({ machineId, projectPath }) => resolveCallerProjectOnMachine({ machineId, projectPath }),
   });
   addAgentEventListener((event) => forwardAgentEventToRemote(event));
 
+  // Gate non-critical background initialization on renderer hydration (with a
+  // 1.5 s fallback timeout) so login shells, CLI installs, device discovery,
+  // and watchers do not contend with Chromium boot and initial hydration.
+  const runDeferredStartup = () => {
+    if (appShutdownRequested) return;
+    markMainBoot('deferred-startup');
+
+    void ensureBundledSkillsReady();
+    void ensureRemoteControlReady();
+    void ensureChromeBridge();
+    if (process.platform === 'darwin') companion.start();
+
+    // Secret files (request_secret) expire after 24 hours: swept now (left
+    // over from earlier runs) and hourly while the app runs.
+    startSecretFileSweeps();
+    startShellPathSync();
+    startLegacyMcpCleanup();
+    setTimeout(() => {
+      void sweepOrphanAntigravityTempSessions().catch(() => {});
+    }, 4000).unref?.();
+    void initDevices().catch((error) => console.error('Device setup failed:', error));
+    void installBundledCli();
+    void installDurangoGitCredentials();
+    startDurangoWorkspaceWatch((payload) => sendToAllWindows('durangoWorkspace:changed', payload));
+
+    // Revalidate the model catalog in the background; windows refetch whenever
+    // a refresh changes the list.
+    void agentModelsCacheReady.then(() => getAgentModels().catch(() => {}));
+
+    // A sign-in changed in a terminal (another account, or signed out) shows up
+    // when the user comes back to the window or edits a watched auth/config file:
+    // refresh that provider's models, plan tier and status as if it had signed in here.
+    providerSignInWatch = createProviderSignInWatch({
+      onChange: (providerIds) => {
+        companion.providerChanged(providerIds);
+        if (providerIds.includes('antigravity')) {
+          clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+          clearDiscoveredProviderModels('antigravity');
+          void antigravitySessionManager.disposeAll();
+        }
+        if (providerIds.includes('codex')) {
+          clearDiscoveredProviderModels('codex');
+          void codexAppServerManager.recycle();
+        }
+        if (providerIds.includes('claude')) {
+          invalidateClaudeBinaryCache();
+        }
+        invalidateAgentModelsCache();
+        clearProviderUsageLimitsCache(providerIds);
+        getAgentModels({ fresh: true }).catch(() => {});
+        for (const providerId of providerIds) sendToAllWindows('providers:authenticated', { providerId });
+      },
+    });
+    void providerSignInWatch.check();
+    void providerSignInWatch.start();
+
+    // Seed workspace sync, Durango dispatch, and deploy watcher from the
+    // cached persisted store state (single disk read shared across consumers).
+    void Promise.all([readPersistedStoreState(), isDispatchSignedIn()])
+      .then(async ([state, signedIn]) => {
+        // Same consent reconciliation as the renderer store (both sharing and code
+        // sync are opt-in and off by default since consent v2). Skip if the
+        // renderer already pushed live settings via sync:configure.
+        if (workspaceSyncConfigureSeq === 0 && state?.workspaceSyncSettings) {
+          configureWorkspaceSync(migrateWorkspaceSyncSettings(state.workspaceSyncSettings));
+        }
+        if (getDispatchConfigureSeq() === 0 && state?.durangoSettings) {
+          await configureDurango({
+            dispatch: state.durangoSettings.dispatch,
+            deployWatcher: state.durangoSettings.deployWatcher,
+            bots: state.durangoSettings.bots,
+            chatInference: state.durangoSettings.chatInference,
+            projects: state.projects,
+          });
+        }
+        dispatchWorker.accountChanged(signedIn);
+        botReplyWorker.accountChanged(signedIn);
+        chatInferenceWorker.accountChanged(signedIn);
+        localBots.setActive(!signedIn);
+        // A sync that failed last time is retried at start.
+        if (signedIn) void syncLocalBotsToDurango();
+        deployWatcher.accountChanged(signedIn && !durangoMock);
+      })
+      .catch((error) => console.error('Could not start Durango Chat dispatch', error));
+
+    if (getRemoteControlConfigureSeq() === 0) {
+      void ensureRemoteControlReady()
+        .then(() => (getRemoteControlConfigureSeq() === 0 ? readPersistedStoreState() : null))
+        .then((state) => {
+          if (getRemoteControlConfigureSeq() !== 0 || !state?.remoteControlSettings) return undefined;
+          return configureRemoteControl({
+            ...state.remoteControlSettings,
+            // Mirror the store's hydration lift (src/store.ts persist merge):
+            // the UI has no separate allow-incoming toggle anymore, and this
+            // startup path reads the raw persisted JSON before the renderer
+            // has hydrated and reconfigured.
+            allowIncoming:
+              state.remoteControlSettings.enabled === true ||
+              state.remoteControlSettings.allowIncoming === true,
+          });
+        })
+        .catch((error) => {
+          console.error('Could not restore remote control settings', error);
+        });
+    }
+
+    void startSnapShot().catch((error) => console.error('Could not start SnapShot', error));
+    void loadDesktopControlSettingsFromDisk().catch((error) =>
+      console.error('Could not restore Desktop Control settings', error)
+    );
+
+    void ensureRemoteControlReady().then(async () => {
+      const startupAuthUrl = process.argv.find((arg) => isDesktopAuthCallbackUrl(arg));
+      if (startupAuthUrl) {
+        void handleDesktopAuthCallback(startupAuthUrl);
+      } else {
+        void publishAccountState(await readAccountSession());
+      }
+    });
+
+    scheduleAppUpdateChecks();
+    scheduleAccountSessionRechecks();
+  };
+
+  startupGate = createStartupGate({
+    onRelease: () => {
+      setImmediate(runDeferredStartup);
+    },
+  });
+
+  // Lightweight event listeners registered once at startup (no I/O).
+  app.on('browser-window-focus', () => {
+    void providerSignInWatch?.check();
+  });
+  powerMonitor.on('suspend', () => {
+    dispatchWorker.suspend();
+    botReplyWorker.suspend();
+    chatInferenceWorker.suspend();
+    // Connections die over sleep, and timers stop: no warm process outlives it.
+    botWarmProcesses.closeAll('the computer went to sleep');
+    botWarmHarnessProcesses.closeAll('the computer went to sleep');
+    deployWatcher.suspend();
+    suspendWorkspaceSync();
+    setOpenFileWatchersSuspended(true);
+    handleRemoteControlSystemSuspend();
+  });
+  powerMonitor.on('resume', () => {
+    dispatchWorker.resume();
+    botReplyWorker.resume();
+    chatInferenceWorker.resume();
+    deployWatcher.resume();
+    resumeWorkspaceSync();
+    setOpenFileWatchersSuspended(false);
+    handleRemoteControlSystemResume();
+    // A machine that slept for days/weeks may be close to session expiry on
+    // wake; verify/renew right away instead of waiting for the 6h interval.
+    void recheckAccountSessionIfSignedIn();
+  });
+
   // Open the window as early as possible right after protocol registration.
   createWindow();
   markMainBoot('window-created');
+  startupGate.startFallbackTimer();
 
   if (process.platform === 'darwin') {
-    companion.start();
     app.setAboutPanelOptions({
       applicationName: PRODUCT_DISPLAY_NAME,
       applicationVersion: app.getVersion(),
@@ -2202,153 +2377,6 @@ app.whenReady().then(async () => {
       }
     }
   });
-
-  // Stagger non-critical background initialization off the first-window tick.
-  setImmediate(() => {
-    triggerDeferredInit?.();
-
-    // Secret files (request_secret) expire after 24 hours: swept now (left
-    // over from earlier runs) and hourly while the app runs.
-    startSecretFileSweeps();
-    startShellPathSync();
-    startLegacyMcpCleanup();
-    setTimeout(() => {
-      void sweepOrphanAntigravityTempSessions().catch(() => {});
-    }, 4000).unref?.();
-    void initDevices().catch((error) => console.error('Device setup failed:', error));
-    void installBundledCli();
-    void installDurangoGitCredentials();
-    startDurangoWorkspaceWatch((payload) => sendToAllWindows('durangoWorkspace:changed', payload));
-
-    // Seed the model catalog from the last discovery so the first picker render
-    // and first turn never wait on provider CLIs, then revalidate it in the
-    // background; windows refetch whenever a refresh changes the list.
-    void configureAgentModelsCache(path.join(app.getPath('userData'), 'agent-models-cache.json')).then(() =>
-      getAgentModels().catch(() => {})
-    );
-
-    // A sign-in changed in a terminal (another account, or signed out) shows up
-    // when the user comes back to the window or edits a watched auth/config file:
-    // refresh that provider's models, plan tier and status as if it had signed in here.
-    providerSignInWatch = createProviderSignInWatch({
-      onChange: (providerIds) => {
-        companion.providerChanged(providerIds);
-        if (providerIds.includes('antigravity')) {
-          clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
-          clearDiscoveredProviderModels('antigravity');
-          void antigravitySessionManager.disposeAll();
-        }
-        if (providerIds.includes('codex')) {
-          clearDiscoveredProviderModels('codex');
-          void codexAppServerManager.recycle();
-        }
-        if (providerIds.includes('claude')) {
-          invalidateClaudeBinaryCache();
-        }
-        invalidateAgentModelsCache();
-        clearProviderUsageLimitsCache(providerIds);
-        getAgentModels({ fresh: true }).catch(() => {});
-        for (const providerId of providerIds) sendToAllWindows('providers:authenticated', { providerId });
-      },
-    });
-    void providerSignInWatch.check();
-    void providerSignInWatch.start();
-    app.on('browser-window-focus', () => {
-      void providerSignInWatch?.check();
-    });
-
-    // Pause background watchers and poll timers during system sleep.
-    powerMonitor.on('suspend', () => {
-      dispatchWorker.suspend();
-      botReplyWorker.suspend();
-      chatInferenceWorker.suspend();
-      // Connections die over sleep, and timers stop: no warm process outlives it.
-      botWarmProcesses.closeAll('the computer went to sleep');
-      botWarmHarnessProcesses.closeAll('the computer went to sleep');
-      deployWatcher.suspend();
-      suspendWorkspaceSync();
-      setOpenFileWatchersSuspended(true);
-      handleRemoteControlSystemSuspend();
-    });
-    powerMonitor.on('resume', () => {
-      dispatchWorker.resume();
-      botReplyWorker.resume();
-      chatInferenceWorker.resume();
-      deployWatcher.resume();
-      resumeWorkspaceSync();
-      setOpenFileWatchersSuspended(false);
-      handleRemoteControlSystemResume();
-      // A machine that slept for days/weeks may be close to session expiry on
-      // wake; verify/renew right away instead of waiting for the 6h interval.
-      void recheckAccountSessionIfSignedIn();
-    });
-
-    // Seed workspace sync, Durango dispatch, and deploy watcher from the
-    // cached persisted store state (single disk read shared across consumers).
-    void Promise.all([readPersistedStoreState(), isDispatchSignedIn()])
-      .then(async ([state, signedIn]) => {
-        // Same consent reconciliation as the renderer store (both sharing and code
-        // sync are opt-in and off by default since consent v2). Skip if the
-        // renderer already pushed live settings via sync:configure.
-        if (workspaceSyncConfigureSeq === 0 && state?.workspaceSyncSettings) {
-          configureWorkspaceSync(migrateWorkspaceSyncSettings(state.workspaceSyncSettings));
-        }
-        if (getDispatchConfigureSeq() === 0 && state?.durangoSettings) {
-          await configureDurango({
-            dispatch: state.durangoSettings.dispatch,
-            deployWatcher: state.durangoSettings.deployWatcher,
-            bots: state.durangoSettings.bots,
-            chatInference: state.durangoSettings.chatInference,
-            projects: state.projects,
-          });
-        }
-        dispatchWorker.accountChanged(signedIn);
-        botReplyWorker.accountChanged(signedIn);
-        chatInferenceWorker.accountChanged(signedIn);
-        localBots.setActive(!signedIn);
-        // A sync that failed last time is retried at start.
-        if (signedIn) void syncLocalBotsToDurango();
-        deployWatcher.accountChanged(signedIn && !durangoMock);
-      })
-      .catch((error) => console.error('Could not start Durango Chat dispatch', error));
-
-    void remoteControlReady
-      .then(() => readPersistedStoreState())
-      .then((state) =>
-        state?.remoteControlSettings
-          ? configureRemoteControl({
-              ...state.remoteControlSettings,
-              // Mirror the store's hydration lift (src/store.ts persist merge):
-              // the UI has no separate allow-incoming toggle anymore, and this
-              // startup path reads the raw persisted JSON before the renderer
-              // has hydrated and reconfigured.
-              allowIncoming:
-                state.remoteControlSettings.enabled === true ||
-                state.remoteControlSettings.allowIncoming === true,
-            })
-          : undefined
-      )
-      .catch((error) => {
-        console.error('Could not restore remote control settings', error);
-      });
-
-    void startSnapShot().catch((error) => console.error('Could not start SnapShot', error));
-    void loadDesktopControlSettingsFromDisk().catch((error) =>
-      console.error('Could not restore Desktop Control settings', error)
-    );
-
-    void remoteControlReady.then(async () => {
-      const startupAuthUrl = process.argv.find((arg) => isDesktopAuthCallbackUrl(arg));
-      if (startupAuthUrl) {
-        void handleDesktopAuthCallback(startupAuthUrl);
-      } else {
-        void publishAccountState(await readAccountSession());
-      }
-    });
-
-    scheduleAppUpdateChecks();
-    scheduleAccountSessionRechecks();
-  });
 }).catch((error) => {
   console.error('Fatal error during app startup:', error);
   if (getAppWindows().length === 0) {
@@ -2379,6 +2407,7 @@ app.whenReady().then(async () => {
 // writers.
 const patchPersistedGoalPause = (threadIds) => {
   if (threadIds.length === 0) return;
+  hydrationPreload.invalidate();
   const seq = ++threadsWriteSeq;
   threadsSaveQueue = threadsSaveQueue
     .catch(() => {})
@@ -2499,6 +2528,7 @@ let providerSignInWatch = null;
 const disposeForQuit = (reason = 'quit') => {
   appShutdownRequested = true;
   appShutdownReason ??= reason;
+  startupGate?.dispose?.();
   providerSignInWatch?.close?.();
   providerSignInWatch = null;
   browserManager?.closeAll();
@@ -2782,7 +2812,7 @@ const writeStoreSnapshotAtomically = async (storagePath, data, seq) => {
   }
 };
 
-ipcMain.handle('storage:load', async () => {
+const readAndSanitizeStore = async () => {
   try {
     const readSeq = storageWriteSeq;
     const readCommittedSeq = storageCommittedSeq;
@@ -2813,21 +2843,76 @@ ipcMain.handle('storage:load', async () => {
         console.error('storage:load rewrite error', error);
       }
     }
-    return sanitized;
+    return { ok: true, value: sanitized, state: result.parsed.state };
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       console.error('storage:load error', error);
-      throw new Error('Could not read settings.');
+      return { ok: false, value: null, state: null };
     }
-    return null;
+    return { ok: true, value: null, state: null };
   }
+};
+
+const readThreadShellsOnly = async (ids) => {
+  try {
+    const value = await readThreadShells({ ids });
+    return { ok: true, value };
+  } catch (error) {
+    console.error('storage:loadThreadShells error', error);
+    return { ok: false };
+  }
+};
+
+const readThreadRecoverySafe = () =>
+  readThreadRecovery().catch((error) => {
+    console.error('Could not read the thread recovery journal', error);
+    return false;
+  });
+
+const hydrationPreload = createHydrationPreload({
+  readStore: readAndSanitizeStore,
+  readShells: readThreadShellsOnly,
+  readRecovery: readThreadRecoverySafe,
+  // Track external store writes (not self-sanitize rewrites inside
+  // readAndSanitizeStore) plus committed thread/recovery versions so a queued
+  // write that lands during preload invalidates it cleanly.
+  getWriteSeqs: () => ({
+    storageExternalWriteSeq,
+    threadsWriteSeq,
+    threadsCommittedSeq,
+    recoveryWriteSeq,
+  }),
+  hasPendingWrites: () =>
+    storageWriteSeq !== storageCommittedSeq || threadsWriteSeq !== threadsCommittedSeq,
+});
+
+// Single-IPC startup hydration: consumes the snapshot pre-read during
+// createWindow() (or reads fresh on reload/retry) so the renderer gets both
+// settings and thread shells + open-pane transcripts in one round-trip.
+ipcMain.handle('storage:hydrate', async () => {
+  const result = await hydrationPreload.consume();
+  markMainBoot('first-hydrate');
+  return result;
+});
+
+ipcMain.on('storage:hydrated', () => {
+  markMainBoot('renderer-hydrated');
+  startupGate?.release('renderer-hydrated');
+});
+
+ipcMain.handle('storage:load', async () => {
+  const result = await readAndSanitizeStore();
+  if (!result.ok) throw new Error('Could not read settings.');
+  return result.value;
 });
 
 ipcMain.handle('storage:save', async (_event, value) => {
   // Chain on the settled queue (.catch first): a failed write must not leave
   // the queue permanently rejected, or every later save would skip its write
   // callback and fail with the stale error even after storage recovers.
+  hydrationPreload.invalidate();
   persistedStoreStateCache = null;
+  storageExternalWriteSeq += 1;
   const seq = ++storageWriteSeq;
   const save = storageSaveQueue.catch(() => {}).then(async () => {
     if (seq <= storageCommittedSeq || seq < storageWriteSeq) {
@@ -2863,24 +2948,19 @@ ipcMain.handle('storage:save', async (_event, value) => {
 // transcripts of the open panes at startup; other transcripts load when the
 // renderer needs them (loadThreadsBatch). Both arrive as JSON text.
 ipcMain.handle('storage:loadThreadShells', async (_event, input) => {
-  try {
-    const [value, recovery] = await Promise.all([
-      readThreadShells(input),
-      readThreadRecovery().catch((error) => {
-        console.error('Could not read the thread recovery journal', error);
-        return false;
-      }),
-    ]);
-    markMainBoot('first-hydrate');
-    return { ok: true, value, recovery };
-  } catch (error) {
-    console.error('storage:loadThreadShells error', error);
-    return { ok: false };
-  }
+  const [shells, recovery] = await Promise.all([
+    readThreadShellsOnly(input?.ids),
+    readThreadRecoverySafe(),
+  ]);
+  if (!shells.ok) return { ok: false };
+  markMainBoot('first-hydrate');
+  return { ok: true, value: shells.value, recovery };
 });
 
 ipcMain.on('storage:saveThreadRecoverySync', (event, patch) => {
   try {
+    recoveryWriteSeq += 1;
+    hydrationPreload.invalidate();
     saveThreadRecoverySync(patch);
     event.returnValue = true;
   } catch (error) {
@@ -2997,7 +3077,7 @@ const {
   accountConnectors,
   appShutdownError,
   isAppShutdownRequested: () => appShutdownRequested,
-  getBundledSkillsReady: () => bundledSkillsReady,
+  getBundledSkillsReady: () => ensureBundledSkillsReady(),
   codexGoalOpsByThread,
   completedCodexQuestions,
   disposeCodexGoalOpsForThread,
@@ -3035,7 +3115,7 @@ const {
   runOneShotForModelId,
   getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
   resolveRemoteMedia: async (input) => {
-    await remoteControlReady;
+    await ensureRemoteControlReady();
     return fetchRemoteLinkedMedia(input);
   },
 });
@@ -3075,7 +3155,7 @@ const durangoIpc = registerDurangoIpc({
       antigravityAgent: typeof opts?.antigravityAgent === 'string' ? opts.antigravityAgent : '',
     };
   },
-  getRemoteControlReady: () => remoteControlReady,
+  getRemoteControlReady: () => ensureRemoteControlReady(),
   signInBundledCli,
   startDesktopAuth,
   verifyAccountSession,
@@ -3130,6 +3210,7 @@ botsIpc = registerBotsIpc({
 });
 
 const {
+  getRemoteControlConfigureSeq,
   projectRepoIds,
   remoteThreadGitState,
   resolveCallerProjectOnMachine,
@@ -3137,7 +3218,7 @@ const {
   markRemoteCommandRendererReady,
   readPersistedStoreState,
   getRemoteCommandRenderer: () => remoteCommandRenderer,
-  getRemoteControlReady: () => remoteControlReady,
+  getRemoteControlReady: () => ensureRemoteControlReady(),
   claimDispatchRendererCommand,
   getConfiguredProjects,
   isDispatchRendererCommand,
@@ -3146,6 +3227,7 @@ const {
 
 ipcMain.handle('storage:saveThreads', async (_event, value) => {
   // Same settled-queue chaining as storage:save above.
+  hydrationPreload.invalidate();
   const seq = ++threadsWriteSeq;
   const save = threadsSaveQueue.catch(() => {}).then(async () => {
     if (seq <= threadsCommittedSeq) {
@@ -3193,6 +3275,7 @@ ipcMain.handle('storage:saveThreads', async (_event, value) => {
 // window can be destroyed.
 ipcMain.on('storage:saveThreadsSync', (event, value) => {
   try {
+    hydrationPreload.invalidate();
     const seq = ++threadsWriteSeq;
     writeThreadsPatchSync(value);
     threadsCommittedSeq = seq;
@@ -3216,6 +3299,8 @@ ipcMain.on('storage:saveThreadsSync', (event, value) => {
 // composer drafts changed within the save debounce would otherwise be lost.
 ipcMain.on('storage:saveSync', (event, value) => {
   try {
+    hydrationPreload.invalidate();
+    storageExternalWriteSeq += 1;
     const seq = ++storageWriteSeq;
     const storagePath = getStorageFilePath();
     const result = sanitizeStoreValue(value);
@@ -3243,8 +3328,10 @@ ipcMain.handle('storage:clear', async () => {
   // recreate either file after this handler reports success. Threads also
   // take a sequence number because the unload-time synchronous flush can
   // jump the async queue.
+  hydrationPreload.invalidate();
   persistedStoreStateCache = null;
   const threadsSeq = ++threadsWriteSeq;
+  storageExternalWriteSeq += 1;
   const storageSeq = ++storageWriteSeq;
   const clearStorage = storageSaveQueue.catch(() => {}).then(async () => {
     if (storageSeq <= storageCommittedSeq) return;
@@ -4252,7 +4339,7 @@ const {
   installSkillBundleForRemote,
   stopSkillsWatcher,
 } = registerSkillsIpc({
-  getBundledSkillsReady: () => bundledSkillsReady,
+  getBundledSkillsReady: () => ensureBundledSkillsReady(),
   registeredSkillProjectDirs,
   resolveRegisteredSkillProjectDir,
   onSkillsMutated: notifySkillChange,

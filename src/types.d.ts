@@ -2084,6 +2084,15 @@ type OrionCodexBrowserIntegrationStatus = {
 
   interface Window {
     orion: {
+      hydrateStore?: () => Promise<{
+        store: { ok: boolean; value: string | null };
+        shells: {
+          ok: boolean;
+          value?: string;
+          recovery?: import('./store').ThreadRecord[] | null | false;
+        };
+      }>;
+      notifyHydrated?: () => void;
       loadStore: () => Promise<string | null>;
       saveStore: (value: string) => Promise<boolean>;
       /** Blocking quit-time flush — see preload. */

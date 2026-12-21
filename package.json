@@ -167,6 +167,7 @@
     "test:linux-package-install": "node --no-warnings scripts/test-linux-package-install.mjs",
     "test:packaging-prune": "node --no-warnings scripts/test-packaging-prune.mjs",
     "test:asar-diet": "node --no-warnings --experimental-strip-types scripts/test-asar-diet.mjs",
+    "test:startup-gate": "node --no-warnings scripts/test-startup-gate.mjs",
     "test:app-updater": "electron scripts/test-app-updater.mjs",
     "test:agent-models": "node --no-warnings scripts/test-agent-models.mjs",
     "test:opencode-provider": "electron scripts/test-opencode-provider.mjs",

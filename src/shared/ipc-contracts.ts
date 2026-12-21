@@ -46,6 +46,8 @@ export const IPC_CHANNELS = {
     celebrate: 'themes:celebrate',
   },
   storage: {
+    hydrate: 'storage:hydrate',
+    hydrated: 'storage:hydrated',
     load: 'storage:load',
     save: 'storage:save',
     saveSync: 'storage:saveSync',

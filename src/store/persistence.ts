@@ -271,12 +271,19 @@ const parseStorageValue = (value: string | null) =>
 // screen. With no threads directory yet (pre-split builds), the store value's
 // own embedded threads are used as-is and the first threads save migrates
 // them out.
+type ThreadShellsIpcResult = {
+  ok: boolean;
+  value?: string;
+  recovery?: ThreadRecord[] | null | false;
+};
+
 const withThreadsGrafted = async (
   value: string | null,
   retry = false,
-  generation = storageGeneration
+  generation = storageGeneration,
+  preloadedShells?: ThreadShellsIpcResult
 ): Promise<StorageValue<unknown> | null> => {
-  if (!window.orion.loadThreadShells) return parseStorageValue(value);
+  if (!preloadedShells && !window.orion.loadThreadShells) return parseStorageValue(value);
   // A lost/corrupt store file must not take the transcripts with it.
   let parsed: { state: Record<string, unknown>; version?: number };
   try {
@@ -297,7 +304,7 @@ const withThreadsGrafted = async (
     parsed = { state: {}, version: 1 };
   }
   try {
-    const result = await window.orion.loadThreadShells({ ids: paneThreadIdsNamedByStore(parsed.state) });
+    const result = preloadedShells ?? (await window.orion.loadThreadShells({ ids: paneThreadIdsNamedByStore(parsed.state) }));
     if (generation !== storageGeneration) return null;
     if (!result?.ok || typeof result.value !== 'string') throw new Error('Thread shells read failed.');
     const stored = JSON.parse(result.value) as PersistedThreadShells;
@@ -380,21 +387,44 @@ let lastPersistedState: unknown = null;
 // grafted transcripts take a stringify and a second parse on every launch.
 export const orionStorage: PersistStorage<unknown> = {
   getItem: async (name) => {
-    if (typeof window === 'undefined' || !window.orion?.loadStore) {
+    if (typeof window === 'undefined' || (!window.orion?.hydrateStore && !window.orion?.loadStore)) {
       const cached = memoryStorage.get(name);
       if (cached === undefined) return null;
       return parseStorageValue(typeof cached === 'string' ? cached : serializePendingStore(cached));
     }
 
+    const generation = storageGeneration;
     let stored: string | null = null;
-    try {
-      stored = await window.orion.loadStore();
-    } catch (error) {
-      console.warn('Failed to load settings', error);
-      updateStorageHealth({ settingsUnavailable: true });
+    let preloadedShells: ThreadShellsIpcResult | undefined;
+    if (window.orion.hydrateStore) {
+      try {
+        const hydrated = await window.orion.hydrateStore();
+        if (generation !== storageGeneration) return null;
+        if (hydrated?.store?.ok) {
+          stored = hydrated.store.value ?? null;
+        } else {
+          console.warn('Failed to load settings');
+          updateStorageHealth({ settingsUnavailable: true });
+        }
+        if (hydrated?.shells) preloadedShells = hydrated.shells;
+      } catch (error) {
+        if (generation !== storageGeneration) return null;
+        console.warn('Failed to hydrate settings', error);
+        updateStorageHealth({ settingsUnavailable: true });
+      }
+    } else {
+      try {
+        stored = await window.orion.loadStore();
+        if (generation !== storageGeneration) return null;
+      } catch (error) {
+        if (generation !== storageGeneration) return null;
+        console.warn('Failed to load settings', error);
+        updateStorageHealth({ settingsUnavailable: true });
+      }
     }
     if (stored !== null) memoryStorage.set(name, stored);
-    const value = await withThreadsGrafted(stored);
+    const value = await withThreadsGrafted(stored, false, generation, preloadedShells);
+    if (generation !== storageGeneration) return null;
     if (value !== null) return value;
 
     if (getStorageHealth().settingsUnavailable) return null;
@@ -402,6 +432,7 @@ export const orionStorage: PersistStorage<unknown> = {
     if (legacyValue !== null) {
       memoryStorage.set(name, legacyValue);
       await window.orion.saveStore(legacyValue);
+      if (generation !== storageGeneration) return null;
       return parseStorageValue(legacyValue);
     }
 
@@ -1632,6 +1663,7 @@ const finishThreadsHydration = () => {
   for (const id of [...state.paneThreadIds].reverse()) touchRecentThread(id);
   void ensureThreadTranscripts(state.paneThreadIds);
   notifyAllThreadsLoaded();
+  if (typeof window !== 'undefined') window.orion?.notifyHydrated?.();
   settleThreadsFromBeforeSidebarV2();
   pruneOrphanComposerDrafts();
   flushThreadsSave();

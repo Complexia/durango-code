@@ -1494,7 +1494,7 @@ export const runMachineTool = async (name, rawArgs, context = {}) => {
     }
   }
   try {
-    await deps.ready;
+    await (typeof deps.ready === 'function' ? deps.ready() : deps.ready);
     const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
     return await handler(args, context);
   } catch (error) {

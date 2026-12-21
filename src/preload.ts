@@ -65,6 +65,8 @@ const orionApi: OrionBridgeApi = {
     onCelebrate: (callback) => subscribeVoid(IPC_CHANNELS.themes.celebrate, callback),
   },
   // App persistence
+  hydrateStore: () => ipcRenderer.invoke(IPC_CHANNELS.storage.hydrate),
+  notifyHydrated: () => ipcRenderer.send(IPC_CHANNELS.storage.hydrated),
   loadStore: () => ipcRenderer.invoke(IPC_CHANNELS.storage.load),
   saveStore: (value) => ipcRenderer.invoke(IPC_CHANNELS.storage.save, value),
   // Blocking quit-time flush, like saveThreadsSync below.
