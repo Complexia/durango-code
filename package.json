@@ -1,7 +1,7 @@
 {
   "name": "orion",
   "productName": "Durango Code",
-  "version": "1.0.311",
+  "version": "1.0.312",
   "description": "Durango Code - Agentic IDE",
   "main": ".vite/build/main-boot.cjs",
   "desktopName": "durango-code.desktop",
