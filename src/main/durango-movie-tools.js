@@ -182,7 +182,7 @@ export const movieMcpToolDefinitions = (accessModeOrOptions) => {
 /** System-prompt hint for Claude runs (claude-driver.js). */
 export const MOVIE_PROMPT_HINT = [
   '# Creator Studio Movie Editor',
-  'Pass a Movie Editor URL or canvas ID to `get_movie_canvas` for inspection or `pull_movie_canvas` for local Remotion edits. Verify the render locally. Use `publish_movie_render` only for a requested upload to the intended canvas. If it returns a `jobId`, poll with that ID and preserve the original quality.',
+  'For Movie Editor URLs or canvas IDs use mcp__orion__get_movie_canvas and mcp__orion__pull_movie_canvas. Publish a render only when the user asks.',
 ].join('\n');
 
 const MAX_RESULT_CHARS = 80_000;

@@ -463,11 +463,7 @@ export const computerToolTips = (settings = null, { onDemand = false, loaderHint
   }
   return [
     '# Native Desktop Control (Durango Code)',
-    'Fast-path selection: for web pages in Chrome/Arc/Brave/Edge, ALWAYS prefer `browser_*` tools (`browser_fill`, `browser_upload`, `browser_batch`, `browser_run`) over `computer_*` — reserve Desktop Control for native macOS apps and OS dialogs.',
-    '- **Fast multi-step goals:** use `computer_run` (0-LLM saved desktop playbooks + fast Desktop Motor Cortex speculative loop + Vision OCR + spatial grounding) or `computer_batch` (1–25 speculative steps with `if_present`/`if_text`/`expect` guards and compact diffs) instead of slow turn-by-turn clicks/snapshots.',
-    '- **Programmable workflows:** use `mcp__orion__computer_repl` (persistent sandboxed JS REPL with resident native daemon, O(1) background AX handles, popup/sheet inspection, auto-paste for long text, and semantic targeting).',
-    '- **REPL SDK:** `computer.state(opts?)`, `computer.displays()`, `computer.windows(opts?)`, `computer.app(...)`, `computer.snapshot({ screenshot?, diff?, ocr?, includePopups?, visibleOnly? })`, `computer.find(query)`, `computer.click(refOrQueryOrPt, opts?)`, `computer.fill(fields, opts?)`, `computer.select(target, value)`, `computer.menu(["File", "Save…"])`, `computer.selectFile(paths)`, `computer.ocr()`, `computer.locate(desc)`, `computer.type(text, opts?)`, `computer.press(chord)`, `computer.scroll(target, { intoView?, direction?, dy? })`, `computer.drag(...)`, `computer.waitFor(...)`, `computer.sleep(ms)`.',
-    '- **Atomic & reusable:** use `computer_state`, `computer_snapshot`, and `computer_action` (`press` accepts chord `"Cmd+Shift+G"` or `key` + `modifiers`; `coord_space` is `"image"`, `"logical"`, or `"window"`), and `computer_playbook` to list/run/delete saved desktop playbooks.',
+    '- For multi-step work use `computer_run`, `computer_batch` or `computer_repl` instead of single clicks and snapshots. Their descriptions carry the details.',
     scopeNote,
     '- If the user pauses control by pressing Esc, moving the mouse, or clicking Take Over on the floating HUD, stop acting immediately and wait for them to resume.',
   ].join('\n');

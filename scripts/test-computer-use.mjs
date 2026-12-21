@@ -1852,11 +1852,15 @@ setInterval(() => {}, 1000);
     'falls back to small window when no ordinary window exists'
   );
 
-  // Prompt tips include REPL SDK & atomic action cheat sheet
+  // The prompt stays short and names the fast tools; the SDK and action
+  // cheat sheet lives in the tool definitions.
   const tips = computerToolTips({ enabled: true, toolLoading: 'always' });
-  assert.ok(tips.includes('computer.state'), 'prompt tips list computer.state');
-  assert.ok(tips.includes('computer.press'), 'prompt tips list computer.press');
-  assert.ok(tips.includes('coord_space'), 'prompt tips document coord_space');
+  for (const name of ['computer_run', 'computer_batch', 'computer_repl']) assert.ok(tips.includes(name), `prompt tips name ${name}`);
+  assert.ok(tips.length < 900, `prompt tips stay short (${tips.length})`);
+  const definitionFor = (name) => JSON.stringify(COMPUTER_TOOLS.find((tool) => tool.name === name));
+  assert.ok(definitionFor('computer_repl').includes('computer.state'), 'computer_repl documents computer.state');
+  assert.ok(definitionFor('computer_repl').includes('computer.press'), 'computer_repl documents computer.press');
+  assert.ok(definitionFor('computer_action').includes('coord_space'), 'computer_action documents coord_space');
 
   // End-to-end REPL + atomic tool regressions
   const recorded = [];

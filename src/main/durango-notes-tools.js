@@ -247,7 +247,7 @@ export const notesMcpToolDefinitions = (accessMode) =>
 /** System-prompt hint for Claude runs (claude-driver.js). */
 export const NOTES_PROMPT_HINT = [
   '# Durango Notes (/notes)',
-  'You have direct access to the user\'s Durango Notes knowledge base (/notes and /notes/daily) through `mcp__orion__list_notes`, `mcp__orion__read_note`, `mcp__orion__create_note`, `mcp__orion__update_note`, `mcp__orion__append_daily_note`, `mcp__orion__move_note`, `mcp__orion__archive_note`, `mcp__orion__restore_note`, and `mcp__orion__import_notes`. Always use these tools to read, create, update, organize, or log to `/notes` instead of opening `/notes` in a browser. Format notes with regular headings, prose, and bulleted or numbered lists—do not write pages as `- [ ]` checklists unless the user explicitly asks for a checklist.',
+  "Read and edit the user's Durango Notes (/notes and /notes/daily) with the mcp__orion__ notes tools (list_notes, read_note, create_note, update_note, append_daily_note), not in a browser. Do not write pages as `- [ ]` checklists unless the user asks for one.",
 ].join('\n');
 
 const MAX_RESULT_CHARS = 80_000;
