@@ -3188,6 +3188,7 @@ type OrionCodexBrowserIntegrationStatus = {
         codexCompact?: boolean;
         /** A collaboration mode override for this turn. */
         codexPlan?: boolean;
+        codexApprovedPlan?: string;
         /** Codex goal run (/goal): drive the turn over `codex app-server` and pursue the goal across turns. */
         codexGoal?: { action: 'set' | 'resume'; objective?: string; tokenBudget?: number };
         /** Preserved branch context used only when starting a fresh Codex goal thread. */
@@ -3364,6 +3365,7 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
         type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title' | 'turn-stats' | 'codexStats' | 'codexPlan';
         codexCheckpoint?: { sessionId: string; turnId: string };
+        planMarkdown?: string;
         planRevision?: { streamed: string; text: string };
         /** prompt-suggestion events only: the agent's predicted next user prompt for this thread. */
         suggestion?: string;
@@ -3420,6 +3422,7 @@ type OrionCodexBrowserIntegrationStatus = {
           deletions: number;
         }>;
         stats?: {
+          codexUsageBoundaries?: import('./store/types').TurnTokenStats['codexUsageBoundaries'];
           totalTokens?: number;
           inputTokens?: number;
           outputTokens?: number;

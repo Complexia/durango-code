@@ -465,6 +465,7 @@ export type AgentActivity = {
 };
 
 export type TurnTokenStats = {
+  codexUsageBoundaries?: Omit<TurnTokenStats, 'codexUsageBoundaries'>[];
   totalTokens?: number;
   inputTokens?: number;
   outputTokens?: number;
@@ -558,6 +559,7 @@ export type Message = {
   codexCheckpoint?: { sessionId: string; turnId: string };
   /** Codex emitted a proposed plan in this message. */
   codexPlan?: boolean;
+  codexPlanMarkdown?: string;
   /**
    * Model the turn was dispatched with ("<providerId>:<slug>"), stamped when
    * the run starts. Thread.modelId is mutable, so per-message attribution

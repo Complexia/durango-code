@@ -12,7 +12,8 @@ import {
   providerSupportsSteer,
 } from '../src/agentCatalog';
 import { STEERABLE_DISPATCH_PROVIDERS } from '../src/main/durango-dispatch.js';
-import { runCodexCommand } from '../src/app/codexComposerActions';
+import { implementCodexPlan, runCodexCommand } from '../src/app/codexComposerActions';
+import { threadWorkingDir } from '../src/app/threadHelpers';
 import { parseCodexCommand } from '../src/app/slashCommands';
 import { ModelPickerPopover } from '../src/app/ModelPickerPopover';
 import {
@@ -344,7 +345,32 @@ assert.equal(
   command('/fast on');
   assert.deepEqual(actions.slice(-2), ['priority', 'clear']);
 
-  useOrionStore.setState({ threads: prevThreads, transcripts: prevTranscripts });
+  const beforePlan = useOrionStore.getState();
+  beforePlan.updateThread(threadId, {
+    codexPlanMode: true, accessMode: 'read-only', codexReasoningEffort: 'high',
+    durangoWorkspace: { name: 'plan', path: '/ws/plan', workingDir: '/ws/plan/code',
+      repo: '/project', portBase: 4000, portBlock: 10, createdAt: new Date().toISOString(), adopted: true },
+  });
+  const plan = { ...runMsg!, status: 'done' as const, codexPlan: true, codexPlanMarkdown: 'Final plan only',
+    content: 'Unrelated preamble and earlier drafts', modelId: model.id };
+  useOrionStore.setState({ transcripts: { [threadId]: { messages: [plan] } } });
+  await implementCodexPlan(threadId, async (id, markdown) => {
+    const child = useOrionStore.getState().threads.find(t => t.id === id)!;
+    assert.equal(markdown, 'Final plan only');
+    assert.notEqual(id, threadId);
+    assert.equal(child.modelId, model.id);
+    assert.equal(child.accessMode, 'read-only');
+    assert.equal(child.codexReasoningEffort, 'high');
+    assert.equal(child.codexPlanMode, undefined);
+    assert.equal(child.agentSessionIds, undefined);
+    assert.equal(child.summary.messageCount, 0);
+    assert.equal(threadWorkingDir(child, { path: '/project' } as import('../src/store').Project), '/ws/plan/code');
+    assert.equal(current().durangoWorkspace?.adopted, true);
+    return { ok: true, startup: Promise.resolve({ ok: true }) };
+  });
+  assert.equal(current().codexPlanMode, true);
+  assert.equal(current().agentSessionIds?.codex, 'native-thread');
+  useOrionStore.setState({ ...beforePlan, threads: prevThreads, transcripts: prevTranscripts });
 }
 
 // A new thread after Persistent used to lose the previous ordinary effort.

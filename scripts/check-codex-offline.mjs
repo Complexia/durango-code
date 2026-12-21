@@ -16,8 +16,11 @@ const check = async () => {
   const cli = process.env.CODEX_TEST_CLI || 'codex';
   const firstResponse = Promise.withResolvers();
   let serial = 0;
+  const requests = [];
   const server = createServer((request, response) => {
-    request.resume();
+    const body = [];
+    request.on('data', chunk => body.push(chunk));
+    request.on('end', () => requests.push(Buffer.concat(body).toString()));
     const id = ++serial;
     const finish = () => {
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -36,7 +39,7 @@ const check = async () => {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const url = 'http://127.0.0.1:' + server.address().port + '/v1';
-    const run = async (input, resumeSessionId) => {
+    const run = async (input, resumeSessionId, dropAcknowledgement = false) => {
       const child = spawn(cli, ['app-server', '--stdio', '-c', 'model_provider="offline"', '-c',
         'model_providers.offline={name="offline",base_url="' + url + '",wire_api="responses",request_max_retries=0,stream_max_retries=0}'],
       { cwd, env: { HOME: cwd, CODEX_HOME: cwd, PATH: process.env.PATH, TMPDIR: cwd }, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -44,24 +47,36 @@ const check = async () => {
       const result = Promise.withResolvers();
       child.on('error', result.reject);
       child.on('exit', () => result.reject(new Error('Codex exited before completing the turn')));
+      let replayBlocked = false;
       const driver = createCodexAppServerDriver({
+        ...(dropAcknowledgement ? { requestTimeoutMs: 3000 } : {}),
         child, cwd, resumeSessionId, accessMode: 'read-only',
         model: { id: 'codex:gpt-5.4', slug: 'gpt-5.4' },
         input: { threadId: 'test', prompt: 'Synthetic prompt', providerOptions: { browserUseMode: 'disabled' }, ...input },
         callbacks: {
-          onText: value => { text += value; }, onFatal: error => result.reject(new Error(error)),
+          onText: value => { text += value; }, onFatal: error => {
+            if (dropAcknowledgement && /received your message and completed the turn/.test(error)) result.resolve();
+            else result.reject(new Error(error));
+          },
+          onActionAccepted: () => { replayBlocked = true; },
           onSessionId: id => { session = id; }, onCheckpoint: point => { checkpoint = point; },
           onActivity() {}, onGoal() {}, onStats() {}, onReasoning() {}, onRunEnd: result.resolve,
         },
       });
       const lines = createInterface({ input: child.stdout });
-      lines.on('line', line => driver.handleMessage(JSON.parse(line)));
+      lines.on('line', line => {
+        const packet = JSON.parse(line);
+        // Suppress both the start reply and the turn stream. Leave history
+        // RPC responses intact so the driver can reconcile the committed ID.
+        if (dropAcknowledgement && replayBlocked && (packet.method || packet.result?.turn)) return;
+        driver.handleMessage(packet);
+      });
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('Codex offline check timed out')), 15000);
       });
       try {
         await Promise.race([timeout, result.promise, driver.start()]);
-        if (!resumeSessionId) {
+        if (input.codexPlan) {
           assert.equal(await driver.steer('Additional direction', [], { clientUserMessageId: 'second' }), true);
           // The first response is held until the real app-server accepts steering.
           const finish = await Promise.race([timeout, result.promise, firstResponse.promise]);
@@ -69,7 +84,10 @@ const check = async () => {
           finish();
         }
         await Promise.race([timeout, result.promise]);
-        assert.match(text, /Local reply/);
+        if (dropAcknowledgement) {
+          assert.ok(replayBlocked);
+          assert.equal(text, '');
+        } else assert.match(text, /Local reply/);
         return { session, checkpoint };
       } finally {
         clearTimeout(timer);
@@ -88,8 +106,21 @@ const check = async () => {
     const branch = await run({ forkSession: true, codexLastTurnId: base.checkpoint.turnId }, base.session);
     assert.ok(branch.session && branch.session !== base.session);
     const aside = await run({ aside: true }, base.session);
-    assert.equal(aside.session, undefined);
-    console.log('Offline Codex driver passed: plan, steering, resume, pinned fork, ephemeral aside.');
+    assert.ok(aside.session && aside.session !== base.session);
+    const reply = await run({ aside: true }, aside.session);
+    assert.ok(reply.session && reply.session !== aside.session && reply.session !== base.session);
+    assert.equal((await run({}, base.session)).session, base.session);
+    const before = serial;
+    const implementation = await run({
+      codexApprovedPlan: '# Implement survey-fixture-123', prompt: 'Implement the plan.', codexPlan: false,
+    });
+    assert.ok(implementation.session && implementation.session !== base.session);
+    assert.equal(serial, before + 1);
+    assert.match(requests.at(-1), /survey-fixture-123/);
+    assert.doesNotMatch(requests.at(-1), /Additional direction|Synthetic prompt/);
+    await run({ clientUserMessageId: 'lost-ack' }, implementation.session, true);
+    assert.equal(serial, before + 2, 'Lost acknowledgement must not cause a second model request');
+    console.log('Offline Codex driver passed: plan, steering, resume, pinned fork, aside replies, clean plan handoff and delivery reconciliation.');
   } finally {
     server.close();
     server.closeAllConnections();

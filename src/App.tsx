@@ -350,7 +350,7 @@ import { ProviderAuthCodePrompt } from './app/ProviderAuthCodePrompt';
 import { AntigravityThreadOverrides } from './app/AntigravityThreadOverrides';
 import { hasAntigravityScopeOverrides } from './app/antigravityOverrides';
 import { addPromptContext, parseCodexCommand, parseCodexReviewCommand } from './app/slashCommands';
-import { branchCodexThread, codexContextModeLabel, newCodexWorkspace, runCodexCommand } from './app/codexComposerActions';
+import { implementCodexPlan, branchCodexThread, codexContextModeLabel, newCodexWorkspace, runCodexCommand } from './app/codexComposerActions';
 import { CodexContext, CodexPlanBar, type CodexContextHandle } from './app/CodexContext';
 import type { SlashCommandInfo } from './types';
 import { withThreadStartReservation } from './app/turnStart';
@@ -986,6 +986,7 @@ const App: React.FC = () => {
           followUpAccess?: RemoteCommandRequest['command']['accessMode'];
           codexCompact?: boolean;
           codexPlan?: boolean;
+          codexApprovedPlan?: string;
           queuedMessageId?: string;
           omitUserMessage?: boolean;
           continuation?: boolean;
@@ -4630,6 +4631,7 @@ const App: React.FC = () => {
             const content = revision && loadedMessages(tracked.threadId)?.find(m => m.id === tracked.messageId)?.content;
             updateThreadMessage(tracked.threadId, tracked.messageId, {
               codexPlan: true,
+              codexPlanMarkdown: event.planMarkdown,
               ...(revision && content?.endsWith(revision.streamed)
                 ? { content: content.slice(0, -revision.streamed.length) + revision.text } : {}),
             });
@@ -5482,6 +5484,7 @@ const App: React.FC = () => {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
         codexCompact?: boolean;
         codexPlan?: boolean;
+        codexApprovedPlan?: string;
         queuedMessageId?: string;
         omitUserMessage?: boolean;
         continuation?: boolean;
@@ -5542,6 +5545,10 @@ const App: React.FC = () => {
 
       const providerId: ProviderId = model.providerId;
       const codexPlan = turnOptions?.codexPlan ?? thread.codexPlanMode;
+      if (turnOptions?.codexApprovedPlan && (providerId !== 'codex' || thread.remote || thread.agentSessionIds?.codex ||
+          thread.summary.messageCount || codexPlan)) {
+        return { ok: false, error: 'Implement the plan in a fresh local Codex thread.' };
+      }
       if (turnOptions?.codexPlan && (providerId !== 'codex' || thread.remote)) {
         return { ok: false, error: 'Select a local Codex model to start a plan.' };
       }
@@ -5629,7 +5636,9 @@ const App: React.FC = () => {
         return { ok: false, error: 'Type a message first' };
       }
       const turnAttachments = [...attachments];
-      const userContent = promptText || (attachments.length > 0 ? 'Attached file' : '');
+      const userContent = turnOptions?.codexApprovedPlan
+        ? `${promptText}\n\n${turnOptions.codexApprovedPlan}`
+        : promptText || (attachments.length > 0 ? 'Attached file' : '');
       let agentPrompt = attachments.length ? buildPromptWithAttachments(promptText, attachments) : promptText;
       // Claude and Antigravity expand slash commands (/goal, /compact, …) only
       // at the very start of the prompt, so added context goes after them.
@@ -5922,6 +5931,7 @@ const App: React.FC = () => {
         ...(model.providerId === 'codex'
           ? {
               ...(turnOptions?.codexCompact ? { codexCompact: true } : { codexPlan }),
+              ...(turnOptions?.codexApprovedPlan ? { codexApprovedPlan: turnOptions.codexApprovedPlan } : {}),
               codexStandingInstructions: formatScopedInstructionsBody(scopedInstructions),
               // Never resolve a skill out of the surrounding instructions or a pasted attachment.
               codexUserText: !omitUserMessage && /(^\s*\/|\$|\[@)/.test(promptText) ? promptText : '',
@@ -6072,6 +6082,7 @@ const App: React.FC = () => {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
         codexCompact?: boolean;
         codexPlan?: boolean;
+        codexApprovedPlan?: string;
         queuedMessageId?: string;
         omitUserMessage?: boolean;
         continuation?: boolean;
@@ -6088,7 +6099,7 @@ const App: React.FC = () => {
       // (retry, follow-up, composer) asked for one.
       if (findThread(useOrionStore.getState().threads, threadId)?.remote) {
         if (turnOptions?.codexCompact) return { ok: false, error: 'Compact on the host machine.' };
-        if (turnOptions?.codexPlan) return { ok: false, error: 'Start a plan on the host machine.' };
+        if (turnOptions?.codexPlan || turnOptions?.codexApprovedPlan) return { ok: false, error: 'Start a plan on the host machine.' };
         if (turnOptions?.omitUserMessage) {
           return { ok: false, error: 'Background subagent reports only run on the thread host.' };
         }
@@ -12654,8 +12665,14 @@ const App: React.FC = () => {
       {selectedThreadCodex && selectedThread.codexPlanMode && !selectedThread.remote && !isNativeSubagentThread && (
         <CodexPlanBar
           threadId={selectedThread.id}
-          busy={composerIsSending || Boolean(editingMessages[selectedThread.id]) || selectedThreadWorkspaceUnavailable}
+          busy={composerIsSending || Boolean(editingMessages[selectedThread.id] || pendingHandoverByThread[selectedThread.id]) || selectedThreadWorkspaceUnavailable}
           onExit={() => updateThread(selectedThread.id, { codexPlanMode: false })}
+          onImplementFresh={() => {
+            void implementCodexPlan(selectedThread.id, (id, markdown) =>
+              startTurnForThread(id, 'Implement the plan.', [], undefined, undefined, undefined, undefined, undefined,
+                { codexApprovedPlan: markdown, codexPlan: false })
+            ).catch(error => toast.error(error.message));
+          }}
           onImplement={() => {
             if (composerDraft.hasActiveContent() || pendingHandoverByThread[selectedThread.id]) {
               toast.error('Finish editing the draft or switching machines before implementing the plan.');

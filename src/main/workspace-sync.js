@@ -316,24 +316,35 @@ export const computeThreadUsage = (thread) => {
   const groups = new Map();
   const previousCumulativeByProvider = new Map();
   const messages = Array.isArray(thread?.messages) ? thread.messages : [];
+  const groupFor = (modelId) => {
+    let group = groups.get(modelId);
+    if (!group) {
+      group = { modelId, providerId: providerOfModel(modelId), turns: 0, totals: emptyTotals() };
+      groups.set(modelId, group);
+    }
+    return group;
+  };
   for (const message of messages) {
     if (message?.kind !== 'agent-run') continue;
     const modelId = normalizedTurnModelId(message, thread);
-    const providerId = providerOfModel(modelId);
-    let group = groups.get(modelId);
-    if (!group) {
-      group = { modelId, providerId, turns: 0, totals: emptyTotals() };
-      groups.set(modelId, group);
-    }
+    const group = groupFor(modelId);
+    // Count the turn once under its initial model, even when later steps
+    // report usage for a different model.
     group.turns += 1;
     if (!message.stats) continue;
-    const turnTotals = statsTotals(message.stats);
+    const providerId = group.providerId;
     if (providerId === 'codex' || providerId === 'kimi') {
-      const previous = previousCumulativeByProvider.get(providerId);
-      addTotals(group.totals, cumulativeDelta(turnTotals, previous));
-      previousCumulativeByProvider.set(providerId, turnTotals);
+      const boundaries = providerId === 'codex' && Array.isArray(message.stats.codexUsageBoundaries)
+        ? message.stats.codexUsageBoundaries : [];
+      for (const snapshot of [...boundaries, message.stats]) {
+        const target = providerId === 'codex' && providerOfModel(snapshot?.modelId) === 'codex'
+          ? groupFor(snapshot.modelId) : group;
+        const totals = statsTotals(snapshot);
+        addTotals(target.totals, cumulativeDelta(totals, previousCumulativeByProvider.get(providerId)));
+        previousCumulativeByProvider.set(providerId, totals);
+      }
     } else {
-      addTotals(group.totals, turnTotals);
+      addTotals(group.totals, statsTotals(message.stats));
     }
   }
 

@@ -1,6 +1,7 @@
 import { app, protocol } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { codexDeliveryError } from './codex-delivery.js';
 import { codexQueueHandoff } from './codex-queue.js';
 import { createCodexProgress } from './codex-progress.js';
 import { codexThreadOperation } from './codex-thread-operations.js';
@@ -440,6 +441,7 @@ export const codexReviewTarget = (review) => {
 export const createCodexAppServerDriver = ({
   child,
   queueContexts,
+  requestTimeoutMs = 60_000,
   writerRetryDelays = [250, 500, 1000, 2000, 3000, 4000],
   cwd,
   model,
@@ -524,31 +526,24 @@ export const createCodexAppServerDriver = ({
     }
   };
 
-  const request = (method, params) =>
+  // Bound RPC acknowledgements, never the duration of a running turn.
+  const request = (method, params, timeoutMs = requestTimeoutMs) =>
     new Promise((resolve) => {
       const id = nextRequestId++;
-      pendingRequests.set(id, resolve);
-      if (!write({ jsonrpc: '2.0', id, method, params })) {
+      const finish = response => {
+        clearTimeout(timer);
         pendingRequests.delete(id);
-        resolve({ error: { message: 'Codex app-server connection is closed.' } });
+        resolve(response);
+      };
+      const timer = setTimeout(() => finish({
+        uncertain: true, error: { message: `Codex timed out waiting for ${method}.` },
+      }), timeoutMs);
+      timer.unref?.();
+      pendingRequests.set(id, finish);
+      if (!write({ jsonrpc: '2.0', id, method, params })) {
+        finish({ error: { message: 'Codex app-server connection is closed.' } });
       }
     });
-
-  const requestWithTimeout = async (method, params, timeoutMs) => {
-    let timeout = null;
-    const response = await Promise.race([
-      request(method, params),
-      new Promise((resolve) => {
-        timeout = setTimeout(
-          () => resolve({ uncertain: true, error: { message: 'Codex app-server request timed out.' } }),
-          timeoutMs
-        );
-        timeout.unref?.();
-      }),
-    ]);
-    if (timeout) clearTimeout(timeout);
-    return response;
-  };
 
   const settlePendingRequests = () => {
     for (const resolve of pendingRequests.values()) {
@@ -679,6 +674,25 @@ export const createCodexAppServerDriver = ({
     callbacks.onActionAccepted?.();
   };
 
+  let pendingDelivery = null;
+  const submit = async (method, params) => {
+    // Disable the direct-process retry before writing. Codex can commit
+    // before either the response or the turn/started notification arrives.
+    markActionAccepted();
+    const delivery = { threadId, clientUserMessageId: params.clientUserMessageId };
+    pendingDelivery = delivery;
+    const result = await request(method, params);
+    if (result.uncertain && !ended) {
+      if (pendingDelivery !== delivery) return { result: {} };
+      const message = await codexDeliveryError(delivery, async (name, args) =>
+        (await request(name, args, 1500)).result);
+      if (pendingDelivery !== delivery) return { result: {} };
+      return { uncertain: true, error: { message } };
+    }
+    pendingDelivery = null;
+    return result;
+  };
+
   const fail = (error, meta) => {
     if (ended) return;
     ended = true;
@@ -722,8 +736,9 @@ export const createCodexAppServerDriver = ({
     }
   };
 
-  const codexSkillInputs = (text) => resolveCodexInputs(text, cwd, threadId, requestWithTimeout);
+  const codexSkillInputs = (text) => resolveCodexInputs(text, cwd, threadId, request);
 
+  let implementationPrompt;
   const userTurnParams = (options = {}) => {
     const discoveryNote = appDiscoveryNote(input.orionMcp?.onDemandAppNames, accessMode);
     const guidance =
@@ -744,7 +759,7 @@ export const createCodexAppServerDriver = ({
       ? `These user preferences replace earlier Durango Code preferences. Apply them alongside project instructions as user-level defaults. More specific sections take precedence and explicit user requests override these defaults.\n${standing}`
       : '';
     const additionalContext = {};
-    let prompt = input.prompt;
+    let prompt = implementationPrompt ?? input.prompt;
     if (modernServer) {
       if (guidance) additionalContext['durango-tools'] = { kind: 'application', value: guidance };
       if (preferences) {
@@ -809,7 +824,7 @@ export const createCodexAppServerDriver = ({
           !contextRecoveryAttempted && !params.collaborationMode && paginatedHistory &&
           isDeepStrictEqual(queueContexts.get(threadId), context)) {
         startedTurn = await codexQueueHandoff({
-          params, request: requestWithTimeout, stopped: () => ended,
+          params, request, stopped: () => ended,
           accepted: markActionAccepted, hasStarted: () => Boolean(activeTurnId || lastCompletedTurnId),
           onPending: (resolve) => { wakeQueueHandoff = resolve; },
           onSettled: () => { wakeQueueHandoff = null; },
@@ -817,7 +832,7 @@ export const createCodexAppServerDriver = ({
       }
       if (!startedTurn && !ended) {
         queueContexts.delete(threadId);
-        startedTurn = await request('turn/start', params);
+        startedTurn = await submit('turn/start', params);
         if (!startedTurn.error && !input.aside) {
           // A desktop can keep a server alive for days. Evicted threads
           // simply send explicit context on their next turn.
@@ -826,10 +841,10 @@ export const createCodexAppServerDriver = ({
         }
       }
     } else {
-      startedTurn = await request('turn/start', params);
+      startedTurn = await submit('turn/start', params);
     }
     if (!startedTurn) return { ok: false, error: { message: 'Codex turn cancelled.' } };
-    if (startedTurn.error) return { ok: false, error: startedTurn.error };
+    if (startedTurn.error) return { ok: false, error: startedTurn.error, uncertain: startedTurn.uncertain };
     markActionAccepted();
     if (skills.length) callbacks.onPromptSkills?.(skills);
     // When the thread is already busy, app-server folds this input into the
@@ -913,7 +928,7 @@ export const createCodexAppServerDriver = ({
     // Revert removes the target AND every subsequent turn. Confirm ownership
     // only on this exceptional path. Never remove another writer's work, a
     // delivered steer, or a failed turn that already performed a tool call.
-    const latest = await requestWithTimeout('thread/turns/list', {
+    const latest = await request('thread/turns/list', {
       threadId, limit: 1, sortDirection: 'desc', itemsView: 'full',
     }, 5000);
     const head = latest.result?.data?.[0];
@@ -923,7 +938,7 @@ export const createCodexAppServerDriver = ({
       (!input.clientUserMessageId || item.clientId === input.clientUserMessageId) &&
       item.content?.length === 1 && item.content[0]?.type === 'text' && item.content[0].text === failedTurnText &&
       !userTurnHadSubstantiveActivity && !turnActive;
-    pendingRevert = safe ? requestWithTimeout('thread/revert', { threadId, beforeTurnId: turn.id }, 5000) : null;
+    pendingRevert = safe ? request('thread/revert', { threadId, beforeTurnId: turn.id }, 5000) : null;
     const rolledBack = pendingRevert ? await pendingRevert
       : { error: latest.error ?? { message: 'Codex history changed. The failed turn was preserved.' } };
     pendingRevert = null;
@@ -946,7 +961,7 @@ export const createCodexAppServerDriver = ({
     let restorationPromise = null;
     restoreRolledBackPrompt = async (detail) => {
       if (!failedTurnRolledBack) return detail;
-      restorationPromise ??= requestWithTimeout(
+      restorationPromise ??= request(
         'thread/inject_items',
         {
           threadId,
@@ -1035,10 +1050,12 @@ export const createCodexAppServerDriver = ({
     contextRecoveryActive = false;
     const restarted = await startUserTurn();
     if (!restarted.ok) {
+      // A lost retry response can mean the replacement prompt is already
+      // durable. Do not inject a second copy, including during disposal.
+      const reason = codexErrorDetail(restarted.error) || 'Codex could not retry the turn.';
+      if (restarted.uncertain) failedTurnRolledBack = false;
       contextRecoveryActive = true;
-      const detail = await restoreRolledBackPrompt(
-        codexErrorDetail(restarted.error) || 'Codex could not retry the turn.'
-      );
+      const detail = await restoreRolledBackPrompt(reason);
       contextRecoveryActive = false;
       retryActivityOpen = false;
       if (ended) return;
@@ -1330,6 +1347,11 @@ export const createCodexAppServerDriver = ({
   };
 
   const start = async () => {
+    if (input.codexApprovedPlan !== undefined &&
+        (typeof input.codexApprovedPlan !== 'string' || !input.codexApprovedPlan.trim() ||
+         resumeSessionId || input.aside || input.forkSession || manualCompact || input.codexPlan || goal || review)) {
+      return fail('Implementing a plan requires a fresh Codex thread and a completed plan.');
+    }
     const init = await request('initialize', {
       clientInfo: { name: 'orion', title: 'Durango Code', version: app.getVersion?.() ?? '0.0.0' },
       capabilities: {
@@ -1338,6 +1360,7 @@ export const createCodexAppServerDriver = ({
           'thread/realtime/outputAudio/delta', 'process/outputDelta', 'command/exec/outputDelta'],
       },
     });
+    if (ended) return;
     if (init.error) return fail(init.error);
     const version = init.result?.userAgent?.match(/\/(\d+)\.(\d+)\./);
     modernServer = Boolean(version && (+version[1] > 0 || +version[2] >= 177));
@@ -1383,6 +1406,7 @@ export const createCodexAppServerDriver = ({
         ...(input.aside ? { ephemeral: false, sandbox: 'read-only', approvalPolicy: 'never' } : {}),
       });
       if (ended) return;
+      paginatedHistory = fork.result?.thread?.historyMode === 'paginated';
       resolvedThreadId = fork.result?.thread?.id;
       if (fork.error || !resolvedThreadId || resolvedThreadId === resumeSessionId) {
         return fail(fork.error ?? 'Could not fork the Codex thread. Your original conversation is unchanged.');
@@ -1420,12 +1444,32 @@ export const createCodexAppServerDriver = ({
     }
     if (!resolvedThreadId) {
       const started = await openThread('thread/start', threadParams);
+      if (ended) return;
+      paginatedHistory = started.result?.thread?.historyMode === 'paginated';
       resolvedThreadId = started.result?.thread?.id;
       if (started.error || typeof resolvedThreadId !== 'string') {
         return fail(started.error ?? 'Codex app-server did not return a thread id.');
       }
     }
     threadId = resolvedThreadId;
+    if (input.codexApprovedPlan) {
+      const prepared = await request('thread/prepareApprovedPlan', {
+        threadId, markdown: input.codexApprovedPlan,
+      });
+      if (ended) return;
+      // Preserve scoped context added around the visible prompt by Durango.
+      const instruction = 'Implement the plan.';
+      if (prepared.error?.code === -32601 ||
+          (prepared.error?.code === -32600 && /unknown variant/i.test(prepared.error.message))) {
+        implementationPrompt = input.prompt + '\n\n' + input.codexApprovedPlan;
+      } else if (prepared.error || typeof prepared.result?.prompt !== 'string' || !prepared.result.prompt.trim()) {
+        return fail(prepared.error ?? 'Codex could not prepare this plan. No implementation was started.');
+      } else {
+        implementationPrompt = input.prompt.endsWith(instruction)
+          ? input.prompt.slice(0, -instruction.length) + prepared.result.prompt
+          : prepared.result.prompt + '\n\n' + input.prompt;
+      }
+    }
     callbacks.onSessionId(threadId);
 
     if (manualCompact) {
@@ -1440,7 +1484,7 @@ export const createCodexAppServerDriver = ({
     }
 
     if (review) {
-      const startedReview = await request('review/start', {
+      const startedReview = await submit('review/start', {
         threadId,
         delivery: 'inline',
         target: codexReviewTarget(review),
@@ -1468,7 +1512,7 @@ export const createCodexAppServerDriver = ({
               ? { tokenBudget: Math.round(goal.tokenBudget) }
               : {}),
           };
-    const set = await request('thread/goal/set', setParams);
+    const set = await submit('thread/goal/set', setParams);
     if (set.error) return fail(set.error);
     markActionAccepted();
     if (set.result?.goal) handleGoalUpdated(set.result.goal);
@@ -1521,13 +1565,13 @@ export const createCodexAppServerDriver = ({
     const completedTurnAtStop = lastCompletedTurnId;
     const findRunningTurn = async () => {
       if (paginatedHistory) {
-        const page = await requestWithTimeout('thread/turns/list', {
-          threadId, limit: 1, sortDirection: 'desc', itemsView: 'summary',
+        const page = await request('thread/turns/list', {
+          threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
         }, 1000);
         const latest = page.result?.data?.[0];
         return latest?.status === 'inProgress' ? latest.id : null;
       }
-      const snapshot = await requestWithTimeout('thread/read', { threadId, includeTurns: true }, 1000);
+      const snapshot = await request('thread/read', { threadId, includeTurns: true }, 1000);
       return snapshot.result?.thread?.turns?.find(turn => turn.status === 'inProgress')?.id;
     };
     const interruptOrdinaryTurn = async () => {
@@ -1558,7 +1602,7 @@ export const createCodexAppServerDriver = ({
       }
       // A completion notification can overtake the snapshot response.
       if (threadId && typeof turnId === 'string' && turnId !== lastCompletedTurnId && !contextRecoveryActive) {
-        await requestWithTimeout('turn/interrupt', { threadId, turnId }, 1000);
+        await request('turn/interrupt', { threadId, turnId }, 1000);
       }
     };
     disposePromise = (async () => {
@@ -1575,7 +1619,7 @@ export const createCodexAppServerDriver = ({
       settlePendingRequests();
       if (contextRecoveryActive && restoreRolledBackPrompt) {
         const turnId = recoveryCompactionTurnId ?? (finishRecoveryCompaction ? await findRunningTurn() : null);
-        if (turnId) await requestWithTimeout('turn/interrupt', { threadId, turnId }, 1000);
+        if (turnId) await request('turn/interrupt', { threadId, turnId }, 1000);
         await restoreRolledBackPrompt('Codex context recovery was cancelled.');
       }
       finishRecoveryCompaction?.(false);
@@ -1611,7 +1655,7 @@ export const createCodexAppServerDriver = ({
     userTurnHadSubstantiveActivity = true;
     pendingSteers.set(clientUserMessageId, receipt);
     try {
-      const response = await requestWithTimeout('turn/steer', {
+      const response = await request('turn/steer', {
         threadId, expectedTurnId, input, clientUserMessageId,
       }, 15_000);
       // An acceptance for the requested turn survives completion, unlike an
@@ -1621,7 +1665,7 @@ export const createCodexAppServerDriver = ({
       if (!ended) {
         // Rare path only. The receipt may be durable even if the response
         // went missing. Missing history alone never authorizes resubmission.
-        const page = await requestWithTimeout('thread/items/list', {
+        const page = await request('thread/items/list', {
           threadId, turnId: expectedTurnId, sortDirection: 'desc', limit: 50,
         }, 1500);
         if (receipt.received || page.result?.data?.some(
@@ -1661,10 +1705,7 @@ export const createCodexAppServerDriver = ({
 
     if (message.id !== undefined && !message.method) {
       const resolve = pendingRequests.get(message.id);
-      if (resolve) {
-        pendingRequests.delete(message.id);
-        resolve(message);
-      }
+      resolve?.(message);
       return;
     }
 
@@ -1724,8 +1765,7 @@ export const createCodexAppServerDriver = ({
         return;
       }
       if (message.method === 'thread/tokenUsage/updated') {
-        const stats = codexStatsFromTokenUsage(params.tokenUsage, model.id);
-        if (stats) callbacks.onStats(stats);
+        reportUsage(params.tokenUsage);
         return;
       }
       if (message.method === 'error') {
@@ -1771,6 +1811,9 @@ export const createCodexAppServerDriver = ({
 
     if (!ended && threadId && params.threadId === threadId &&
         (!params.turnId || params.turnId === activeTurnId) && progress.notify(message.method, params)) {
+      if (message.method === 'model/rerouted' && typeof params.toModel === 'string' && params.toModel) {
+        usageModelId = 'codex:' + params.toModel;
+      }
       userTurnHadSubstantiveActivity = true;
       return;
     }
@@ -1814,6 +1857,7 @@ export const createCodexAppServerDriver = ({
         handleItem(params, true);
         return;
       case 'turn/started': {
+        pendingDelivery = null;
         // This notification can race ahead of the turn/start response. Once
         // seen, replaying the prompt on a replacement connection is unsafe.
         markActionAccepted();
@@ -1831,8 +1875,7 @@ export const createCodexAppServerDriver = ({
         handlePlanUpdate(params);
         return;
       case 'thread/tokenUsage/updated': {
-        const stats = codexStatsFromTokenUsage(params.tokenUsage, model.id);
-        if (stats) callbacks.onStats(stats);
+        reportUsage(params.tokenUsage);
         return;
       }
       case 'thread/goal/updated': {
@@ -1900,10 +1943,22 @@ export const createCodexAppServerDriver = ({
   const threadCommand = options => {
     if (input.aside || input.threadId !== options.threadId || options.sessionId !== threadId) return null;
     if (ended || contextRecoveryActive) return { ok: false, error: 'This Codex session is changing. Try again.' };
-    return codexThreadOperation((method, params) => requestWithTimeout(method, params, 5000), options);
+    return codexThreadOperation((method, params) => request(method, params, 5000), options);
   };
 
+  // Usage is cumulative. Keep only the last snapshot before each model
+  // transition so sync can split the deltas without counting a turn twice.
   let stepModel = model;
+  let usageModelId = model.id;
+  let previousStats;
+  const usageBoundaries = [];
+  const reportUsage = tokenUsage => {
+    const stats = codexStatsFromTokenUsage(tokenUsage, usageModelId);
+    if (!stats) return;
+    if (previousStats && previousStats.modelId !== usageModelId) usageBoundaries.push(previousStats);
+    previousStats = stats;
+    callbacks.onStats(usageBoundaries.length ? { ...stats, codexUsageBoundaries: [...usageBoundaries] } : stats);
+  };
   let stepTier = input.codexServiceTier;
   const changeStepSettings = async ({ threadId: owner, model: selected, effort, tier, persistenceCeiling }) => {
     const turnId = activeTurnId;
@@ -1921,7 +1976,7 @@ export const createCodexAppServerDriver = ({
       }
       tier = stepTier;
     }
-    const response = await requestWithTimeout('turn/settings/update', {
+    const response = await request('turn/settings/update', {
       threadId, turnId, model: selected.slug,
       effort: codexReasoningEffortForModel(selected, effort),
       serviceTier: codexServiceTierForModel(selected, tier),
@@ -1931,13 +1986,14 @@ export const createCodexAppServerDriver = ({
       return { ok: false, error: 'Codex could not apply settings to that turn.' };
     }
     stepModel = selected;
+    usageModelId = selected.id;
     stepTier = tier;
     callbacks.onActivity({ type: 'result', title: 'Codex settings updated for subsequent steps',
       detail: selected.slug, status: 'done' });
     return { ok: true };
   };
 
-  return { start, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
+  return { start, pendingDelivery: () => pendingDelivery, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
 };
 
 // Non-goal Codex app-server turns addressable by the renderer run id.

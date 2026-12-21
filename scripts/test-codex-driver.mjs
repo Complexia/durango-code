@@ -1483,20 +1483,24 @@ await astraDriver.dispose();
 
   // 9. When context recovery compacts successfully but turn/start retry fails,
   // report the retry failure rather than the stale pre-compaction turn.error.
-  {
+  for (const lostAck of [false, true]) {
+    let injections = 0;
     const retryFailFatals = [];
     let retryFailRunEnds = 0;
     let retryTurnStarts = 0;
     let retryFailDriver;
     retryFailDriver = createCodexAppServerDriver({
+      requestTimeoutMs: 35,
       child: {
         stdin: {
           write(line) {
             const message = JSON.parse(line);
             if (message.id === undefined) return;
+            if (message.method === 'thread/inject_items') injections++;
             if (message.method === 'turn/start') {
               retryTurnStarts += 1;
               if (retryTurnStarts === 2) {
+                if (lostAck) return;
                 queueMicrotask(() => {
                   retryFailDriver.handleMessage({
                     jsonrpc: '2.0',
@@ -1573,6 +1577,11 @@ await astraDriver.dispose();
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     await retryFailDriver.dispose();
+    assert.equal(injections, lostAck ? 0 : 1);
+    if (lostAck) {
+      assert.match(retryFailFatals[0], /could not confirm delivery/);
+      continue;
+    }
     assert.deepEqual(
       retryFailFatals,
       ['Retry rejected by server'],

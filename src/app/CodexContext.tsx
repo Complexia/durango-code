@@ -160,22 +160,28 @@ export const CodexContext = React.forwardRef<CodexContextHandle, {
   );
 });
 
-export const CodexPlanBar = ({ threadId, busy, onExit, onImplement }: {
+export const CodexPlanBar = ({ threadId, busy, onExit, onImplement, onImplementFresh }: {
   threadId: string;
   busy: boolean;
   onExit: () => void;
   onImplement: () => void;
+  onImplementFresh: () => void;
 }) => {
   const ready = useOrionStore((state) => {
     const last = state.transcripts[threadId]?.messages.findLast((message) => message.kind === 'agent-run');
-    return last?.status === 'done' && last.codexPlan;
+    return last?.status === 'done' && last.codexPlan && (last.codexPlanMarkdown?.trim() ? 'fresh' : 'here');
   });
   return (
-    <div className="mx-auto mb-2 flex w-full max-w-[var(--chat-column-width,760px)] items-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
+    <div className="mx-auto mb-2 flex w-full max-w-[var(--chat-column-width,760px)] flex-wrap items-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
       <ListChecks size={16} />
-      <span className="min-w-0 flex-1">{ready ? 'Refine the plan or start implementing' : 'Plan mode'}</span>
+      <span className="mr-auto">{ready ? 'Plan ready' : 'Plan mode'}</span>
+      {ready === 'fresh' && <button type="button" disabled={busy} onClick={onImplementFresh}
+        title="Start in the same workspace with only the approved plan and no conversation history"
+        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-50">
+        Implement in new thread
+      </button>}
       {ready && <button type="button" disabled={busy} className="flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2 py-1 text-[var(--on-accent)] disabled:opacity-50" onClick={onImplement}>
-        <Check size={13} /> Implement plan
+        <Check size={13} /> Implement here
       </button>}
       <button type="button" aria-label="Exit plan mode" title="Exit plan mode" className="rounded p-1 hover:bg-[var(--bg-hover)]" onClick={onExit}><X size={14} /></button>
     </div>

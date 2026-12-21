@@ -14,6 +14,19 @@ const agentRun = (modelId, stats) => ({
 });
 
 {
+  const result = computeThreadUsage({ messages: [
+    agentRun('codex:a', { totalTokens: 20 }),
+    agentRun('codex:a', { totalTokens: 80, modelId: 'codex:b', codexUsageBoundaries: [
+      { totalTokens: 50, modelId: 'codex:a' },
+    ] }),
+    agentRun('codex:b', { totalTokens: 100 }),
+  ] });
+  assert.equal(result.usage.totalTokens, 100);
+  assert.deepEqual(result.models.map(m => [m.modelId, m.turns, m.totalTokens]),
+    [['codex:a', 2, 50], ['codex:b', 1, 50]]);
+}
+
+{
   const result = computeThreadUsage({
     modelId: 'codex:gpt-5.6-terra',
     messages: [

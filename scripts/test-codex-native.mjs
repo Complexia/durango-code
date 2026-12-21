@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { app } from 'electron';
+import { codexDeliveryError } from '../src/main/codex-delivery.js';
 import { createCodexAppServerDriver } from '../src/main/codex-driver.js';
 import { codexThreadOperation } from '../src/main/codex-thread-operations.js';
 import { createCodexProgress } from '../src/main/codex-progress.js';
@@ -7,7 +8,7 @@ import { getCachedProviderUsageLimits, recordCodexLimitUpdate } from '../src/mai
 
 const model = { id: 'codex:test', slug: 'test', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'persistent'] };
 const run = async (input, replies = {}, { queueContexts, resumeSessionId = 'T', accessMode = 'workspace-write' } = {}) => {
-  const wire = [], events = [], sessions = [], errors = [];
+  const wire = [], events = [], sessions = [], errors = [], stats = [];
   const send = (method, params, id) => driver.handleMessage({ method, params: { threadId: 'T', ...params }, id });
   const defaultResult = {
     initialize: { userAgent: 'orion/0.177.3 (test)' },
@@ -24,20 +25,63 @@ const run = async (input, replies = {}, { queueContexts, resumeSessionId = 'T', 
       const packet = JSON.parse(line);
       wire.push(packet);
       if (packet.id !== undefined && packet.method) queueMicrotask(() => driver.handleMessage({
-        id: packet.id, result: replies[packet.method] ?? defaultResult[packet.method] ?? {},
+        id: packet.id, ...(replies[packet.method]?.error ? replies[packet.method]
+          : { result: replies[packet.method] ?? defaultResult[packet.method] ?? {} }),
       }));
     } } },
     callbacks: {
-      onText: t => events.push(t), onPlan: () => events.push('plan'), onActivity: () => {},
+      onStats: value => stats.push(value), onText: t => events.push(t), onPlan: () => events.push('plan'), onActivity: () => {},
       onFatal: msg => errors.push(msg), onRunEnd: () => events.push('done'),
       onUserInput: () => {}, onGoal: () => {}, onSessionId: id => sessions.push(id),
     },
   });
   await driver.start();
-  return { driver, wire, sessions, events, errors, send, params: method => wire.find(p => p.method === method)?.params };
+  return { driver, wire, sessions, events, errors, stats, send, params: method => wire.find(p => p.method === method)?.params };
 };
 
 async function test() {
+  for (const stall of ['initialize', 'thread/start', 'turn/start']) {
+    let accepted = false;
+    const methods = [], errors = [];
+    const driver = createCodexAppServerDriver({
+      model, requestTimeoutMs: 30, accessMode: 'read-only', cwd: process.cwd(),
+      input: { prompt: 'test', clientUserMessageId: 'mine' },
+      callbacks: {
+        onActionAccepted: () => { accepted = true; }, onFatal: msg => errors.push(msg),
+        onSessionId() {}, onGoal() {}, onActivity() {},
+      },
+      child: { stdin: { write(line) {
+        const { id, method } = JSON.parse(line);
+        methods.push(method);
+        if (method === 'turn/start') assert.equal(accepted, true);
+        if (method === stall || !id) return;
+        const result = method === 'thread/start' ? { thread: { id: 'T' } }
+          : method === 'thread/turns/list' ? { data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: 'mine' }] }] } : {};
+        queueMicrotask(() => driver.handleMessage({ id, result }));
+      } } },
+    });
+    await driver.start();
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], stall === 'turn/start' ? /completed the turn/ : /timed out/);
+    assert.equal(methods.filter(m => m === 'turn/start').length, stall === 'turn/start' ? 1 : 0);
+    await driver.dispose();
+  }
+  assert.match(await codexDeliveryError({ threadId: 'T', clientUserMessageId: 'mine' },
+    async () => ({ data: [{ items: [{ type: 'userMessage', clientId: 'other' }] }] })), /could not confirm/);
+
+  const approved = { prompt: 'Implement the plan.', codexApprovedPlan: 'Final markdown', codexPlan: false };
+  const freshSession = { resumeSessionId: null };
+  const prepared = await run(approved, { 'thread/prepareApprovedPlan': { prompt: 'Begin implementation.' } }, freshSession);
+  assert.deepEqual(prepared.params('thread/prepareApprovedPlan'), { threadId: 'T', markdown: 'Final markdown' });
+  assert.equal(prepared.params('turn/start').input[0].text, 'Begin implementation.');
+  assert.equal(prepared.params('turn/start').collaborationMode.mode, 'default');
+  assert.equal((await run(approved)).params('turn/start'), undefined);
+  const unsupported = await run(approved, { 'thread/prepareApprovedPlan': { error: { code: -32601 } } }, freshSession);
+  assert.equal(unsupported.params('turn/start').input[0].text, 'Implement the plan.\n\nFinal markdown');
+  const failed = await run(approved, { 'thread/prepareApprovedPlan': { error: { message: 'failed' } } }, freshSession);
+  assert.equal(failed.params('turn/start'), undefined);
+  assert.deepEqual(failed.sessions, []);
+
   const compact = await run({ codexCompact: true });
   assert.equal(compact.params('thread/resume').excludeTurns, true);
   assert.deepEqual(compact.params('thread/compact/start'), { threadId: 'T' });
@@ -160,6 +204,19 @@ async function test() {
   assert.equal((await resumed.driver.changeStepSettings({ ...livePersistence, persistenceCeiling: 'full-access' })).ok, false);
   const unavailable = await run(opts, { 'turn/settings/update': { status: 'targetUnavailable' } });
   assert.equal((await unavailable.driver.changeStepSettings(settings)).ok, false);
+  const usage = (run, totalTokens) => run.send('thread/tokenUsage/updated', {
+    turnId: 'one', tokenUsage: { total: { totalTokens } },
+  });
+  usage(approval, 5);
+  const changedSettings = { ...settings, model: { ...model, id: 'codex:next', slug: 'next' } };
+  assert.ok((await approval.driver.changeStepSettings(changedSettings)).ok);
+  usage(approval, 12);
+  usage(approval, 14);
+  assert.deepEqual(approval.stats.at(-1), { modelId: 'codex:next', totalTokens: 14,
+    codexUsageBoundaries: [{ modelId: model.id, totalTokens: 5 }] });
+  assert.equal((await unavailable.driver.changeStepSettings(changedSettings)).ok, false);
+  usage(unavailable, 7);
+  assert.equal(unavailable.stats.at(-1).modelId, model.id);
   approval.send('item/commandExecution/requestApproval', { turnId: 'another', command: 'test' }, 40);
   assert.equal(approval.wire.at(-1).result.decision, 'decline');
   approval.send('item/commandExecution/requestApproval', { turnId: 'one', command: 'test' }, 41);

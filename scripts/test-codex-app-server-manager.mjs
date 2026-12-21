@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { checkDisconnectedCodexTurn } from '../src/main/codex-delivery.js';
 import { createCodexSuggestions } from '../src/main/codex-suggestions.js';
 import { codexSkillCommands, resolveCodexInputs } from '../src/main/codex-inputs.js';
 import { createCodexMcpRuntime } from '../src/main/codex-mcp-runtime.js';
@@ -25,6 +26,32 @@ class FakeChild extends EventEmitter {
     });
     return true;
   }
+}
+
+{
+  const calls = [];
+  let releases = 0;
+  const manager = {
+    snapshot: () => ({ endpoint: 'warm' }),
+    acquire: async () => {
+      const child = new FakeChild();
+      child.stdout = new EventEmitter();
+      child.stdin = { write(line) {
+        const { method, id } = JSON.parse(line);
+        calls.push(method);
+        const result = method === 'thread/turns/list' ? {
+          data: [{ status: 'inProgress', items: [{ type: 'userMessage', clientId: 'receipt' }] }],
+        } : {};
+        if (id) queueMicrotask(() => child.stdout.emit('data', JSON.stringify({ id, result }) + '\n'));
+      } };
+      return { child, persistent: true, endpoint: 'warm', release: () => releases++ };
+    },
+  };
+  const delivery = { threadId: 'T', clientUserMessageId: 'receipt' };
+  assert.match(await checkDisconnectedCodexTurn(manager, 'retired', delivery, '1'), /could not confirm/);
+  assert.match(await checkDisconnectedCodexTurn(manager, 'warm', delivery, '1'), /may still be working/);
+  assert.deepEqual(calls, ['initialize', 'initialized', 'thread/turns/list']);
+  assert.equal(releases, 1);
 }
 
 const createHarness = ({

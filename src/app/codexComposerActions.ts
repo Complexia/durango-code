@@ -5,6 +5,7 @@ import { localCodexSessionId } from '../shared/codex-thread.js';
 import { confirmDialog } from './ConfirmDialog';
 import { parseCodexThreadAction } from './slashCommands';
 import { threadWorkingDir, type ThreadTurnStartResult } from './threadHelpers';
+import { managedThreadDurangoWorkspace } from './durangoWorkspace';
 import { withThreadStartReservation } from './turnStart';
 
 export const codexThreadAction = async (thread: Thread, name: 'memories' | 'terminals' | 'search' | 'voice', argument: string) => {
@@ -102,6 +103,35 @@ export const branchCodexThread = async (
       toast.error(started.error ?? 'Could not start side chat.');
     }
   }
+};
+
+// Start from the finalized plan item only. The surrounding assistant message
+// may contain progress, questions or unrelated discussion.
+export const implementCodexPlan = async (
+  sourceId: string,
+  start: (id: string, markdown: string) => Promise<ThreadTurnStartResult>,
+) => {
+  const state = useOrionStore.getState();
+  const source = state.threads.find(t => t.id === sourceId);
+  const last = state.transcripts[sourceId]?.messages.findLast(m => m.kind === 'agent-run');
+  if (!source?.codexPlanMode || source.remote || source.subagent || source.status === 'running' ||
+      !source.modelId?.startsWith('codex:') || last?.status !== 'done' || !last.codexPlan ||
+      !last.codexPlanMarkdown?.trim()) {
+    throw new Error('Finish a local Codex plan before implementing it in a new thread.');
+  }
+  // A fresh session can start inside a workspace adopted mid-conversation.
+  const workspace = managedThreadDurangoWorkspace(source) ?? source.durangoWorkspace;
+  const id = state.createThread(source.projectId, `Implement · ${source.title}`, {
+    modelId: source.modelId, accessMode: source.accessMode,
+    durangoWorkspace: workspace ? { ...workspace, adopted: undefined } : workspace,
+  });
+  state.updateThread(id, {
+    sourceTarget: source.sourceTarget,
+    codexReasoningEffort: source.codexReasoningEffort === 'persistent' ? undefined : source.codexReasoningEffort,
+    codexServiceTier: source.codexServiceTier,
+  });
+  const result = await start(id, last.codexPlanMarkdown);
+  if (!result.ok) throw new Error(result.error || 'Could not start implementation.');
 };
 
 export const newCodexWorkspace = async (

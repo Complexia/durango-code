@@ -34,6 +34,7 @@ import { getProtectedAntigravitySessionIds } from '../../antigravity-storage-hel
 import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations, removeAntigravitySessionFiles } from '../antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from '../antigravity-skills.js';
 import { listSkills } from '../skills.js';
+import { checkDisconnectedCodexTurn } from '../codex-delivery.js';
 import { withCodexClient } from '../codex-mcp-runtime.js';
 import { codexSkillCommands } from '../codex-inputs.js';
 import { createCodexSuggestions } from '../codex-suggestions.js';
@@ -1151,6 +1152,12 @@ export function registerAgentTurnIpc({
         if (model.providerId === 'antigravity' && !persistentAntigravity) {
           await acpDriver?.closeSession?.().catch(() => {});
         }
+        const delivery = !wasStopped && !fatalError && finalExitCode !== 0 && acpDriver?.pendingDelivery?.();
+        if (delivery) {
+          fatalError = await checkDisconnectedCodexTurn(
+            codexAppServerManager, codexAppServerLease?.endpoint, delivery, app.getVersion()
+          );
+        }
         await acpDriver?.dispose?.();
         // Persistent Antigravity sessions stay warm across clean turns and own
         // their MCP bridge lease; error/stop/broken turns tear the process down.
@@ -1961,7 +1968,7 @@ export function registerAgentTurnIpc({
                 onCheckpoint: checkpoint => { codexCheckpoint = checkpoint; },
                 onRateLimits: recordCodexLimitUpdate,
                 onPlan: (text, streamed) => emitAgentEvent(event.sender, {
-                  runId, threadId: input.threadId, type: 'codexPlan',
+                  runId, threadId: input.threadId, type: 'codexPlan', planMarkdown: text,
                   ...(streamed && text ? { planRevision: { streamed, text } } : {}),
                 }),
                 onSubagent: receiveCodexSubagentMetadata,
@@ -2126,6 +2133,16 @@ export function registerAgentTurnIpc({
         void finalizeRun(1, { wasStopped });
       });
 
+      const finishProcess = (exitCode, wasStopped) => {
+        // Both a clean socket close and an exit with inherited pipes can
+        // arrive without a terminal turn event.
+        const disconnected = useCodexAppServer && !wasStopped && !turnCompleted;
+        if (disconnected && !fatalError && !acpDriver?.pendingDelivery?.()) {
+          fatalError = 'Codex disconnected before the turn finished. Check the conversation before sending again.';
+        }
+        return finalizeRun(disconnected ? 1 : exitCode, { wasStopped });
+      };
+
       // 'close' waits for the stdio pipes to drain, not just process exit. An
       // agent-spawned background process (e.g. a dev server left running for
       // the user) inherits those pipes and can hold them open forever, so
@@ -2134,9 +2151,7 @@ export function registerAgentTurnIpc({
         if (finalized || exitFallbackTimer) return;
         exitFallbackTimer = setTimeout(() => {
           exitFallbackTimer = null;
-          finalizeRun(exitCode ?? (signal ? 1 : 0), {
-            wasStopped: stoppedAgentRuns.has(runId),
-          });
+          void finishProcess(exitCode ?? (signal ? 1 : 0), stoppedAgentRuns.has(runId));
         }, 2000);
       });
 
@@ -2213,7 +2228,7 @@ export function registerAgentTurnIpc({
           return;
         }
 
-        await finalizeRun(exitCode, { wasStopped });
+        await finishProcess(exitCode, wasStopped);
       });
       }
 

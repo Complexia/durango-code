@@ -25,6 +25,12 @@ try {
     }
   }
   const fields = {
+    ThreadPrepareApprovedPlanParams: ['threadId', 'markdown'],
+    ThreadPrepareApprovedPlanResponse: ['prompt'],
+    ThreadTurnsListParams: ['threadId', 'itemsView', 'limit', 'sortDirection', 'deferImages'],
+    ThreadListTurn: ['id', 'status', 'items'],
+    ThreadListItem: ['clientId'],
+    TurnSettingsUpdateResponse: ['status'],
     ThreadResumeParams: ['threadId', 'excludeTurns'],
     ThreadRevertParams: ['threadId', 'beforeTurnId'],
     ThreadForkParams: ['threadId', 'ephemeral', 'lastTurnId', 'excludeTurns'],
