@@ -1113,6 +1113,8 @@ export type RemoteAntigravityHealth = {
   checkedAt: string | null;
 };
 
+export type HandoverSourceSync = { root: string; initialCommit: boolean };
+
 /** A paired host this machine can control. */
 export type RemoteMachineEntry = {
   id: string;
@@ -3080,7 +3082,7 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       signOutAccount: () => Promise<OrionAccountState>;
       getCloudState: (projectPath: string) => Promise<OrionCloudState>;
-      publishToCloud: (input: { projectPath: string; name?: string }) => Promise<OrionCloudPushResult>;
+      publishToCloud: (input: { projectPath: string; name?: string; handoverSync?: HandoverSourceSync }) => Promise<OrionCloudPushResult>;
       pullFromCloud: (projectPath: string) => Promise<OrionCloudPullResult>;
       deployToCloud: (projectPath: string) => Promise<OrionCloudDeployResult>;
       getCloudAppState: (projectPath: string) => Promise<OrionCloudAppStateResult>;
@@ -3862,7 +3864,7 @@ type OrionCodexBrowserIntegrationStatus = {
       remoteResolveProject: (input: {
         machineId: string;
         project: { id: string; name: string; path: string } | null;
-      }) => Promise<{ ok: boolean; projectId?: string; projectName?: string; error?: string }>;
+      }) => Promise<{ ok: boolean; projectId?: string; projectName?: string; sourceSync?: HandoverSourceSync; error?: string }>;
       remoteListThreads: (input: {
         machineId: string;
       }) => Promise<{ ok: boolean; threads?: RemoteListedThread[]; error?: string }>;
@@ -3913,6 +3915,7 @@ type OrionCodexBrowserIntegrationStatus = {
         ok: boolean;
         projectId?: string;
         projectName?: string;
+        sourceSync?: HandoverSourceSync;
         isDurangoRepo?: boolean;
         isGitRepo?: boolean;
         dirty?: boolean;

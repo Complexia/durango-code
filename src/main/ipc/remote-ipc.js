@@ -1,8 +1,9 @@
 import { ipcMain } from 'electron';
 import path from 'node:path';
+import fs from 'node:fs/promises';
 import { verifyPendingSourceTarget } from '../source-branches.js';
 import { getCloudRepoLink } from '../../cloud-sync.js';
-import { getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
+import { commandSucceeds, getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
 import { readThreadsIndex } from '../thread-storage.js';
 import {
   createDurangoWorkspace,
@@ -162,7 +163,7 @@ export function registerRemoteIpc({
 
   // Where a thread started here runs on a paired machine: its project's Durango
   // Source repository there (cloned if that machine lacks it), else a project
-  // of the same name or folder, else nothing (the user adds it there first).
+  // of the same name or folder, else offer to sync the local repository.
   // "No project" threads use that machine's No project scratch.
   const REMOTE_NO_PROJECT_ID = 'orion:no-project';
   const resolveRemoteProject = async ({ machineId, project } = {}) => {
@@ -175,6 +176,9 @@ export function registerRemoteIpc({
     const snapshot = await fetchRemoteSnapshot({ machineId: targetMachineId });
     if (!snapshot.ok) return { ok: false, error: snapshot.error ?? 'Could not reach that machine.' };
     const hostProjects = (snapshot.snapshot?.projects ?? []).filter((candidate) => candidate.id !== REMOTE_NO_PROJECT_ID);
+    // Explicit starts and handovers must see a new link immediately, even
+    // when a background thread listing recently cached a missing repo.
+    repoIdCache.delete(localPath);
     const repoId = localPath ? await repoIdForPath(localPath) : null;
     // The same Durango Source repository, already there.
     const sameRepo = repoId ? hostProjects.find((candidate) => candidate.repoId === repoId) : null;
@@ -195,8 +199,14 @@ export function registerRemoteIpc({
       if (!sameName) return { ok: false, error: checkout.error ?? `Could not set up ${name} on that machine.` };
     }
     if (sameName) return { ok: true, projectId: sameName.id, projectName: sameName.name };
+    const root = localPath && await getGitRoot(localPath).catch(() => fs.realpath(localPath).catch(() => null));
+    const sourceSync = root ? {
+      root,
+      initialCommit: !(await commandSucceeds('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'])),
+    } : undefined;
     return {
       ok: false,
+      sourceSync,
       error: `${name || 'This project'} is not on that machine. Add it there, or publish it to Durango Source so it can be cloned there.`,
     };
   };

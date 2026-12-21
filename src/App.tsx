@@ -262,6 +262,7 @@ import {
   resolvePendingHandoverTarget,
   type PendingHandoverTarget,
 } from './app/threadHandover';
+import { resolveWithSourceSync } from './app/resolveWithSourceSync';
 import { useRemoteThreadSync, type RemoteThreadSync } from './app/useRemoteThreadSync';
 import { preserveCompletedReplyImages } from './app/markdown';
 import { buildPromptWithAttachments, saveFilesAsAttachments } from './app/attachments';
@@ -7961,7 +7962,7 @@ const App: React.FC = () => {
     threadId: string,
     promptText: string,
     attachments: FileAttachment[] = []
-  ): Promise<{ ok: boolean; error?: string }> => {
+  ): Promise<{ ok: boolean; error?: string; cancelled?: boolean }> => {
     const state = useOrionStore.getState();
     const thread = state.threads.find((candidate) => candidate.id === threadId);
     const remote = thread?.remote;
@@ -8058,12 +8059,25 @@ const App: React.FC = () => {
       let hostProjectId = remote.projectId;
       if (!remote.threadId && !hostProjectId) {
         const project = findProjectById(state, thread.projectId);
-        const resolved = await window.orion.remoteResolveProject({
-          machineId: remote.machineId,
-          project: project ? { id: project.id, name: project.name, path: project.path } : null,
+        const projectRef = project ? { id: project.id, name: project.name, path: project.path } : null;
+        const resolved = await resolveWithSourceSync({
+          localProject: projectRef,
+          machineName: remote.machineName,
+          handover: false,
+          resolve: () => window.orion?.remoteResolveProject({ machineId: remote.machineId, project: projectRef }),
+          isCurrent: () => {
+            const current = findThread(useOrionStore.getState().threads, threadId);
+            return (
+              !stopRemoteAfterStartRef.current.has(threadId) &&
+              current?.remote?.machineId === remote.machineId &&
+              !current.remote.threadId &&
+              current.projectId === thread.projectId
+            );
+          },
         });
         if (!resolved?.ok || !resolved.projectId) {
           dropUserMessage();
+          if (resolved?.cancelled) return { ok: false, cancelled: true };
           return { ok: false, error: resolved?.error ?? `Could not reach ${remote.machineName}.` };
         }
         hostProjectId = resolved.projectId;
@@ -8265,11 +8279,23 @@ const App: React.FC = () => {
 
       // Preflight BEFORE stopping a running turn so missing projects or dirty
       // non-Durango targets fail fast without interrupting active work.
-      const preflight = await window.orion?.remoteHandoverPreflight?.({
-        targetMachineId,
-        project: projectRef,
-        hasGitChanges: Boolean(projectRef),
+      const preflight = await resolveWithSourceSync({
+        // A mirror's local project may only match by name. Never publish it
+        // on behalf of a different source machine.
+        localProject: sourceRemote ? null : projectRef,
+        machineName: targetLabel,
+        handover: true,
+        resolve: () => window.orion?.remoteHandoverPreflight?.({
+          targetMachineId,
+          project: projectRef,
+          hasGitChanges: Boolean(projectRef),
+        }),
+        isCurrent: () => {
+          const current = findThread(useOrionStore.getState().threads, threadId);
+          return Boolean(current && !current.remote && current.projectId === thread.projectId);
+        },
       });
+      if (preflight?.cancelled) return { ok: false };
       if (!preflight?.ok) {
         const error = preflight?.error ?? `Could not reach ${targetLabel}.`;
         toast.error(`Could not move thread to ${targetLabel}`, { description: error });
@@ -8864,7 +8890,7 @@ const App: React.FC = () => {
       composerDraft.flush();
       if (!result.ok) {
         restoreComposerDraft(submittedThreadId, draftText, draftAttachments);
-        toast.error(result.error ?? `${machineName} could not start the agent.`);
+        if (!result.cancelled) toast.error(result.error ?? `${machineName} could not start the agent.`);
       }
       return;
     }

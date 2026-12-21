@@ -5,7 +5,7 @@ import { clearCloudRepoLink, createCloudRepo, deployApp, findOwnedCloudRepo, get
 import { commandSucceeds, getCurrentGitBranch, getGitRoot, getGitStateForPath, readGitStatusEntries } from '../git-utils.js';
 import { execFileAsync } from '../shell-env.js';
 import { externalWebUrl, openExternalWebUrl } from '../linked-navigation.js';
-import { configureOrionSourceControl, ensureBaselineGitignore, inspectSourceControl, isEquivalentOrionGitRemote, isOrionRepoRemoteUrl, canReuseLinkedCloudRepo, parseNamedGitRefs, planGithubRefImport, pushSourceControl, runAuthenticatedGit, sanitizeRepositoryName, shouldReconcileDefaultBranch, shouldMirrorGithubLocally, switchSourceControlToOrion } from '../source-control.js';
+import { configureOrionSourceControl, ensureBaselineGitignore, ensureGitRepository, inspectSourceControl, isEquivalentOrionGitRemote, isOrionRepoRemoteUrl, canReuseLinkedCloudRepo, parseNamedGitRefs, planGithubRefImport, pushSourceControl, runAuthenticatedGit, sanitizeRepositoryName, shouldReconcileDefaultBranch, shouldMirrorGithubLocally, switchSourceControlToOrion } from '../source-control.js';
 
 export function registerCloudIpc({
   getDurangoWebUrl,
@@ -657,8 +657,17 @@ export function registerCloudIpc({
         return { ok: false, error: 'Sign in to your Durango account to publish.', needsAuth: true };
       }
 
+      const consent = input.handoverSync;
+      const changed = { ok: false, error: 'The repository changed. Try again.' };
+      // Bind any initialization and upload to the folder shown in the modal.
+      if (consent?.initialCommit && await fs.realpath(projectPath) === consent.root) {
+        await ensureGitRepository(consent.root);
+      }
       const gitRoot = await getGitRoot(projectPath);
+      if (consent && gitRoot !== consent.root) return changed;
       const existing = await getCloudRepoLink(gitRoot);
+      if (consent && existing) return changed;
+      if (consent?.initialCommit) await ensureInitialSourceControlCommit(gitRoot, session);
       if (existing) {
         // Already linked — publishing again just means updating the cloud copy.
         try {
