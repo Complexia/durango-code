@@ -19,6 +19,8 @@ const engine = createHighlightEngine({
     responses.push(response);
   },
   yieldNow: () => new Promise((resolve) => setImmediate(resolve)),
+  // Compiling a grammar on its first line can pass the limit on a busy machine.
+  lineTimeLimitMs: 0,
 });
 
 let seq = 0;

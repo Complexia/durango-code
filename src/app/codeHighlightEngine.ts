@@ -130,6 +130,8 @@ export type EngineDeps = {
   /** Lets queued messages in between steps. */
   yieldNow: () => Promise<void>;
   now?: () => number;
+  /** Overrides how long Shiki spends on one line, 500 ms, before it leaves the rest plain. 0 is no limit. */
+  lineTimeLimitMs?: number;
 };
 
 export const createHighlightEngine = (deps: EngineDeps) => {
@@ -269,6 +271,7 @@ export const createHighlightEngine = (deps: EngineDeps) => {
           theme: THEME,
           grammarState: session.state,
           tokenizeMaxLineLength: MAX_LINE_LENGTH,
+          ...(deps.lineTimeLimitMs === undefined ? {} : { tokenizeTimeLimit: deps.lineTimeLimitMs }),
         });
         // Lines are taken until the run budget; past it the session stops
         // (its grammar state no longer matters) and only taken lines count.

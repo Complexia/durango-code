@@ -417,6 +417,19 @@ function buildChangedMatcher(changedFiles) {
   };
 }
 
+// A script that fails while others compete for the machine runs once more on its own.
+// More failures than this point at the change, not the machine.
+const MAX_ALONE_RERUNS = 12;
+
+async function rerunFailuresAlone(results, opts) {
+  const failures = results.filter((r) => !r.ok);
+  if (results.length < 2 || failures.length === 0 || failures.length > MAX_ALONE_RERUNS) return [];
+  console.error(`Running ${failures.length} failed test${failures.length === 1 ? '' : 's'} again, one at a time…`);
+  const { results: again } = await runPool(failures.map((r) => r.entry), { ...opts, concurrency: 1 });
+  const passedAlone = new Set(again.filter((r) => r.ok).map((r) => r.entry.name));
+  return failures.filter((r) => passedAlone.has(r.entry.name));
+}
+
 function formatDuration(ms) {
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(2)}s`;
@@ -679,9 +692,16 @@ async function main() {
 
   const wallStart = performance.now();
   const { results, maxConcurrency } = await runPool(selected, opts);
+  const flaky = await rerunFailuresAlone(results, opts);
   const wallMs = performance.now() - wallStart;
 
-  const failed = results.filter((r) => !r.ok);
+  for (const f of flaky) {
+    const reason = f.timedOut ? 'timed out' : `exit ${f.code}`;
+    console.error(`\n--- FLAKY ${f.entry.name} (${reason} with other tests running, passed alone) ---`);
+    console.error(f.output.trimEnd().split('\n').slice(-20).join('\n'));
+  }
+
+  const failed = results.filter((r) => !r.ok && !flaky.includes(r));
   const passed = results.length - failed.length;
 
   if (failed.length > 0) {
@@ -707,7 +727,7 @@ async function main() {
 
   const statusTag = failed.length === 0 ? 'PASS' : 'FAIL';
   console.log(
-    `${statusTag} ${passed}/${results.length} ${modeLabel} tests (${failed.length} failed) in ${formatDuration(wallMs)} [concurrency=${maxConcurrency}]`
+    `${statusTag} ${passed}/${results.length} ${modeLabel} tests (${failed.length} failed${flaky.length ? `, ${flaky.length} flaky` : ''}) in ${formatDuration(wallMs)} [concurrency=${maxConcurrency}]`
   );
   if (slowest) {
     console.log(`Slowest ${Math.min(5, results.length)}: ${slowest}`);

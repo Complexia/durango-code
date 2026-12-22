@@ -671,7 +671,9 @@ try {
       const watchedDir = path.join(skillsDirectory(), 'watcher-probe');
       await fs.mkdir(watchedDir, { recursive: true });
       await fs.writeFile(path.join(watchedDir, 'SKILL.md'), '---\nname: watcher-probe\n---\nhello\n');
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      // File events arrive late on a busy machine.
+      const deadline = Date.now() + 10_000;
+      while (changeCount === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
       assert.ok(changeCount >= 1, `expected watcher onChange to fire at least once, got ${changeCount}`);
     } finally {
       watcher.stop();

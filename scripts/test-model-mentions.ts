@@ -69,11 +69,20 @@ assert.deepEqual(real('ask Muse Spark 1.3'), ['muse:muse-spark-1.3']);
 assert.deepEqual(real('use gpt-6-sol'), ['codex:gpt-6-sol']);
 assert.deepEqual(real('use codex gpt-6.1-sol'), ['codex:gpt-6.1-sol'], 'the provider picks among same-named models');
 
-// Long pasted text parses quickly.
-const started = performance.now();
-parseModelMentions('Grok 4.7 Fast\n'.repeat(20000), fallbackAgentModels);
-const elapsed = performance.now() - started;
-assert.ok(elapsed < 2500, `parsing 280 KB took ${Math.round(elapsed)} ms`);
+// Long pasted text parses in linear time. Comparing sizes gives the same answer on a busy machine,
+// where a fixed limit in milliseconds does not. Quadratic work would take 64 times as long.
+const parseTime = (lines: number) => {
+  const text = 'Grok 4.7 Fast\n'.repeat(lines);
+  const runs = [0, 1, 2].map(() => {
+    const started = performance.now();
+    parseModelMentions(text, fallbackAgentModels);
+    return performance.now() - started;
+  });
+  return Math.min(...runs);
+};
+parseTime(500); // warm up
+const [short, long] = [parseTime(1000), parseTime(8000)];
+assert.ok(long < short * 24, `8 times the text took ${(long / short).toFixed(1)} times as long`);
 
 const context = buildModelMentionsContext(parseModelMentions('@grok-4.7 and gpt-6-sol', models));
 assert.match(context, /spawn_subagent/);

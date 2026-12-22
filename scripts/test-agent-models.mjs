@@ -858,8 +858,12 @@ assert.deepEqual(
     antigravityFallbackModels.map((m) => m.slug),
     'empty signed-out discovery after clearing must stay on the fallback catalog'
   );
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  const savedAfterClear = JSON.parse(await readFile(cacheFile, 'utf8'));
+  let savedAfterClear;
+  const clearDeadline = Date.now() + 10_000;
+  do {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    savedAfterClear = JSON.parse(await readFile(cacheFile, 'utf8').catch(() => '{"providers":{"antigravity":{}}}'));
+  } while ('antigravity' in savedAfterClear.providers && Date.now() < clearDeadline);
   assert.equal(
     'antigravity' in savedAfterClear.providers,
     false,

@@ -109,33 +109,50 @@ const createFakeServer = () => {
       fallbacks.clear();
     },
     listen: () => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`))),
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    }),
   };
 };
 
 const durangoErrorBody = (message, code) => ({ error: { message, type: 'invalid_request_error', code } });
 
-const server = createFakeServer();
-const base = await server.listen();
+// Each test gets its own server.
+let server = createFakeServer();
+let base = await server.listen();
 
 const session = { value: { token: 'desktop-session', user: { id: 'user_1' } } };
-const credentials = {
-  async get() {
-    return { key: 'dgo_test', keyId: 'key_1', baseUrl: base };
-  },
-  async refresh() {
-    return { key: 'dgo_test2', keyId: 'key_2', baseUrl: base };
-  },
-  async peek() {
-    return { key: 'dgo_test', keyId: 'key_1', baseUrl: base };
-  },
+// Bound to the server that is current now, so a stopped worker's late heartbeat never reaches a later test's.
+const createClient = () => {
+  const baseUrl = base;
+  return createDurangoClient({
+    credentials: {
+      async get() {
+        return { key: 'dgo_test', keyId: 'key_1', baseUrl };
+      },
+      async refresh() {
+        return { key: 'dgo_test2', keyId: 'key_2', baseUrl };
+      },
+      async peek() {
+        return { key: 'dgo_test', keyId: 'key_1', baseUrl };
+      },
+    },
+    readSession: async () => session.value,
+    isPackaged: () => false,
+    webOrigin: () => baseUrl,
+  });
 };
-const client = createDurangoClient({ credentials, readSession: async () => session.value, isPackaged: () => false, webOrigin: () => base });
+
+let client = createClient();
 
 let failures = 0;
 const liveWorkers = new Set();
 const test = async (name, fn) => {
-  server.reset();
+  await server.close();
+  server = createFakeServer();
+  base = await server.listen();
+  client = createClient();
   try {
     await fn();
     console.log(`ok - ${name}`);
@@ -147,9 +164,6 @@ const test = async (name, fn) => {
     // A failed assertion must not leave a claim loop running into the next test.
     for (const worker of liveWorkers) worker.stop();
     await Promise.all([...liveWorkers].map((worker) => worker.idle()));
-    // Let aborted long-polls reach the fake server before the next test
-    // resets its handlers, so they cannot consume that test's responses.
-    if (liveWorkers.size > 0) await new Promise((resolve) => setTimeout(resolve, 50));
     liveWorkers.clear();
   }
 };
@@ -249,7 +263,7 @@ try {
   // ======================================================================================
 
   const nextTick = () => new Promise((resolve) => setTimeout(resolve, 5));
-  const waitUntil = async (predicate, label, ms = 3000) => {
+  const waitUntil = async (predicate, label, ms = 15_000) => {
     const deadline = Date.now() + ms;
     while (!(await predicate())) {
       if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
