@@ -225,7 +225,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_open',
     description:
-      "Open a page in Durango Code's built-in browser (`target: \"builtin\"`, default — a panel beside the chat for local dev servers and public previews) or in the user's signed-in Chrome (`target: \"chrome\"`, via the Durango Chrome Extension — for anything behind a login). Reuses your current tab on that target unless `new_tab` is true or you have none. Returns the tab id and an inline snapshot (pass `mode: \"text\"`, `interactive_only: true`, `query`, `max_chars`, or `snapshot: false` to keep replies compact).",
+      "Open a page in Durango Code's built-in browser (`target: \"builtin\"`, default — a panel beside the chat for local dev servers and public previews) or in the user's signed-in Chrome (`target: \"chrome\"`, via the Durango Chrome Extension). Reuses your current tab on that target unless `new_tab` is true or you have none. Returns the tab id and an inline snapshot (pass `mode: \"text\"`, `interactive_only: true`, `query`, `max_chars`, or `snapshot: false` to keep replies compact).",
     inputSchema: {
       type: 'object',
       properties: {
@@ -998,16 +998,14 @@ export const browserMcpToolDefinitions = (accessMode) =>
     ...(tool.readOnly ? { annotations: { readOnlyHint: true } } : {}),
   }));
 
-// Without the user's Chrome, the built-in browser is the only way in: the
-// user signs in there themselves through the panel's Take over / Hand back.
+// Sign-in help for pages opened without a Chrome connection.
 const SIGNIN_STEP_JS =
   "sign in yourself if you have the credentials (the user gave them, or they are in the project's env or vault); otherwise ask the user with request_user_action to sign in to that site in the built-in browser panel (Take over on your tab, sign in, Hand back), then end your turn or work on something else, and when told it is done take a new snapshot and continue";
 
 /**
  * Prompt tips for the built-in browser. `signedInBrowser` names the tools that
  * reach the user's own signed-in Chrome in this session (null when none), so
- * the model routes anything behind a login there instead of asking the user to
- * sign in to the built-in browser. How the tools work (refs, snapshots,
+ * the model can handle sign-in pages. How the tools work (refs, snapshots,
  * untrusted pages, take-over, tabs) is in their descriptions and results.
  */
 export const builtinBrowserTips = (signedInBrowser = null) =>
@@ -1015,8 +1013,8 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     '# Built-in browser (Durango Code)',
     "Durango Code's built-in browser panel (mcp__orion__browser_*, the user can watch and take over) has none of the user's logins: use it for local dev servers, app previews and public pages.",
     signedInBrowser
-      ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
-      : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
+      ? `- If a built-in tab hits a sign-in page, continue in Chrome using ${signedInBrowser}. Never ask the user to sign in inside the built-in browser.`
+      : `- This session cannot reach the user's signed-in Chrome. The built-in browser starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
     '- Prefer one `browser_batch` over separate calls for multi-step flows, and `browser_repl` for loops or branching. Open, navigate and click already return a page outline, so skip follow-up snapshots. Read data-heavy pages through `browser_network({ json_only: true })` instead of scraping tables.',
     `- Close tabs you opened with browser_close when you are done (built-in tabs also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use; Chrome tabs stay open across turns so the user can finish CAPTCHAs, logins, or forms).`,
   ].join('\n');
@@ -1032,7 +1030,7 @@ export const signedInBrowserFor = (mode) =>
   mode === 'dual'
     ? 'browser_open({ url, target: "chrome" }) via Durango or cua_repl with Chrome via ChatGPT. Check browser_status and keep each tab with the extension that opened it'
     : mode === 'durango-chrome'
-      ? 'browser_open({ url, target: "chrome" }) via the Durango Chrome Extension (use target: "chrome" for anything behind a login, and target: "builtin" for local dev servers and public previews)'
+      ? 'browser_open({ url, target: "chrome" }) via the Durango Chrome Extension (target: "builtin" opens the preview panel)'
       : mode === 'chrome'
         ? 'Claude in Chrome (the mcp__claude-in-chrome__* tools)'
         : mode === 'external'

@@ -275,8 +275,8 @@ try {
   assert.equal(signedInBrowserFor('builtin'), null);
   assert.match(signedInBrowserFor('chrome'), /mcp__claude-in-chrome__/);
   assert.match(signedInBrowserFor('external'), /environment note/);
-  // Prompt routing: logins go to the user's Chrome.
-  assert.match(builtinBrowserTips(signedInBrowserFor('chrome')), /Cloudflare[\s\S]*mcp__claude-in-chrome__[\s\S]*Never ask the user to sign in inside the built-in browser/);
+  // A sign-in page can still direct the agent to the connected browser.
+  assert.match(builtinBrowserTips(signedInBrowserFor('chrome')), /sign-in page[\s\S]*mcp__claude-in-chrome__[\s\S]*Never ask the user to sign in inside the built-in browser/);
   assert.match(builtinBrowserTips(null), /cannot reach the user's signed-in Chrome[\s\S]*request_user_action to sign in to that site in the built-in browser panel \(Take over/);
   assert.match(builtinBrowserTips(null), /sign in yourself if you have the credentials/);
   for (const tips of [builtinBrowserTips(null), builtinBrowserTips(signedInBrowserFor('chrome'))]) {

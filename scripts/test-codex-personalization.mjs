@@ -121,8 +121,10 @@ const extensionNote = codexBrowserEnvironmentNote({ browserUseMode: 'extension' 
 assert.match(extensionNote, /ChatGPT Chrome extension/);
 assert.match(extensionNote, /cua_repl/);
 assert.match(extensionNote, /skill actually listed in this session/);
-// With the built-in browser: signed-in Chrome for logins, built-in for the rest.
-assert.match(extensionNote, /signed-in Chrome for anything that needs their accounts[\s\S]*Cloudflare/);
+// Browser availability should not steer all account operations to Chrome.
+for (const note of [dualNote, dualNoHost, extensionNote, codexBrowserEnvironmentNote({ browserUseMode: 'mcp' }, 'full-access')]) {
+  assert.doesNotMatch(note, /Cloudflare|Vercel|anything that needs|Chrome for accounts/i);
+}
 assert.match(extensionNote, /browser_\* tools of the orion MCP server[\s\S]*never ask the user to sign in there/);
 assert.match(extensionNote, /request_user_action to choose Your Chrome .*Durango Extension/);
 assert.match(codexBrowserEnvironmentNote({}, 'full-access'), /request_user_action to sign in to that site in the built-in browser panel/);

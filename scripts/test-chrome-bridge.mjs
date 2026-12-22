@@ -3517,11 +3517,12 @@ try {
     assert.match(durangoSignedIn, /target: "chrome"/);
     assert.match(durangoSignedIn, /target: "builtin"/);
     const tips = builtinBrowserTips(durangoSignedIn);
-    assert.match(tips, /Cloudflare/);
+    assert.doesNotMatch(tips, /Cloudflare|Vercel|anything that needs|anything behind a login/i);
     assert.match(tips, /target: "chrome"/);
     assert.match(tips, /target: "builtin"/);
 
     const codexDurangoNote = codexBrowserEnvironmentNote({ browserUseMode: 'durango-chrome' }, 'full-access');
+    assert.doesNotMatch(codexDurangoNote, /Cloudflare|Vercel|anything that needs/i);
     assert.match(codexDurangoNote, /target: "chrome"/);
     assert.match(codexDurangoNote, /target: "builtin"/);
     assert.deepEqual(codexBrowserMcpConfig({ browserUseMode: 'durango-chrome' }, 'full-access', 'test'), {});
