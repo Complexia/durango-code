@@ -349,6 +349,7 @@ export function useAppLifecycleAndAuth({
   storeHydratedRef.current = storeHydrated;
   const accountBusyRef = useRef(accountBusy);
   accountBusyRef.current = accountBusy;
+  const accountSignInPendingRef = useRef(false);
 
   useEffect(() => {
     let mounted = true;
@@ -382,8 +383,11 @@ export function useAppLifecycleAndAuth({
       const authChanged = lastAuthenticated !== null && lastAuthenticated !== state.authenticated;
       const transitionedToSignedIn =
         state.authenticated === true &&
-        (lastAuthenticated === false || (lastAuthenticated === null && accountBusyRef.current));
+        (lastAuthenticated === false ||
+          (lastAuthenticated === null &&
+            (accountBusyRef.current || accountSignInPendingRef.current)));
       lastAuthenticated = state.authenticated;
+      accountSignInPendingRef.current = false;
       setAccountState(state);
       setAccountLoading(false);
       setAccountBusy(false);
@@ -755,12 +759,15 @@ export function useAppLifecycleAndAuth({
       const result = await window.orion.startAccountAuth();
       if (!result.ok) {
         toast.error(result.error ?? 'Could not start Durango sign-in');
-        setAccountBusy(false);
       } else {
+        accountSignInPendingRef.current = true;
         toast.info('Continue sign in in your browser');
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Could not start Durango sign-in');
+    } finally {
+      // Browser handoff is one-way; never leave sign-in stuck on "Opening..."
+      // if the user closes the tab, cancels, or hits a browser error and retries.
       setAccountBusy(false);
     }
   }, [accountBusy]);
