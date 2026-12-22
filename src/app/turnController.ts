@@ -11,6 +11,7 @@ import {
   flushOrionThreadsSave,
   isNoProjectId,
   STEERED_RUN_CAPTION,
+  type AgentActivity,
   type FileAttachment,
   type Message,
   type Thread,
@@ -44,6 +45,7 @@ import type { RemoteThreadSync } from './useRemoteThreadSync';
 export type RunOutputMessageEntry = { threadId: string; messageId: string; modelId?: string };
 
 export type PreparedSteeredMessage = {
+  questionAnswers?: AgentActivity['questionAnswers'];
   clientUserMessageId?: string;
   userContent: string;
   turnAttachments: FileAttachment[];
@@ -61,6 +63,7 @@ export interface RecordSteeredMessageDeps {
     threadId: string,
     updater: (transcript: ThreadTranscript) => ThreadTranscript
   ) => void;
+  addActivityToThreadMessage: (threadId: string, messageId: string, activity: Omit<AgentActivity, 'id' | 'ts'>) => void;
   addMessageToThread: (threadId: string, message: Omit<Message, 'id' | 'ts'>) => string;
   steeredRunCaption?: string;
 }
@@ -95,6 +98,20 @@ export function createRecordSteeredMessage(deps: RecordSteeredMessageDeps) {
     const splitMessage = splitRun
       ? deps.getLoadedMessages(threadId)?.find((message) => message.id === splitRun.messageId)
       : undefined;
+    // An accepted answer belongs at the current text offset. Keep the run,
+    // its live tools and all subsequent output on the same message.
+    const { questionAnswers } = prepared;
+    if (questionAnswers?.length && splitMessage) {
+      deps.addActivityToThreadMessage(threadId, splitMessage.id, {
+        type: 'tool',
+        toolName: 'request_user_input',
+        title: 'Question',
+        status: 'done',
+        questionAnswers,
+        output: questionAnswers.map(({ question, answer }) => `Q: ${question}\nA: ${answer}`).join('\n\n'),
+      });
+      return;
+    }
     const moveSplitMessage =
       !!splitMessage &&
       splitMessage.content.length === 0 &&
@@ -128,6 +145,7 @@ export function createRecordSteeredMessage(deps: RecordSteeredMessageDeps) {
     deps.addMessageToThread(threadId, {
       role: 'user',
       content: prepared.userContent,
+      ...(questionAnswers ? { questionAnswers } : {}),
       ...(prepared.clientUserMessageId ? { steerClientId: prepared.clientUserMessageId } : {}),
       attachments: prepared.turnAttachments,
       steer: true,
@@ -184,7 +202,8 @@ export interface AnswerAsyncQuestionDeps {
     threadId: string,
     promptText: string,
     attachments: FileAttachment[],
-    cancelled: () => boolean
+    cancelled: () => boolean,
+    options: Pick<PreparedSteeredMessage, 'questionAnswers'>
   ) => Promise<unknown>;
 }
 
@@ -201,17 +220,21 @@ export function createAnswerAsyncQuestion(deps: AnswerAsyncQuestionDeps) {
       const sendAnswer = deps.answerCodexQuestions ?? window.orion?.answerCodexQuestions;
       const accepted = await sendAnswer?.(request.runId, request.requestId, answers, text);
       if (cancelled() || !accepted) return false;
+      const questionAnswers = request.questions.map(({ id, question, isSecret }) => ({
+        question, answer: isSecret ? '[redacted]' : answers[id].join(', '),
+      }));
       if (accepted === 'unconfirmed') {
-        useOrionStore.getState().queueMessageToThread(request.threadId, { text, deliveryUnconfirmed: true });
+        useOrionStore.getState().queueMessageToThread(request.threadId, { text, questionAnswers, deliveryUnconfirmed: true });
       } else if (accepted === 'delivered') {
         deps.recordSteeredMessage(request.threadId, request.runId, {
           userContent: text,
+          questionAnswers,
           turnAttachments: [],
         });
       } else {
         // Keep the original cancellation identity through fallback preparation
         // and dispatch. Re-enqueueing here would capture a post-Stop generation.
-        await deps.performSteerWithContent(request.threadId, text, [], cancelled);
+        await deps.performSteerWithContent(request.threadId, text, [], cancelled, { questionAnswers });
       }
       return !cancelled();
     });

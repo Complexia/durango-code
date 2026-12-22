@@ -919,6 +919,7 @@ assert.equal(astraDriver.answerUserInput('question-1', { choice: ['B'] }), true)
 assert.deepEqual(astraWire.at(-1).result, { answers: { choice: { answers: ['B'] } } });
 const codexQaActivity = astraActivities.find((activity) => activity.key === 'question:question-1');
 assert.ok(codexQaActivity, 'sync Codex question answer should emit a Question activity');
+assert.deepEqual(codexQaActivity.questionAnswers, [{ question: 'Which design?', answer: 'B' }]);
 assert.match(codexQaActivity.output ?? '', /Q: Which design\?\nA: B/);
 assert.equal(astraDriver.answerUserInput('question-1', { choice: ['A'] }), false, 'answers cannot replay');
 ask('foreign-question', 'unrelated-thread');

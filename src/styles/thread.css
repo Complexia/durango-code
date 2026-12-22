@@ -805,6 +805,84 @@
   display: contents;
 }
 
+.question-reply {
+  align-self: stretch;
+  min-width: 0;
+}
+
+.question-reply .queued-message-bar > :is(.queued-message-action, .queued-message-badge) {
+  color: var(--text-primary);
+  background: var(--bg-raised);
+  border-color: var(--border-default);
+}
+
+.question-reply .queued-message-action:hover:not(:disabled) {
+  background: var(--bg-elevated);
+}
+
+.answered-questions {
+  margin: 8px 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.answered-questions > button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.answered-questions > button:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.answered-questions > button svg:first-child:not(:last-child) {
+  color: var(--success);
+}
+
+.answered-questions > button svg:last-child {
+  margin-left: auto;
+}
+
+.answered-questions > button[aria-expanded="false"] svg:last-child {
+  transform: rotate(-90deg);
+}
+
+.answered-questions dl {
+  margin: 0 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.answered-questions dl > div {
+  padding: 10px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.answered-questions dt {
+  color: var(--text-secondary);
+}
+
+.answered-questions dd {
+  margin: 3px 0 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 500;
+}
+
 .btw-aside {
   align-self: stretch;
   max-width: 100%;

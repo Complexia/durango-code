@@ -1007,6 +1007,7 @@ const App: React.FC = () => {
           codexPlan?: boolean;
           codexApprovedPlan?: string;
           queuedMessageId?: string;
+          questionAnswers?: Message['questionAnswers'];
           omitUserMessage?: boolean;
           continuation?: boolean;
           humanInput?: boolean;
@@ -5507,6 +5508,7 @@ const App: React.FC = () => {
         codexPlan?: boolean;
         codexApprovedPlan?: string;
         queuedMessageId?: string;
+        questionAnswers?: Message['questionAnswers'];
         omitUserMessage?: boolean;
         continuation?: boolean;
         humanInput?: boolean;
@@ -5806,6 +5808,7 @@ const App: React.FC = () => {
           id: clientUserMessageId,
           role: 'user',
           content: userContent,
+          ...(turnOptions?.questionAnswers ? { questionAnswers: turnOptions.questionAnswers } : {}),
           attachments: turnAttachments,
         });
       }
@@ -6128,6 +6131,7 @@ const App: React.FC = () => {
         codexPlan?: boolean;
         codexApprovedPlan?: string;
         queuedMessageId?: string;
+        questionAnswers?: Message['questionAnswers'];
         omitUserMessage?: boolean;
         continuation?: boolean;
         humanInput?: boolean;
@@ -7505,7 +7509,7 @@ const App: React.FC = () => {
             }
           : next.continuation
             ? { continuation: true, preserveRemoteHop: true }
-            : { queuedMessageId: next.id }
+            : { queuedMessageId: next.id, questionAnswers: next.questionAnswers }
       )
         .then(
           (result) => {
@@ -9328,6 +9332,7 @@ const App: React.FC = () => {
     runOutputMessages,
     getThreads: () => useOrionStore.getState().threads,
     getLoadedMessages: loadedMessages,
+    addActivityToThreadMessage,
     updateThreadMessage,
     updateThread,
     updateThreadTranscript: (threadId, updater) =>
@@ -9346,6 +9351,7 @@ const App: React.FC = () => {
       humanInput = true,
       clientUserMessageId = crypto.randomUUID() as string,
       originalQueue,
+      questionAnswers = originalQueue?.queuedMessages?.find((item) => item.id === clientUserMessageId)?.questionAnswers,
       beforeInject,
       onValidationError,
     }: {
@@ -9359,6 +9365,7 @@ const App: React.FC = () => {
       humanInput?: boolean;
       clientUserMessageId?: string;
       originalQueue?: Thread;
+      questionAnswers?: Message['questionAnswers'];
       /** Last gate before the message goes into the turn (a remote command's claim). */
       beforeInject?: () => Promise<boolean>;
       /** Called when pre-flight validation rejects a steer attachment. */
@@ -9373,6 +9380,7 @@ const App: React.FC = () => {
       const current = findThread(useOrionStore.getState().threads, threadId);
       if (current) updateThread(threadId, queueAfterSteer(current, {
         id: clientUserMessageId, text: promptText, attachments,
+        ...(questionAnswers ? { questionAnswers } : {}),
         ...(unconfirmed ? { deliveryUnconfirmed: true } : {}),
       }, originalQueue));
     };
@@ -9532,6 +9540,7 @@ const App: React.FC = () => {
         addMessageToThread(threadId, {
           role: 'user',
           content: prepared.userContent,
+          ...(questionAnswers ? { questionAnswers } : {}),
           attachments: prepared.turnAttachments,
           steerClientId: clientUserMessageId,
           steer: true,
@@ -9550,7 +9559,7 @@ const App: React.FC = () => {
       }
       return queueForTurnEnd();
     }
-    recordSteeredMessage(threadId, target.runId, { ...prepared, clientUserMessageId });
+    recordSteeredMessage(threadId, target.runId, { ...prepared, clientUserMessageId, questionAnswers });
     return 'steered';
   };
 

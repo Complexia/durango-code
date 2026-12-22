@@ -38,8 +38,8 @@ const source = `
       if (
         activity &&
         typeof activity === 'object' &&
-        typeof activity.key === 'string' &&
-        activity.key.startsWith(SUBAGENT_REPORT_ACTIVITY_PREFIX) &&
+        (activity.questionAnswers?.length ||
+          (typeof activity.key === 'string' && activity.key.startsWith(SUBAGENT_REPORT_ACTIVITY_PREFIX))) &&
         typeof activity.output === 'string'
       ) {
         parts.push(activity.output);

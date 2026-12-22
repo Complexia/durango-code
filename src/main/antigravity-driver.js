@@ -13,7 +13,7 @@ import {
   stringifySummary,
   summarizePlanProgress,
 } from './stream-adapters.js';
-import { formatAnsweredQuestions } from './question-format.js';
+import { answeredQuestionFields } from './question-format.js';
 import { createWorkspaceBoundary } from './workspace-boundary.js';
 import { antigravityToolLabel } from './antigravity-tool-labels.js';
 import {
@@ -592,6 +592,7 @@ export const createAntigravityAcpDriver = ({
     if (state.diff) activity.diff = state.diff;
     const autoReview = serializeAutoReview(state.autoReview);
     if (autoReview) activity.autoReview = autoReview;
+    if (state.questionAnswers) activity.questionAnswers = state.questionAnswers;
     if (state.mcpApp) activity.mcpApp = state.mcpApp;
     return activity;
   };
@@ -1226,8 +1227,8 @@ export const createAntigravityAcpDriver = ({
     }));
 
   const recordAnsweredQuestion = (requestId, questions, resolvedAnswers, preferredToolCallId = null) => {
-    const formatted = formatAnsweredQuestions(questions, resolvedAnswers);
-    if (!formatted) return;
+    const formatted = answeredQuestionFields(questions, resolvedAnswers);
+    if (!formatted.output) return;
     let targetTool =
       typeof preferredToolCallId === 'string' && preferredToolCallId ? toolCalls.get(preferredToolCallId) : null;
     if (!targetTool) {
@@ -1240,8 +1241,9 @@ export const createAntigravityAcpDriver = ({
         null;
     }
     if (targetTool) {
-      targetTool.recordedUserAnswers = formatted;
-      targetTool.output = formatted;
+      targetTool.recordedUserAnswers = formatted.output;
+      targetTool.questionAnswers = formatted.questionAnswers;
+      targetTool.output = formatted.output;
       targetTool.lastActivityAt = Date.now();
       emitToolActivity(targetTool, true);
       return;
@@ -1254,7 +1256,7 @@ export const createAntigravityAcpDriver = ({
       title: 'Question',
       ...(questions?.[0]?.question ? { detail: stringifySummary(questions[0].question, 160) } : {}),
       status: 'done',
-      output: formatted,
+      ...formatted,
     });
   };
 

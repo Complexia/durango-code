@@ -9,6 +9,7 @@ import {
   formatImageValidationFailure,
   readBoundedFile,
 } from './image-validation.js';
+import { answeredQuestionFields } from './question-format.js';
 import { emitAgentEvent } from './events.js';
 import { snapShotOutlinePromptText } from './snapshot-format.js';
 import { approvalView } from './approval-explainer.js';
@@ -130,9 +131,9 @@ export const claudeNoticeActivity = (message) => {
 // navigation, but Stop, interruption, and session replacement cancel them.
 export const createClaudeInputRequests = (session) => {
   const pending = new Map();
-  const notify = (runId) => {
+  const notify = (runId, event = { type: 'user-input' }) => {
     try {
-      emitAgentEvent(session.sender, { runId, threadId: session.threadId, type: 'user-input' });
+      emitAgentEvent(session.sender, { runId, threadId: session.threadId, ...event });
     } catch {
       // A closing window must not break SDK settlement. A reopened renderer
       // fetches pending requests from the live session again.
@@ -162,7 +163,7 @@ export const createClaudeInputRequests = (session) => {
       pending.set(requestId, {
         view: { providerId: 'claude', runId, requestId, threadId: session.threadId, questions, ...extra },
         mainLoop: !agentId,
-        answer: (answers) => settle(resolveAnswer(answers)), abort,
+        answer: (answers) => settle(resolveAnswer(answers, runId, requestId)), abort,
       });
       signal?.addEventListener('abort', abort, { once: true });
       notify(runId);
@@ -203,11 +204,22 @@ export const createClaudeInputRequests = (session) => {
           multiSelect: q.multiSelect === true,
           options: Array.isArray(q.options) ? q.options : [],
         }));
-        return request(questions, options.signal, (answers) => ({
-          behavior: 'allow', updatedInput: { ...input, answers: Object.fromEntries(
-            questions.map((q) => [q.question, answers[q.id].join(', ')])
-          ) },
-        }), cancelled, {}, { agentId: options.agentID });
+        return request(questions, options.signal, (answers, runId, requestId) => {
+          // Reuse the SDK tool key so the result updates the same card.
+          notify(runId, {
+            type: 'activity',
+            activity: {
+              key: options.toolUseID || `question:${requestId}`,
+              type: 'tool', toolName, title: 'Question', status: 'done',
+              ...answeredQuestionFields(questions, answers),
+            },
+          });
+          return {
+            behavior: 'allow', updatedInput: { ...input, answers: Object.fromEntries(
+              questions.map((q) => [q.question, answers[q.id].join(', ')])
+            ) },
+          };
+        }, cancelled, {}, { agentId: options.agentID });
       }
       // This callback is reached only after Claude Code's permission policy.
       // An unanswered approval must never become an implicit allow.

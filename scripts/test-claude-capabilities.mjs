@@ -164,7 +164,7 @@ try {
     { question: 'Choose sections', header: 'Sections', multiSelect: true, options: [{ label: 'Intro' }, { label: 'Results' }] },
     { question: 'Any requirements?', header: 'Details', options: [] },
   ] };
-  const result = requests.canUseTool('AskUserQuestion', input, { signal: controller.signal });
+  const result = requests.canUseTool('AskUserQuestion', input, { signal: controller.signal, toolUseID: 'ask-tool' });
   const ask = requests.list()[0];
   assert.equal(ask.providerId, 'claude');
   assert.equal(ask.questions[0].multiSelect, true);
@@ -172,6 +172,10 @@ try {
   assert.equal(requests.answer('run', ask.requestId, { 0: [], 1: ['Keep links'] }), false);
   assert.equal(requests.answer('run', ask.requestId, { 0: ['Intro', 'Results'], 1: ['Keep links'] }), true);
   assert.deepEqual((await result).updatedInput.answers, { 'Choose sections': 'Intro, Results', 'Any requirements?': 'Keep links' });
+  assert.deepEqual(events.find((event) => event.activity?.key === 'ask-tool')?.activity.questionAnswers, [
+    { question: 'Choose sections', answer: 'Intro, Results' },
+    { question: 'Any requirements?', answer: 'Keep links' },
+  ]);
   assert.equal(requests.answer('run', ask.requestId, {}), false);
   assert.deepEqual(requests.list(), []);
 
@@ -218,7 +222,8 @@ try {
   session.sender = sender;
   session.disposed = true;
   assert.equal((await requests.canUseTool('AskUserQuestion', input)).behavior, 'deny');
-  assert.ok(events.every((event) => event.threadId === 'thread' && event.runId === 'run' && event.type === 'user-input'));
+  assert.equal(events.filter((event) => event.type === 'activity').length, 1, 'cancelled questions and approvals do not add cards');
+  assert.ok(events.every((event) => event.threadId === 'thread' && event.runId === 'run' && ['user-input', 'activity'].includes(event.type)));
 
   const model = { providerId: 'claude', slug: 'claude-fable-5-1' };
   const sdkSession = createClaudeSdkSession({ sender, threadId: 'native', projectPath: dir, model, input: {} });

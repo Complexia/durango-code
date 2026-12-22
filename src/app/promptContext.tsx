@@ -9,6 +9,27 @@ import { type AgentModel } from '../agentCatalog';
 import { formatSubagentReportContext } from '../subagent-reports.js';
 import { getThreadActivityTime } from './time';
 
+// Rebuild a conversation from the text and inline answers in reading order.
+// A live answer no longer has a separate user message in the transcript.
+const conversationText = (message: Message) => {
+  if (message.role !== 'agent' || !message.activities?.length) return message.content.trim();
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const activity of message.activities) {
+    if (!activity.questionAnswers?.length) continue;
+    const at = Math.max(cursor, activity.contentOffset ?? 0);
+    parts.push(message.content.slice(cursor, at).trim());
+    for (const { question, answer } of activity.questionAnswers) {
+      parts.push(`Question: ${question}\nUser answered: ${answer}`);
+    }
+    cursor = at;
+  }
+  if (!parts.length) return message.content.trim();
+  const remaining = message.content.slice(cursor).trim();
+  if (remaining) parts.push(`Assistant:\n${remaining}`);
+  return parts.filter(Boolean).join('\n\n');
+};
+
 // Codex's dedicated reviewer is displayed inline on the resumed thread, but
 // the reviewer model itself does not inherit prior turns. Carry Orion's recent
 // transcript explicitly so references such as "the issues you found" resolve
@@ -16,16 +37,15 @@ import { getThreadActivityTime } from './time';
 export const REVIEW_THREAD_CONTEXT_MAX_CHARS = 80_000;
 export const buildReviewThreadContext = (_thread: Record<string, unknown>, messages: Message[]) => {
   const entries = messages
-    .filter(
-      (message) =>
-        (message.role === 'user' || message.role === 'agent') && message.content.trim().length > 0
-    )
-    .map((message) => {
+    .flatMap((message) => {
+      if (message.role !== 'user' && message.role !== 'agent') return [];
+      const content = conversationText(message);
+      if (!content) return [];
       const role = message.role === 'user' ? 'User' : 'Assistant';
       const attachments = (message.attachments ?? [])
         .map((attachment) => `${attachment.name}: ${attachment.path}`)
         .join('\n');
-      return `${role}:\n${message.content.trim()}${
+      return `${role}:\n${content}${
         attachments ? `\n\nAttachments:\n${attachments}` : ''
       }`;
     });
@@ -77,7 +97,7 @@ export const buildEditedThreadContext = (
     if (message.role !== 'user' && message.role !== 'agent') return [];
     const role = message.role === 'user' ? 'User' : 'Assistant';
     const reportContext = message.role === 'agent' ? formatSubagentReportContext(message.activities) : '';
-    const trimmed = message.content.trim();
+    const trimmed = conversationText(message);
     if (!trimmed && !reportContext) return [];
     const attachments = (message.attachments ?? [])
       .map((attachment) => `${attachment.name}: ${attachment.path}`)

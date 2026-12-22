@@ -15,11 +15,11 @@ const trimBounded = (value, maxChars) => {
  * Formats answered question/answer pairs as readable `Q: ...\nA: ...` blocks.
  * Secret answers (`question.isSecret === true`) are replaced with `[redacted]`.
  */
-export const formatAnsweredQuestions = (questions, answers) => {
+export const answeredQuestionFields = (questions, answers) => {
   if (!Array.isArray(questions) || questions.length === 0 || !answers || typeof answers !== 'object') {
-    return '';
+    return { questionAnswers: [], output: '' };
   }
-  const blocks = [];
+  const questionAnswers = [];
   for (const question of questions) {
     if (!question || typeof question !== 'object') continue;
     const rawValues = answers[question.id];
@@ -34,7 +34,12 @@ export const formatAnsweredQuestions = (questions, answers) => {
       ? '[redacted]'
       : trimBounded(values.join(', '), MAX_ANSWER_CHARS);
     if (!prompt || !answerText) continue;
-    blocks.push(`Q: ${prompt}\nA: ${answerText}`);
+    questionAnswers.push({ question: prompt, answer: answerText });
   }
-  return blocks.join('\n\n');
+  return {
+    questionAnswers,
+    output: questionAnswers.map(({ question, answer }) => `Q: ${question}\nA: ${answer}`).join('\n\n'),
+  };
 };
+
+export const formatAnsweredQuestions = (questions, answers) => answeredQuestionFields(questions, answers).output;

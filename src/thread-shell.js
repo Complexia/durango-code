@@ -325,7 +325,7 @@ export const messageSearchText = (message) => {
     if (typeof activity?.detail === 'string' && activity.detail.length <= ACTIVITY_DETAIL_INDEX_LIMIT) {
       parts.push(activity.detail);
     }
-    if (isSubagentReportActivity(activity) && typeof activity?.output === 'string') {
+    if ((activity?.questionAnswers?.length || isSubagentReportActivity(activity)) && typeof activity?.output === 'string') {
       parts.push(activity.output);
     }
   }

@@ -25,7 +25,7 @@ import {
 } from './stream-adapters.js';
 import { validQuestionAnswers } from './codex-questions.js';
 import { cancelElicitation, codexMcpApprovalPolicy, createCodexElicitation } from './codex-elicitation.js';
-import { formatAnsweredQuestions } from './question-format.js';
+import { answeredQuestionFields } from './question-format.js';
 import { ACP_MAX_AUDIO_BYTES, ACP_MAX_TOTAL_BYTES, NATIVE_AUDIO_MIME_TYPES, resolveAttachmentMimeType } from './acp-prompt-blocks.js';
 import { resolveCodexInputs } from './codex-inputs.js';
 import {
@@ -620,8 +620,8 @@ export const createCodexAppServerDriver = ({
     }
     if (!write({ jsonrpc: '2.0', id, result: { answers: Object.fromEntries(entries) } })) return false;
     pendingUserInputs.delete(id);
-    const formattedAnswers = formatAnsweredQuestions(pending.params.questions, answers);
-    if (formattedAnswers) {
+    const formattedAnswers = answeredQuestionFields(pending.params.questions, answers);
+    if (formattedAnswers.output) {
       callbacks.onActivity({
         key: `question:${id}`,
         type: 'tool',
@@ -632,7 +632,7 @@ export const createCodexAppServerDriver = ({
           ? { detail: stringifySummary(pending.params.questions[0].question, 160) }
           : {}),
         status: 'done',
-        output: formattedAnswers,
+        ...formattedAnswers,
       });
     }
     callbacks.onUserInput?.();

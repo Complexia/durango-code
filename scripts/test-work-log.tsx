@@ -17,7 +17,7 @@ import {
 } from '../src/app/activity';
 import { ActivityStreamBuffer, MessageChunkBuffer } from '../src/app/activityBuffer';
 import { ChatMessage } from '../src/app/chat';
-import { buildEditedThreadContext, workspaceRemovedResumeContext } from '../src/app/promptContext';
+import { buildEditedThreadContext, buildReviewThreadContext, workspaceRemovedResumeContext } from '../src/app/promptContext';
 import { createReasoningStream } from '../src/main/reasoning-stream.js';
 import { useOrionStore, type AgentActivity, type AgentPlanEntry, type Message } from '../src/store';
 import { subagentReportActivity } from '../src/subagent-reports.js';
@@ -226,6 +226,33 @@ const done: Message = {
 };
 const doneHtml = renderToStaticMarkup(<ChatMessage message={done} runRunning={false} />);
 assert.match(doneHtml, /Worked for/);
+
+// Answer cards keep their position in a live run and survive folding the work log.
+const questionAnswers = [
+  { question: 'Which theme?', answer: 'Dark' },
+  { question: 'Any notes?', answer: 'Keep the layout.\n\nQ: literal text <b>' },
+];
+const answered = {
+  ...done,
+  activities: [...done.activities!, step('answer', { contentOffset: 18, questionAnswers, output: 'Q: Which theme?\nA: Dark' })],
+};
+assert.ok(messageSearchText(answered).includes('dark'), 'answers stay searchable after moving out of a user bubble');
+for (const context of [buildEditedThreadContext([answered]), buildReviewThreadContext({}, [answered])]) {
+  assert.match(context, /Checking the tree.*User answered: Dark.*All clean/s);
+}
+for (const running of [true, false]) {
+  const html = renderToStaticMarkup(
+    <ChatMessage message={{ ...answered, status: running ? 'running' : 'done' }} runRunning={running} />
+  );
+  assert.match(html, /Answered 2 questions.*Which theme\?.*Dark.*Any notes\?.*Q: literal text &lt;b&gt;.*All clean/s);
+  assert.equal(html.match(/answered-questions/g)?.length, 1);
+  if (running) assert.ok(html.indexOf('Checking the tree') < html.indexOf('Answered 2 questions'));
+}
+const late = renderToStaticMarkup(
+  <ChatMessage message={{ id: 'late', ts: done.ts, role: 'user', content: 'raw prompt', questionAnswers }} />
+);
+assert.match(late, /Answered 2 questions/);
+assert.doesNotMatch(late, /message user|raw prompt/);
 
 // --- A live turn: earlier steps stay put, the running step takes Thinking's place ------------
 const live: Message = {

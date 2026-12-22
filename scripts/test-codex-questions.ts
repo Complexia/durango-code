@@ -51,19 +51,47 @@ for (const running of [true, false]) {
     updateThreadMessage: (_threadId: string, id: string, patch: object) => Object.assign(thread.messages.find((message: any) => message.id === id), patch),
     updateThread: (_threadId: string, patch: object) => Object.assign(thread, patch),
     updateThreadTranscript: () => {},
+    addActivityToThreadMessage: (_, messageId, activity) => {
+      assert.equal(messageId, 'agent');
+      (thread.messages[0].activities ??= []).push(activity);
+    },
     addMessageToThread: (_threadId: string, message: object) => {
       const id = `new-${++nextId}`;
       thread.messages.push({ id, ...message });
       return id;
     },
   });
+  const sendAnswer = createAnswerAsyncQuestion({
+    steeringCoordinatorRef: { current: createThreadSteeringCoordinator() },
+    answerCodexQuestions: async (_run, _id, _answers, text) => {
+      assert.equal(text, 'Which design?\nB\n\nWhich platforms?\nMac, Linux');
+      return 'delivered';
+    },
+    recordSteeredMessage: record,
+    performSteerWithContent: () => assert.fail('answer already delivered'),
+  });
+  const pairs = [{ question: 'Which design?', answer: 'B' }, { question: 'Which platforms?', answer: 'Mac, Linux' }];
+  assert.equal(await sendAnswer(multiple, { 0: ['B'], 1: ['Mac', 'Linux'] }), true);
+  if (!running) {
+    assert.equal(thread.messages.length, 2);
+    assert.deepEqual(thread.messages[1].questionAnswers, pairs);
+    assert.equal(tracked.size, 0);
+    continue;
+  }
+  assert.equal(thread.messages.length, 1, 'answer does not split a run');
+  assert.equal(thread.messages[0].status, 'running');
+  assert.equal(tracked.get('run')?.messageId, 'agent');
+  const [card] = thread.messages[0].activities;
+  assert.deepEqual(card.questionAnswers, pairs);
+  assert.equal(card.output, 'Q: Which design?\nA: B\n\nQ: Which platforms?\nA: Mac, Linux');
+
+  // A normal steer, even with identical-looking text, still creates a bubble.
   record('thread', 'run', { userContent: 'Which design?\nB', turnAttachments: [] });
   assert.equal(thread.messages.filter((message: any) => message.role === 'user').length, 1);
   assert.equal(thread.messages[1].content, 'Which design?\nB');
   assert.equal(thread.messages[0].status, 'done');
-  assert.equal(thread.messages.length, running ? 3 : 2);
-  if (running) assert.equal(tracked.get('run')?.messageId, thread.messages[2].id, 'subsequent goal output follows the reply');
-  else assert.equal(tracked.size, 0, 'a late acknowledgement cannot resurrect a finished run');
+  assert.equal(thread.messages.length, 3);
+  assert.equal(tracked.get('run')?.messageId, thread.messages[2].id);
 }
 
 const makeAnswer = (
@@ -90,7 +118,10 @@ for (const stop of [false, true]) {
     const answer = makeAnswer(coordinator,
       (runId, requestId, answers, text) => completed.deliver(runId, requestId, answers, text, { answerAsyncUserInput: () => nativeReply }),
       () => effects.push('record'),
-      async (_threadId, _text, _attachments, cancelled) => { if (!cancelled()) effects.push('follow-up'); },
+      async (_threadId, _text, _attachments, cancelled, options) => {
+        assert.deepEqual(options.questionAnswers, [{ question: 'Which design?', answer: 'B' }]);
+        if (!cancelled()) effects.push('follow-up');
+      },
     );
     const submission = answer(question, { 0: ['B'] });
     await Promise.resolve(); // Native submission is now in flight.

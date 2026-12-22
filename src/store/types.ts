@@ -423,7 +423,10 @@ export type AgentActivityAutoReview = {
   label?: string;
 };
 
+export type QuestionAnswer = { question: string; answer: string };
+
 export type AgentActivity = {
+  questionAnswers?: QuestionAnswer[];
   id: string;
   key?: string;
   type: 'thought' | 'command' | 'tool' | 'result' | 'error' | 'plan';
@@ -524,6 +527,8 @@ export type BotDraft = {
 };
 
 export type Message = {
+  /** A question answered after the original run ended, delivered as a follow-up. */
+  questionAnswers?: QuestionAnswer[];
   id: string;
   role: 'user' | 'agent' | 'system';
   content: string;
@@ -604,6 +609,8 @@ export type Message = {
 };
 
 export type QueuedMessage = {
+  /** A question answered after the original run ended, delivered as a follow-up. */
+  questionAnswers?: QuestionAnswer[];
   id: string;
   /** Ambiguous delivery must never be automatically retried. */
   deliveryUnconfirmed?: boolean;

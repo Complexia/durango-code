@@ -1384,6 +1384,7 @@ export const ThinkingRow: React.FC<{ label?: string }> = ({ label = 'Thinking' }
 export type AgentRunSegment =
   | { kind: 'text'; text: string; startOffset: number }
   | { kind: 'activities'; activities: AgentActivity[] }
+  | { kind: 'answers'; id: string; pairs: NonNullable<AgentActivity['questionAnswers']> }
   | { kind: 'visual'; activity: AgentActivity & { visual: AgentVisual } }
   | { kind: 'mcp-app'; activity: AgentActivity & { mcpApp: McpAppDescriptor } }
   | { kind: 'theme'; activity: AgentActivity & { theme: NonNullable<AgentActivity['theme']> } }
@@ -1431,6 +1432,10 @@ export const buildAgentRunSegments = (
     }
     if (marker.kind === 'btw') {
       segments.push({ kind: 'btw', exchange: marker.value });
+      continue;
+    }
+    if (marker.value.questionAnswers?.length) {
+      segments.push({ kind: 'answers', id: marker.value.id, pairs: marker.value.questionAnswers });
       continue;
     }
     // A show_html page stands on its own between the steps around it.

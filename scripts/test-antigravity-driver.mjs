@@ -613,6 +613,7 @@ await check('fake: elicitation question maps labels and free text', async () => 
   await tick();
   const attachedQa = agent.events.activities.get('ask-call-1');
   assert.ok(attachedQa, 'ask_question tool activity should exist');
+  assert.deepEqual(attachedQa.questionAnswers, [{ question: 'Pick a color?', answer: 'Green, teal, actually' }]);
   assert.equal(attachedQa.status, 'done');
   assert.match(attachedQa.output ?? '', /Q: Pick a color\?/);
   assert.match(attachedQa.output ?? '', /A: Green, teal, actually/);

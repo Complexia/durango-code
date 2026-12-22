@@ -418,7 +418,7 @@ const reportsSteerReads = (message: Message | undefined) => Boolean(message?.mod
 /** Whether a run part lists any steps (what folding hides). */
 const runPartHasSteps = (message: Message) =>
   (message.activities ?? []).some(
-    (activity) => !activity.visual && !activity.mcpApp && !activity.theme && !isSteerReadActivity(activity)
+    (activity) => !activity.visual && !activity.mcpApp && !activity.theme && !activity.questionAnswers?.length && !isSteerReadActivity(activity)
   );
 
 type RunPartFold = 'open' | 'tail' | 'visuals';
@@ -438,9 +438,39 @@ const visibleRunSegments = (segments: AgentRunSegment[], fold: RunPartFold, comp
   return segments.filter((segment, index) => {
     if (segment.kind === 'activities') return false;
     if (segment.kind === 'text' || segment.kind === 'btw') return fold === 'tail' && index > boundary;
-    return true; // Visuals, MCP apps and theme cards stay pinned in every part.
+    return true; // Standalone cards stay pinned in every part.
   });
 };
+
+const AnsweredQuestions = React.memo(function AnsweredQuestions({ pairs, activityId, pending = false }: {
+  pairs: NonNullable<AgentActivity['questionAnswers']>;
+  activityId?: string;
+  pending?: boolean;
+}) {
+  const match = React.useContext(ActivitySearchContext);
+  const found = !!activityId && match === activityId;
+  const [expanded, setExpanded] = useState(true);
+  const open = expanded || found;
+  return (
+    <div className="answered-questions" data-found-activity={found || undefined}>
+      <button type="button" aria-expanded={open} onClick={() => setExpanded(!open)}>
+        {!pending && <CircleCheck size={15} aria-hidden="true" />}
+        {pending ? 'Reply to' : 'Answered'} {pairs.length} {pairs.length === 1 ? 'question' : 'questions'}
+        <ChevronDown size={14} aria-hidden="true" />
+      </button>
+      {open && (
+        <dl>
+          {pairs.map(({ question, answer }, index) => (
+            <div key={index}>
+              <dt>{question}</dt>
+              <dd>{answer}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+});
 
 const AgentRunHeader: React.FC<{
   running: boolean;
@@ -648,6 +678,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
   const thinking =
     isRunning &&
     (!lastSegment ||
+      lastSegment.kind === 'answers' ||
       lastSegment.kind === 'visual' ||
       lastSegment.kind === 'mcp-app' ||
       lastSegment.kind === 'theme' ||
@@ -686,6 +717,11 @@ const AgentRunPart = React.memo(function AgentRunPart({
             live={isRunning && index === visibleSegments.length - 1}
             thinking={thinking && index === visibleSegments.length - 1}
           />
+        ) : segment.kind === 'answers' ? (
+          <React.Fragment key={segment.id}>
+            <AnsweredQuestions pairs={segment.pairs} activityId={segment.id} />
+            {thinking && index === visibleSegments.length - 1 && <ThinkingRow />}
+          </React.Fragment>
         ) : segment.kind === 'visual' ? (
           // One stable element: remounting the frame would reload the page.
           <React.Fragment key={segment.activity.id}>
@@ -875,6 +911,14 @@ export const ChatMessage = React.memo(function ChatMessage({
 }: ChatMessageProps) {
   const attachments = message.attachments ?? [];
   const backgroundIntervention = message.claudeBackgroundIntervention;
+
+  if (message.questionAnswers?.length) {
+    return (
+      <div data-message-id={message.id} className="question-reply">
+        <AnsweredQuestions pairs={message.questionAnswers} />
+      </div>
+    );
+  }
 
   if (message.kind === 'claude-background-intervention' && backgroundIntervention) {
     // Background shells the finished turn left running (dev servers, watchers),
@@ -1123,7 +1167,7 @@ export const AgentRunGroup = React.memo(
           return (
             <React.Fragment key={part.id}>
               <ChatMessage message={part} />
-              {running && <SteeredMessageReceipt state={receipt} />}
+              {running && !part.questionAnswers?.length && <SteeredMessageReceipt state={receipt} />}
               {renderBtwAside && btwAsides[index]?.map(renderBtwAside)}
             </React.Fragment>
           );
@@ -2615,8 +2659,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
             ))}
 
             {(thread.queuedMessages ?? []).map((queued, index, queue) => (
-              <div key={queued.id} className="message user queued">
-                {queued.text && (
+              <div key={queued.id} className={queued.questionAnswers?.length ? 'question-reply' : 'message user queued'}>
+                {queued.questionAnswers?.length ? (
+                  <AnsweredQuestions pairs={queued.questionAnswers} pending />
+                ) : queued.text && (
                   <div className="whitespace-pre-wrap break-words">{queued.text}</div>
                 )}
                 {(queued.attachments?.length ?? 0) > 0 && (
