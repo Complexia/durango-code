@@ -1,6 +1,6 @@
 ---
 name: durango-workspaces
-description: Use isolated workspaces, run ws check, and finish changes in repositories with durango.toml on Durango Source, GitHub or plain Git.
+description: Use isolated workspaces, check edits once, and finish changes in repositories with durango.toml on Durango Source, GitHub or plain Git.
 ---
 
 # Durango workspaces
@@ -22,7 +22,9 @@ Enter the workspace before working. In a monorepo, repeat `--target <target>` fo
 
 ## Verify
 
-- Run targeted checks inside the workspace. `durango-code ws check` runs affected fast checks locally. Use `--verify` or `--full` when appropriate.
+- While editing, run only the tests that cover your edits.
+- On Durango Source, `change create`, `change amend` and `land` run the affected fast checks. Don't run `durango-code ws check` or repeat the same typecheck and tests right before them.
+- Use `durango-code ws check` for those checks without submitting, such as before a plain Git commit. Add `--verify` or `--full` when appropriate. A passing `ws check` counts for the next `change create` while the edits stay the same.
 - For a configured dev server run `durango-code ws serve <name>` in the background. Use the assigned ports in `.durango/ws.env` and stop your server with `durango-code ws stop <name>` when done.
 - Use `durango-code ws sync` to rebase a workspace onto its recorded Source branch. Resolve conflicts and repeat affected checks after a rebase.
 
@@ -34,6 +36,7 @@ Follow the project's contribution workflow and the user's requested scope. A loc
 
 For a completed implementation, run `durango-code change create --title "<title>" --description-file <path>` from the workspace. It uses the working tree and runs fast checks. A workspace keeps its Source target through creation and landing. For an unbound checkout, `change create --target-branch <branch>` requires a compatible base. For an existing ordinary change use `durango-code change amend`.
 
+- Give `change create`, `change amend` and `land` enough time and wait for them to exit. Their output has the check results and the final state, so there is no need to poll `change show`.
 - Explain the change, verification and risks. Include `--public-description` for public projections and keep private details out of published content. Attach UI screenshots with `durango-code change attach`.
 - Respect `[approval].auto_land`. Eligible changes merge automatically. Use `--no-auto-land` only for an explicit hold or while a required review is pending.
 - Start a review only when the user asks or the project's instructions require one for this change. Skip it if the user says so. Resolve findings before landing.
