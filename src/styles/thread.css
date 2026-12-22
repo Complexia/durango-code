@@ -688,6 +688,10 @@
   height: 6px;
   border-radius: 999px;
   background: currentColor;
+}
+
+/* Only a message still on its way pulses; once sent, the dot is static. */
+.steer-receipt.sending .steer-receipt-dot {
   animation: steer-receipt-pulse 1.4s ease-in-out infinite;
 }
 
@@ -711,7 +715,7 @@
 @media (prefers-reduced-motion: reduce) {
   .message.user.steered,
   .steer-receipt,
-  .steer-receipt-dot {
+  .steer-receipt.sending .steer-receipt-dot {
     animation: none;
   }
 }
