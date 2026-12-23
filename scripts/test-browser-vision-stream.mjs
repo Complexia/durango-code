@@ -4,6 +4,7 @@
 //
 //   node --no-warnings scripts/test-browser-vision-stream.mjs
 import assert from 'node:assert/strict';
+import { mock } from 'node:test';
 
 import {
   COMPOSITOR_DEFAULT_EVERY_NTH_FRAME,
@@ -40,6 +41,12 @@ import {
 } from '../src/main/browser/shadow-engine.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Idle timers run on a mocked clock, so a busy machine cannot fire them early or late.
+const advance = async (ms) => {
+  mock.timers.tick(ms);
+  await new Promise((resolve) => setImmediate(resolve)); // let the async stop finish
+};
 
 const b64 = (text) => Buffer.from(text, 'utf8').toString('base64');
 
@@ -172,6 +179,7 @@ const makeMockTab = ({
 
 {
   // Idle auto-stop timer fires automatically without consumer reads
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const tab = makeMockTab();
   await startCompositorStream(tab, {
     quality: 75,
@@ -188,13 +196,17 @@ const makeMockTab = ({
     everyNthFrame: 6,
   });
   assert.equal(tab.compositorStream.active, true);
-  await sleep(75);
+  await advance(34);
+  assert.equal(tab.compositorStream.active, true);
+  await advance(1);
   assert.equal(tab.compositorStream.active, false);
   assert.ok(tab.calls.some((c) => c.method === 'Page.stopScreencast'));
+  mock.timers.reset();
 }
 
 {
   // Consumer reads via getLiveCompositorFrame reset the idle timer so active sessions stay warm
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const tab = makeMockTab();
   await startCompositorStream(tab, { idleStopMs: 60 });
   handleScreencastFrame(tab, {
@@ -202,16 +214,17 @@ const makeMockTab = ({
     data: b64('frame-keepalive'),
     metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 2 },
   });
-  await sleep(35);
+  await advance(35);
   const hit = getLiveCompositorFrame(tab);
   assert.ok(hit && hit.fromLiveBuffer === true);
   assert.ok(tab.compositorStream.lastReadAt > 0);
-  await sleep(35);
+  await advance(35);
   // 70ms since start, but only 35ms since last read -> still active!
   assert.equal(tab.compositorStream.active, true);
-  await sleep(50);
+  await advance(50);
   // Now >60ms since last read -> auto-stopped
   assert.equal(tab.compositorStream.active, false);
+  mock.timers.reset();
 }
 
 // =============================================================================
