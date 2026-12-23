@@ -20,6 +20,7 @@ import { installProcessErrorHandlers } from './main/process-error-handlers.js';
 import { writeFileAtomic, writeFileAtomicSync } from './main/atomic-write.js';
 import { INTERNAL_APP_NAME, PRODUCT_DISPLAY_NAME, devUserDataPath } from './main/app-identity.js';
 import { DEFAULT_DEV_WEB_URL, DEFAULT_PACKAGED_WEB_URL, resolveDurangoWebUrl } from './main/web-origin.js';
+import { localSummaryModel } from './app/workSummarySettings.ts';
 import { migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent.ts';
 import { BASE_UI_ZOOM_FACTOR, migrateAppearanceSettings, zoomFactorForUiScale } from './shared/ui-scale.ts';
 import { app, BrowserWindow, clipboard, crashReporter, desktopCapturer, ipcMain, dialog, Menu, nativeImage, powerMonitor, protocol, safeStorage, shell, systemPreferences, webContents, webFrameMain } from 'electron';
@@ -1877,6 +1878,7 @@ app.whenReady().then(async () => {
     readThreadsByIds,
     readThreadsForSync,
     getSyncLedgerPath: () => getSyncLedgerFilePath(),
+    generateSummary: (...args) => generateThreadSummary(...args),
     pushOrionSourceControl: async ({ gitRoot, token, signal }) => {
       const branch = await getCurrentGitBranch(gitRoot);
       if (!branch) throw new Error('Cannot push from a detached HEAD.');
@@ -2214,7 +2216,10 @@ app.whenReady().then(async () => {
         // sync are opt-in and off by default since consent v2). Skip if the
         // renderer already pushed live settings via sync:configure.
         if (workspaceSyncConfigureSeq === 0 && state?.workspaceSyncSettings) {
-          configureWorkspaceSync(migrateWorkspaceSyncSettings(state.workspaceSyncSettings));
+          configureWorkspaceSync({
+            ...migrateWorkspaceSyncSettings(state.workspaceSyncSettings),
+            summaries: localSummaryModel(state.workSummarySettings),
+          });
         }
         if (getDispatchConfigureSeq() === 0 && state?.durangoSettings) {
           await configureDurango({
@@ -3153,6 +3158,18 @@ const {
   disposeTerminalSessionAndWait,
   invalidateTerminalSession,
 });
+
+// A summary turn runs in an empty folder: the transcript is untrusted, and in
+// the project the model would load its instructions and start exploring.
+const generateThreadSummary = async (prompt, { modelId, reasoningEffort, signal }) => {
+  if (appShutdownRequested) return '';
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-summary-'));
+  try {
+    return await runOneShotForModelId(modelId, prompt, scratch, { signal, threadId: 'work-summary', reasoningEffort });
+  } finally {
+    void fs.rm(scratch, { recursive: true, force: true }).catch(() => {});
+  }
+};
 
 const notifySkillChange = (projectDir) =>
   (refreshAllProvidersAfterSkillChange ?? refreshAntigravityAfterSkillChange)(projectDir);

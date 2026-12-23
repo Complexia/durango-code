@@ -1584,6 +1584,8 @@ type OrionWorkspaceSyncSettings = {
   syncCode: boolean;
   consentVersion?: number;
   consentNoticeSeen?: boolean;
+  /** Model that writes thread summaries on this computer; null leaves them to Durango. */
+  summaries?: { modelId: string; reasoningEffort: string | null } | null;
 };
 
 /** A Durango Chat conversation as returned by GET /api/v1/chats (contracts §7). */
@@ -1758,6 +1760,8 @@ type OrionWorkspaceSyncStatus = {
     transcriptsUploaded: number;
     codePushes: number;
   } | null;
+  /** Why the last summary written on this computer failed, or null. */
+  summaryError?: string | null;
 };
 
 export type DevicePlatform = 'ios' | 'android';

@@ -192,6 +192,7 @@ export type WorkspaceSyncStatus = {
     transcriptsUploaded: number;
     codePushes: number;
   } | null;
+  summaryError?: string | null;
 };
 
 export type SettingsTab =

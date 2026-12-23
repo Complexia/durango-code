@@ -17,6 +17,7 @@ import {
   restoreShellFromPreviousRun as restoreShellFromPreviousRunCore,
   restoreTranscriptFromPreviousRun,
 } from '../restart-recovery.js';
+import { defaultWorkSummarySettings } from '../app/workSummarySettings';
 import { migrateWorkspaceSyncSettings } from '../app/workspaceSyncConsent';
 import { resolveOnboardingCompletedOnMerge } from '../app/onboarding';
 import type {
@@ -623,6 +624,7 @@ const PERSISTED_SOURCE_KEYS = [
   'snapShotSettings',
   'splitViewSettings',
   'textGenerationSettings',
+  'workSummarySettings',
   'workspacePath',
   'workspaceSyncSettings',
 ] as const;
@@ -703,6 +705,10 @@ const buildPersistedSettings = (state: OrionState) => ({
   textGenerationSettings: {
     ...defaultTextGenerationSettings,
     ...state.textGenerationSettings,
+  },
+  workSummarySettings: {
+    ...defaultWorkSummarySettings,
+    ...state.workSummarySettings,
   },
   onboardingCompleted: state.onboardingCompleted,
   durangoCreditsOnRampDismissed: state.durangoCreditsOnRampDismissed === true,
@@ -852,6 +858,10 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
     merged.textGenerationSettings.modelId = isLegacyOrionModelId(merged.textGenerationSettings.modelId)
       ? null
       : upgradeModelId(merged.textGenerationSettings.modelId);
+  }
+  merged.workSummarySettings = { ...defaultWorkSummarySettings, ...merged.workSummarySettings };
+  if (merged.workSummarySettings.modelId) {
+    merged.workSummarySettings.modelId = upgradeModelId(merged.workSummarySettings.modelId);
   }
   merged.onboardingCompleted = resolveOnboardingCompletedOnMerge(persisted);
   merged.durangoCreditsOnRampDismissed =

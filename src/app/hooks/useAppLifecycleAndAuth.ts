@@ -37,6 +37,7 @@ import {
   shouldShowWorkspaceSyncConsentPrompt,
   WORKSPACE_SYNC_CONSENT_VERSION,
 } from '../workspaceSyncConsent';
+import { localSummaryModel } from '../workSummarySettings';
 import {
   collectInitialWorkspacePaths,
   planInitialWorkspaceRecovery,
@@ -486,12 +487,16 @@ export function useAppLifecycleAndAuth({
     if (savedDraftIds.length > 0) setTypedDraftThreadIds((prev) => new Set([...prev, ...savedDraftIds]));
   }, [setTypedDraftThreadIds, storeHydrated]);
 
+  const workSummarySettings = useOrionStore((state) => state.workSummarySettings);
   useEffect(() => {
     // Wait for hydration before pushing settings so main always receives the
     // migrated persisted preferences rather than pre-hydration state.
     if (!storeHydrated) return;
-    void window.orion?.workspaceSyncConfigure?.(useOrionStore.getState().workspaceSyncSettings);
-  }, [storeHydrated, workspaceSyncSettings]);
+    void window.orion?.workspaceSyncConfigure?.({
+      ...useOrionStore.getState().workspaceSyncSettings,
+      summaries: localSummaryModel(workSummarySettings),
+    });
+  }, [storeHydrated, workspaceSyncSettings, workSummarySettings]);
 
   // Durango Chat dispatch lives in main; push the
   // settings and the project list (for machine registration) on hydration

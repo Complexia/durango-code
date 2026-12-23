@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { clearCloudRepoLink, getCloudRepoLink, publishRepo, pushRepo } from '../cloud-sync.js';
 import { isOrionRepoRemoteUrl } from './source-control.js';
+import { createLocalThreadSummaries } from './local-thread-summaries.js';
 
 const execFileAsync = promisify(execFile);
 const gzipAsync = promisify(zlib.gzip);
@@ -55,7 +56,7 @@ const MAX_REMOVALS_PER_SNAPSHOT = 20_000;
 
 // Injected by main.js at startup so this module needs no knowledge of Electron
 // state: { getWebUrl, readSession, readStoreState, readThreadsIndex,
-// readThreadsByIds, broadcast }.
+// readThreadsByIds, generateSummary, broadcast }.
 let deps = null;
 
 let settings = { enabled: false, syncCode: false };
@@ -67,6 +68,7 @@ let status = {
   lastError: null,
   backfillDone: false,
   counts: null,
+  summaryError: null,
 };
 
 let syncTimer = null;
@@ -207,6 +209,7 @@ const syncOwnerIdentity = (session) => {
 
 const resetAccountScopedState = (ownerId) => {
   syncOwnerId = ownerId;
+  localSummaries.reset();
   failedUploadPasses = 0;
   serverStateSeeded = false;
   knownThreadStates = new Map();
@@ -248,6 +251,27 @@ const invalidateActiveSync = () => {
 
 const isCancelledSync = (error, generation, signal) =>
   generation !== syncGeneration || signal?.aborted || error?.name === 'AbortError';
+
+// Summaries the user chose to write on this machine (local-thread-summaries.js).
+const localSummaries = createLocalThreadSummaries({
+  readThread: async (id) => {
+    const [result] = await deps.readThreadsForSync([id]);
+    return result?.thread ? result : null;
+  },
+  generate: (prompt, options) => deps.generateSummary(prompt, options),
+  send: async (summary, signal) => {
+    const session = await deps.readSession();
+    if (signal.aborted || !session?.token || syncOwnerIdentity(session) !== syncOwnerId) return;
+    await api(session.token, '/api/sync/threads/complete', {
+      method: 'POST',
+      signal,
+      body: JSON.stringify({ uploads: [], summaries: [summary] }),
+    });
+  },
+  onResult: (error) => {
+    if (status.summaryError !== error) setStatus({ summaryError: error });
+  },
+});
 
 // --- Usage rollups ------------------------------------------------------------
 
@@ -876,6 +900,7 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
             threadId: entry.thread.id,
             transcriptHash: entry.hash,
             transcriptSize: rawBytes,
+            ...(localSummaries.accepts(entry.thread) ? { localSummary: true } : {}),
           });
         } catch {
           failed.add(entry.thread.id);
@@ -893,6 +918,9 @@ const syncThreads = async (token, threadIndex, { generation, signal }) => {
       ensureCurrentSync(generation, signal);
       if (!result?.ok || (result.confirmed !== undefined && result.confirmed !== confirmed.length)) {
         throw new Error('The server did not confirm all transcript uploads.');
+      }
+      for (const upload of confirmed) {
+        if (upload.localSummary) localSummaries.uploaded(byThreadId.get(upload.threadId).thread, upload.transcriptHash);
       }
     }
     failedUploads += failed.size;
@@ -1296,6 +1324,8 @@ export const configureWorkspaceSync = (nextSettings) => {
     enabled: nextSettings?.enabled === true,
     syncCode: nextSettings?.syncCode === true,
   };
+  localSummaries.configure(settings.enabled ? nextSettings?.summaries : null);
+  if (!settings.enabled || !nextSettings?.summaries) status = { ...status, summaryError: null };
   if (settings.enabled && !wasEnabled) {
     // First enable (or re-enable): backfill everything in the background.
     lastErrorFromCodeSync = false;
@@ -1348,6 +1378,7 @@ export const getWorkspaceSyncStatus = () => ({ ...status });
 /** Account changes flip authentication without touching the setting. */
 export const notifyAccountChanged = () => {
   invalidateActiveSync();
+  localSummaries.reset();
   stopCodePoll();
   serverStateSeeded = false;
   knownThreadStates = new Map();
@@ -1360,6 +1391,7 @@ export const notifyAccountChanged = () => {
 export const suspendWorkspaceSync = () => {
   if (suspended) return;
   suspended = true;
+  localSummaries.pause();
   if (syncTimer || syncInFlight || syncQueuedOptions || scheduledSyncOptions) {
     dirtyWhileSuspended = true;
   }
@@ -1371,6 +1403,7 @@ export const suspendWorkspaceSync = () => {
 export const resumeWorkspaceSync = () => {
   if (!suspended) return;
   suspended = false;
+  localSummaries.resume();
   if (!settings.enabled) {
     dirtyWhileSuspended = false;
     return;
@@ -1385,6 +1418,8 @@ export const resumeWorkspaceSync = () => {
 export const shutdownWorkspaceSync = () => {
   suspended = false;
   dirtyWhileSuspended = false;
+  localSummaries.reset();
+  localSummaries.resume();
   invalidateActiveSync();
   stopTimers();
 };

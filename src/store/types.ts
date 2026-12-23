@@ -5,6 +5,7 @@ import {
   type ThreadSummary,
 } from '../thread-shell.js';
 import type { RemoteSettingField } from '../app/remoteThreads';
+import type { WorkSummarySettings } from '../app/workSummarySettings';
 
 export { STEERED_RUN_CAPTION, WAITING_ON_BACKGROUND_CAPTION };
 export type { ThreadSummary };
@@ -1343,6 +1344,7 @@ export interface OrionState {
   instructionsSettings: InstructionsSettings;
   notificationSettings: NotificationSettings;
   textGenerationSettings: TextGenerationSettings;
+  workSummarySettings: WorkSummarySettings;
   onboardingCompleted: boolean;
   durangoCreditsOnRampDismissed: boolean;
   defaultModelId: string | null;
@@ -1360,6 +1362,7 @@ export interface OrionState {
   setModelInstructions: (modelId: string, text: string) => void;
   setNotificationSettings: (updates: Partial<NotificationSettings>) => void;
   setTextGenerationSettings: (updates: Partial<TextGenerationSettings>) => void;
+  setWorkSummarySettings: (updates: Partial<WorkSummarySettings>) => void;
   setOnboardingCompleted: (completed: boolean) => void;
   setDurangoCreditsOnRampDismissed: (dismissed: boolean) => void;
   setDefaultModelId: (modelId: string | null) => void;

@@ -126,6 +126,7 @@ import type {
   WorkspaceSyncStatus,
 } from './appTypes';
 import { ReleaseNotesList } from './AppUpdateUi';
+import { WorkSummarySetting } from './WorkSummarySetting';
 import { WORKSPACE_SYNC_CONSENT_VERSION } from './workspaceSyncConsent';
 import {
   evaluateStorageThreshold,
@@ -1198,6 +1199,14 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   <span />
                 </label>
               </div>
+
+              <WorkSummarySetting
+                models={textGenerationModels}
+                providers={textGenerationProviders}
+                defaultModel={resolvedTextGenModel}
+                sharing={workspaceSyncSettings.enabled && accountState.authenticated}
+                error={workspaceSyncStatus?.summaryError ?? null}
+              />
 
               {workspaceSyncSettings.enabled && accountState.authenticated && (
                 <div className="setting-row">

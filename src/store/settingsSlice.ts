@@ -21,6 +21,7 @@ import {
   settleThreadsForSidebarV2,
   syncSavedView,
 } from './defaults';
+import { defaultWorkSummarySettings } from '../app/workSummarySettings';
 import { isThreadsPersistenceBlocked } from './persistence';
 
 export type SettingsSlice = Pick<
@@ -42,6 +43,7 @@ export type SettingsSlice = Pick<
   | 'instructionsSettings'
   | 'notificationSettings'
   | 'textGenerationSettings'
+  | 'workSummarySettings'
   | 'onboardingCompleted'
   | 'durangoCreditsOnRampDismissed'
   | 'defaultModelId'
@@ -54,6 +56,7 @@ export type SettingsSlice = Pick<
   | 'setModelInstructions'
   | 'setNotificationSettings'
   | 'setTextGenerationSettings'
+  | 'setWorkSummarySettings'
   | 'setOnboardingCompleted'
   | 'setDurangoCreditsOnRampDismissed'
   | 'setDefaultModelId'
@@ -92,6 +95,7 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   instructionsSettings: defaultInstructionsSettings,
   notificationSettings: defaultNotificationSettings,
   textGenerationSettings: defaultTextGenerationSettings,
+  workSummarySettings: defaultWorkSummarySettings,
   onboardingCompleted: false,
   durangoCreditsOnRampDismissed: false,
   defaultModelId: null,
@@ -187,6 +191,11 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
         ...state.textGenerationSettings,
         ...updates,
       },
+    })),
+
+  setWorkSummarySettings: (updates) =>
+    set((state) => ({
+      workSummarySettings: { ...defaultWorkSummarySettings, ...state.workSummarySettings, ...updates },
     })),
 
   setOnboardingCompleted: (completed) => set({ onboardingCompleted: completed }),

@@ -59,6 +59,7 @@ let negotiateGzip = false;
 let lastSyncAcceptEncodings = null;
 const uploadRecords = [];
 const confirmedRecords = [];
+const summaryRecords = [];
 const json = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 globalThis.fetch = async (input, options = {}) => {
   const url = input.toString();
@@ -87,6 +88,7 @@ globalThis.fetch = async (input, options = {}) => {
   if (pathname === '/api/sync/threads/complete') {
     const parsed = JSON.parse(options.body);
     confirmedRecords.push(...parsed.uploads);
+    summaryRecords.push(...(parsed.summaries ?? []));
     for (const upload of parsed.uploads) serverHashes.set(upload.threadId, upload.transcriptHash);
     return json({ ok: true });
   }
@@ -228,6 +230,23 @@ assert.equal(
   'complete call reports logical uncompressed transcriptSize'
 );
 negotiateGzip = false;
+
+// Summaries written on this computer: only announced while turned on, and only
+// for threads worth one. Delivery is covered by test-local-thread-summaries.mjs.
+assert.ok(confirmedRecords.every((upload) => !('localSummary' in upload)), 'off by default');
+const worked = [{ id: 'w', role: 'agent', content: 'Done.', changedFiles: [{ path: 'a.ts' }], ts: new Date().toISOString() }];
+configureWorkspaceSync({ enabled: true, syncCode: false, summaries: { modelId: 'claude:small', reasoningEffort: null } });
+confirmedRecords.length = 0;
+save('t11', { messages: worked });
+save('t12', { title: 'Twelve, nothing done' });
+await workspaceSyncNow();
+const announced = new Map(confirmedRecords.map((upload) => [upload.threadId, upload.localSummary]));
+assert.deepEqual([announced.get('t11'), announced.get('t12')], [true, undefined]);
+configureWorkspaceSync({ enabled: true, syncCode: false, summaries: null });
+save('t11', { title: 'Eleven, renamed' });
+await workspaceSyncNow();
+assert.equal(confirmedRecords.at(-1).localSummary, undefined, 'turned off again');
+assert.deepEqual(summaryRecords, [], 'nothing is summarized before the thread is quiet');
 
 configureWorkspaceSync({ enabled: false });
 shutdownWorkspaceSync();
