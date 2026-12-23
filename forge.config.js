@@ -10,6 +10,7 @@ const {
   restoreSpawnHelperPermissions,
   shouldCopyNodePtyEntry,
 } = require('./scripts/packaging-prune.cjs');
+const { claudeRuntimeManifest } = require('./scripts/claude-runtime-manifest.cjs');
 
 const macSigningIdentity = process.env.ORION_MAC_SIGN_IDENTITY
   || 'Developer ID Application: R&R Unicorns, LLC (KV46DBU287)';
@@ -37,10 +38,9 @@ const snapshotHelperBinary = path.join(__dirname, 'native', 'snapshot-helper', '
 module.exports = {
   packagerConfig: {
     // Unpack native/external runtime modules outside app.asar: node-pty ships
-    // both a .node addon and a spawn-helper binary, the bundled durango-code
-    // CLI runs in a separate Electron-as-Node process, and the Claude Agent
-    // SDK platform packages contain native executables.
-    asar: { unpack: '**/node_modules/{node-pty,durango-code,@anthropic-ai/claude-agent-sdk-*}/**' },
+    // both a .node addon and a spawn-helper binary, and the bundled
+    // durango-code CLI runs in a separate Electron-as-Node process.
+    asar: { unpack: '**/node_modules/{node-pty,durango-code}/**' },
     icon: path.join(__dirname, 'assets', 'icon'),
     tmpdir: packagerTmpdir,
     ...(isLinuxBuild ? { executableName: linuxExecutableName } : {}),
@@ -110,13 +110,13 @@ module.exports = {
     // it (along with node-pty's build-only files) once rebuild finishes.
     packageAfterCopy: async (_forgeConfig, buildPath, _electronVersion, platform, arch) => {
       const fs = require('node:fs');
-      // Vite bundles the SDK JavaScript, but its Claude Code executable must
-      // ship separately and outside ASAR for the fallback runtime to launch.
-      const claudePackage = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
-      const claudeSource = path.join(__dirname, 'node_modules', claudePackage);
-      const claudeTarget = path.join(buildPath, 'node_modules', claudePackage);
-      fs.cpSync(claudeSource, claudeTarget, { recursive: true, dereference: true });
-      if (platform !== 'win32') fs.chmodSync(path.join(claudeTarget, 'claude'), 0o755);
+      // Vite bundles the Agent SDK's JavaScript. Its Claude Code executable
+      // (over 300 MB) stays out: the app downloads it only for people without
+      // a recent one of their own (src/main/claude-runtime.js).
+      fs.writeFileSync(
+        path.join(buildPath, 'claude-runtime.json'),
+        `${JSON.stringify(claudeRuntimeManifest(__dirname, platform, arch), null, 2)}\n`,
+      );
       if (process.platform !== 'win32') {
         const nodeAddonApiSrc = path.join(__dirname, 'node_modules', 'node-addon-api');
         const nodeAddonApiDest = path.join(buildPath, 'node_modules', 'node-addon-api');

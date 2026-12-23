@@ -1,3 +1,4 @@
+import { app, net } from 'electron';
 import path from 'node:path';
 import { durangoAgentEnv } from './durango-agent-env.js';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from './claude-input.js';
@@ -100,6 +101,7 @@ import {
   summarizePlanProgress,
 } from './stream-adapters.js';
 import { extractMcpAppFromToolResult, issueMcpAppResourceHandle, parseMcpQualifiedToolName } from './mcp-apps.js';
+import { createClaudeRuntime, readClaudeRuntimeManifest } from './claude-runtime.js';
 import { claudeTaskOutputCandidates, createSubagentTracker, handleClaudeSubagentLine } from './subagent-trackers.js';
 
 export let claudeSdkModulePromise = null;
@@ -114,35 +116,65 @@ export const loadZod = () => {
   return zodModulePromise;
 };
 
-// Prefer an up-to-date user CLI; an older install must not shadow the bundled
-// runtime and prevent Fable 5.1 or current SDK controls from working.
+// Prefer an up-to-date user CLI; an older install must not shadow the SDK's
+// own runtime and prevent Fable 5.1 or current SDK controls from working.
 export const supportsClaudeSdkRuntime = (version) => {
   const match = String(version).trim().match(/^(\d+)\.(\d+)\.(\d+)/);
   if (!match) return false;
   const [major, minor, patch] = match.slice(1).map(Number);
   return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 261)));
 };
-export const bundledClaudeBinary = () => {
-  if (!process.resourcesPath) return null;
-  const binary = path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules',
-    '@anthropic-ai', `claude-agent-sdk-${process.platform}-${process.arch}`,
-    process.platform === 'win32' ? 'claude.exe' : 'claude');
-  return existsSync(binary) ? binary : null;
+const isUsableClaudeBinary = async (binary, timeout = 5000) => {
+  try {
+    const { stdout } = await execFileAsync(binary, ['--version'], { timeout });
+    return supportsClaudeSdkRuntime(stdout);
+  } catch {
+    return false;
+  }
+};
+let claudeRuntime = null;
+const getClaudeRuntime = () => {
+  claudeRuntime ??= createClaudeRuntime({
+    directory: path.join(app.getPath('userData'), 'claude-runtime'),
+    getManifest: () => (app.isPackaged ? readClaudeRuntimeManifest(app.getAppPath()) : null),
+    // The system may scan a new executable of this size before its first run.
+    isUsable: (binary) => isUsableClaudeBinary(binary, 30_000),
+    // Electron's fetch follows the system proxy settings.
+    fetchImpl: (url, options) => net.fetch(url, options),
+  });
+  return claudeRuntime;
 };
 export let claudeBinaryPromise = null;
 export const invalidateClaudeBinaryCache = () => {
   claudeBinaryPromise = null;
 };
-export const resolveClaudeBinary = () => {
+/**
+ * The Claude Code executable to run: the user's own when recent enough, else
+ * the one downloaded for this app, else null (the SDK's own, in development).
+ * `onProgress` hears about a first-time download; `download: false` never
+ * starts one.
+ */
+export const resolveClaudeBinary = async ({ download = true, onProgress } = {}) => {
   claudeBinaryPromise ??= (async () => {
     const binary = await resolveCommandPath('claude');
-    if (!binary) return bundledClaudeBinary();
-    try {
-      const { stdout } = await execFileAsync(binary, ['--version'], { timeout: 5000 });
-      return supportsClaudeSdkRuntime(stdout) ? binary : bundledClaudeBinary();
-    } catch { return bundledClaudeBinary(); }
+    if (binary && (await isUsableClaudeBinary(binary))) return binary;
+    return getClaudeRuntime().installed();
   })();
-  return claudeBinaryPromise;
+  const found = await claudeBinaryPromise;
+  if (found || !download) return found;
+  let runtime;
+  try {
+    runtime = await getClaudeRuntime().ensure({ onProgress });
+  } catch (error) {
+    throw new Error(
+      `Your Claude Code is missing or too old, and Durango Code could not download a current one: ${
+        error?.message ?? error
+      } Check your connection and try again, or update Claude Code in Settings → Providers.`
+    );
+  }
+  // Looked up again next time, now that it is there.
+  if (runtime) invalidateClaudeBinaryCache();
+  return runtime;
 };
 
 export const claudeSdkSessions = new Map(); // threadId -> session
@@ -2045,7 +2077,9 @@ export const harvestClaudeSlashCommands = ({ sender, projectPath }) => {
   const harvest = (async () => {
     const abortController = new AbortController();
     try {
-      const [sdk, claudeBinary] = await Promise.all([loadClaudeSdk(), resolveClaudeBinary()]);
+      // A menu prefetch must not start a large download.
+      const [sdk, claudeBinary] = await Promise.all([loadClaudeSdk(), resolveClaudeBinary({ download: false })]);
+      if (!claudeBinary && app.isPackaged) return null;
       const query = sdk.query({
         // oxlint-disable-next-line require-yield -- holds the SDK session open without sending a prompt
         prompt: (async function* () {
@@ -2971,6 +3005,32 @@ export const claudeAutoApprovesOrionMcpTool = (
   );
 };
 
+// Shows a first-time Claude Code download as a step of the turn waiting on it.
+const claudeDownloadReporter = ({ sender, threadId, runId }) => {
+  if (!runId) return undefined;
+  let shown = -1;
+  return ({ received, total }) => {
+    const percent = total ? Math.floor((received / total) * 100) : 0;
+    if (percent === shown) return;
+    shown = percent;
+    const done = percent >= 100;
+    emitAgentEvent(sender, {
+      runId,
+      threadId,
+      type: 'activity',
+      activity: {
+        key: `claude-runtime-download:${runId}`,
+        type: 'tool',
+        title: done ? 'Downloaded Claude Code' : 'Downloading Claude Code',
+        detail: `One-time download, because Claude Code on this computer is missing or too old.${
+          total ? ` ${percent}% of ${Math.round(total / 1e6)} MB.` : ''
+        }`,
+        status: done ? 'done' : 'running',
+      },
+    });
+  };
+};
+
 export const createClaudeSdkSession = ({
   sender,
   threadId,
@@ -2979,6 +3039,7 @@ export const createClaudeSdkSession = ({
   input,
   resumeSessionId,
   forkSession,
+  startRunId = null,
 }) => {
   const sdkOptions = claudeSdkOptionsForInput(model, input);
   const hopDepth = normalizeClaudeHopDepth(input?.hopDepth);
@@ -3099,7 +3160,7 @@ export const createClaudeSdkSession = ({
     const [sdk, zod, claudeBinary] = await Promise.all([
       loadClaudeSdk(),
       loadZod(),
-      resolveClaudeBinary(),
+      resolveClaudeBinary({ onProgress: claudeDownloadReporter({ sender, threadId, runId: startRunId }) }),
     ]);
     // Fixed for the session's lifetime (the tools re-check on every call).
     const devicesEnabled = claudeDeviceToolsEnabled(session);
@@ -3395,6 +3456,7 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
       input,
       resumeSessionId,
       forkSession,
+      startRunId: runId,
     });
     claudeSdkSessions.set(threadId, fresh);
     ensureIdleEvictionTimer();
