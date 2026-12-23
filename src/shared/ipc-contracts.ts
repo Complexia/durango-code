@@ -349,6 +349,7 @@ export const IPC_CHANNELS = {
     appUpdateState: 'appUpdate:state',
     getWhatsNew: 'whatsNew:get',
     dismissWhatsNew: 'whatsNew:dismiss',
+    exportDiagnostics: 'app:exportDiagnostics',
     findProjectIcon: 'project:findIcon',
     listOpenWithApps: 'openWith:listApps',
     openProjectWith: 'openWith:open',

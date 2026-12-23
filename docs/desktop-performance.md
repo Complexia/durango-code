@@ -18,6 +18,10 @@ If storage is unavailable, keep the window open. Restore disk access or free spa
 
 The built-in browser's web cache is limited to 250 MB, and its compiled scripts are cleared once they pass 150 MB. Browser screenshots are kept for a week. The backup made when threads moved to their current storage is removed after 30 days. Threads, attachments, cookies and site data are never removed automatically.
 
+## Errors and crashes
+
+Warnings, errors and process crashes are recorded in `logs/` inside the app's data folder, in two files of up to 2 MB. Saved secrets and common key formats are removed first. Crash dumps stay in `Crashpad/` next to it. Nothing is uploaded. Settings → General → About → Diagnostics saves a readable copy without the crash dumps.
+
 ## Remote work
 
 - Updated peers support batches of 32 attachments. Legacy peers support 16. Mirrored previews have a 100 MiB limit and linked text has a 16 MiB limit.

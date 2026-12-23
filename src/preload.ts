@@ -407,6 +407,7 @@ const orionApi: OrionBridgeApi = {
   restartToUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.app.restartToUpdate),
   getWhatsNew: () => ipcRenderer.invoke(IPC_CHANNELS.app.getWhatsNew),
   dismissWhatsNew: () => ipcRenderer.invoke(IPC_CHANNELS.app.dismissWhatsNew),
+  exportDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.app.exportDiagnostics),
 
   // Project assets
   findProjectIcon: (projectPath) => ipcRenderer.invoke(IPC_CHANNELS.app.findProjectIcon, projectPath),

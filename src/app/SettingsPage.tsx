@@ -631,6 +631,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
   );
   const [skillsAndMcpsSubtab, setSkillsAndMcpsSubtab] = React.useState<'skills' | 'mcps'>(props.initialSkillsSubtab ?? 'skills');
   const [settingsSearch, setSettingsSearch] = React.useState('');
+  const [diagnosticsError, setDiagnosticsError] = React.useState<string | null>(null);
   const [copiedInstallProviderId, setCopiedInstallProviderId] = React.useState<string | null>(null);
   const copyInstallTimerRef = React.useRef<number | null>(null);
   React.useEffect(
@@ -1500,6 +1501,33 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   ) : (
                     <div className="setting-label-desc">No release notes were published with this version.</div>
                   )}
+                </div>
+                <div className="setting-row">
+                  <div className="setting-label">
+                    <div className="setting-label-title">Diagnostics</div>
+                    <div
+                      className={`setting-label-desc${diagnosticsError ? ' setting-update-error' : ''}`}
+                      role={diagnosticsError ? 'alert' : undefined}
+                    >
+                      {diagnosticsError ??
+                        'Save app versions and recent errors to a text file. Read it before sharing: errors can name files and projects.'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="provider-auth-button"
+                    onClick={() => {
+                      setDiagnosticsError(null);
+                      void window.orion
+                        ?.exportDiagnostics?.()
+                        .then((result) => {
+                          if (!result.ok) setDiagnosticsError(`Could not save the file. ${result.error ?? ''}`.trim());
+                        })
+                        .catch(() => setDiagnosticsError('Could not save the file. Try again.'));
+                    }}
+                  >
+                    Export…
+                  </button>
                 </div>
               </div>
             </>

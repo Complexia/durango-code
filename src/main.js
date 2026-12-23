@@ -13,13 +13,15 @@ import { createRepositoryCredentials } from './main/repository-credentials.js';
 import { SOURCE_ATTACHMENT_PROTOCOL, createSourceAttachmentHandler } from './main/source-attachments.js';
 import { reloadWhenRendererGone } from './main/renderer-recovery.js';
 import { BROWSER_DISK_CACHE_BYTES, removeLegacyThreadsTempFiles, trimBrowserCodeCache } from './main/disk-cleanup.js';
+import { createDiagnosticsLog, diagnosticsReport, recordConsole, recordPageErrors, recordProcessFailures } from './main/diagnostics.js';
+import { redactSecrets as redactSecretPatterns } from './main/approval-explainer.js';
 import { installProcessErrorHandlers } from './main/process-error-handlers.js';
 import { writeFileAtomic, writeFileAtomicSync } from './main/atomic-write.js';
 import { INTERNAL_APP_NAME, PRODUCT_DISPLAY_NAME, devUserDataPath } from './main/app-identity.js';
 import { DEFAULT_DEV_WEB_URL, DEFAULT_PACKAGED_WEB_URL, resolveDurangoWebUrl } from './main/web-origin.js';
 import { migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent.ts';
 import { BASE_UI_ZOOM_FACTOR, migrateAppearanceSettings, zoomFactorForUiScale } from './shared/ui-scale.ts';
-import { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, dialog, Menu, nativeImage, powerMonitor, protocol, safeStorage, shell, systemPreferences, webContents, webFrameMain } from 'electron';
+import { app, BrowserWindow, clipboard, crashReporter, desktopCapturer, ipcMain, dialog, Menu, nativeImage, powerMonitor, protocol, safeStorage, shell, systemPreferences, webContents, webFrameMain } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { copyFileSync, cpSync, existsSync, mkdirSync } from 'node:fs';
@@ -1257,6 +1259,21 @@ if (!app.isPackaged) {
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+// After userData is final. A second launch only hands over its arguments and
+// exits, so it leaves the running app's log alone.
+const diagnosticsLog = createDiagnosticsLog({
+  directory: path.join(app.getPath('userData'), 'logs'),
+  redact: (text) => redactSecretPatterns(redactSecrets(text)),
+});
+if (gotSingleInstanceLock) {
+  recordConsole(diagnosticsLog);
+  recordProcessFailures(diagnosticsLog, app);
+  process.on('exit', () => diagnosticsLog.flush());
+  // Crash dumps stay in userData/Crashpad: nothing is uploaded, and exported
+  // diagnostics leave them out, since a dump holds the process's memory.
+  crashReporter.start({ uploadToServer: false });
+}
 if (!gotSingleInstanceLock) {
   app.quit();
 }
@@ -1456,6 +1473,8 @@ const createWindow = ({ show = true } = {}) => {
         });
     },
   });
+
+  recordPageErrors(diagnosticsLog, mainWindow.webContents);
 
   // DevTools can still be opened manually from the Electron menu when needed.
   browserMainWindow = mainWindow;
@@ -4343,6 +4362,23 @@ ipcMain.handle('whatsNew:get', async () => getWhatsNew());
 ipcMain.handle('whatsNew:dismiss', async () => {
   await markWhatsNewSeen();
   return { ok: true };
+});
+
+ipcMain.handle('app:exportDiagnostics', async (event) => {
+  const day = new Date().toISOString().slice(0, 10);
+  const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender), {
+    title: 'Export diagnostics',
+    defaultPath: path.join(app.getPath('downloads'), `durango-code-diagnostics-${day}.txt`),
+    filters: [{ name: 'Text', extensions: ['txt'] }],
+  });
+  if (result.canceled || !result.filePath) return { ok: true, saved: false };
+  try {
+    await fs.writeFile(result.filePath, await diagnosticsReport({ log: diagnosticsLog, app }), 'utf8');
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+  shell.showItemInFolder(result.filePath);
+  return { ok: true, saved: true };
 });
 
 ipcMain.handle('appUpdate:restart', async () => {

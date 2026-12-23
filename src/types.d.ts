@@ -3143,6 +3143,8 @@ type OrionCodexBrowserIntegrationStatus = {
       restartToUpdate: () => Promise<{ ok: boolean; error?: string }>;
       getWhatsNew: () => Promise<WhatsNewState>;
       dismissWhatsNew: () => Promise<{ ok: boolean }>;
+      /** Saves versions, processes and the local error log where the user picks. */
+      exportDiagnostics: () => Promise<{ ok: boolean; saved?: boolean; error?: string }>;
       runAgentTurn: (input: {
         runId?: string;
         clientUserMessageId?: string;
