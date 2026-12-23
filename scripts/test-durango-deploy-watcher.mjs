@@ -98,7 +98,7 @@ await test("deployTargetsFromToml reads this monorepo's durango.toml", async () 
   const text = await fs.readFile(path.join(here, '..', '..', 'durango.toml'), 'utf8').catch(() => null);
   if (text === null) return; // the public projection has no monorepo durango.toml
   const targets = deployTargetsFromToml(text);
-  assert.ok(targets.has('andromedus-app') && targets.has('convex-prod') && targets.has('git-worker'));
+  assert.ok(targets.has('andromedus-app') && targets.has('durango-web-production') && targets.has('git-worker'));
   for (const manual of ['durango-code-desktop', 'orion-cli', 'durango-cli', 'durango-ios']) {
     assert.ok(!targets.has(manual), `${manual} deploys manually`);
   }
