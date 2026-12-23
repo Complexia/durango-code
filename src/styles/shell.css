@@ -20,6 +20,22 @@
   padding: 0 12px 0 116px;
 }
 
+/* Native Linux title bars have no inset window buttons in the web view. */
+:root[data-platform='linux'] .shell-sidebar-chrome {
+  padding-left: 18px;
+}
+
+:root[data-platform='linux'] .sidebar-collapsed .app-shellbar {
+  grid-template-columns: 146px minmax(0, 1fr);
+}
+
+@media (max-width: 1100px) {
+  :root[data-platform='linux'] .shell-main-chrome {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+}
+
 .shell-brand {
   min-width: 0;
   display: inline-flex;

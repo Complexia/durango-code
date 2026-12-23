@@ -1,3 +1,4 @@
+import { grokLocalInstallEnv, miseGrokPackage } from './mise-grok.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -5,6 +6,7 @@ import { readFile, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import {
   execFileAsync,
+  isMiseLazyWrapper,
   guardShellCommandForMise,
   resolveCommandPath,
   resyncShellPath,
@@ -431,6 +433,7 @@ const MISE_PATH_PATTERN = /[/\\]mise[/\\](?:installs|shims)[/\\]/i;
 export const isMiseInstall = async (commandPath) => {
   if (!commandPath) return false;
   if (MISE_PATH_PATTERN.test(commandPath)) return true;
+  if (process.platform === 'linux' && await isMiseLazyWrapper(commandPath)) return true;
   try {
     return MISE_PATH_PATTERN.test(await realpath(commandPath));
   } catch {
@@ -494,7 +497,20 @@ export const miseUpgradeCommand = (tool) => ['mise', 'upgrade', tool];
 
 // The version `mise upgrade <tool>` installs, which is the one to compare
 // against: npm or a CLI's own channel can be ahead of mise's backend.
-export const readMiseLatestVersion = async (tool, versionPattern) => {
+export const readMiseLatestVersion = async (tool, versionPattern, currentVersion) => {
+  try {
+    // Use the same version constraints as upgrade. A pinned install can be
+    // current even when the registry already has a newer release.
+    const { stdout } = await runProviderCommand(['mise', 'outdated', '--json', tool], 20000, MISE_UPDATE_ENV);
+    const outdated = JSON.parse(stdout);
+    if (outdated && !Array.isArray(outdated) && typeof outdated === 'object') {
+      if (Object.keys(outdated).length === 0) return currentVersion;
+      const row = outdated[tool] ?? (Object.keys(outdated).length === 1 ? Object.values(outdated)[0] : null);
+      if (typeof row?.latest === 'string') return extractVersion(row.latest, versionPattern);
+    }
+  } catch {
+    // Older mise versions lack the JSON report.
+  }
   try {
     const { stdout } = await runProviderCommand(
       ['mise', 'latest', tool],
@@ -1111,8 +1127,13 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null, { b
 
   // A mise-owned CLI updates through mise, so mise says what is latest.
   const miseTool = await resolveMiseTool(commandPath, config.command);
-  const miseLatestVersion = miseTool ? await readMiseLatestVersion(miseTool, config.versionPattern) : null;
-  if (miseLatestVersion) {
+  if (miseTool) {
+    const installedPackage = miseTool === 'npm:@xai-official/grok' && process.platform === 'linux'
+      ? await miseGrokPackage(commandPath) : null;
+    const miseLatestVersion = await readMiseLatestVersion(
+      miseTool, config.versionPattern, installedPackage?.version ?? currentVersion
+    ) ?? installedPackage?.version;
+    if (!miseLatestVersion) return withCurrentVersion;
     const updateAvailable =
       enabled && currentVersion ? compareVersionStrings(currentVersion, miseLatestVersion) < 0 : false;
     return {
@@ -1363,6 +1384,7 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
     const outputParts = [`${stdout}\n${stderr}`.trim()].filter(Boolean);
     // A self-updater can move the CLI to a new bin dir (e.g. npm -> ~/.local/bin);
     // refresh PATH and clear the command cache before verification or status checks.
+    if (miseTool) miseToolsCache = null;
     await resyncShellPath();
     const manualInstallCommand = config.manualInstallCommandPattern
       ? outputParts[0]?.match(config.manualInstallCommandPattern)?.[1]?.trim()
@@ -1396,6 +1418,19 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
       let installedVersion = await readInstalledVersion();
       const isStale = (version) =>
         !version || compareVersionStrings(version, expectedLatestVersion) < 0;
+
+      if (isStale(installedVersion) && miseTool === 'npm:@xai-official/grok' && process.platform === 'linux') {
+        const pkg = await miseGrokPackage(await resolveCommandPath(config.command));
+        if (pkg && compareVersionStrings(pkg.version, expectedLatestVersion) >= 0) {
+          onPhase?.('installing');
+          const installation = await runStreamingShellCommand(['node', pkg.script], {
+            signal, onOutput, env: grokLocalInstallEnv,
+          });
+          outputParts.push(installation.stdout.trim());
+          onPhase?.('verifying');
+          installedVersion = await readInstalledVersion();
+        }
+      }
 
       // A self-updater can exit 0 without installing anything (e.g. grok
       // routing through a broken npm path). Reinstall from the configured

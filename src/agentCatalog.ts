@@ -760,6 +760,7 @@ export const builtinModelDescriptions: Record<string, string> = {
   // Claude (fallback when Claude's live model-catalog is unavailable or omits a description)
   'claude:claude-fable-5-2': 'Flagship Claude model for your toughest engineering challenges.',
   'claude:claude-fable-5-1': 'High-intelligence Claude Fable model for complex reasoning and architecture.',
+  'claude:claude-opus-5-6': 'For complex work and everyday engineering tasks.',
   'claude:claude-opus-5-5': 'For complex work and everyday engineering tasks.',
   'claude:claude-sonnet-5-5': 'Most efficient Claude model for fast coding and everyday tasks.',
   'claude:claude-haiku-5-5': 'Fastest Claude model for quick answers and lightweight edits.',
@@ -925,12 +926,19 @@ const rawFallbackAgentModels: AgentModel[] = [
     shortcut: '⌘1',
   },
   {
+    id: 'claude:claude-opus-5-6',
+    providerId: 'claude',
+    providerLabel: 'Claude',
+    label: 'Claude Opus 5.6',
+    slug: 'claude-opus-5-6',
+    shortcut: '⌘2',
+  },
+  {
     id: 'claude:claude-opus-5-5',
     providerId: 'claude',
     providerLabel: 'Claude',
     label: 'Claude Opus 5.5',
     slug: 'claude-opus-5-5',
-    shortcut: '⌘2',
   },
   {
     id: 'claude:claude-sonnet-5-5',

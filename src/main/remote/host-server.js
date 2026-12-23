@@ -711,7 +711,7 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
           machine: { id: remoteState.identity.machineId, name: remoteState.identity.machineName },
           userId: remoteState.currentUserId,
           appVersion: remoteState.deps.getAppVersion?.() ?? null,
-          features: HOST_FEATURES,
+          features: remoteState.deps.hostFeatures ?? HOST_FEATURES,
           protocolVersion: session.protocolVersion,
           pqSuite: session.pqSuite,
           // Where this machine listens on its own networks: a controller that
@@ -1838,6 +1838,11 @@ const handleHostRequest = async (session, message) => {
     });
   };
   try {
+    // Hosts without a renderer can expose a subset of the protocol.
+    if (remoteState.deps.supportsRequest && !remoteState.deps.supportsRequest(message?.t)) {
+      respond({ ok: false, error: 'This host does not support that request.' });
+      return;
+    }
     switch (message?.t) {
       case 'ping': {
         const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });

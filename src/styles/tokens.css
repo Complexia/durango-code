@@ -48,6 +48,12 @@
   --accent-deep: #2563eb;
 }
 
+/* Keep rem-based utilities aligned with fixed-size controls when the
+   Linux desktop supplies a custom default font size. App zoom still scales both. */
+:root[data-platform='linux'] {
+  font-size: 16px;
+}
+
 body {
   font-family: var(--font-ui);
   margin: 0;

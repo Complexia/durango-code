@@ -1,7 +1,8 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { checkCommandAvailable, resolveCommandPath, shellPathSyncPromise } from './shell-env.js';
+import { checkCommandAvailable, resolveCommandPath, shellPathSyncPromise, terminateProcessGroup, trackActiveProbeChild, withLoginShellEnv } from './shell-env.js';
 import { execResolvedCli } from './provider-cli.js';
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
 import { probeAntigravityModelsOverAcp } from './antigravity-models-probe.js';
@@ -78,6 +79,7 @@ export const defaultMuseReasoningEffort = 'high';
 export const defaultClaudeContextWindow = '200k';
 export const claudeOneMillionContextModels = new Set([
   'claude-fable-5-1',
+  'claude-opus-5-6',
   'claude-opus-5-5',
   'claude-sonnet-5-5',
   'claude-haiku-5-5',
@@ -743,13 +745,21 @@ export const agentModels = [
     shortcut: '⌘1',
   },
   {
+    id: 'claude:claude-opus-5-6',
+    providerId: 'claude',
+    providerLabel: 'Claude',
+    label: 'Claude Opus 5.6',
+    slug: 'claude-opus-5-6',
+    command: 'claude',
+    shortcut: '⌘2',
+  },
+  {
     id: 'claude:claude-opus-5-5',
     providerId: 'claude',
     providerLabel: 'Claude',
     label: 'Claude Opus 5.5',
     slug: 'claude-opus-5-5',
     command: 'claude',
-    shortcut: '⌘2',
   },
   {
     id: 'claude:claude-sonnet-5-5',
@@ -1449,7 +1459,7 @@ export const claudeModelCatalogDir = () =>
     'model-catalog'
   );
 
-export const claudeOverflowModelSlugs = new Set(['claude-fable-5', 'claude-opus-5']);
+export const claudeOverflowModelSlugs = new Set(['claude-opus-5-6', 'claude-fable-5', 'claude-opus-5']);
 
 export const claudeModelsFromCatalog = (cacheFile) => {
   const rows = cacheFile?.catalog?.config?.models;
@@ -1489,13 +1499,33 @@ export const claudeModelsFromCatalog = (cacheFile) => {
 
 let claudeModelsCatalogCache = { dir: null, stamp: null, at: 0, models: [] };
 
-// The catalog file most recently fetched belongs to the account Claude Code
-// is signed in to now. The embedded-terminal pseudo-model rides along.
-export const listClaudeModels = async () => {
-  if (!(await checkCommandAvailable('claude'))) return [];
+// Initialize the CLI's catalog without a user turn. A version check alone
+// never refreshes it. Only do this on an explicit refresh, with no project,
+// tools, session persistence or MCP servers.
+let lastClaudeCatalogProbe = 0;
+export const refreshClaudeCatalog = async (binary) => {
+  const child = spawn(binary, [
+    '--print', '--output-format', 'stream-json', '--input-format', 'stream-json',
+    '--verbose', '--no-session-persistence', '--strict-mcp-config', '--tools', '',
+  ], { cwd: os.tmpdir(), env: withLoginShellEnv(), stdio: ['pipe', 'ignore', 'ignore'], detached: true });
+  trackActiveProbeChild(child);
+  await new Promise((resolve) => {
+    const finish = () => { clearTimeout(close); clearTimeout(timeout); resolve(); };
+    const close = setTimeout(() => child.stdin.end(), 2000);
+    const timeout = setTimeout(() => { void terminateProcessGroup(child).then(finish, finish); }, 5000);
+    child.once('close', finish);
+    child.once('error', finish);
+    child.stdin.on('error', () => {});
+    child.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'catalog', request: { subtype: 'initialize' } }) + '\n');
+  });
+};
+
+export const listClaudeModels = async ({ fresh = false } = {}) => {
+  const binary = await resolveCommandPath('claude');
+  if (!binary) return [];
   try {
     const catalogDir = claudeModelCatalogDir();
-    const files = (await fs.readdir(catalogDir)).filter((name) => name.endsWith('.json')).sort();
+    const files = (await fs.readdir(catalogDir).catch(() => [])).filter((name) => name.endsWith('.json')).sort();
     const stats = await Promise.all(
       files.map(async (name) => {
         try {
@@ -1508,7 +1538,7 @@ export const listClaudeModels = async () => {
     );
     const stamp = stats.join('|');
     if (
-      claudeModelsCatalogCache.dir === catalogDir &&
+      !fresh && claudeModelsCatalogCache.dir === catalogDir &&
       claudeModelsCatalogCache.stamp === stamp &&
       Date.now() - claudeModelsCatalogCache.at < 60_000
     ) {
@@ -1522,6 +1552,15 @@ export const listClaudeModels = async () => {
       if (parsed && (!latest || (Number(parsed?.fetchedAt) || 0) > (Number(latest?.fetchedAt) || 0))) {
         latest = parsed;
       }
+    }
+    // A stale catalog replaces the entire fallback list, hiding new models.
+    // Re-read it once after initialization, including newly created files.
+    if (fresh && process.platform === 'linux' && !(Number(latest?.staleAt) > Date.now()) &&
+        Date.now() - lastClaudeCatalogProbe > 60_000) {
+      lastClaudeCatalogProbe = Date.now();
+      await refreshClaudeCatalog(binary).catch(() => {});
+      claudeModelsCatalogCache.stamp = null;
+      return listClaudeModels();
     }
     const models = claudeModelsFromCatalog(latest);
     const result = models.length > 0 ? [...models, claudeCodeCliModel] : [];

@@ -4,6 +4,7 @@ import {
   resolveCommandPath,
   shellInvocationForCommand,
   shellQuote,
+  withLoginShellEnv,
 } from './shell-env.js';
 
 // Provider probes use fixed flags and package/tool identifiers. Never pass
@@ -43,6 +44,12 @@ export const providerCommandSpec = async (argv, env) => {
     const binary = await resolveCommandPath(argv[0]);
     if (!binary) throw new Error(`${argv[0]} is not installed.`);
     return resolvedCliSpec(binary, argv.slice(1), { env });
+  }
+  // Linux login shells can reset PATH and the mise release policy. Run
+  // the executable selected for agent turns with the same shell environment.
+  if (process.platform === 'linux') {
+    const binary = await resolveCommandPath(argv[0]);
+    if (binary) return resolvedCliSpec(binary, argv.slice(1), { env: withLoginShellEnv(env) });
   }
   const spec = shellInvocationForCommand(guardShellCommandForMise(argv.map(shellQuote).join(' ')));
   return { ...spec, options: { ...spec.options, env } };

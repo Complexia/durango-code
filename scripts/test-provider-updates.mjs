@@ -1,6 +1,7 @@
+import { miseGrokPackage } from '../src/main/mise-grok.js';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, realpath, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -204,6 +205,25 @@ try {
     'a sibling directory with the same prefix is not the install'
   );
   assert.equal(miseToolForPath(null, '/x'), null);
+  const grokRoot = path.join(claudeFixtureDir, 'mise/installs/npm-xai-official-grok');
+  const modules = path.join(grokRoot, '1.0.116/node_modules');
+  const bin = path.join(modules, '.bin/grok');
+  const pkg = path.join(modules, '.mise/grok/node_modules/@xai-official/grok');
+  await mkdir(path.dirname(bin), { recursive: true });
+  await mkdir(path.join(modules, '@xai-official'));
+  await mkdir(path.join(pkg, 'bin'), { recursive: true });
+  await symlink('1.0.116', path.join(grokRoot, 'latest'));
+  await symlink(pkg, path.join(modules, '@xai-official/grok'));
+  await writeFile(bin, '#!/bin/sh\n');
+  await writeFile(path.join(pkg, 'bin/postinstall.js'), '');
+  const manifest = { name: '@xai-official/grok', version: '1.0.116', scripts: { postinstall: 'node bin/postinstall.js' } };
+  await writeFile(path.join(pkg, 'package.json'), JSON.stringify(manifest));
+  const active = path.join(grokRoot, 'latest/node_modules/.bin/grok');
+  assert.deepEqual(await miseGrokPackage(active), {
+    version: '1.0.116', script: path.join(await realpath(pkg), 'bin/postinstall.js'),
+  });
+  await writeFile(path.join(pkg, 'package.json'), JSON.stringify({ ...manifest, name: 'other' }));
+  assert.equal(await miseGrokPackage(active), null);
 
   process.env.CLAUDE_CONFIG_DIR = path.join(claudeFixtureDir, 'config');
   assert.equal(await readClaudeUpdateChannel(), 'latest', 'the channel defaults to latest');

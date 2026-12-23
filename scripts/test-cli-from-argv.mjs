@@ -16,6 +16,7 @@ import {
 
 const exe = '/usr/lib/durango-code/durango-code';
 const cliCases = [
+  ['remote', 'machines'], ['connect', '.'],
   ...Array.from(CLI_COMMANDS, (cmd) => [cmd]),
   ...['sl', 'smartlog', 'log', 'show', 'history', 'blame', 'revert', 'commit'].map((cmd) => ['--json', cmd]),
   ...['--version', '-v', '--help', '-h'].map((flag) => [flag]),

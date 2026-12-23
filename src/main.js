@@ -1375,6 +1375,8 @@ const createWindow = ({ show = true } = {}) => {
 
   // Create the browser window.
   const mainWindow = new BrowserWindow({
+    // Linux already has native window chrome. Keep the menu available via Alt.
+    ...(process.platform === 'linux' ? { autoHideMenuBar: true } : {}),
     width: 1451,
     height: 907,
     minWidth: 900,
