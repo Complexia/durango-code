@@ -2559,3 +2559,91 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* One file's changes, line by line, under its row. */
+.file-patch {
+  margin: 2px 0 8px;
+}
+
+.file-patch-bar {
+  display: flex;
+  gap: 4px;
+  min-height: 20px;
+  margin-bottom: 3px;
+}
+
+.file-patch-bar button,
+.changed-file svg {
+  flex: none;
+  white-space: nowrap;
+}
+
+.file-patch-message {
+  padding: 2px 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.file-patch-lines {
+  max-height: 420px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  user-select: text;
+  cursor: text;
+}
+
+/* As wide as the longest line, so a row's colour reaches its end. */
+.file-patch-rows {
+  width: max-content;
+  min-width: 100%;
+  padding: 4px 0;
+}
+
+.file-patch-row {
+  display: flex;
+  padding-right: 12px;
+  color: var(--text-secondary);
+  white-space: pre;
+}
+
+.file-patch-row.add {
+  background: color-mix(in srgb, var(--success) 13%, transparent);
+}
+
+.file-patch-row.delete {
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+}
+
+.file-patch-row.gap,
+.file-patch-row.note {
+  color: var(--text-muted);
+}
+
+.file-patch-number,
+.file-patch-sign {
+  flex: none;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.file-patch-number {
+  min-width: 48px;
+  padding-right: 8px;
+  text-align: right;
+}
+
+.file-patch-sign {
+  width: 14px;
+}
+
+.file-patch-row.add .file-patch-sign {
+  color: var(--success);
+}
+
+.file-patch-row.delete .file-patch-sign {
+  color: var(--danger);
+}

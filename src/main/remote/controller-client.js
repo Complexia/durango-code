@@ -2238,6 +2238,35 @@ export const remoteUserAction = async ({
   }
 };
 
+/** What a host's turns changed in one file, line by line. */
+export const fetchRemoteTurnDiff = async ({ machineId, ids, root, path: file } = {}) => {
+  try {
+    const response = await clientRequest(String(machineId ?? ''), {
+      t: 'turnDiff',
+      ids: Array.isArray(ids) ? ids.map(String) : [],
+      root: String(root ?? ''),
+      path: String(file ?? ''),
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        error:
+          response.error === 'Unsupported request.'
+            ? 'That machine cannot show changes yet. Update Durango Code on it.'
+            : (response.error ?? 'Could not read the changes.'),
+      };
+    }
+    return {
+      ok: true,
+      patches: (Array.isArray(response.patches) ? response.patches : [])
+        .filter((entry) => typeof entry?.patch === 'string')
+        .map((entry) => ({ patch: entry.patch, ...(entry.cut === true ? { cut: true } : {}) })),
+    };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
 /** The branch (and Durango workspace) a host's thread works in. */
 export const fetchRemoteThreadGit = async ({ machineId, threadId } = {}) => {
   try {

@@ -1477,6 +1477,11 @@ type OrionGithubMirror = {
   lastError?: string | null;
 };
 
+type TurnDiffRequest = { ids: string[]; root: string; path: string };
+type TurnDiffResult =
+  | { ok: true; patches: { patch: string; /** Too long to save in full. */ cut?: boolean }[] }
+  | { ok: false; error: string };
+
 type OrionCloudState = {
   ok: boolean;
   authenticated?: boolean;
@@ -2239,6 +2244,8 @@ type OrionCodexBrowserIntegrationStatus = {
         | { files: Array<{ name: string; relativePath: string; fullPath: string }>; incomplete: boolean }
       >;
       readFile: (filePath: string) => Promise<string>;
+      /** What finished turns changed in one file, line by line. `ids` come from the turns' `changedFiles`. */
+      readTurnDiff: (input: TurnDiffRequest) => Promise<TurnDiffResult>;
       readFileResult: (filePath: string) => Promise<
         { ok: true; content: string; preview?: 'large' | 'binary' } | { ok: false; error?: string }
       >;
@@ -3918,6 +3925,8 @@ type OrionCodexBrowserIntegrationStatus = {
         dirty?: boolean;
         error?: string;
       }>;
+      /** `readTurnDiff` for a thread that runs on a paired machine. */
+      remoteTurnDiff: (input: TurnDiffRequest & { machineId: string }) => Promise<TurnDiffResult>;
       /** The threads of that machine shown here: their live streams come through. */
       remoteFollowThreads: (input: { machineId: string; threadIds: string[] }) => Promise<{ ok: boolean; error?: string }>;
       remoteHandoverPreflight: (input: {

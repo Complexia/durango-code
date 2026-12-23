@@ -85,6 +85,7 @@ import {
   settleUploadedAttachments,
 } from './host-uploads.js';
 import { handleLinkedFileRead } from './host-linked-files.js';
+import { readTurnDiff } from '../turn-diffs.js';
 import {
   MAX_HANDOVER_ARCHIVE_BYTES,
   applyHandoverGitBundle,
@@ -2145,6 +2146,11 @@ const handleHostRequest = async (session, message) => {
           return;
         }
         respond(await remoteState.deps.threadGitState(String(message?.threadId ?? '')));
+        return;
+      }
+      case 'turnDiff': {
+        // What this machine's turns changed in one file, saved when they ended.
+        respond(await readTurnDiff({ ids: message?.ids, root: message?.root, path: message?.path }));
         return;
       }
       case 'thread': {

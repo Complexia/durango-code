@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import { existsSync, watch as watchFsPath } from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { readTurnDiff } from '../turn-diffs.js';
 import { browseDirectories, resolveProjectDirectory } from '../project-browse.js';
 import { findProjectIcon } from '../project-icon.js';
 import { resolveAttachmentMimeType } from '../acp-prompt-blocks.js';
@@ -195,6 +196,8 @@ export function registerFsIpc({
       return { ok: false, error: error?.message ?? String(error) };
     }
   });
+
+  ipcMain.handle('fs:readTurnDiff', (_event, input) => readTurnDiff(input));
 
   // Watch the small set of open files by attaching native `fs.watch` to their
   // unique parent directories (filtering by basename and stat-checking only the

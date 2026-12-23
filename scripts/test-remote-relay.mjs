@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const selfPath = fileURLToPath(import.meta.url);
 const role = process.env.ORION_RELAY_TEST_ROLE;
@@ -28,6 +29,19 @@ if (role) {
   const { register } = await import('node:module');
   register('./remote-control-loader.mjs', import.meta.url);
   const engine = await import('../src/main/remote-control.js');
+
+  // What a finished turn on the host changed.
+  const HOST_TURN_DIFF = `${'a'.repeat(16)}-${'b'.repeat(16)}`;
+  if (role === 'host') {
+    const { setTurnDiffsDirectory } = await import('../src/main/turn-diffs.js');
+    const directory = path.join(process.env.ORION_TEST_USERDATA, 'turn-diffs');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(
+      path.join(directory, `${HOST_TURN_DIFF}.json.gz`),
+      zlib.gzipSync(JSON.stringify({ version: 1, files: { '/repo\0a.txt': { patch: '@@ -1 +1 @@\n-a\n+b\n' } } }))
+    );
+    setTurnDiffsDirectory(() => directory);
+  }
 
   const userId = process.env.ORION_REMOTE_TEST_USER ?? 'user_test_1';
   let activeSessionUserId = userId;
@@ -427,6 +441,9 @@ if (role) {
       path: attachmentPath,
     });
     results.threadGit = await engine.fetchRemoteThreadGit({ machineId: results.pair.machine?.id, threadId: 't1' });
+    const machineId = results.pair.machine?.id;
+    results.turnDiff = await engine.fetchRemoteTurnDiff({ machineId, ids: [HOST_TURN_DIFF], root: '/repo', path: 'a.txt' });
+    results.noTurnDiff = await engine.fetchRemoteTurnDiff({ machineId, ids: [HOST_TURN_DIFF], root: '/repo', path: 'b.txt' });
     results.questions = await engine.listRemoteQuestions({ machineId: results.pair.machine?.id, threadId: 't1' });
     results.answer = await engine.answerRemoteQuestion({
       machineId: results.pair.machine?.id,
@@ -1495,6 +1512,8 @@ if (role) {
       { ok: results.threadGit.ok, branch: results.threadGit.branch, workspaceName: results.threadGit.workspaceName },
       { ok: true, branch: 'main', workspaceName: 'fix-flaky-test' }
     );
+    assert.deepEqual(results.turnDiff, { ok: true, patches: [{ patch: '@@ -1 +1 @@\n-a\n+b\n' }] });
+    assert.equal(results.noTurnDiff.ok, false);
     console.log('ok  attachments travel to the host and back in chunks; the host reports a thread\'s branch');
 
     // Questions and user actions of the host's thread, answered from here.

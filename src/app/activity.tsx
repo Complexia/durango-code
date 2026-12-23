@@ -796,7 +796,7 @@ const effectiveStatus = (activity: AgentActivity, runRunning: boolean) =>
 const activityFailed = (activity: AgentActivity) =>
   activity.status === 'error' || activity.type === 'error' || (typeof activity.exitCode === 'number' && activity.exitCode !== 0);
 
-const CopyBlockButton: React.FC<{ text: string; label?: string }> = ({ text, label = 'Copy' }) => {
+export const CopyBlockButton: React.FC<{ text: string; label?: string }> = ({ text, label = 'Copy' }) => {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 

@@ -12,6 +12,7 @@ import './main/rename-legacy-bundle-on-start.js';
 import { createRepositoryCredentials } from './main/repository-credentials.js';
 import { SOURCE_ATTACHMENT_PROTOCOL, createSourceAttachmentHandler } from './main/source-attachments.js';
 import { reloadWhenRendererGone } from './main/renderer-recovery.js';
+import { clearTurnDiffs, removeTurnDiffs, setTurnDiffsDirectory, trimTurnDiffs } from './main/turn-diffs.js';
 import { BROWSER_DISK_CACHE_BYTES, removeLegacyThreadsTempFiles, trimBrowserCodeCache } from './main/disk-cleanup.js';
 import { createDiagnosticsLog, diagnosticsReport, recordConsole, recordPageErrors, recordProcessFailures } from './main/diagnostics.js';
 import { redactSecrets as redactSecretPatterns } from './main/approval-explainer.js';
@@ -154,6 +155,7 @@ const getAppWindows = () =>
   BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && mainWindowWebContentsIds.has(win.webContents.id));
 setEventWindowProvider(() => getAppWindows());
 setActivityBlobExternalizer(externalizeActivityHtmlBlobsSync);
+setTurnDiffsDirectory(() => path.join(app.getPath('userData'), 'turn-diffs'));
 import { startDurangoWorkspaceWatch, stopAllDurangoWorkspaceServers, stopDurangoWorkspaceWatch } from './main/durango-workspaces.js';
 import { registerTerminalManager } from './main/terminal-manager.js';
 import { registerAgentTurnIpc } from './main/ipc/agent-turns.js';
@@ -2166,6 +2168,7 @@ app.whenReady().then(async () => {
     setTimeout(() => {
       void removeLegacyThreadsTempFiles(app.getPath('userData')).catch(() => {});
       void trimBrowserCodeCache(getBrowserSession()).catch(() => {});
+      void trimTurnDiffs().catch(() => {});
     }, 60_000).unref?.();
     void initDevices().catch((error) => console.error('Device setup failed:', error));
     void installBundledCli();
@@ -3320,6 +3323,7 @@ ipcMain.handle('storage:saveThreads', async (_event, value) => {
 
   try {
     await save;
+    void removeTurnDiffs(value?.deletes).catch(() => {});
     // A stored thread just changed — let the (opt-in) workspace sync
     // engine schedule a debounced pass. Inert while sync is disabled.
     notifyWorkspaceChanged();
@@ -3407,6 +3411,7 @@ ipcMain.handle('storage:clear', async () => {
   const clearThreads = threadsSaveQueue.catch(() => {}).then(async () => {
     if (threadsSeq <= threadsCommittedSeq) return;
     await clearThreadsStorage();
+    await clearTurnDiffs().catch(() => {});
     if (threadsSeq < threadsCommittedSeq) {
       // A newer synchronous unload flush raced the removal. Reinstall its
       // snapshot in case the rm landed after that flush's rename.

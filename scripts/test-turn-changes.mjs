@@ -3,10 +3,13 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { captureTurnSnapshot, parseTreeDiff, summarizeChangedFiles } from '../src/main/turn-changes.js';
+import { captureTurnSnapshot, parseTreeDiff, parseTreePatches, summarizeChangedFiles } from '../src/main/turn-changes.js';
+import { clearTurnDiffs, readTurnDiff, removeTurnDiffs, setTurnDiffsDirectory, trimTurnDiffs } from '../src/main/turn-diffs.js';
 import { emitAgentEvent } from '../src/main/events.js';
+import { saveSecretRef } from '../src/main/secret-requests.js';
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'turn-changes-test-')));
+const diffs = path.join(temp, 'turn-diffs');
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const git = (dir, ...args) =>
   execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
@@ -37,6 +40,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const until = async (check, ms = 8000) => {
   for (const end = Date.now() + ms; Date.now() < end; await wait(50)) if (await check()) return;
   assert.fail('timed out');
+};
+/** The changed lines saved for one reported file. */
+const changed = async (files, name) => {
+  const file = files.find((candidate) => candidate.path === name);
+  const result = await readTurnDiff({ ids: [file.diff], root: file.root, path: file.path });
+  assert.equal(result.ok, true, result.error);
+  return result.patches.map(({ patch }) => patch).join('').split('\n').filter((line) => /^[+-](?![+-]{2} )/.test(line));
 };
 const command = (threadId, detail, status = 'running') =>
   emitAgentEvent(null, { runId: 'r', threadId, type: 'activity', activity: { type: 'command', title: 'Shell', detail, status } });
@@ -191,6 +201,79 @@ const tests = {
     assert.deepEqual(await summarizeChangedFiles(null), []);
     assert.deepEqual([...parseTreeDiff('')], []);
   },
+  'saves each file\'s own changed lines': async () => {
+    const dir = makeRepo();
+    write(dir, 'swap', 'file\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-m', 'more');
+    const turn = await begin(dir);
+    write(dir, 'a.txt', lines(10).replace('line 4\n', 'diff --git a/x b/x\n'));
+    git(dir, 'commit', '-am', 'mine');
+    fs.renameSync(path.join(dir, 'b.txt'), path.join(dir, 'moved é.txt'));
+    fs.rmSync(path.join(dir, 'swap'));
+    fs.symlinkSync('a.txt', path.join(dir, 'swap'));
+    fs.writeFileSync(path.join(dir, 'x.bin'), Buffer.from([0, 1, 2, 0]));
+    write(dir, 'z last.txt', 'z\rdiff --git a b\n');
+    const files = await summarizeChangedFiles(turn);
+    assert.deepEqual(await changed(files, 'a.txt'), ['-line 4', '+diff --git a/x b/x']);
+    assert.deepEqual(await changed(files, 'swap'), ['-file', '+a.txt']);
+    assert.deepEqual(await changed(files, 'z last.txt'), ['+z\rdiff --git a b']);
+    assert.deepEqual(await changed(files, 'x.bin'), []);
+    const { patches } = await readTurnDiff({ ids: [files[0].diff], root: dir, path: 'moved é.txt' });
+    assert.match(patches[0].patch, /^rename from b\.txt$/m);
+  },
+  'saves changes of removed workspaces and leaves out pulled ones': async () => {
+    const dir = makeRepo();
+    const ws = path.join(temp, 'ws-diff');
+    git(dir, 'worktree', 'add', '--detach', ws);
+    const turn = await begin(dir, [{ path: ws, name: 'w', repo: dir }]);
+    await until(() => turn.roots.has(ws));
+    write(ws, 'a.txt', `${lines(10)}mine\n`);
+    await turn.update();
+    write(dir, 'a.txt', `theirs\n${lines(10)}mine\n`);
+    git(dir, 'commit', '-am', 'landed');
+    git(ws, 'reset', '--hard', git(dir, 'rev-parse', 'HEAD'));
+    await turn.update();
+    fs.appendFileSync(path.join(ws, 'a.txt'), 'later\n');
+    await turn.update();
+    git(dir, 'worktree', 'remove', '--force', ws);
+    const files = (await summarizeChangedFiles(turn)).filter((file) => file.workspace);
+    assert.deepEqual(await changed(files, 'a.txt'), ['+mine', '+later']);
+  },
+  'long changes are cut, deleted threads and old turns are dropped': async () => {
+    const dir = makeRepo();
+    const run = async (text) => {
+      const turn = await begin(dir);
+      write(dir, 'a.txt', text);
+      const [file] = await summarizeChangedFiles(turn);
+      const read = () => readTurnDiff({ ids: [file.diff], root: file.root, path: file.path });
+      return { threadId: turn.threadId, first: await read(), read, saved: path.join(diffs, `${file.diff}.json.gz`) };
+    };
+    saveSecretRef('sk-test-abcdef123456', 't');
+    assert.doesNotMatch((await run('key = sk-test-abcdef123456\n')).first.patches[0].patch, /abcdef123456/);
+    const long = await run(lines(40_000));
+    assert.equal(long.first.patches[0].cut, true);
+    assert.ok(long.first.patches[0].patch.length <= 200_000 && long.first.patches[0].patch.endsWith('\n'));
+    const [one, two] = [await run('one\n'), await run('two\n')];
+    await removeTurnDiffs([one.threadId]);
+    assert.equal((await one.read()).ok, false);
+    assert.equal((await two.read()).ok, true);
+    fs.utimesSync(long.saved, new Date(0), new Date(0));
+    await trimTurnDiffs();
+    assert.deepEqual([fs.existsSync(long.saved), fs.existsSync(two.saved)], [false, true]);
+    await trimTurnDiffs({ keepBytes: 0 });
+    assert.equal(fs.existsSync(two.saved), false);
+    assert.equal((await readTurnDiff({ ids: ['../../a', 7], root: dir, path: 'a.txt' })).ok, false);
+    await clearTurnDiffs();
+    assert.equal(fs.existsSync(diffs), false);
+  },
+  'never puts changes under another file\'s name': () => {
+    const raw = ':100644 100644 a b M\0one\0:100644 100644 a b M\0two\0\0';
+    const patch = (name) => `diff --git a/${name} b/${name}\n@@ -1 +1 @@\n-a\n+b\n`;
+    assert.deepEqual([...parseTreePatches(raw + patch('one') + patch('two')).keys()], ['one', 'two']);
+    assert.equal(parseTreePatches(raw + patch('one')).size, 0);
+    assert.deepEqual([...parseTreePatches(raw + patch('one') + patch('two'), { cut: true }).keys()], ['one']);
+  },
   'removes its temporary files': async () => {
     await until(() => {
       const mine = fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(`durango-turn-changes-${process.pid}-`));
@@ -199,6 +282,7 @@ const tests = {
   },
 };
 
+setTurnDiffsDirectory(() => diffs);
 let failed = 0;
 for (const [name, run] of Object.entries(tests)) {
   try {

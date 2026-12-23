@@ -495,6 +495,8 @@ export type ChangedFileSummary = {
   /** Durango workspace the file was changed in, and the repository it lands in. */
   workspace?: string;
   repo?: string;
+  /** Names the saved diffs of the turn. Missing on turns from before they were saved. */
+  diff?: string;
 };
 
 export type SnapShotAttachmentInfo = {

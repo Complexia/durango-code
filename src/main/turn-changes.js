@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { addAgentEventListener } from './events.js';
+import { saveTurnDiff } from './turn-diffs.js';
 
 // Which files a turn changed, whatever changed them: file tools, shell
 // commands or a script. Each folder the thread works in (its project and its
@@ -23,6 +24,9 @@ const GIT_COMMAND_POLL_MS = 3_000;
 const SLOW_SNAPSHOT_MS = 2_000;
 const FINISH_TIMEOUT_MS = 5_000;
 const MAX_TRACKERS_PER_THREAD = 4;
+// Git shows a larger file as binary, and stops after this much text.
+const BIG_FILE = '1m';
+const MAX_PATCH_OUTPUT_BYTES = 32 * 1024 * 1024;
 const TEMP_PREFIX = 'durango-turn-changes-';
 
 // Commands that can move a branch or remove a workspace: look right away.
@@ -30,7 +34,7 @@ const GIT_COMMAND = /\b(git|durango-code|jj|gh)\b/;
 
 const STATUS = { A: 'added', C: 'copied', D: 'deleted', M: 'modified', R: 'renamed', T: 'modified' };
 
-const runGit = (dir, args, { env, input, timeout = 20_000 } = {}) =>
+const runGit = (dir, args, { env, input, timeout = 20_000, cutAt } = {}) =>
   new Promise((resolve, reject) => {
     const child = execFile(
       'git',
@@ -40,8 +44,12 @@ const runGit = (dir, args, { env, input, timeout = 20_000 } = {}) =>
         '-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false',
         ...args,
       ],
-      { env: gitEnv(env), maxBuffer: 64 * 1024 * 1024, timeout, windowsHide: true },
-      (error, stdout) => (error ? reject(error) : resolve(stdout))
+      { env: gitEnv(env), maxBuffer: cutAt ?? 64 * 1024 * 1024, timeout, windowsHide: true },
+      (error, stdout) => {
+        const cut = !!cutAt && error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        if (error && !cut) reject(error);
+        else resolve(cutAt ? { stdout, cut } : stdout);
+      }
     );
     child.stdin.on('error', () => {});
     child.stdin.end(input ?? '');
@@ -85,6 +93,31 @@ export const parseTreeDiff = (stdout) => {
   return files;
 };
 
+/** Parses `git diff-tree --raw -p -z` into each file's patch. */
+export const parseTreePatches = (stdout, { cut = false } = {}) => {
+  const patches = new Map();
+  const start = stdout.search(/\0diff --git /);
+  if (start < 0) return patches;
+  // A patch's own lines start with a space, + or -, so this only finds headers.
+  const sections = stdout.slice(start + 1).split(/(?<=\n)(?=diff --git )/);
+  if (cut) sections.pop();
+  const files = [];
+  const tokens = stdout.slice(0, start).split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (!tokens[i].startsWith(':')) continue;
+    const [oldMode, newMode, , , status] = tokens[i].slice(1).split(' ');
+    if (status[0] === 'R' || status[0] === 'C') i += 1;
+    const file = tokens[(i += 1)];
+    files.push(file);
+    // A file that became a link (or back) is shown as removed and added.
+    if (status[0] === 'T' && oldMode.slice(0, 2) !== newMode.slice(0, 2)) files.push(file);
+  }
+  // Never show one file's changes under another's name.
+  if (cut ? sections.length > files.length : sections.length !== files.length) return patches;
+  sections.forEach((section, i) => patches.set(files[i], (patches.get(files[i]) ?? '') + section));
+  return patches;
+};
+
 /** Adds one stretch of work to what earlier stretches of the turn changed. */
 const mergeFiles = (totals, files) => {
   for (const [file, next] of files) {
@@ -99,10 +132,17 @@ const mergeFiles = (totals, files) => {
         additions: earlier.additions + next.additions,
         deletions: earlier.deletions + next.deletions,
         blob: next.blob,
+        steps: [...earlier.steps, ...next.steps],
       });
     }
   }
   return totals;
+};
+
+/** Remembers which trees (or commit) a stretch compared, to read its patches later. */
+const withStep = (files, ...step) => {
+  for (const file of files.values()) file.steps = [step];
+  return files;
 };
 
 /** One folder: its last tree, and what the turn changed in it so far. */
@@ -150,7 +190,11 @@ const createRoot = async ({ dir, tempDir, workspace, repo, fresh = false }) => {
   const diff = async (from, to) =>
     from === to
       ? new Map()
-      : parseTreeDiff(await git(['diff-tree', '-r', '-M', '--raw', '--numstat', '--no-abbrev', '-z', from, to]));
+      : withStep(
+          parseTreeDiff(await git(['diff-tree', '-r', '-M', '--raw', '--numstat', '--no-abbrev', '-z', from, to])),
+          from,
+          to
+        );
 
   /** How HEAD got where it is: commits made here, or changes that came from elsewhere. */
   const readMoves = async (offset) => {
@@ -183,8 +227,11 @@ const createRoot = async ({ dir, tempDir, workspace, repo, fresh = false }) => {
         // people's changes that came along are not counted.
         mergeFiles(totals, await diff(start, last));
         for (const move of moves.filter((candidate) => candidate.own)) {
-          const committed = parseTreeDiff(
-            await git(['diff-tree', '-r', '-M', '--root', '--no-commit-id', '--raw', '--numstat', '--no-abbrev', '-z', move.oid])
+          const committed = withStep(
+            parseTreeDiff(
+              await git(['diff-tree', '-r', '-M', '--root', '--no-commit-id', '--raw', '--numstat', '--no-abbrev', '-z', move.oid])
+            ),
+            move.oid
           );
           for (const file of totals.keys()) committed.delete(file);
           mergeFiles(totals, committed);
@@ -203,6 +250,28 @@ const createRoot = async ({ dir, tempDir, workspace, repo, fresh = false }) => {
     files = mergeFiles(new Map(totals), await diff(start, last));
   };
   root.files = () => files;
+  /** Patches of `wanted` (file -> steps). Reads only stored trees: the folder can be gone. */
+  root.patches = async (wanted) => {
+    const byStep = new Map();
+    for (const steps of wanted.values()) for (const step of steps) byStep.set(step.join(' '), step);
+    for (const [key, step] of byStep) {
+      const { stdout, cut } = await runGit(
+        folder,
+        [
+          '-c', 'core.quotePath=false', '-c', `core.bigFileThreshold=${BIG_FILE}`,
+          'diff-tree', '-r', '-M', '--root', '--no-commit-id', '--raw', '-p', '--no-ext-diff', '--no-textconv', '--no-color', '-z', ...step,
+        ],
+        { env: { ...env, GIT_DIR: commonDir }, cutAt: MAX_PATCH_OUTPUT_BYTES }
+      ).catch(() => ({ stdout: '' }));
+      byStep.set(key, parseTreePatches(stdout, { cut }));
+    }
+    const patches = [];
+    for (const [file, steps] of wanted) {
+      const patch = steps.map((step) => byStep.get(step.join(' ')).get(file) ?? '').join('');
+      if (patch) patches.push({ root: toplevel, path: file, patch });
+    }
+    return patches;
+  };
   /** The next turn counts from here. */
   root.rollOver = () => {
     totals = new Map();
@@ -248,6 +317,7 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
   const seen = new Set();
   let tempDir = null;
   let queue = Promise.resolve();
+  let saving = Promise.resolve();
   let timer = null;
   let lastPoll = 0;
   let slow = false;
@@ -334,18 +404,21 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
     clearTimeout(timeout);
     const written = new Set(await Promise.all([...(toolWrittenPaths ?? [])].map(realpath)));
     const result = [];
+    const sources = new Map(); // reported file -> where its patch comes from
     for (const [dir, root] of roots) {
       const claimed = claims.get(dir);
       const reported = new Map(claimed);
-      for (const [file, { blob, ...counts }] of root.files()) {
+      for (const [file, { blob, steps, ...counts }] of root.files()) {
         if (claimed?.get(file) === blob && !written.has(path.join(dir, file))) continue;
         reported.set(file, blob);
-        result.push({
+        const entry = {
           path: file,
           ...counts,
           root: root.dir,
           ...(root.workspace ? { workspace: root.workspace, ...(root.repo ? { repo: root.repo } : {}) } : {}),
-        });
+        };
+        result.push(entry);
+        sources.set(entry, { root, steps });
       }
       root.rollOver();
       if (activeInFolder(dir, threadId)) claims.set(dir, reported);
@@ -353,7 +426,21 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
     }
     tracker.idle = true;
     result.sort((a, b) => (a.workspace ?? '').localeCompare(b.workspace ?? '') || a.path.localeCompare(b.path));
-    return result.slice(0, MAX_FILES);
+    const files = result.slice(0, MAX_FILES);
+    if (!files.length) return files;
+    // The turn does not wait for the patches. The trees stay until they are read.
+    const diff = saveTurnDiff(threadId, async () => {
+      const wanted = new Map();
+      for (const entry of files) {
+        const { root, steps } = sources.get(entry);
+        if (!wanted.has(root)) wanted.set(root, new Map());
+        wanted.get(root).set(entry.path, steps);
+      }
+      return (await Promise.all([...wanted].map(([root, paths]) => root.patches(paths)))).flat();
+    });
+    if (!diff) return files;
+    saving = Promise.all([saving, diff.saved]);
+    return files.map((file) => ({ ...file, diff: diff.id }));
   };
   tracker.dispose = () => {
     if (disposed) return;
@@ -362,7 +449,7 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
     const set = trackers.get(threadId);
     set?.delete(tracker);
     if (!set?.size) trackers.delete(threadId);
-    void queue.then(() => (tempDir ? fs.rm(tempDir, { recursive: true, force: true }) : undefined)).catch(() => {});
+    void queue.then(() => saving).then(() => (tempDir ? fs.rm(tempDir, { recursive: true, force: true }) : undefined)).catch(() => {});
   };
   return tracker;
 };

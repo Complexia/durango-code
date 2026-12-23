@@ -1,14 +1,17 @@
 import type { ChangedFileSummary, Message } from '../store';
 
-export type ChangedFilesGroup = { workspace?: string; files: ChangedFileSummary[] };
+/** `diffs`: the saved diffs of every part that changed the file, oldest first. */
+export type RunFile = ChangedFileSummary & { diffs: string[] };
+export type ChangedFilesGroup = { workspace?: string; files: RunFile[] };
 
 /** Every file a run changed, over all its parts, grouped by the workspace it was changed in. */
 export const summarizeRunFiles = (parts: Pick<Message, 'changedFiles'>[]) => {
-  const files = new Map<string, ChangedFileSummary>();
+  const files = new Map<string, RunFile>();
   for (const part of parts) {
     for (const file of part.changedFiles ?? []) {
       const key = `${file.root ?? ''}\0${file.path}`;
       const earlier = files.get(key);
+      const diffs = [...(earlier?.diffs ?? []), ...(file.diff ? [file.diff] : [])];
       files.set(
         key,
         earlier
@@ -17,8 +20,9 @@ export const summarizeRunFiles = (parts: Pick<Message, 'changedFiles'>[]) => {
               status: earlier.status === 'added' && file.status !== 'deleted' ? 'added' : file.status,
               additions: earlier.additions + file.additions,
               deletions: earlier.deletions + file.deletions,
+              diffs,
             }
-          : file
+          : { ...file, diffs }
       );
     }
   }

@@ -101,6 +101,7 @@ export {
   fetchRemoteSnapshot,
   fetchRemoteThread,
   fetchRemoteThreadGit,
+  fetchRemoteTurnDiff,
   followRemoteThreads,
   handoverExportFromRemote,
   handoverFinalizeRemote,

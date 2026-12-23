@@ -2,7 +2,8 @@ import React, { useContext, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { ChangedFileSummary, Message } from '../store';
 import { OpenFileInCodeContext } from './activity';
-import { changedFilePaths, summarizeRunFiles } from './changedFilesSummary';
+import { changedFilePaths, summarizeRunFiles, type RunFile } from './changedFilesSummary';
+import { FilePatch } from './FilePatch';
 import { MarkdownRemoteContext } from './markdown';
 
 const STATUS: Record<ChangedFileSummary['status'], { letter: string; label: string }> = {
@@ -25,21 +26,26 @@ const Counts: React.FC<{ additions: number; deletions: number }> = ({ additions,
     </span>
   ) : null;
 
-const ChangedFileRow: React.FC<{ file: ChangedFileSummary; onOpen: ((file: ChangedFileSummary) => void) | null }> = ({
-  file,
-  onOpen,
-}) => {
+/** Opens into the file's changes. A turn from before they were saved opens the file instead. */
+const ChangedFileRow: React.FC<{
+  file: RunFile;
+  onOpen: ((file: RunFile) => void) | null;
+  loadPatch: (file: RunFile) => Promise<TurnDiffResult>;
+}> = ({ file, onOpen, loadPatch }) => {
+  const [open, setOpen] = useState(false);
   const slash = file.path.lastIndexOf('/');
   const status = STATUS[file.status] ?? STATUS.modified;
-  const openable = !!onOpen && file.status !== 'deleted';
+  const openFile = onOpen && file.status !== 'deleted' ? () => onOpen(file) : null;
+  const hasPatch = file.diffs.length > 0;
   return (
     <li>
       <button
         type="button"
         className="changed-file"
-        disabled={!openable}
-        onClick={openable ? () => onOpen(file) : undefined}
-        title={openable ? `Open ${file.path} in Code` : file.path}
+        disabled={!hasPatch && !openFile}
+        aria-expanded={hasPatch ? open : undefined}
+        onClick={hasPatch ? () => setOpen(!open) : (openFile ?? undefined)}
+        title={hasPatch || !openFile ? file.path : `Open ${file.path} in Code`}
       >
         <span className={`changed-file-status ${file.status}`} aria-label={status.label}>
           {status.letter}
@@ -49,7 +55,9 @@ const ChangedFileRow: React.FC<{ file: ChangedFileSummary; onOpen: ((file: Chang
           <span className="changed-file-name">{file.path.slice(slash + 1)}</span>
         </span>
         <Counts additions={file.additions} deletions={file.deletions} />
+        {hasPatch && <ChevronRight size={14} className={`agent-run-header-chevron${open ? ' open' : ''}`} />}
       </button>
+      {open && <FilePatch load={() => loadPatch(file)} onOpenFile={openFile} />}
     </li>
   );
 };
@@ -59,19 +67,25 @@ export const ChangedFiles: React.FC<{ parts: Message[] }> = ({ parts }) => {
   const [open, setOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const openInCode = useContext(OpenFileInCodeContext);
-  const onOtherMachine = !!useContext(MarkdownRemoteContext);
+  const otherMachine = useContext(MarkdownRemoteContext);
   const { count, additions, deletions, groups } = summarizeRunFiles(parts);
   if (count === 0) return null;
 
   const openFile = openInCode
-    ? async (file: ChangedFileSummary) => {
+    ? async (file: RunFile) => {
         const [changedIn, landedIn] = changedFilePaths(file);
         // A landed workspace is usually gone: open the file where it landed.
         const gone =
-          !!landedIn && !onOtherMachine && !(await window.orion?.readFileResult(changedIn).catch(() => null))?.ok;
+          !!landedIn && !otherMachine && !(await window.orion?.readFileResult(changedIn).catch(() => null))?.ok;
         openInCode(gone ? landedIn : changedIn);
       }
     : null;
+  const loadPatch = (file: RunFile) => {
+    const request = { ids: file.diffs, root: file.root ?? '', path: file.path };
+    return otherMachine
+      ? window.orion.remoteTurnDiff({ ...request, machineId: otherMachine.machineId })
+      : window.orion.readTurnDiff(request);
+  };
   let left = showAll ? Number.POSITIVE_INFINITY : FIRST_FILES;
 
   return (
@@ -90,7 +104,7 @@ export const ChangedFiles: React.FC<{ parts: Message[] }> = ({ parts }) => {
               {group.workspace && <div className="changed-files-workspace">{group.workspace}</div>}
               <ul>
                 {files.map((file) => (
-                  <ChangedFileRow key={`${file.root}/${file.path}`} file={file} onOpen={openFile} />
+                  <ChangedFileRow key={`${file.root}/${file.path}`} file={file} onOpen={openFile} loadPatch={loadPatch} />
                 ))}
               </ul>
             </div>
