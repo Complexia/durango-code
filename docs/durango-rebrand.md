@@ -17,7 +17,7 @@ Merge plan: Phase 2.2 in the epic's `durango-merge-plan.md` and `contracts.md`
 | Web origin (packaged default for `DURANGO_URL` / `ORION_WEB_URL`) | `https://durango.sh` (was `https://code.durango.sh` until the Durango Code web app merged into durango.sh). Dev uses `http://localhost:3000`. |
 | Update feed (default for `ORION_UPDATE_FEED_URL`) | `https://durango.sh/api/update/macos`. |
 | MCP OAuth client metadata | `client_name: "Durango Code"`, `client_uri: "https://durango.sh"`. |
-| Icons | `assets/icon.{png,icns,ico}` and `public/icon.png` come from `assets-source/durango-code-icon.png` (a copy of `durango-chat/andromedus/public/assets/durango-code-icon.png`). The iconset is in `assets-source/durango-code.iconset`. The old Orion sources stay in `assets-source/` for reference. |
+| Icons | `assets/icon.{png,icns,ico}` and `public/icon.png` come from `assets-source/durango-code-icon.png`. The iconset is in `assets-source/durango-code.iconset`. The old Orion sources stay in `assets-source/` for reference. |
 | Bundled skill `use-orion-cli` | Same directory and skill name. The content is synced from `orion-cli/SKILL.md` (the Durango Code CLI `durango-code`, with `orion-cli` as an alias). The skill installs only once per machine, so existing users keep their copy. |
 | Release artifacts | `Durango-Code-<version>-<os>-<arch>.<ext>` (see below). |
 

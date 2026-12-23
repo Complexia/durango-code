@@ -143,7 +143,7 @@ Now:
   refuses to start), disposes their runtimes, runs `ws prune --only …`, releases the
   threads like any removed workspace, and shows a toast naming what it removed.
 - `durango-code ws prune [--dry-run] [--idle-days n] [--check-main] [--keep path] [--only name|path]`
-  is the same decision by hand (`cli/orion/src/ws-prune.ts`). It removes
+  is the same decision by hand. It removes
   workspaces whose change was merged or abandoned and whose tree is exactly that
   change (for a merge, matching the landed `commitOid` directly or verifying via
   3-way `git merge-tree` against `landedOid^1` / `landedOid`, so changes merged
