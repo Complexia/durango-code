@@ -74,6 +74,26 @@ try {
   await assert.rejects(fs.access(getThreadsFilePath()), 'legacy source should be archived after migration');
   await fs.access(path.join(testDataDir, 'orion-threads.v1-backup.json'));
 
+  // The archived file outlives the launch that migrated it, however old its last write.
+  await fs.utimes(path.join(testDataDir, 'orion-threads.v1-backup.json'), new Date(0), new Date(0));
+  await sweepUnreferencedFilesNow();
+  await fs.access(path.join(testDataDir, 'orion-threads.v1-backup.json'));
+  resetThreadStorageStateForTests();
+  await sweepUnreferencedFilesNow();
+  await fs.access(path.join(testDataDir, 'orion-threads.v1-backup.json'));
+  resetThreadStorageStateForTests();
+  // A month later it goes, and every thread is still there.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 31 * 24 * 60 * 60 * 1000;
+  try {
+    await sweepUnreferencedFilesNow();
+  } finally {
+    Date.now = realNow;
+  }
+  await assert.rejects(fs.access(path.join(testDataDir, 'orion-threads.v1-backup.json')));
+  assert.deepEqual(await readAllThreads(), [first, second]);
+  resetThreadStorageStateForTests();
+
   const index = await readThreadsIndex();
   assert.equal(index.version, 3);
   assert.deepEqual(index.entries.map((entry) => entry.id), [first.id, second.id]);

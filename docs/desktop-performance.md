@@ -14,6 +14,10 @@
 
 If storage is unavailable, keep the window open. Restore disk access or free space and use **Retry**. The separate thread recovery file needs writable storage too. A conflicting conversation can come back as a recovered copy. Large saves still transfer a full changed transcript to the main process.
 
+## Disk use
+
+The built-in browser's web cache is limited to 250 MB, and its compiled scripts are cleared once they pass 150 MB. Browser screenshots are kept for a week. The backup made when threads moved to their current storage is removed after 30 days. Threads, attachments, cookies and site data are never removed automatically.
+
 ## Remote work
 
 - Updated peers support batches of 32 attachments. Legacy peers support 16. Mirrored previews have a 100 MiB limit and linked text has a 16 MiB limit.

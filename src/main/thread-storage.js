@@ -1680,6 +1680,16 @@ const keptFilesAsync = async (manifest, directory) => {
   return { keep, keepBlobs };
 };
 
+// The single file threads lived in before this storage, kept for a month after
+// the switch. Its last write can be much older than that, so its age counts
+// from the rename that archived it (ctime).
+const LEGACY_BACKUP_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+const removeOldLegacyBackup = async (now) => {
+  try {
+    if (now - (await fs.stat(backupPath())).ctimeMs > LEGACY_BACKUP_KEEP_MS) await fs.rm(backupPath(), { force: true });
+  } catch {}
+};
+
 const LEGACY_SEARCH_FILE = /^[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:json|v2)\.search$/;
 
 const runUnreferencedSweepAsync = async () => {
@@ -1775,6 +1785,8 @@ const runUnreferencedSweepAsync = async () => {
       }
     }
   }
+  // Only while the current storage is whole: a damaged index may still need it.
+  if (!protectAll && protectedIds.size === 0 && !migratedThisLaunch) await removeOldLegacyBackup(sweepStartedAt);
   if (legacyThreadFiles > 0 && !migratedThisLaunch) scheduleLegacyRetirement();
 };
 

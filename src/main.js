@@ -12,6 +12,7 @@ import './main/rename-legacy-bundle-on-start.js';
 import { createRepositoryCredentials } from './main/repository-credentials.js';
 import { SOURCE_ATTACHMENT_PROTOCOL, createSourceAttachmentHandler } from './main/source-attachments.js';
 import { reloadWhenRendererGone } from './main/renderer-recovery.js';
+import { BROWSER_DISK_CACHE_BYTES, removeLegacyThreadsTempFiles, trimBrowserCodeCache } from './main/disk-cleanup.js';
 import { installProcessErrorHandlers } from './main/process-error-handlers.js';
 import { writeFileAtomic, writeFileAtomicSync } from './main/atomic-write.js';
 import { INTERNAL_APP_NAME, PRODUCT_DISPLAY_NAME, devUserDataPath } from './main/app-identity.js';
@@ -107,7 +108,7 @@ import {
   shouldAutoInstallChromeNativeHost,
 } from './main/browser/chrome-bridge.js';
 import chromeNativeHostSource from './chrome-native-host.cjs?raw';
-import { browserScreenshotsDirectory } from './main/browser/security.js';
+import { browserScreenshotsDirectory, getBrowserSession } from './main/browser/security.js';
 import {
   disposeBrowserReplAll,
   disposeBrowserReplForThread,
@@ -180,6 +181,9 @@ installProcessErrorHandlers({
     app.quit();
   },
 });
+
+// Read when Chromium opens its first cache, so set before the app is ready.
+app.commandLine.appendSwitch('disk-cache-size', String(BROWSER_DISK_CACHE_BYTES));
 
 // The internal app name ("Orion") and userData path are pinned by
 // ./main/pin-app-identity.js, imported first. The customer-facing name is
@@ -2137,6 +2141,11 @@ app.whenReady().then(async () => {
     setTimeout(() => {
       void sweepOrphanAntigravityTempSessions().catch(() => {});
     }, 4000).unref?.();
+    // Well after startup: it walks the browser's cache folder.
+    setTimeout(() => {
+      void removeLegacyThreadsTempFiles(app.getPath('userData')).catch(() => {});
+      void trimBrowserCodeCache(getBrowserSession()).catch(() => {});
+    }, 60_000).unref?.();
     void initDevices().catch((error) => console.error('Device setup failed:', error));
     void installBundledCli();
     void installDurangoGitCredentials();
