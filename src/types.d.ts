@@ -1489,9 +1489,9 @@ type OrionCloudState = {
   currentBranch?: string | null;
   sync?: OrionCloudSyncStatus;
   webUrl?: string | null;
-  /** Absent on Orion Web deployments that predate app hosting. */
+  /** Absent on Durango servers that predate app hosting. */
   app?: OrionCloudApp | null;
-  /** Absent on Orion Web deployments that predate continuous GitHub mirroring. */
+  /** Absent on Durango servers that predate continuous GitHub mirroring. */
   mirror?: OrionGithubMirror | null;
   error?: string;
 };

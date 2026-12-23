@@ -160,7 +160,7 @@ The probe runs the unsigned dev Electron. Before release, verify a real in-place
 - The manifest's `product` field is now `Durango Code`, but no route reads it.
 - It finds `out/Durango Code-darwin-<arch>/Durango Code.app` for signing and notarization checks.
 
-The web app's `/api/download/macos` and `/api/update/macos/[arch]/latest-mac.yml` read only `version`, `releasedAt`, `key`, `fileName`, `size` and `sha512`, and don't parse artifact names. They stay compatible. One cosmetic follow-up is for orion-web: their fallback download filename is still `Orion-macos.zip`. It applies only when `fileName` is missing, which deploy.mjs never produces.
+The web app's `/api/download/macos` and `/api/update/macos/[arch]/latest-mac.yml` read only `version`, `releasedAt`, `key`, `fileName`, `size` and `sha512`, and don't parse artifact names. They stay compatible.
 
 ## Legacy bundle file name (1.0.149)
 

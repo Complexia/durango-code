@@ -763,7 +763,7 @@ export const describeGitPushFailure = (error, { committed = false } = {}) => {
 
 /**
  * Cloud mirroring becomes authoritative only after GitHub has authorized it.
- * Older/unconfigured Orion Web deployments keep the existing Desktop mirror.
+ * Older/unconfigured Durango servers keep the existing Desktop mirror.
  */
 export const shouldMirrorGithubLocally = (mirror) => {
   if (!mirror) return true;

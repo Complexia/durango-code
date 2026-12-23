@@ -123,15 +123,15 @@ try {
   );
   assert.equal(
     canReuseLinkedCloudRepo({
-      repo: { id: 'canonical', name: 'orion-web' },
-      expectedName: 'orion-web',
+      repo: { id: 'canonical', name: 'services-mirror' },
+      expectedName: 'services-mirror',
     }),
     true
   );
   assert.equal(
     canReuseLinkedCloudRepo({
-      repo: { id: 'duplicate', name: 'orion-web-orion' },
-      expectedName: 'orion-web',
+      repo: { id: 'duplicate', name: 'services-mirror-orion' },
+      expectedName: 'services-mirror',
     }),
     false
   );

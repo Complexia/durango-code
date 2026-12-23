@@ -1,6 +1,6 @@
 # Orion Cloud repositories
 
-Orion Desktop can publish any local git repository to Orion Cloud (Orion Web)
+Orion Desktop can publish any local git repository to Durango Cloud
 and keep it in sync — a lightweight GitHub alternative for code storage and
 source control, built around real git data.
 
@@ -31,7 +31,7 @@ button in the shell bar:
   in the web editor), updates `refs/remotes/origin/*` for converted repos (or
   the legacy `refs/remotes/orion/*` namespace), and fast-forwards the current
   branch when possible.
-- **Globe** — opens the repository on Orion Web, where you can browse the file
+- **Globe** — opens the repository on durango.sh, where you can browse the file
   tree, edit files in Monaco, create and delete files. Every web edit is a real
   git commit (authored with your account identity) that the next pull brings
   down.
@@ -72,17 +72,14 @@ deployment, and legacy publishing:
 - JSON APIs use the existing Orion account desktop session as a bearer token;
   smart HTTP accepts that same session as the Basic-auth password.
 - **Compaction**: every push adds one incremental pack and every web edit adds
-  loose objects, so a background worker (`orion-web/git-worker`, Rust, hosted
-  on Railway) periodically consolidates each repo into a single optimized pack
+  loose objects, so a background worker periodically consolidates each repo into a single optimized pack
   with `git repack` and swaps it in atomically. Clients notice nothing — the
-  next pull just downloads one pack instead of many. See its README for the
-  full design (thresholds, tombstone GC, concurrency safety).
+  next pull just downloads one pack instead of many.
 - **Hosted apps (opt-in deploy)**: pressing **Deploy** on a repo's Orion Cloud
   page provisions a hosted app at `https://<name>-<id>.andromedus.dev`. From
-  then on every push to the default branch redeploys it automatically. The git
-  worker deploys the default branch to Railway (Railpack auto-builds
-  Next.js/Node/etc.), and `orion-web/gateway` — which holds the
-  `*.andromedus.dev` wildcard domain — routes each subdomain to its app. The
+  then on every push to the default branch redeploys it automatically. A
+  background worker builds and deploys the default branch, and a gateway routes
+  each subdomain to its app. The
   repo page shows live deploy status and links to the app.
 
 ## Local development

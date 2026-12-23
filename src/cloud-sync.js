@@ -125,7 +125,7 @@ async function api(baseUrl, token, apiPath, options = {}) {
 // Smart-HTTP discovery lives behind the same bearer-authenticated CLI surface
 // as repository provisioning. Keeping this server-provided avoids a packaged
 // desktop accidentally targeting production while ORION_WEB_URL points at a
-// local Orion Web instance (or vice versa).
+// local Durango server (or vice versa).
 export async function getCloudGitConnection({ baseUrl, token, signal }) {
   return await api(baseUrl, token, '/api/cli/whoami', { signal });
 }
@@ -715,10 +715,10 @@ export async function getCloudState({ gitRoot, baseUrl, token }) {
       refs: state.refs,
       currentBranch: branch,
       sync,
-      // Deployed app for this repo, if any. Older Orion Web deployments omit
+      // Deployed app for this repo, if any. Older Durango servers omit
       // the field entirely, so absent and "never deployed" both read as null.
       app: state.app ?? null,
-      // Continuous downstream source-control mirror. Older Orion Web
+      // Continuous downstream source-control mirror. Older Durango
       // deployments omit this field and Desktop retains its local fallback.
       mirror: state.mirror ?? state.githubMirror ?? null,
     };
