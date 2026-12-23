@@ -1833,7 +1833,7 @@ await astraDriver.dispose();
       );
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
-    assert.deepEqual(fromCatalogFatal.clearedProviders, ['codex']);
+    assert.deepEqual(fromCatalogFatal.clearedProviders, [], 'a rejection must not wipe the working catalog');
     assert.equal(fromCatalogFatal.catalogInvalidated, 1);
     assert.equal(fromCatalogFatal.catalogFreshRefreshes, 1);
     assert.equal(fatalEvent?.providerId, 'codex');

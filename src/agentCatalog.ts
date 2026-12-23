@@ -1,3 +1,4 @@
+import { codexFallbackDefault, codexFallbackEfforts, codexFallbackModels, gpt56CodexModelSlugs } from './shared/codex-catalog.js';
 import {
   AntigravityBrandIcon,
   ClaudeBrandIcon,
@@ -184,20 +185,7 @@ const gpt6CodexReasoningOptions: CodexReasoningOption[] = [
   { value: 'persistent', label: '∞ Persistent', description: 'Keeps working across follow-ups and may use substantially more tokens' },
 ];
 
-const gpt56CodexModelSlugs = new Set(['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']);
-
-export const gpt6CodexModelSlugs: ReadonlySet<string> = new Set([
-  'gpt-6-astra',
-  'gpt-6.1-sol',
-  'gpt-6-sol',
-  'gpt-6-luna',
-]);
-
-// Static tiers for when the CLI's model cache is unavailable (mirrors it as
-// of Codex 0.163): the GPT-6 and GPT-5.6 families offer Max and Ultra except
-// Luna, which stops at Max; Sol models default to Low, the rest to Medium.
-const codexLowDefaultModelSlugs = new Set(['gpt-6.1-sol', 'gpt-5.6-sol']);
-const codexNoUltraModelSlugs = new Set(['gpt-6-luna', 'gpt-5.6-luna']);
+export { gpt6CodexModelSlugs } from './shared/codex-catalog.js';
 
 export const codexReasoningOptionsForModel = (
   model: AgentModel | undefined
@@ -205,16 +193,10 @@ export const codexReasoningOptionsForModel = (
   const slug = model?.slug ?? '';
   const isGpt56 = gpt56CodexModelSlugs.has(slug);
   const table = isGpt56 ? gpt56CodexReasoningOptions : gpt6CodexReasoningOptions;
-  const staticEfforts =
-    isGpt56 || gpt6CodexModelSlugs.has(slug)
-      ? table
-          .map((option) => option.value)
-          .filter((value) => value !== 'persistent' && (value !== 'ultra' || !codexNoUltraModelSlugs.has(slug)))
-      : codexReasoningOptions.map((option) => option.value);
   return effortMenu(
     table,
-    liveEfforts(model) ?? staticEfforts,
-    model?.defaultReasoningEffort ?? (codexLowDefaultModelSlugs.has(slug) ? 'low' : defaultCodexReasoningEffort)
+    liveEfforts(model) ?? codexFallbackEfforts(slug),
+    model?.defaultReasoningEffort ?? codexFallbackDefault(slug)
   );
 };
 
@@ -746,8 +728,9 @@ export const builtinModelDescriptions: Record<string, string> = {
   'grok:grok-4.5': 'Earlier Grok model for general coding and quick tasks.',
 
   // Codex (fallback when Codex's live models_cache.json is unavailable)
+  'codex:gpt-6.3-astra': 'Advanced Codex model for complex coding and professional work.',
   'codex:gpt-6.2-sol': 'Fast, go-to model for coding and everyday work.',
-  'codex:gpt-6.2-astra': 'Most capable Codex model for complex coding and professional work.',
+  'codex:gpt-6.2-astra': 'Previous-generation model for complex coding and professional work.',
   'codex:gpt-6.1-terra': 'Efficient model tuned for visual understanding and computer use.',
   'codex:gpt-6.1-sol': 'Fast coding model for everyday engineering tasks.',
   'codex:gpt-6-astra': 'High-capability model for complex coding and architecture.',
@@ -868,55 +851,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     slug: 'grok-4.5',
     shortcut: '⌘4',
   },
-  {
-    id: 'codex:gpt-6.1-sol',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6.1 Sol',
-    slug: 'gpt-6.1-sol',
-  },
-  {
-    id: 'codex:gpt-6-astra',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6 Astra',
-    slug: 'gpt-6-astra',
-  },
-  {
-    id: 'codex:gpt-6-sol',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6 Sol',
-    slug: 'gpt-6-sol',
-  },
-  {
-    id: 'codex:gpt-6-luna',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6 Luna',
-    slug: 'gpt-6-luna',
-  },
-  {
-    id: 'codex:gpt-5.6-sol',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-5.6 Sol',
-    slug: 'gpt-5.6-sol',
-  },
-  {
-    id: 'codex:gpt-5.6-terra',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-5.6 Terra',
-    slug: 'gpt-5.6-terra',
-  },
-  {
-    id: 'codex:gpt-5.6-luna',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-5.6 Luna',
-    slug: 'gpt-5.6-luna',
-  },
+  ...codexFallbackModels,
   {
     id: 'claude:claude-fable-5-1',
     providerId: 'claude',

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { codexFallbackDefault, codexFallbackEfforts, codexFallbackModels } from '../shared/codex-catalog.js';
 import { checkCommandAvailable, resolveCommandPath, shellPathSyncPromise, terminateProcessGroup, trackActiveProbeChild, withLoginShellEnv } from './shell-env.js';
 import { execResolvedCli } from './provider-cli.js';
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
@@ -42,27 +43,11 @@ export const discoveredReasoningEfforts = (model) =>
   Array.isArray(model?.reasoningEfforts) && model.reasoningEfforts.length > 0 ? model.reasoningEfforts : null;
 
 export const defaultCodexReasoningEffort = 'medium';
-// Static Codex tiers for when the CLI's models_cache.json is unavailable
-// (mirrors that cache as of Codex 0.163). The GPT-6 and GPT-5.6 families
-// accept Max and Ultra, except Luna, which stops at Max; Sol models default to
-// Low, everything else to Medium.
-export const gpt56CodexModelSlugs = new Set(['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']);
-export const gpt6CodexModelSlugs = new Set(['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna']);
-const codexLowDefaultModelSlugs = new Set(['gpt-6.1-sol', 'gpt-5.6-sol']);
-const codexNoUltraModelSlugs = new Set(['gpt-6-luna', 'gpt-5.6-luna']);
-export const codexReasoningEffortsForModel = (model) => {
-  const discovered = discoveredReasoningEfforts(model);
-  if (discovered) return discovered;
-  if (!gpt6CodexModelSlugs.has(model.slug) && !gpt56CodexModelSlugs.has(model.slug)) {
-    return ['low', 'medium', 'high', 'xhigh'];
-  }
-  return codexNoUltraModelSlugs.has(model.slug)
-    ? ['low', 'medium', 'high', 'xhigh', 'max']
-    : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-};
+export { gpt56CodexModelSlugs, gpt6CodexModelSlugs } from '../shared/codex-catalog.js';
+export const codexReasoningEffortsForModel = (model) =>
+  discoveredReasoningEfforts(model) ?? codexFallbackEfforts(model.slug);
 export const codexDefaultReasoningEffortForModel = (model) =>
-  model.defaultReasoningEffort ||
-  (codexLowDefaultModelSlugs.has(model.slug) ? 'low' : defaultCodexReasoningEffort);
+  model.defaultReasoningEffort || codexFallbackDefault(model.slug);
 export const codexReasoningEffortForModel = (model, effort) =>
   clampReasoningEffort(effort, codexReasoningEffortsForModel(model), codexDefaultReasoningEffortForModel(model));
 export const defaultCodexServiceTier = 'default';
@@ -677,64 +662,7 @@ export const agentModels = [
     command: 'grok',
     shortcut: '⌘4',
   },
-  // Codex's own priority order (models_cache.json); live discovery replaces
-  // this block whenever the CLI has cached its catalog.
-  {
-    id: 'codex:gpt-6.1-sol',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6.1 Sol',
-    slug: 'gpt-6.1-sol',
-    command: 'codex',
-  },
-  {
-    id: 'codex:gpt-6-astra',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6 Astra',
-    slug: 'gpt-6-astra',
-    command: 'codex',
-  },
-  {
-    id: 'codex:gpt-6-sol',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6 Sol',
-    slug: 'gpt-6-sol',
-    command: 'codex',
-  },
-  {
-    id: 'codex:gpt-6-luna',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-6 Luna',
-    slug: 'gpt-6-luna',
-    command: 'codex',
-  },
-  {
-    id: 'codex:gpt-5.6-sol',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-5.6 Sol',
-    slug: 'gpt-5.6-sol',
-    command: 'codex',
-  },
-  {
-    id: 'codex:gpt-5.6-terra',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-5.6 Terra',
-    slug: 'gpt-5.6-terra',
-    command: 'codex',
-  },
-  {
-    id: 'codex:gpt-5.6-luna',
-    providerId: 'codex',
-    providerLabel: 'Codex',
-    label: 'GPT-5.6 Luna',
-    slug: 'gpt-5.6-luna',
-    command: 'codex',
-  },
+  ...codexFallbackModels.map((model) => ({ ...model, command: 'codex' })),
   {
     id: 'claude:claude-fable-5-1',
     providerId: 'claude',
@@ -1362,8 +1290,14 @@ export const probeCodexModelsOverAppServer = async ({
   }
 };
 
+// Rechecking the same stale file every five minutes would continually reset
+// the app-server's ten-minute idle timer. Recheck sooner if the file changes.
+const CODEX_UNCHANGED_RECHECK_MS = 30 * 60_000;
+let lastSuccessfulCodexProbeAt = 0;
+
 export const listCodexModels = async ({
   fresh = false,
+  previousModels = [],
   checkAvailable = checkCommandAvailable,
   readCache = () => readJsonFile(codexModelsCachePath()),
   probeLive = probeCodexModelsOverAppServer,
@@ -1371,31 +1305,42 @@ export const listCodexModels = async ({
   if (!(await checkAvailable('codex'))) return [];
   const readCached = async () => {
     try {
-      return codexModelsFromCache(await readCache());
+      const cache = await readCache();
+      return { models: codexModelsFromCache(cache), fetchedAt: Date.parse(cache?.fetched_at) };
     } catch {
-      return [];
+      return { models: [], fetchedAt: NaN };
     }
   };
-  if (fresh) {
-    const live = await probeLive().catch(() => []);
-    const cached = await readCached();
-    if (live.length === 0) return cached;
-    const bySlug = new Map(cached.map((model) => [model.slug, model]));
-    return live.map((model) => {
-      const prior = bySlug.get(model.slug);
-      if (!prior) return model;
-      return {
-        ...codexCapabilities(prior),
-        ...model,
-      };
-    });
+
+  // Other clients can rewrite models_cache.json for a different provider or
+  // sign-in. Let Codex verify a changed lineup, including same-size swaps.
+  // Keep the frequent, unchanged case local and respect Codex's five-minute TTL.
+  if (!fresh && previousModels.length) {
+    const { models, fetchedAt } = await readCached();
+    const unchanged = models.length === previousModels.length &&
+      models.every((model, index) => model.slug === previousModels[index].slug);
+    const age = Date.now() - fetchedAt;
+    if (unchanged && age >= 0 && age < AGENT_MODELS_CACHE_TTL_MS) return models;
+    const sinceProbe = Date.now() - lastSuccessfulCodexProbeAt;
+    if ((unchanged || !models.length) && sinceProbe >= 0 && sinceProbe < CODEX_UNCHANGED_RECHECK_MS) {
+      return previousModels;
+    }
   }
-  const cached = await readCached();
-  if (cached.length > 0) return cached;
-  // First-time users who signed into Codex without running its TUI yet have no
-  // models_cache.json; query `model/list` so they get their account's catalog
-  // rather than a static fallback that may include unsupported slugs.
-  return probeLive().catch(() => []);
+
+  const live = await probeLive().catch(() => []);
+  if (live.length) lastSuccessfulCodexProbeAt = Date.now();
+  // On failure keep the last successful discovery. After a sign-in
+  // change even the CLI file could belong to the previous account.
+  if (!live.length && (previousModels.length || clearedProvidersSinceBoot.has('codex'))) return previousModels;
+  // model/list can refresh the file. Read after the probe for cache-only
+  // capabilities, but let the live response decide membership and order.
+  const { models } = await readCached();
+  if (!live.length) return models;
+  const bySlug = new Map(models.map((model) => [model.slug, model]));
+  return live.map((model) => {
+    const prior = bySlug.get(model.slug);
+    return prior ? { ...codexCapabilities(prior), ...model } : model;
+  });
 };
 
 // Grok Build caches the account's model catalog (what `grok models` prints)
@@ -1829,6 +1774,10 @@ const loadAgentModelsDiskCache = async (filePath) => {
         loadedProviderAt[providerId] = cachedAgentModelsAt;
       }
     }
+    // A recent write for another provider can leave a missing or expired
+    // Codex catalog looking fresh for a full TTL after relaunch.
+    if (!loadedProviders.codex?.length) delete loadedProviderAt.codex;
+    cachedAgentModelsAt = Math.min(cachedAgentModelsAt, loadedProviderAt.codex ?? 0);
     discoveredProviderModelsAt = loadedProviderAt;
     const knownCommands = new Set(Object.values(providerCommands));
     for (const [command, available] of Object.entries(
@@ -1947,7 +1896,7 @@ const refreshAgentModels = ({ fresh = false } = {}) => {
     // an already-running `fresh: true` discovery (e.g. main-process auth refresh
     // + renderer `agent:listModels({ force: true })`). A `fresh: true` request
     // must supersede a `fresh: false` discovery because providers like Codex
-    // only run live model probing (`probeLive`) when `fresh` is true.
+    // can otherwise answer from disk without checking the live catalog.
     if (!fresh || agentModelsDiscoveryIsFresh) return agentModelsDiscoveryPromise;
     agentModelsCacheGeneration += 1;
     agentModelsDiscoveryPromise = null;

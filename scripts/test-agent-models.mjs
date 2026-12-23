@@ -54,9 +54,22 @@ assert.deepEqual(
 const codexModels = agentModels.filter((model) => model.providerId === 'codex');
 assert.deepEqual(
   codexModels.map((model) => model.slug),
-  ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
-  "the Codex fallback should follow Codex's own priority order and drop the retired GPT-5.5/5.4/5.3 models"
+  [
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
+    'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-luna',
+  ],
+  "the Codex fallback should follow Codex's own priority order"
 );
+assert.equal(codexReasoningEffortForModel(codexModels[0]), 'medium');
+assert.equal(codexReasoningEffortForModel(codexModels[0], 'persistent'), 'persistent');
+for (const model of codexModels.slice(1, 4)) {
+  assert.equal(codexReasoningEffortForModel(model), 'low');
+  assert.equal(codexReasoningEffortForModel(model, 'ultra'), 'ultra');
+  assert.equal(codexReasoningEffortForModel(model, 'persistent'), 'low');
+}
+assert.equal(codexReasoningEffortForModel(
+  { ...codexModels[0], reasoningEfforts: ['medium', 'high'] }, 'persistent'
+), 'medium', 'live efforts override static support for Persistent');
 assert.equal(
   codexReasoningEffortForModel({ slug: 'gpt-6.1-sol' }),
   'low',
@@ -669,6 +682,49 @@ assert.deepEqual(codexModelsFromCache(undefined), [], 'a missing Codex cache yie
   assert.equal(codexReasoningEffortForModel(row, 'persistent'), 'medium', 'unsupported models never force persistence');
 }
 
+// A different client can overwrite the CLI cache while Durango is running.
+{
+  const current = [{ slug: 'gpt-6.3-astra' }, { slug: 'gpt-6.1-sol' }];
+  const previousModels = codexModelsFromCache({ models: current });
+  const options = {
+    checkAvailable: async () => true,
+    previousModels,
+    readCache: async () => ({ fetched_at: new Date().toISOString(), models: current }),
+  };
+  let probes = 0;
+  const offline = async () => { probes++; throw new Error('timeout'); };
+  assert.deepEqual(await listCodexModels({ ...options, probeLive: offline }), previousModels);
+  assert.equal(probes, 0, 'matching fresh CLI cache should not start a server');
+  for (const models of [current.slice(1), [{ slug: 'other' }, current[1]]]) {
+    const readCache = async () => ({ fetched_at: new Date().toISOString(), models });
+    for (const fresh of [false, true]) {
+      const result = await listCodexModels({ ...options, readCache, fresh, probeLive: offline });
+      assert.deepEqual(result, previousModels, 'a transient failure must not lose a previously discovered model');
+    }
+  }
+  assert.equal(probes, 4, 'both smaller and same-size replacements must be verified');
+  const reduced = previousModels.slice(1);
+  const stale = {
+    ...options, readCache: async () => ({ models: current, fetched_at: new Date(0).toISOString() }),
+    probeLive: async () => reduced,
+  };
+  await listCodexModels({ ...options, fresh: true, probeLive: async () => previousModels });
+  assert.deepEqual(await listCodexModels(stale), previousModels, 'avoid keeping an idle server alive for unchanged data');
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 31 * 60_000;
+    assert.deepEqual(await listCodexModels({
+      ...options, readCache: async () => { throw new SyntaxError('partial write'); }, probeLive: async () => [],
+    }), previousModels, 'unreadable CLI cache plus empty live response keeps the last discovery');
+    assert.deepEqual(await listCodexModels(stale), reduced, 'an expired cache must yield to confirmed live removals');
+  } finally {
+    Date.now = now;
+  }
+  assert.deepEqual(await listCodexModels({
+    ...options, previousModels: [], probeLive: offline,
+  }), previousModels, 'cold offline launch can still use the CLI cache');
+}
+
 // Grok: models_cache.json keyed by id in picker order.
 assert.deepEqual(
   grokModelsFromCache({
@@ -759,7 +815,10 @@ assert.deepEqual(
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agent-models-cache-'));
   const cacheFile = path.join(dir, 'agent-models-cache.json');
   const cachedCodex = { id: 'codex:gpt-cached', providerId: 'codex', providerLabel: 'Codex', label: 'Cached', slug: 'gpt-cached', command: 'rm' };
-  await writeFile(cacheFile, JSON.stringify({ version: 1, savedAt: 0, providers: { codex: [cachedCodex], bogus: [cachedCodex] } }));
+  await writeFile(cacheFile, JSON.stringify({
+    version: 1, savedAt: Date.now(), providerSavedAt: { codex: Date.now() - 600_000 },
+    providers: { codex: [cachedCodex], bogus: [cachedCodex] },
+  }));
 
   let discoveries = 0;
   let releaseDiscovery;
@@ -790,7 +849,7 @@ assert.deepEqual(
     [{ id: 'codex:gpt-cached', command: 'codex' }],
     'the disk cache should answer before discovery finishes, with the spawn command taken from code'
   );
-  assert.equal(discoveries, 1, 'an expired disk cache should start one background refresh');
+  assert.equal(discoveries, 1, 'a recent disk write must not hide an expired Codex discovery');
   await getAgentModels();
   assert.equal(discoveries, 1, 'callers during a refresh should share it rather than start another');
 
@@ -909,6 +968,18 @@ assert.deepEqual(
     assert.equal(agyCalls, 2, 'explicit fresh refresh must still probe Antigravity immediately');
   } finally {
     Date.now = realDateNow;
+  }
+
+  clearDiscoveredProviderModels('codex');
+  const afterSignOut = await listCodexModels({
+    fresh: true, checkAvailable: async () => true, probeLive: async () => [],
+    readCache: async () => ({ models: [{ slug: 'old-account-only' }] }),
+  });
+  assert.deepEqual(afterSignOut, [], 'a failed sign-in refresh cannot restore a previous account from disk');
+  const codexClearDeadline = Date.now() + 5000;
+  while (JSON.parse(await readFile(cacheFile, 'utf8')).providers.codex) {
+    assert.ok(Date.now() < codexClearDeadline, 'the cleared Codex block must be removed from disk');
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
 
   await rm(dir, { recursive: true, force: true });

@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 import {
   agentProviders,
+  codexReasoningOptionsForModel,
   fallbackAgentModels,
   findAgentModel,
   getEffectiveCodexReasoningEffort,
@@ -11,6 +12,7 @@ import {
   providerFollowUpSupport,
   providerSupportsSteer,
 } from '../src/agentCatalog';
+import { remoteModelEfforts } from '../src/app/remote-control-policy';
 import { STEERABLE_DISPATCH_PROVIDERS } from '../src/main/durango-dispatch.js';
 import { implementCodexPlan, runCodexCommand } from '../src/app/codexComposerActions';
 import { threadWorkingDir } from '../src/app/threadHelpers';
@@ -30,6 +32,12 @@ import { mergePersistedState, persistedSettingsOf } from '../src/store/persisten
 import { summarizeThreadMessages } from '../src/thread-shell.js';
 
 const findModel = (id: string) => findAgentModel(fallbackAgentModels, id);
+
+const astraFallback = findModel('codex:gpt-6.3-astra');
+assert.equal(astraFallback?.label, 'GPT-6.3 Astra');
+assert.equal(getEffectiveCodexReasoningEffort(astraFallback, undefined), 'medium');
+assert.equal(getEffectiveCodexReasoningEffort(astraFallback, 'persistent'), 'persistent');
+assert.deepEqual(remoteModelEfforts(astraFallback), codexReasoningOptionsForModel(astraFallback).map(({ value }) => value));
 
 // 1. ModelPickerPopover renders the mid-turn hint only when provided.
 const noop = () => {};

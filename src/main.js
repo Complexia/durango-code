@@ -4026,10 +4026,9 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
     const cancelled = operation.controller.signal.aborted || results.some((result) => result.cancelled);
     const updatedProviderIds = new Set(results.filter((result) => result.ok).map((result) => result.id));
     if (updatedProviderIds.has('claude')) invalidateClaudeBinaryCache();
-    if (updatedProviderIds.has('codex')) {
-      clearDiscoveredProviderModels('codex');
-      void codexAppServerManager.recycle();
-    }
+    // A CLI upgrade keeps the same account. Retain its models until the
+    // refreshed server supplies a replacement.
+    if (updatedProviderIds.has('codex')) void codexAppServerManager.recycle();
     invalidateAgentModelsCache();
     const state = cancelled ? checkedState : await checkProviderUpdates(input);
     const failed = results.filter((result) => !result.ok && !result.cancelled);

@@ -1,3 +1,5 @@
+import { codexFallbackEfforts } from '../shared/codex-catalog.js';
+
 // Kept free of agentCatalog / store imports so node --experimental-strip-types
 // unit tests can load this module without extension resolution for the whole
 // catalog tree. Option sets mirror agentCatalog.ts / modelPrefs.ts.
@@ -59,20 +61,6 @@ const CLAUDE_REASONING = new Set([
   'ultracode',
   'ultrathink',
 ]);
-const CODEX_REASONING = new Set(['low', 'medium', 'high', 'xhigh']);
-const GPT6_CODEX_REASONING = new Set([...CODEX_REASONING, 'max', 'ultra']);
-// Luna offers Max but not Ultra.
-const GPT6_LUNA_CODEX_REASONING = new Set([...CODEX_REASONING, 'max']);
-const GPT6_CODEX_SLUGS = new Set([
-  'gpt-6-astra',
-  'gpt-6.1-sol',
-  'gpt-6-sol',
-  'gpt-6-luna',
-  'gpt-5.6-sol',
-  'gpt-5.6-terra',
-  'gpt-5.6-luna',
-]);
-const CODEX_LUNA_SLUGS = new Set(['gpt-6-luna', 'gpt-5.6-luna']);
 // Durango Code's Ultracode and Ultrathink run Claude at Extra High and High.
 const CLAUDE_CLI_EFFORT: Record<string, string> = { ultracode: 'xhigh', ultrathink: 'high' };
 const CLAUDE_1M_ONLY_SLUGS = new Set([
@@ -151,15 +139,7 @@ export const remoteModelEfforts = (model: RemoteAgentSettingsModel | undefined):
     case 'claude':
       return [...CLAUDE_REASONING].filter((effort) => !live || live.includes(CLAUDE_CLI_EFFORT[effort] ?? effort));
     case 'codex':
-      return (
-        live ?? [
-          ...(model.slug && CODEX_LUNA_SLUGS.has(model.slug)
-            ? GPT6_LUNA_CODEX_REASONING
-            : model.slug && GPT6_CODEX_SLUGS.has(model.slug)
-              ? GPT6_CODEX_REASONING
-              : CODEX_REASONING),
-        ]
-      );
+      return live ?? codexFallbackEfforts(model.slug ?? '');
     case 'opencode':
       return ['default', ...(model.reasoningVariants ?? [])];
     default:

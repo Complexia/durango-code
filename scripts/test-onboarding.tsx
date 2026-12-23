@@ -116,7 +116,7 @@ assert.equal(
     providers: sampleProviders,
     models: fallbackAgentModels,
   }),
-  'codex:gpt-6.1-sol',
+  'codex:gpt-6.3-astra',
   'authenticated Codex wins over unauthenticated Claude and Antigravity'
 );
 
@@ -153,7 +153,7 @@ assert.equal(
     ],
     models: fallbackAgentModels,
   }),
-  'codex:gpt-6.1-sol',
+  'codex:gpt-6.3-astra',
   'installed unauthenticated provider still wins over uninstalled Grok'
 );
 
