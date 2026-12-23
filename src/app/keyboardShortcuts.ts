@@ -94,6 +94,51 @@ export const isEditableTarget = (target: EventTarget | null): boolean => {
   return false;
 };
 
+/** True inside the code editor or a terminal, which have their own bindings. */
+const isCodeSurface = (target: EventTarget | null): boolean =>
+  typeof Element !== 'undefined' && target instanceof Element && !!target.closest('.monaco-editor, .xterm');
+
+export type AgentShortcut = 'new-thread' | 'next-waiting' | 'stop' | 'allow' | 'deny';
+
+/**
+ * Shortcuts for steering agents. Unlike ⌘B or ⌘1 they also work while typing
+ * in the composer. In the editor and terminal, Ctrl combinations stay with
+ * them (Windows, Linux), and so does ⌘. (the editor's quick fix).
+ */
+export const agentShortcutFor = (
+  event: KeyModifierEvent & { key: string; repeat?: boolean; target: EventTarget | null },
+  mac = isMacPlatform()
+): AgentShortcut | null => {
+  // Holding a key down must not answer the request that follows.
+  if (event.repeat || !isPrimaryMod(event, mac)) return null;
+  const inCode = isCodeSurface(event.target);
+  if (inCode && !mac) return null;
+  const key = event.key.toLowerCase();
+  if (event.shiftKey) return key === 'a' ? 'allow' : key === 'd' ? 'deny' : null;
+  if (key === 'n') return 'new-thread';
+  if (key === 'j') return 'next-waiting';
+  return key === '.' && !inCode ? 'stop' : null;
+};
+
+/** The next thread waiting on the user after `currentId`, longest-waiting first, wrapping around. */
+export const nextWaitingThread = (waiting: ReadonlyMap<string, number>, currentId: string | null): string | null => {
+  const ids = [...waiting].sort((a, b) => a[1] - b[1]).map(([id]) => id);
+  const next = ids[(currentId ? ids.indexOf(currentId) + 1 : 0) % (ids.length || 1)] ?? null;
+  return next === currentId ? null : next;
+};
+
+/**
+ * Presses Allow once or Deny on the approval open in the focused pane. Only an
+ * expanded card has the buttons, so a call the user can't see is never answered.
+ */
+export const answerVisibleApproval = (answer: 'allow' | 'deny', root: ParentNode = document): boolean => {
+  const pane = root.querySelector('.thread-pane.focused') ?? root;
+  const button = pane.querySelector<HTMLButtonElement>(`.approval-card [data-approval-answer="${answer}"]`);
+  if (!button || button.disabled || button.getClientRects().length === 0) return false;
+  button.click();
+  return true;
+};
+
 const NESTED_OVERLAY_SELECTOR = [
   '[role="dialog"]',
   '[role="alertdialog"]',

@@ -16,10 +16,12 @@ import {
   guardDirtyFilesClose,
 } from '../src/app/dirtyFileGuard';
 import {
+  agentShortcutFor,
   formatPlatformShortcutBadge,
   formatShortcut,
   isImeComposingEvent,
   isPrimaryMod,
+  nextWaitingThread,
   shouldCloseSettingsOnEscape,
 } from '../src/app/keyboardShortcuts';
 import {
@@ -94,6 +96,29 @@ import { useOrionStore, type AgentActivity, type Message } from '../src/store';
     }),
     false
   );
+}
+
+// 1b. Agent shortcuts: which key does what, and which waiting thread comes next.
+{
+  const press = (key: string, extra: Record<string, unknown> = {}) =>
+    agentShortcutFor({ key, metaKey: true, ctrlKey: false, target: null, ...extra }, true);
+  assert.equal(press('n'), 'new-thread');
+  assert.equal(press('j'), 'next-waiting');
+  assert.equal(press('.'), 'stop');
+  assert.equal(press('A', { shiftKey: true }), 'allow');
+  assert.equal(press('D', { shiftKey: true }), 'deny');
+  assert.equal(press('a'), null, 'select all stays with the composer');
+  assert.equal(press('A', { shiftKey: true, repeat: true }), null, 'a held key answers nothing');
+  assert.equal(press('j', { metaKey: false }), null);
+  assert.equal(agentShortcutFor({ key: 'j', metaKey: false, ctrlKey: true, target: null }, false), 'next-waiting');
+
+  const waiting = new Map([['late', 30], ['first', 10], ['middle', 20]]);
+  assert.equal(nextWaitingThread(waiting, null), 'first');
+  assert.equal(nextWaitingThread(waiting, 'not-waiting'), 'first');
+  assert.equal(nextWaitingThread(waiting, 'first'), 'middle');
+  assert.equal(nextWaitingThread(waiting, 'late'), 'first');
+  assert.equal(nextWaitingThread(new Map([['only', 1]]), 'only'), null);
+  assert.equal(nextWaitingThread(new Map(), 'x'), null);
 }
 
 // 2. Cross-provider model filter, ⌘1–⌘9 shortcut resolution, and provider rail cycling

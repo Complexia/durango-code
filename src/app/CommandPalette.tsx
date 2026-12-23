@@ -5,11 +5,13 @@ import {
   Code2,
   Columns2,
   FolderOpen,
+  MessageCircleQuestion,
   MessageSquare,
   PanelLeft,
   Plus,
   Search,
   Settings,
+  Square,
   X,
 } from 'lucide-react';
 import { type Project, useOrionStore } from '../store';
@@ -50,6 +52,12 @@ export type CommandPaletteProps = {
   sidebarCollapsed: boolean;
   splitActive: boolean;
   canToggleSplit: boolean;
+  /** Threads waiting on an answer or approval. */
+  waitingCount: number;
+  /** Whether the selected thread's agent is running. */
+  agentRunning: boolean;
+  onNextWaiting: () => void;
+  onStopAgent: () => void;
   onSelectThread: (threadId: string) => void;
   onSelectProject: (projectId: string) => void;
   onNewThread: () => void;
@@ -97,6 +105,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(({
   sidebarCollapsed,
   splitActive,
   canToggleSplit,
+  waitingCount,
+  agentRunning,
+  onNextWaiting,
+  onStopAgent,
   onSelectThread,
   onSelectProject,
   onNewThread,
@@ -147,6 +159,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(({
         icon: <Plus size={14} />,
         onRun: onNewThread,
       },
+      ...(waitingCount > 0
+        ? [
+            {
+              id: 'next-waiting',
+              label: `Next Thread Needing You (${waitingCount})`,
+              keywords: 'attention inbox question approval waiting blocked',
+              shortcut: formatShortcut('J'),
+              icon: <MessageCircleQuestion size={14} />,
+              onRun: onNextWaiting,
+            },
+          ]
+        : []),
+      ...(agentRunning
+        ? [
+            {
+              id: 'stop-agent',
+              label: 'Stop Agent',
+              keywords: 'cancel interrupt halt end run',
+              shortcut: formatShortcut('.'),
+              icon: <Square size={14} />,
+              onRun: onStopAgent,
+            },
+          ]
+        : []),
       {
         id: 'switch-project',
         label: 'Switch Project',
@@ -198,8 +234,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(({
     return items;
   }, [
     activeTab,
+    agentRunning,
     botsTabOpen,
     canToggleSplit,
+    onNextWaiting,
+    onStopAgent,
+    waitingCount,
     onNewThread,
     onOpenProjectPicker,
     onToggleAgentsCode,

@@ -121,12 +121,16 @@ import { isPreviewFilePath } from './app/codeFiles';
 import { guardDirtyFilesClose } from './app/dirtyFileGuard';
 import { saveEditorFile, startEditorRecovery } from './app/editorSession';
 import {
+  agentShortcutFor,
+  answerVisibleApproval,
   formatShortcut,
   hasOpenModalOrPopover,
   isEditableTarget,
   isImeComposingEvent,
   isPrimaryMod,
+  nextWaitingThread,
   shouldCloseSettingsOnEscape,
+  type AgentShortcut,
 } from './app/keyboardShortcuts';
 import { formatThreadAsMarkdown, sanitizeExportFilename } from './app/transcriptSearch';
 import { pendingTurns, type PendingTurn } from './app/pendingTurns';
@@ -13662,8 +13666,30 @@ const App: React.FC = () => {
     handleNewAgent();
   }, [handleNewAgent, setActiveTab, setSettingsOpen]);
 
+  const openThreadFromAnywhere = (threadId: string) => {
+    setSettingsOpen(false);
+    if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+    if (useOrionStore.getState().sidebarTab === 'bots') {
+      useOrionStore.getState().setSidebarTab('threads');
+    }
+    selectThread(threadId);
+  };
+  const openNextWaitingThread = () => {
+    const onScreen = isAgentsPanelVisible(useOrionStore.getState()) ? selectedThreadId : null;
+    const next = nextWaitingThread(attentionThreadIds, onScreen);
+    if (next) openThreadFromAnywhere(next);
+  };
+  const runAgentShortcut = (shortcut: AgentShortcut) => {
+    if (shortcut === 'new-thread') handleNewThreadGlobal();
+    else if (shortcut === 'next-waiting') openNextWaitingThread();
+    else if (!isAgentsPanelVisible(useOrionStore.getState())) return;
+    else if (shortcut === 'stop') {
+      if (isSending) void stopActiveAgent();
+    } else answerVisibleApproval(shortcut);
+  };
+
   const globalShortcutHandlersRef = useRef({
-    newThread: handleNewThreadGlobal,
+    runAgentShortcut,
     toggleSettings: () => setSettingsOpen(!useOrionStore.getState().settingsOpen),
     closeSettings: () => setSettingsOpen(false),
     toggleSidebar: handleToggleSidebar,
@@ -13677,7 +13703,7 @@ const App: React.FC = () => {
     },
   });
   globalShortcutHandlersRef.current = {
-    newThread: handleNewThreadGlobal,
+    runAgentShortcut,
     toggleSettings: () => setSettingsOpen(!useOrionStore.getState().settingsOpen),
     closeSettings: () => setSettingsOpen(false),
     toggleSidebar: handleToggleSidebar,
@@ -13693,7 +13719,9 @@ const App: React.FC = () => {
 
   // Global keyboard shortcut dispatcher:
   // Always active: ⌘K (Command Palette), ⌘, (Settings), Escape (close Settings when no nested overlay is open).
-  // Non-editable-target only: ⌘N (New thread), ⌘B (Toggle sidebar), ⌘1 / ⌘2 (Agents / Code tab).
+  // Also while typing (agentShortcutFor): ⌘N (New thread), ⌘J (Next thread waiting on you), ⌘. (Stop),
+  // ⌘⇧A / ⌘⇧D (Allow once / Deny the open approval).
+  // Non-editable-target only: ⌘B (Toggle sidebar), ⌘1 / ⌘2 (Agents / Code tab).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || isImeComposingEvent(event)) return;
@@ -13731,13 +13759,19 @@ const App: React.FC = () => {
         return;
       }
 
-      if (!isPrimaryMod(event) || event.shiftKey) return;
-      if (commandPaletteOpen || hasOpenModalOrPopover() || isEditableTarget(event.target)) return;
-
-      if (key === 'n') {
+      if (commandPaletteOpen) return;
+      const agentShortcut = agentShortcutFor(event);
+      if (agentShortcut) {
+        if (hasOpenModalOrPopover()) return;
         event.preventDefault();
-        globalShortcutHandlersRef.current.newThread();
-      } else if (key === 'b') {
+        globalShortcutHandlersRef.current.runAgentShortcut(agentShortcut);
+        return;
+      }
+
+      if (!isPrimaryMod(event) || event.shiftKey) return;
+      if (hasOpenModalOrPopover() || isEditableTarget(event.target)) return;
+
+      if (key === 'b') {
         event.preventDefault();
         globalShortcutHandlersRef.current.toggleSidebar();
       } else if (key === '1') {
@@ -13775,14 +13809,11 @@ const App: React.FC = () => {
             sidebarCollapsed={sidebarCollapsed}
             splitActive={paneThreadIds.length > 1}
             canToggleSplit={threads.length > 1}
-            onSelectThread={(threadId) => {
-              setSettingsOpen(false);
-              if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
-              if (useOrionStore.getState().sidebarTab === 'bots') {
-                useOrionStore.getState().setSidebarTab('threads');
-              }
-              selectThread(threadId);
-            }}
+            waitingCount={attentionThreadIds.size}
+            agentRunning={isSending}
+            onNextWaiting={openNextWaitingThread}
+            onStopAgent={() => void stopActiveAgent()}
+            onSelectThread={openThreadFromAnywhere}
             onSelectProject={(projectId) => {
               setSettingsOpen(false);
               if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');

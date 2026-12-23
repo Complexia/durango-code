@@ -1644,7 +1644,7 @@ export const Composer = React.memo(function Composer({
               type="button"
               className="send-button stop"
               onClick={() => onStop()}
-              title="Stop agent"
+              title={`Stop agent (${formatShortcut('.')})`}
               aria-label="Stop agent"
             >
               <Square size={14} fill="currentColor" />

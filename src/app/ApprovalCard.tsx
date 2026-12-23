@@ -11,6 +11,7 @@ import {
   SquareTerminal,
   Wrench,
 } from 'lucide-react';
+import { formatShortcut } from './keyboardShortcuts';
 import type { ApprovalAnswer, ApprovalExplanation, ToolApproval } from './CodexQuestions';
 
 /**
@@ -319,7 +320,14 @@ export const ApprovalCard = ({
                 {approval.allowForThread ? 'Allow once or for this thread' : 'Applies to this call only'}
               </span>
             )}
-            <button type="button" className="approval-deny" disabled={sending !== null} onClick={() => onAnswer('Deny')}>
+            <button
+              type="button"
+              className="approval-deny"
+              data-approval-answer="deny"
+              title={`Deny (${formatShortcut('D', { shift: true })})`}
+              disabled={sending !== null}
+              onClick={() => onAnswer('Deny')}
+            >
               {sending === 'Deny' ? 'Denying…' : 'Deny'}
             </button>
             {approval.allowForThread && (
@@ -335,6 +343,8 @@ export const ApprovalCard = ({
             <button
               type="button"
               className="codex-question-submit approval-allow"
+              data-approval-answer="allow"
+              title={`Allow once (${formatShortcut('A', { shift: true })})`}
               disabled={sending !== null}
               onClick={() => onAnswer('Allow once')}
             >
