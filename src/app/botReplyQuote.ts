@@ -8,8 +8,8 @@
 //
 // It is part of the stored text, so the bot reads which message is answered
 // wherever its reply runs (cloud, this machine's Claude Code or another
-// harness, a kept session, its compacted history). Durango's copy, used by
-// the web and iOS apps: chat/convex/botPolicy.ts (keep the two in step).
+// harness, a kept session, its compacted history). The web and iOS apps use
+// Durango Chat's own copy (keep the two in step).
 //
 // Tested in scripts/test-bot-reply-quote.ts.
 

@@ -1,5 +1,5 @@
 // A tiny, dependency-free stand-in for the Orion Cloud relay, implementing the
-// three endpoints of docs/remote-control-relay.md "Relay wire protocol":
+// three endpoints of the relay wire protocol:
 //
 //   GET /v1/host?ticket=          host control socket (dial + ping/pong)
 //   GET /v1/connect?ticket=&machine=   controller data socket

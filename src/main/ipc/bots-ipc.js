@@ -151,7 +151,7 @@ export function registerBotsIpc({
 
   // The person picks a bot's reply model and/or reasoning effort (Bots view header).
   // Only the setting changes: a reply already running finishes on its model, the next
-  // one runs on the new one (chat/docs/bots.md → "Switching a bot's model").
+  // one runs on the new one.
   ipcMain.handle('bots:setModel', async (_event, input) => {
     const botId = typeof input?.botId === 'string' ? input.botId : '';
     const model = typeof input?.model === 'string' && input.model.trim() ? input.model.trim() : '';
@@ -310,7 +310,7 @@ export function registerBotsIpc({
     }
   });
 
-  // Each Durango Code project's key (convex/botPolicy.ts projectKeyFor): its
+  // Each Durango Code project's key (Durango Chat's projectKeyFor): its
   // Source repository when it has one, else this machine's project. Sidebar v3
   // finds a project's bot by it.
   // Repo links read from git config, kept a minute (bot claims ask every poll).

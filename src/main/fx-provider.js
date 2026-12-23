@@ -114,7 +114,7 @@ export const readFxConnections = async () => {
 
 // Durango's catalog ids follow OpenRouter's namespaces; AI Gateway uses a few
 // different ones. Mirrors the exact-namespace rules of Durango's
-// getGatewayModelId (chat/api/lib/model-gateway-ids.ts).
+// getGatewayModelId.
 export const fxGatewayModelId = (slug) => {
   const separator = slug.indexOf('/');
   if (separator < 0) return slug;

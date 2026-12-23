@@ -41,7 +41,7 @@ import { MEMORY_SECTION_HEADING, MEMORY_SECTION_INTRO } from './bot-memory.js';
 // that ran on another machine or in Durango's cloud.
 //
 // Prompt size: a fresh prompt is kept under `maxPromptTokens` the way
-// Durango's cloud fits a turn (andromedus lib/chat-turn/context-window.ts):
+// Durango's cloud fits a turn:
 // very long older messages are cut in the middle, then the oldest messages
 // are left out (in chunks, starting the kept part on an incoming message),
 // and a new message too long on its own is cut in the middle with a marker.

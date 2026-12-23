@@ -1,6 +1,6 @@
 // Pure ordering helpers for the Bots sidebar (project groups and bots within
-// each project group). Mirrors chat/convex/botPolicy.ts so the desktop app
-// stays self-contained for its public projection.
+// each project group). Mirrors Durango Chat's bot policy so the desktop app
+// stays self-contained.
 
 export const BOT_ORDER_LIMITS = {
   maxProjectKeys: 200,

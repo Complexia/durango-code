@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// What a bot reply shows besides its text (chat/docs/bots.md → "Rich replies"):
+// What a bot reply shows besides its text (rich replies):
 //
 // - Files from this computer (`attach_files`, and screenshots its text points
 //   at): signed in they are uploaded to the person's library when the reply
@@ -247,7 +247,7 @@ export const normalizeHtmlCard = (input) => {
   return { props: { title, html, ...(description ? { description } : {}), ...(height ? { height } : {}) } };
 };
 
-/** One button, checked per kind (the same rules as Durango's lib/bots/ui.ts), or null. */
+/** One button, checked per kind (the same rules as Durango Chat's botActionSchema), or null. */
 export const normalizeBotAction = (raw) => {
   const kind = typeof raw?.kind === 'string' ? raw.kind : '';
   if (!ACTION_KINDS.has(kind)) return null;
@@ -288,7 +288,7 @@ export const localCard = (name, input, id) => {
 };
 
 // --- card history markers & outgoing reply guards -------------------------------------------
-// Mirrors chat/convex/botPolicy.ts (code/ is projected publicly and stays standalone).
+// Mirrors Durango Chat's bot policy (this package stays standalone).
 
 /** Formats a card for a bot's conversation history as a system-record tag instead of bracketed prose. */
 export const formatBotCardHistoryNote = (tool, body, { status } = {}) => {

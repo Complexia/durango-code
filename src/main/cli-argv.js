@@ -9,7 +9,7 @@
 // (no arguments, Chromium switches, `.` in development). `--version` / `--help`
 // count on their own.
 
-/** cli/orion/src/index.ts: the `switch (command)` cases plus `git-credential`. */
+/** The durango-code CLI's commands: its `switch (command)` cases plus `git-credential`. */
 export const CLI_COMMANDS = new Set([
   'activity',
   'approve',

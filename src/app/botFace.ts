@@ -1,9 +1,8 @@
 // A bot's face when it has no emoji of its own: a little robot drawn from a
 // seed (the project's key for a project bot, else the bot's id), so the same
 // bot looks the same everywhere. SVG markup, rendered as an image on the web
-// and in Durango Code, and with SvgXml on iOS (copied there by
-// chat/mobile/scripts/sync.ts). Durango Code keeps an identical copy
-// (code/src/app/botFace.ts, this file there): change both together.
+// and in Durango Code, and with SvgXml on iOS. Durango Chat draws the same
+// face from its own copy: change both together.
 
 const COLORS: readonly [string, string][] = [
   ["#7c9cff", "#4a63c9"],

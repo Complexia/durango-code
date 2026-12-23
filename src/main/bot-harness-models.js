@@ -7,7 +7,7 @@
 // and Muse Code for Meta's Muse. This maps the harnesses' models (the app's
 // model list, models.js) to Durango ids and back. Pure, no Electron.
 
-/** What a machine advertises for "any Claude model" (chat/convex/botPolicy.ts BOT_LOCAL_CLAUDE_WILDCARD). */
+/** What a machine advertises for "any Claude model" (Durango Chat's BOT_LOCAL_CLAUDE_WILDCARD). */
 export const BOT_LOCAL_CLAUDE_WILDCARD = 'anthropic/*';
 
 /** The harnesses a bot reply can run on here, besides Claude Code. */
@@ -54,7 +54,7 @@ export const BOT_HARNESS_LABELS = {
   muse: 'Muse',
 };
 
-// Muse Code slugs whose Durango catalog id differs (andromedus lib/model-gateway-ids.ts).
+// Muse Code slugs whose Durango catalog id differs.
 const MUSE_DURANGO_ALIASES = { 'muse-wonder-1.0': 'meta/muse-wonder' };
 const MUSE_LOCAL_ALIASES = Object.fromEntries(Object.entries(MUSE_DURANGO_ALIASES).map(([slug, id]) => [id, slug]));
 

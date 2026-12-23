@@ -3,7 +3,7 @@
 // Spawns a HOST and a CONTROLLER as separate node processes, exactly like
 // scripts/test-remote-control.mjs does for TCP, but points them at a local
 // fake relay (scripts/fake-relay-server.mjs) that implements /v1/host,
-// /v1/connect and /v1/stream splicing per docs/remote-control-relay.md. It
+// /v1/connect and /v1/stream splicing per the relay wire protocol. It
 // proves that pairing and a runTurn round-trip work over the relay exactly as
 // they do over TCP, that the relay only ever carries ciphertext, and that
 // 'direct' mode touches the relay zero times.

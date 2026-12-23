@@ -7,7 +7,7 @@ import { HtmlVisual } from './HtmlVisual';
 import { handleLightboxImageClick } from './imageLightbox';
 import { botActionLabel, botShipRequestText, formatFileSize, parseBotAction, type BotAction, type BotCard, type BotFileLink, type BotMessageFile } from './bots';
 
-// What a bot reply shows besides its text (chat/docs/bots.md → "Rich replies"),
+// What a bot reply shows besides its text (rich replies),
 // with the pieces normal threads use: files as thumbnails that open in the
 // image viewer, show_html pages in the same sandboxed frame as a thread's
 // visuals (HtmlVisual), and buttons (show_actions) and questions (ask_user).
@@ -400,7 +400,7 @@ export const BotActionsRow: React.FC<{ actions: BotAction[]; title?: string; han
 
 // --- questions (ask_user) --------------------------------------------------------------------
 
-/** The message a picked or typed answer sends (Durango's lib/bots/ui.ts botAskAnswer; the person's bubble shows it as an answer). */
+/** The message a picked or typed answer sends (same as Durango Chat's botAskAnswer; the person's bubble shows it as an answer). */
 export const botAskAnswer = (question: string, option: string) =>
   `> **Answering:** ${question.replace(/\s+/g, ' ').trim()}\n\n${option.trim()}`;
 

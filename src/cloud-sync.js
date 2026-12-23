@@ -1,6 +1,6 @@
 // Orion Cloud git sync.
 //
-// Talks to orion-web's /api/git endpoints to push and pull git repositories
+// Talks to durango.sh's /api/git endpoints to push and pull git repositories
 // without a server-side git binary. The desktop side (this module) does all
 // git plumbing with the system git:
 //

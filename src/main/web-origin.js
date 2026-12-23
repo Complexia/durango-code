@@ -1,7 +1,7 @@
 // Durango web origin. durango.sh serves everything the desktop talks to over
 // HTTP: desktop sign-in, repositories, plans, sync, relay tickets, the Durango
 // API (/api/v1) and the update/download feeds. Development defaults to the
-// local Durango dev server (chat/local-stack.sh, :3000).
+// local Durango dev server (:3000).
 export const DEFAULT_PACKAGED_WEB_URL = 'https://durango.sh';
 export const DEFAULT_DEV_WEB_URL = 'http://localhost:3000';
 // Update feeds are per platform: <base>/macos, <base>/windows, <base>/linux.

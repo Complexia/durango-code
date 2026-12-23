@@ -20,7 +20,7 @@ import path from 'node:path';
 
 export const CLI_ALIASES = ['durango-code', 'ds', 'durango-source', 'orion-cli'];
 
-/** The CLI's default origin (cli/orion/src/config.ts DEFAULT_ORIGIN). */
+/** The CLI's default origin (its DEFAULT_ORIGIN). */
 export const CLI_DEFAULT_ORIGIN = 'https://durango.sh';
 /**
  * Origins the CLI treats as the same backend (config.ts EQUIVALENT_ORIGINS):

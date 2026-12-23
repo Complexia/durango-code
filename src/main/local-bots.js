@@ -740,7 +740,7 @@ const normalizeProject = (raw) =>
     ? { key: str(raw.key), name: clip(str(raw.name), 120), projectId: str(raw.projectId) || null, repoId: str(raw.repoId) || null }
     : null;
 
-/** Durango's project key for a project (convex/botPolicy.ts projectKeyFor). */
+/** Durango's project key for a project (same as Durango Chat's projectKeyFor). */
 export const localProjectKey = ({ repoId, machineId, projectId }) =>
   str(repoId).trim() ? `repo:${str(repoId).trim()}` : str(machineId).trim() && str(projectId).trim() ? `local:${str(machineId).trim()}:${str(projectId).trim()}` : null;
 
@@ -801,7 +801,7 @@ const noteDateIso = (createdAt) => (Number.isFinite(createdAt) && createdAt > 0 
 
 /**
  * Search or list a project's notes and files for the `project_notes` tool.
- * Mirrors chat/convex/botPolicy.ts `searchProjectNotes`. Pure.
+ * Mirrors Durango Chat's `searchProjectNotes`. Pure.
  */
 export const searchProjectNotes = (notes, files, { query, limit, maxChars } = {}) => {
   const sortedNotes = (Array.isArray(notes) ? notes : [])
@@ -935,7 +935,8 @@ export const searchProjectNotes = (notes, files, { query, limit, maxChars } = {}
 /**
  * Find existing project notes closely related to a newly saved note (by shared
  * non-stopword keywords), so `remember_project` can warn the bot about likely
- * duplicates or superseded notes. Mirrors chat/convex/botPolicy.ts. Pure.
+ * duplicates or superseded notes. Mirrors Durango Chat's
+ * findSimilarProjectNotes. Pure.
  */
 export const findSimilarProjectNotes = (existing, content, limit = 3) => {
   const terms = projectSearchTerms(content, { dropStopwords: true, minLength: 3, maxTerms: Number.POSITIVE_INFINITY });

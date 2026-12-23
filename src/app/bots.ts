@@ -157,13 +157,13 @@ export type BotAttachmentUploadStatus = {
   canRetry?: boolean;
 };
 
-/** A card under a bot reply, in Durango Chat's ui part shape (chat/web/src/product/lib/chat-ui-parts.ts). */
+/** A card under a bot reply, in Durango Chat's ui part shape. */
 export type BotCard = { id: string; component: string; props: unknown };
 
 /** A read link (an hour) for a library file in a bot thread (GET /api/v1/bots/files). */
 export type BotFileLink = { id: string; name: string; contentType: string; byteSize: number; url: string };
 
-/** A button under a reply (show_actions; Durango's lib/bots/ui.ts botActionSchema). */
+/** A button under a reply (show_actions; Durango Chat's botActionSchema). */
 export type BotAction = {
   kind: 'ship_change' | 'open_change' | 'open_thread' | 'open_url' | 'reply';
   label?: string;
@@ -240,7 +240,7 @@ export const taskReportActions = (content: string): BotAction[] => {
 /**
  * What a Ship button sends the bot when the change's thread isn't on this
  * computer: the person's confirmed ship request, which the bot routes to that
- * thread (delegate_task thread_id). Durango's copy: lib/bots/ui.ts botShipRequestText.
+ * thread (delegate_task thread_id). Durango Chat's copy: botShipRequestText.
  */
 export const botShipRequestText = (action: Pick<BotAction, 'change_id' | 'thread_id'>) =>
   `Ship ${action.change_id ?? 'this change'} now (I confirmed): send it to the thread that made it${
@@ -589,7 +589,7 @@ export const taskReportBody = (content: string) => {
   return body.trimEnd();
 };
 
-/** Human-facing status line for a resolved thread request card / inbox notice (mirrors convex/botPolicy.ts). */
+/** Human-facing status line for a resolved thread request card / inbox notice (mirrors Durango Chat's bot policy). */
 export const requestResolutionLabel = (resolved: Pick<DesktopBotRequestResolution, 'op'>): string => {
   switch (resolved.op) {
     case 'done':
@@ -609,7 +609,7 @@ export const requestResolutionLabel = (resolved: Pick<DesktopBotRequestResolutio
   }
 };
 
-/** Who resolved a thread request, shown next to the status label (mirrors convex/botPolicy.ts). */
+/** Who resolved a thread request, shown next to the status label (mirrors Durango Chat's bot policy). */
 export const requestResolutionActor = (resolved: Pick<DesktopBotRequestResolution, 'op' | 'by' | 'byName'>): string => {
   if (resolved.by === 'person') return 'You';
   if (resolved.by === 'bot') return resolved.byName?.trim() || 'Bot';

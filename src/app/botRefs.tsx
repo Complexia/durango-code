@@ -12,8 +12,7 @@ import { resolveThreadReference } from './promptContext';
 // mirrored here) opens in the usual thread view, a change opens its page.
 // Titles of changes, and of threads that live on another computer, come from
 // Durango (bots:refs → GET /api/v1/bots/refs) in batches. An id nobody can
-// resolve stays the text the bot wrote. Durango's copy (the web):
-// chat/web/src/product/lib/bots/refs.ts and components/bots/ref-links.tsx.
+// resolve stays the text the bot wrote. Durango Chat on the web does the same.
 
 export type BotChangeRef = { title: string; status: string; url: string };
 export type BotThreadRef = { title: string };

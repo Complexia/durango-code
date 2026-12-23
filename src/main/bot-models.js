@@ -3,7 +3,7 @@ import { LOCAL_BOT_REASONING_EFFORTS } from './local-bots.js';
 
 const CLAUDE_CODE_CLI_SLUG = 'claude-code-cli';
 const CLAUDE_EFFORTS = [...LOCAL_BOT_REASONING_EFFORTS];
-/** Mirrors chat/convex/botPolicy.ts `isClaudeBotModel`: Claude 5+ non-fast models runnable in Claude Code. */
+/** Mirrors Durango Chat's `isClaudeBotModel`: Claude 5+ non-fast models runnable in Claude Code. */
 const LOCAL_CLAUDE_DURANGO_ID = /^anthropic\/claude-(?:opus|sonnet|haiku|fable)-(?:5(?:\.\d{1,2})?|[6-9](?:\.\d{1,2})?)$/;
 
 const isLocalClaudeSlug = (slug) =>
@@ -20,8 +20,8 @@ const normalizeDiscoveredEfforts = (efforts) => {
  * Combines the server's recommended/cloud bot model catalog with what this
  * machine's Claude Code can actually run locally.
  *
- * Truthful routing rule (chat/convex/botPolicy.ts `machineRunsBotModel` +
- * chat/convex/bots.ts `routeLane`): a model runs locally when one of this
+ * Truthful routing rule (Durango Chat's `machineRunsBotModel` +
+ * `routeLane`): a model runs locally when one of this
  * machine's harnesses has it: Claude Code for Claude models, and
  * `localHarnessModels` (Durango id → harness label, bot-harness-models.js
  * localBotModelHarnesses) for Codex, Antigravity, Grok and Muse. Everything

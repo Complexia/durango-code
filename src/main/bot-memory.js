@@ -1,6 +1,6 @@
 // A local bot's long-term memory (local-bots.js): its summary chain and the
 // search over its own thread. Mirrors Durango's cloud bots
-// (andromedus lib/bots/compaction.ts and convex/bots.ts searchHistory). Pure.
+// (compaction and searchHistory). Pure.
 //
 // Summary chain: compaction used to replace one ~1,200-word summary each
 // time, so older detail faded a little more with every pass. Now the memory
@@ -72,9 +72,8 @@ export const parseCompaction = (text, previousEarlier = null) => {
 
 /**
  * Where the bot's memory starts in its instructions. It is their last section,
- * here and in Durango's cloud (the archived legacy/chat/andromedus/lib/bots/prompt.ts
- * uses the same heading and intro): a machine reply keeps its session across a new summary
- * (bot-sessions.js splitMemorySection).
+ * here and in Durango's cloud (with the same heading and intro): a machine
+ * reply keeps its session across a new summary (bot-sessions.js splitMemorySection).
  */
 export const MEMORY_SECTION_HEADING = '## Your earlier conversation with the person (summary)';
 /** The memory section's first paragraph (the same text in Durango's cloud). */

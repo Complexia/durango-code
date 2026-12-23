@@ -106,7 +106,7 @@ export const readWorkspaceRegistry = () => {
 
 /**
  * Read-only view of `~/.durango/server-slots.json` with live PID/process-group
- * filtering matching `cli/orion/src/server-slots.ts` (`pruneState`).
+ * filtering matching the durango-code CLI's `pruneState`.
  * Indexes by canonical `path` when present so same-named workspaces in
  * different repositories never alias each other, falling back to workspace name
  * only for legacy entries lacking `path`.
@@ -297,7 +297,7 @@ const parseTomlStringArray = (raw) => {
 /**
  * Inspects `<baseRoot>/durango.toml` for `[target.<name>]` sections whose
  * `roots` match `relativeDir` (e.g., when a sub-package of a monorepo like
- * `code` or `chat/api` is opened as a project). Returns matching target
+ * `apps/web` is opened as a project). Returns matching target
  * names in declaration order.
  */
 export const inferDurangoTargetsForDir = (baseRoot, relativeDir) => {
@@ -1386,7 +1386,7 @@ export const resolveRepoWebPageUrl = async ({ origin, repoId, token, fetchImpl }
 };
 
 /**
- * Fetches a Durango Source change directly via HTTP (matching `cli/orion`
+ * Fetches a Durango Source change directly via HTTP (matching the CLI's
  * `getChange` + `changeUrl`), avoiding `durango-code change show` subprocess
  * spawns. Returns `{ ok: false, fallback: true }` when credentials/repoId are
  * unavailable or the response shape is unexpected so callers can fall back to

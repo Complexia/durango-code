@@ -170,8 +170,8 @@ export const resolveThreadModelChoice = ({
 
 /**
  * How a bot manages and settles Durango Code threads (manage_thread): in every
- * bot's instructions (local-bots.js, bot-replies.js); Durango's archived copy is in
- * legacy/chat/andromedus/lib/bots/prompt.ts ("Managing and settling threads").
+ * bot's instructions (local-bots.js, bot-replies.js). Durango's cloud bots have
+ * had the same section ("Managing and settling threads").
  */
 export const BOT_SETTLE_RULE = `Managing and settling threads (manage_thread): you can manage any Durango Code thread — ones you started, ones other bots started, or the person's own — to settle (archive), unsettle (restore), snooze, unsnooze (wake), pin, unpin, rename, configure (change model, reasoning effort, or access mode), branch (fork a copy to try another direction), stop a running turn, or delete it. You can also steer a running thread mid-turn with message_thread (\`steer: true\`), or switch its model/effort on a follow-up, and check available models and effort levels with list_thread_models.
 - Settling on your own: a Durango Code thread stays in the person's sidebar until it is settled. Settle a thread you started yourself (manage_thread with action "settle") only when you judge its work truly finished from what it reports: the change landed or merged, the release went out, the question was answered and nothing is left to do. Leave it unsettled while it is still running or waiting on something (a watcher, a deploy, a long run), while a change is open for review, when it asks the person something or needs their input, or when you aren't sure: "done" in a report alone doesn't mean finished.
@@ -187,12 +187,11 @@ export const BOT_SETTLE_RULE = `Managing and settling threads (manage_thread): y
 export const SHIP_VIA_THREAD_MESSAGE =
   "Ship this change now, following this project's own process for shipping it (where the code lives, how it lands, the deploy order, migrations or seeding, anything else this project needs). Report what was landed, what was deployed, and how you verified it.";
 
-// The bots' rule for shipping, in every bot's instructions (local-bots.js;
-// Durango's archived copy is in legacy/chat/andromedus/lib/bots/prompt.ts).
+// The bots' rule for shipping, in every bot's instructions (local-bots.js).
 /**
  * How a bot briefs a Durango Code thread (local bots' prompt, and a Durango
- * bot's reply on this machine, bot-replies.js). Durango's archived copy: BOT_PROMPT
- * "Briefing threads", legacy/chat/andromedus/lib/bots/prompt.ts.
+ * bot's reply on this machine, bot-replies.js). Durango's cloud bots have had
+ * the same section ("Briefing threads").
  */
 export const BOT_BRIEF_RULE = `Briefing a Durango Code thread (delegate_task with \`project\`, or a follow-up with message_thread): check \`project_notes\` first when project conventions, decisions, or preferences may affect your brief or approach (notes aren't pasted into your prompt; also check before \`remember_project\` to avoid duplicates). The thread itself is a capable engineer that reads the project (its code, AGENTS.md, and the project's notes through its project_notes tool) and plans its own work. Keep the brief short and goal-level: what to solve and why, plus only what it can't find on its own (what the person asked for and decided, constraints, ids, links, error text, where earlier work stands). Leave the how to it: no numbered requirement lists, step-by-step plans or file-by-file edits, and don't repeat the project's own rules or process. A few sentences is usually enough; add detail only where the person was specific.`;
 
@@ -201,8 +200,8 @@ export const BOT_SHIPPING_RULE = `Shipping (land, ship, deploy, merge, release, 
 /**
  * How a bot handles a thread's "Needs you" request (request_user_action: sign
  * in somewhere, approve something, plug something in) when the person answers
- * it to the bot instead of on the card. Durango's archived copy: BOT_PROMPT "Needs you
- * requests", legacy/chat/andromedus/lib/bots/prompt.ts.
+ * it to the bot instead of on the card. Durango's cloud bots have had the same
+ * section ("Needs you requests").
  */
 export const BOT_THREAD_REQUEST_RULE = `"Needs you" requests: a Durango Code thread that needs the person to do something only they can (sign in in a browser, approve a prompt, plug in a device) pins a request card on the thread and waits on it; its report or notice gives the request id (ua_…), and list_threads / read_thread show a thread's pending requests. When the person tells you they did it ("done", "signed in"), press Done for them: answer_thread_request with answer "done" (and the request id when the thread has more than one). When they answer it some other way (it's wrong, they can't, they want something else), use answer "reply" with what they said. Use "dismiss" only when the request no longer applies and the thread needn't hear about it. The thread then carries on exactly as if the person had clicked the button. A message_thread (or steer) to a thread waiting on a request goes to it as a reply too, but only press Done when the person said it's done. Never answer one on your own guess; a secret request (an API key, password, code) can only be answered by the person on its card.`;
 
@@ -210,7 +209,7 @@ export const BOT_THREAD_REQUEST_RULE = `"Needs you" requests: a Durango Code thr
  * The line a thread's report to a bot ends with: which thread it was, so the
  * bot can follow up there (message_thread), e.g. to ship the change.
  */
-// Durango's own copy is threadReportFooter in chat/convex/botPolicy.ts (the
+// Durango Chat has its own copy, also threadReportFooter (the
 // thread tools work from the cloud and every machine, so one text for all).
 export const threadReportFooter = ({ threadId, project, machine, cloud = false } = {}) => {
   const id = String(threadId ?? '').trim();
@@ -231,8 +230,7 @@ export const withThreadReportFooter = (report, thread) => {
 /**
  * A thread's report to a bot when its turn ended but its work didn't: it is
  * still waiting on background work (or on the person), and reports again
- * once it resumes and finishes. Durango's own copy: threadReportText in
- * chat/convex/botPolicy.ts.
+ * once it resumes and finishes. Durango Chat's own copy: threadReportText.
  * `later`: a report after an earlier one (the thread resumed on its own, or
  * the work it waited on ended).
  */
@@ -251,8 +249,8 @@ export const threadReportText = ({ summary, waiting, later = false } = {}) => {
 /**
  * What a bot hears from a thread it started that is still running: it is
  * blocked on the person (`input`: an approval, a question, an action), or it
- * went quiet with nothing of its own to wait on (`stuck`). Durango's own copy:
- * threadNoticeText in chat/convex/botPolicy.ts.
+ * went quiet with nothing of its own to wait on (`stuck`). Durango Chat's own
+ * copy: threadNoticeText.
  */
 export const threadNoticeText = (title, kind, detail) => {
   const name = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) || 'Durango Code thread';
@@ -271,8 +269,8 @@ const clipText = (value, max) => {
 
 /**
  * Title inside `Task: <title>` for a non-bot-dispatched turn in a bot-started
- * thread (Ship button or the person typing in the thread). Durango's copy:
- * chat/convex/botPolicy.ts botThreadTurnTitle.
+ * thread (Ship button or the person typing in the thread). Durango Chat's
+ * copy: botThreadTurnTitle.
  */
 export const botThreadTurnTitle = (trigger, threadTitle, changeId) => {
   const title = clipText(threadTitle, 60);
@@ -303,7 +301,7 @@ const botThreadTurnActor = (trigger, { threadTitle, changeId, surface } = {}) =>
 
 /**
  * Report body for a non-bot-dispatched turn in a bot-started thread.
- * Durango's copy: chat/convex/botPolicy.ts botThreadTurnReportText.
+ * Durango Chat's copy: botThreadTurnReportText.
  */
 export const botThreadTurnReportText = ({
   trigger,
@@ -336,7 +334,7 @@ export const botThreadTurnReportText = ({
 /**
  * Notice body while a person-, Ship-button-, or externally-started turn in a
  * bot-started thread still runs and needs the person or looks stuck.
- * Durango's copy: chat/convex/botPolicy.ts botThreadTurnNoticeText.
+ * Durango Chat's copy: botThreadTurnNoticeText.
  */
 export const botThreadTurnNoticeText = ({ trigger, kind, detail, threadTitle, changeId, surface } = {}) => {
   const title = clipText(threadTitle, 120) || 'Durango Code thread';
