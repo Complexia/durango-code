@@ -395,6 +395,7 @@ const orionApi: OrionBridgeApi = {
   openChromeDebugSetup: () => ipcRenderer.invoke(IPC_CHANNELS.app.openChromeDebugSetup),
   relaunchApp: () => ipcRenderer.invoke(IPC_CHANNELS.app.relaunch),
   focusWindow: () => ipcRenderer.invoke(IPC_CHANNELS.app.focusWindow),
+  setBadgeCount: (count) => ipcRenderer.invoke(IPC_CHANNELS.app.setBadgeCount, count),
   isWindowFocused: () => ipcRenderer.invoke(IPC_CHANNELS.app.isWindowFocused),
   onWindowFocusChange: (callback) =>
     subscribe<unknown>(IPC_CHANNELS.app.windowFocus, (focused) => callback(focused === true)),

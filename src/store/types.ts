@@ -1224,6 +1224,10 @@ export type InstructionsSettings = {
 export type NotificationSettings = {
   /** Notify when a thread finishes while the user isn't looking at it. */
   enabled: boolean;
+  /** Notify when a thread asks a question or needs an approval or action. */
+  needsYou: boolean;
+  /** Show how many threads need the user on the Dock icon. */
+  badge: boolean;
   /** Play the system notification sound. */
   sound: boolean;
 };

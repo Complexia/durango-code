@@ -213,6 +213,7 @@ import {
   useLatestCallback,
   type ComposerReviewRequest,
 } from './app/Composer';
+import { useAttentionAlerts } from './app/attentionAlerts';
 import { createComposerDraftController, draftWithRestoredMessage } from './app/composerDraft';
 import { ModelPickerPopover } from './app/ModelPickerPopover';
 import { isInsideModelInfoTooltip } from './app/modelInfoTooltip';
@@ -2074,6 +2075,9 @@ const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [threadsNeedingInput, awaitingUserActionKey, remoteNeedingInputKey]
   );
+  useAttentionAlerts(attentionThreadIds, notificationSettings?.badge ?? true);
+  const attentionThreadIdsRef = useRef(attentionThreadIds);
+  attentionThreadIdsRef.current = attentionThreadIds;
   const recordBotRequestResolution = useCallback(
     (
       threads: Thread[],
@@ -4090,6 +4094,8 @@ const App: React.FC = () => {
       ...state.notificationSettings,
     };
     if (!settings.enabled) return;
+    // Its "needs you" notification already says what to do next.
+    if (outcome === 'done' && settings.needsYou && attentionThreadIdsRef.current.has(threadId)) return;
     if (
       document.hasFocus() &&
       isAgentsPanelVisible(state) &&

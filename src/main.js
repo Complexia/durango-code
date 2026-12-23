@@ -3427,6 +3427,9 @@ ipcMain.handle('app:openExternalUrl', async (_event, url) => {
 // Clicking a thread-finished notification lands here: surface the window
 // even if it's minimized or behind another app.
 ipcMain.handle('app:isWindowFocused', (event) => BrowserWindow.fromWebContents(event.sender)?.isFocused() ?? true);
+ipcMain.handle('app:setBadgeCount', (_event, count) =>
+  app.setBadgeCount(Number.isInteger(count) && count > 0 ? Math.min(count, 999) : 0)
+);
 ipcMain.handle('app:focusWindow', () => {
   const win = getAppWindows()[0];
   if (!win) return false;

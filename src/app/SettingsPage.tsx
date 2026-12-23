@@ -1323,14 +1323,44 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
 
                 <div className="setting-row">
                   <div className="setting-label">
+                    <div className="setting-label-title">Needs-you notifications</div>
+                    <div className="setting-label-desc">Show a desktop notification when an agent asks a question or needs an approval.</div>
+                  </div>
+                  <label className="provider-toggle" title="Needs-you notifications">
+                    <input
+                      type="checkbox"
+                      checked={notificationSettings?.needsYou ?? true}
+                      onChange={(e) => setNotificationSettings({ needsYou: e.target.checked })}
+                    />
+                    <span />
+                  </label>
+                </div>
+
+                <div className="setting-row">
+                  <div className="setting-label">
+                    <div className="setting-label-title">Dock badge</div>
+                    <div className="setting-label-desc">Show how many threads need you on the Dock icon.</div>
+                  </div>
+                  <label className="provider-toggle" title="Dock badge">
+                    <input
+                      type="checkbox"
+                      checked={notificationSettings?.badge ?? true}
+                      onChange={(e) => setNotificationSettings({ badge: e.target.checked })}
+                    />
+                    <span />
+                  </label>
+                </div>
+
+                <div className="setting-row">
+                  <div className="setting-label">
                     <div className="setting-label-title">Notification sound</div>
-                    <div className="setting-label-desc">Play the system sound with thread-finished notifications.</div>
+                    <div className="setting-label-desc">Play the system sound with these notifications.</div>
                   </div>
                   <label className="provider-toggle" title="Notification sound">
                     <input
                       type="checkbox"
                       checked={notificationSettings?.sound ?? true}
-                      disabled={!(notificationSettings?.enabled ?? true)}
+                      disabled={!(notificationSettings?.enabled ?? true) && !(notificationSettings?.needsYou ?? true)}
                       onChange={(e) => setNotificationSettings({ sound: e.target.checked })}
                     />
                     <span />

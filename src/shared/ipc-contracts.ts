@@ -339,6 +339,7 @@ export const IPC_CHANNELS = {
     openChromeDebugSetup: 'computerUse:openChromeDebugSetup',
     relaunch: 'app:relaunch',
     focusWindow: 'app:focusWindow',
+    setBadgeCount: 'app:setBadgeCount',
     isWindowFocused: 'app:isWindowFocused',
     windowFocus: 'app:windowFocus',
     getAppUpdateState: 'appUpdate:getState',

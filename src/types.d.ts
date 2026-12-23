@@ -3132,6 +3132,8 @@ type OrionCodexBrowserIntegrationStatus = {
       openExternalUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
       relaunchApp: () => Promise<boolean>;
       focusWindow: () => Promise<boolean>;
+      /** The number on the Dock icon (macOS, some Linux docks); 0 removes it. */
+      setBadgeCount: (count: number) => Promise<boolean>;
       /** Whether the app window itself is focused (a built-in browser tab with focus counts). */
       isWindowFocused: () => Promise<boolean>;
       onWindowFocusChange: (callback: (focused: boolean) => void) => () => void;

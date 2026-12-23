@@ -383,6 +383,8 @@ export const defaultInstructionsSettings: InstructionsSettings = {
 
 export const defaultNotificationSettings: NotificationSettings = {
   enabled: true,
+  needsYou: true,
+  badge: true,
   sound: true,
 };
 
