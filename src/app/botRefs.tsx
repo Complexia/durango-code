@@ -13,7 +13,7 @@ import { resolveThreadReference } from './promptContext';
 // Titles of changes, and of threads that live on another computer, come from
 // Durango (bots:refs → GET /api/v1/bots/refs) in batches. An id nobody can
 // resolve stays the text the bot wrote. Durango's copy (the web):
-// chat/andromedus/lib/bots/refs.ts and components/bots/ref-links.tsx.
+// chat/web/src/product/lib/bots/refs.ts and components/bots/ref-links.tsx.
 
 export type BotChangeRef = { title: string; status: string; url: string };
 export type BotThreadRef = { title: string };

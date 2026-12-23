@@ -72,8 +72,8 @@ export const parseCompaction = (text, previousEarlier = null) => {
 
 /**
  * Where the bot's memory starts in its instructions. It is their last section,
- * here and in Durango's cloud (chat/andromedus/lib/bots/prompt.ts uses the
- * same heading and intro): a machine reply keeps its session across a new summary
+ * here and in Durango's cloud (the archived legacy/chat/andromedus/lib/bots/prompt.ts
+ * uses the same heading and intro): a machine reply keeps its session across a new summary
  * (bot-sessions.js splitMemorySection).
  */
 export const MEMORY_SECTION_HEADING = '## Your earlier conversation with the person (summary)';

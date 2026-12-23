@@ -157,7 +157,7 @@ export type BotAttachmentUploadStatus = {
   canRetry?: boolean;
 };
 
-/** A card under a bot reply, in Durango Chat's ui part shape (chat/andromedus/lib/chat-ui-parts.ts). */
+/** A card under a bot reply, in Durango Chat's ui part shape (chat/web/src/product/lib/chat-ui-parts.ts). */
 export type BotCard = { id: string; component: string; props: unknown };
 
 /** A read link (an hour) for a library file in a bot thread (GET /api/v1/bots/files). */

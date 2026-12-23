@@ -297,7 +297,7 @@ const parseTomlStringArray = (raw) => {
 /**
  * Inspects `<baseRoot>/durango.toml` for `[target.<name>]` sections whose
  * `roots` match `relativeDir` (e.g., when a sub-package of a monorepo like
- * `code` or `chat/andromedus` is opened as a project). Returns matching target
+ * `code` or `chat/api` is opened as a project). Returns matching target
  * names in declaration order.
  */
 export const inferDurangoTargetsForDir = (baseRoot, relativeDir) => {
