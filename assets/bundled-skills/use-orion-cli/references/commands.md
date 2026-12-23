@@ -216,18 +216,3 @@ durango-code notes list --query "<query>" --json
 durango-code notes get <id-or-url> --json
 durango-code notes update <id-or-url> --section "<heading>" --body "<text>" --append --json
 ```
-
-## Plans
-
-```sh
-durango-code plan upload <plan.html> --json
-durango-code plan update <id-or-link> <plan.html> --json
-```
-
-The plan must be non-empty HTML no larger than 5 MB. The result contains the
-opaque plan `id`, unlisted public `url`, and `revision`. Upload only when the user requests a shareable link. Return the exact URL.
-
-`plan update` replaces the HTML behind an existing link and keeps the link.
-It accepts the share link or the bare id, requires the account that published
-the plan, and returns the incremented `revision` and `updatedAt`. A 403 means a
-different account owns the plan; a 404 means no plan exists at that id.

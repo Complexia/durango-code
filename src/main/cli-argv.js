@@ -44,7 +44,6 @@ export const CLI_COMMANDS = new Set([
   'note',
   'notes',
   'open',
-  'plan',
   'pr',
   'preview',
   'projection',
