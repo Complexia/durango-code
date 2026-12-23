@@ -213,7 +213,7 @@ import {
   useLatestCallback,
   type ComposerReviewRequest,
 } from './app/Composer';
-import { createComposerDraftController } from './app/composerDraft';
+import { createComposerDraftController, draftWithRestoredMessage } from './app/composerDraft';
 import { ModelPickerPopover } from './app/ModelPickerPopover';
 import { isInsideModelInfoTooltip } from './app/modelInfoTooltip';
 import { goalStatusLabels, goalSummaryLine, goalUsageSummary } from './app/activity';
@@ -3972,7 +3972,7 @@ const App: React.FC = () => {
   );
 
   // "Edit" on a queued follow-up bubble: restore text + attachments to the
-  // composer and remove it from the queue.
+  // composer (above anything already typed there) and remove it from the queue.
   const editQueuedMessage = useCallback(
     (threadId: string, queuedId: string) => {
       const queued = useOrionStore
@@ -3980,14 +3980,9 @@ const App: React.FC = () => {
         .threads.find((candidate) => candidate.id === threadId)
         ?.queuedMessages?.find((item) => item.id === queuedId);
       if (!queued) return;
-      const restoredAttachments = (queued.attachments ?? []).map((attachment) => ({ ...attachment }));
-      composerDraft.updateThreadDraft(threadId, (draft) => ({
-        ...draft,
-        text: queued.text,
-        attachments: restoredAttachments,
-      }));
+      composerDraft.updateThreadDraft(threadId, (draft) => draftWithRestoredMessage(draft, queued));
       removeQueuedThreadMessage(threadId, queuedId);
-      requestAnimationFrame(() => composerDraft.focus());
+      requestAnimationFrame(() => composerDraft.focus(queued.text.length));
     },
     [composerDraft, removeQueuedThreadMessage]
   );

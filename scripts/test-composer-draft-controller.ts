@@ -2,7 +2,7 @@
 // debounce (or a flush) and the app shell hears only about transitions.
 import assert from 'node:assert/strict';
 import type { ComposerDraft } from '../src/store';
-import { createComposerDraftController } from '../src/app/composerDraft';
+import { createComposerDraftController, draftWithRestoredMessage } from '../src/app/composerDraft';
 
 const saved = new Map<string, ComposerDraft>([['b', { text: 'saved b', attachments: [] }]]);
 const saves: Array<[string, string]> = [];
@@ -98,5 +98,13 @@ assert.equal(controller.getSnapshot().starting.size, 0);
 const snapshot = controller.getSnapshot();
 controller.setText(snapshot.text);
 assert.equal(controller.getSnapshot(), snapshot);
+
+// Editing a queued message keeps what was already typed, and its files.
+const other = { ...attachment, path: '/tmp/other.png' };
+assert.deepEqual(draftWithRestoredMessage({ text: 'half-typed', attachments: [attachment, other] }, { text: 'queued', attachments: [attachment] }), {
+  text: 'queued\n\nhalf-typed',
+  attachments: [attachment, other],
+});
+assert.deepEqual(draftWithRestoredMessage({ text: '  ', attachments: [] }, { text: 'queued' }), { text: 'queued', attachments: [] });
 
 console.log('Composer draft controller checks passed.');

@@ -71,6 +71,20 @@ const EMPTY_STARTING: ReadonlySet<string> = new Set();
 export const draftHasContent = (draft: ComposerDraft | undefined | null) =>
   !!draft && (!!draft.text.trim() || draft.attachments.length > 0);
 
+/** A message brought back for editing, with whatever was already typed kept below it. */
+export const draftWithRestoredMessage = (
+  draft: ComposerDraft,
+  message: { text: string; attachments?: FileAttachment[] }
+): ComposerDraft => {
+  const restored = (message.attachments ?? []).map((attachment) => ({ ...attachment }));
+  const paths = new Set(restored.map((attachment) => attachment.path));
+  return {
+    ...draft,
+    text: draft.text.trim() ? `${message.text}\n\n${draft.text}` : message.text,
+    attachments: [...restored, ...draft.attachments.filter((attachment) => !paths.has(attachment.path))],
+  };
+};
+
 export const createComposerDraftController = (
   options: ComposerDraftControllerOptions
 ): ComposerDraftController => {
