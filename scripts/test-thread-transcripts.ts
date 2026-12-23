@@ -689,6 +689,49 @@ assert.equal(disk.has('interrupted'), false);
     5000,
     'shell edits keep normal 5s save cadence'
   );
+
+  // 4. Each large running transcript keeps its own cadence, whatever else is dirty.
+  const { deferredTranscriptSaves } = await import('../src/store/persistence');
+  const deferredAt = (now: number) =>
+    Object.fromEntries(
+      deferredTranscriptSaves({
+        dirtyTranscriptIds: ['t-small', 't-large', 't-huge', 't-done', 't-unsaved', 't-gone'],
+        savedAt: new Map([['t-small', 0], ['t-large', 0], ['t-huge', 0], ['t-done', 0], ['t-gone', 0]]),
+        threads: [
+          mkShell('t-small', 'running'),
+          mkShell('t-large', 'running'),
+          mkShell('t-huge', 'running'),
+          mkShell('t-done', 'idle'),
+          mkShell('t-unsaved', 'running'),
+        ],
+        transcripts: { 't-small': smallTr, 't-large': largeTr, 't-huge': hugeTr, 't-done': hugeTr, 't-unsaved': hugeTr },
+        now,
+      })
+    );
+  assert.deepEqual(deferredAt(5_000), { 't-large': 10_000, 't-huge': 25_000 });
+  assert.deepEqual(deferredAt(15_000), { 't-huge': 15_000 });
+  assert.deepEqual(deferredAt(30_000), {});
+
+  // End to end: a small thread's autosave leaves a just-saved large one alone,
+  // and an explicit save still writes it.
+  const { flushOrionThreadsSave: flushAll } = await import('../src/store/persistence');
+  const bigId = targetId;
+  const smallId = store().threads.find((entry) => entry.id !== bigId && store().transcripts[entry.id])!.id;
+  store().updateThread(bigId, { status: 'running' });
+  store().addMessageToThread(bigId, { role: 'agent', kind: 'agent-run', content: 'x'.repeat(600 * 1024), status: 'running' });
+  assert.ok(await flushAll());
+  const before = saves.length;
+  store().addMessageToThread(bigId, { role: 'agent', kind: 'agent-run', content: 'later work', status: 'running' });
+  store().addMessageToThread(smallId, { role: 'user', content: 'small change' });
+  await new Promise((resolve) => setTimeout(resolve, 5_600));
+  const autosaved = saves.slice(before).flatMap((patch) => patch.upserts.map((entry) => entry.id));
+  assert.ok(autosaved.includes(smallId), 'the small thread is saved on the normal cadence');
+  assert.ok(!autosaved.includes(bigId), 'the large running thread waits for its own turn');
+  assert.ok(await flushAll());
+  assert.ok(
+    disk.get(bigId)?.messages.some((entry) => entry.content === 'later work'),
+    'an explicit save writes the waiting thread'
+  );
 }
 
 console.log('Thread shell hydration, lazy transcripts, eviction and save safety checks passed.');

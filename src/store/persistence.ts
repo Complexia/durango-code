@@ -196,6 +196,8 @@ let threadsSaveSizedIds: Set<string> | null = null;
 let threadsSaveFlush: Promise<boolean> | null = null;
 // Thread ids whose transcript changed since it was last handed to main.
 const dirtyTranscripts = new Set<string>();
+// When each transcript was last handed to main and acknowledged, this session.
+const transcriptSavedAt = new Map<string, number>();
 // Thread ids whose shell changed since then (whole-thread saves cover both).
 const dirtyShells = new Set<string>();
 const pendingThreadDeletes = new Set<string>();
@@ -483,6 +485,7 @@ export const orionStorage: PersistStorage<unknown> = {
     cancelQueuedThreadsSave();
     clearedThreadsSnapshot = getStore().getState().threads;
     dirtyTranscripts.clear();
+    transcriptSavedAt.clear();
     dirtyShells.clear();
     pendingThreadDeletes.clear();
     pendingThreadOrder = false;
@@ -1069,7 +1072,45 @@ export const computeThreadsSaveDelayMs = ({
   return THREADS_SAVE_LARGE_RUNNING_MS;
 };
 
-const scheduleThreadsSave = () => {
+// The wait between saves of a large transcript while its agent runs; 0 for one
+// that saves with everything else (small, finished, or gone).
+const largeRunningSaveIntervalMs = (shell: Thread | undefined, transcript: ThreadTranscript | undefined): number => {
+  if (shell?.status !== 'running') return 0;
+  const size = approxTranscriptSaveBytes(transcript);
+  if (size >= HUGE_RUNNING_TRANSCRIPT_BYTES) return THREADS_SAVE_HUGE_RUNNING_MS;
+  return size >= LARGE_RUNNING_TRANSCRIPT_BYTES ? THREADS_SAVE_LARGE_RUNNING_MS : 0;
+};
+
+/**
+ * Dirty transcripts an autosave leaves for later, each with how long until it
+ * is due: large ones still running and saved recently. Without this, any other
+ * thread's small change rewrote every one of them in full every 5 seconds.
+ * Threads not yet saved this session always go now.
+ */
+export const deferredTranscriptSaves = ({
+  dirtyTranscriptIds,
+  savedAt,
+  threads,
+  transcripts,
+  now = Date.now(),
+}: {
+  dirtyTranscriptIds: Iterable<string>;
+  savedAt: ReadonlyMap<string, number>;
+  threads: Thread[];
+  transcripts: Record<string, ThreadTranscript>;
+  now?: number;
+}): Map<string, number> => {
+  const deferred = new Map<string, number>();
+  for (const id of dirtyTranscriptIds) {
+    const last = savedAt.get(id);
+    if (last === undefined || now - last >= THREADS_SAVE_HUGE_RUNNING_MS) continue;
+    const remaining = largeRunningSaveIntervalMs(findThread(threads, id), transcripts[id]) - (now - last);
+    if (remaining > 0) deferred.set(id, remaining);
+  }
+  return deferred;
+};
+
+const scheduleThreadsSave = (maxDelayMs = Infinity) => {
   if (threadsSaveTimer !== null) {
     // Fast-path: already scheduled at the minimum delay for the current mode.
     if (threadsPersistenceBlocked ? threadsSaveDelayMs <= 1000 : threadsSaveDelayMs <= THREADS_SAVE_MS) {
@@ -1128,15 +1169,18 @@ const scheduleThreadsSave = () => {
     return;
   }
   const state = getStore().getState();
-  const nextDelayMs = computeThreadsSaveDelayMs({
-    blocked: threadsPersistenceBlocked,
-    dirtyTranscriptIds: dirtyTranscripts,
-    dirtyShellCount: dirtyShells.size,
-    pendingDeleteCount: pendingThreadDeletes.size,
-    hasPendingOrder: pendingThreadOrder,
-    threads: state.threads,
-    transcripts: state.transcripts,
-  });
+  const nextDelayMs = Math.min(
+    maxDelayMs,
+    computeThreadsSaveDelayMs({
+      blocked: threadsPersistenceBlocked,
+      dirtyTranscriptIds: dirtyTranscripts,
+      dirtyShellCount: dirtyShells.size,
+      pendingDeleteCount: pendingThreadDeletes.size,
+      hasPendingOrder: pendingThreadOrder,
+      threads: state.threads,
+      transcripts: state.transcripts,
+    })
+  );
   threadsSaveScheduledAt = Date.now();
   threadsSaveDelayMs = nextDelayMs;
   threadsSaveSizedIds = nextDelayMs > THREADS_SAVE_MS ? new Set(dirtyTranscripts) : null;
@@ -1217,7 +1261,12 @@ const journalUnsavedThreads = () => {
   writeRecovery(patch);
 };
 
-export const flushOrionThreadsSave = async (): Promise<boolean> => {
+/**
+ * Saves every pending thread change. `autosave` (the timer) leaves large
+ * running transcripts that were just saved for their own next turn; every
+ * other caller needs all of it on disk.
+ */
+export const flushOrionThreadsSave = async ({ autosave = false }: { autosave?: boolean } = {}): Promise<boolean> => {
   cancelQueuedThreadsSave();
   if (typeof window === 'undefined' || !window.orion?.saveThreads) return false;
   if (!getStore().persist.hasHydrated()) return false;
@@ -1227,18 +1276,41 @@ export const flushOrionThreadsSave = async (): Promise<boolean> => {
   }
   if (threadsSaveFlush !== null) {
     if (!(await threadsSaveFlush)) return false;
-    return flushOrionThreadsSave();
+    return flushOrionThreadsSave({ autosave });
   }
   if (dirtyTranscripts.size === 0 && dirtyShells.size === 0 && pendingThreadDeletes.size === 0 && !pendingThreadOrder) {
     writeRecovery(null);
     return true;
   }
-  const { patch, sent } = threadsPatchFor(dirtyTranscripts, dirtyShells, pendingThreadDeletes, pendingThreadOrder);
+  // A successful save drops the recovery journal, so while one is pending
+  // everything it may hold has to go together.
+  const state = getStore().getState();
+  const deferred =
+    autosave && !journalPending
+      ? deferredTranscriptSaves({
+          dirtyTranscriptIds: dirtyTranscripts,
+          savedAt: transcriptSavedAt,
+          threads: state.threads,
+          transcripts: state.transcripts,
+        })
+      : new Map<string, number>();
+  const { patch, sent } = threadsPatchFor(
+    [...dirtyTranscripts].filter((id) => !deferred.has(id)),
+    dirtyShells,
+    pendingThreadDeletes,
+    pendingThreadOrder
+  );
   dirtyTranscripts.clear();
+  for (const id of deferred.keys()) dirtyTranscripts.add(id);
   dirtyShells.clear();
   pendingThreadDeletes.clear();
   pendingThreadOrder = false;
+  if (deferred.size > 0) {
+    scheduleThreadsSave(Math.min(...deferred.values()));
+    if (!patch.upserts.length && !patch.shells.length && !patch.deletes.length && !patch.order) return true;
+  }
   threadsInFlight = sent;
+  const sentAt = Date.now();
   const generation = storageGeneration;
   const journalAtStart = journalRevision;
   const save = (async () => {
@@ -1254,7 +1326,11 @@ export const flushOrionThreadsSave = async (): Promise<boolean> => {
       if (!saved) throw new Error('Thread patch was not acknowledged.');
       if (journalAtStart === journalRevision) writeRecovery(null);
       updateStorageHealth({ threadSaveFailed: false, journalFailed: journalUnreadable });
-      for (const id of sent.transcriptIds) transcriptsWrittenThisSession.add(id);
+      for (const id of sent.transcriptIds) {
+        transcriptsWrittenThisSession.add(id);
+        transcriptSavedAt.set(id, sentAt);
+      }
+      for (const id of sent.deletes) transcriptSavedAt.delete(id);
       loadedThreadsFromStorage = true;
       if (blockedLegacyThreads) {
         blockedLegacyThreads = false;
@@ -1288,7 +1364,7 @@ export const flushOrionThreadsSave = async (): Promise<boolean> => {
 };
 
 const flushThreadsSave = () => {
-  void flushOrionThreadsSave();
+  void flushOrionThreadsSave({ autosave: true });
 };
 
 // Set while a loaded transcript (and the shell fields it fills in) goes into
