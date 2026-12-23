@@ -27,7 +27,6 @@ import { emitAgentEvent, getAppWindows } from './events.js';
 import { appendBoundedReasoningDelta } from './reasoning-stream.js';
 import { recordClaudeRateLimit } from './usage-limits.js';
 import { extractSkillNameFromActivity, recordSkillUsage } from './skills-usage.js';
-import { captureGitChangeSnapshot, summarizeChangedFilesWithSnapshot } from './git-utils.js';
 import { requestSubagentSpawn, requestSubagentStop } from './mcp-bridge.js';
 import { READ_THREAD_DEFAULT_LIMIT, READ_THREAD_MAX_LIMIT, readThreadForAgent } from './thread-reader.js';
 import {
@@ -1457,7 +1456,7 @@ export const createClaudeTurnState = (runId, snapshot) => ({
 // Files this turn edited through the harness's file tools. Changed-files
 // summaries diff the shared working tree, so this is the only signal that a
 // change detected during the turn's window was actually this turn's doing
-// (vs. a concurrent thread in the same workspace) — see summarizeChangedFiles.
+// (vs. a concurrent thread in the same folder) — see turn-changes.js.
 export const CLAUDE_FILE_WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 export const trackClaudeFileWrites = (turn, message) => {
@@ -1919,20 +1918,17 @@ export const finalizeClaudeTurnInner = async (session, resultMessage, turn) => {
   const resultIsError = resultMessage?.is_error === true;
   settleOpenClaudeCompaction(session, turn, resultIsError);
   let changedFiles = [];
-  const [gitSummary, connectorStatuses] = await Promise.all([
-    summarizeChangedFilesWithSnapshot(session.projectPath, turn.snapshot, {
-      toolWrittenPaths: turn.toolWrittenPaths,
-    }).catch(() => null),
+  const [turnFiles, connectorStatuses] = await Promise.all([
+    Promise.resolve(turn.snapshot?.finish?.({ toolWrittenPaths: turn.toolWrittenPaths })).catch(() => null),
     !resultIsError && !session.disposed && !session.ended
       ? readMcpServerStatuses(session.query)
       : Promise.resolve(null),
   ]);
-  if (gitSummary) {
-    changedFiles = gitSummary.summaries;
-    // Reuse the post-turn snapshot captured during summarization so a later
-    // harness-initiated turn attributes files changed while the thread sits idle
-    // without rescanning and rehashing the working tree a second time.
-    session.lastTurnEndSnapshot = gitSummary.afterSnapshot;
+  if (turnFiles) {
+    changedFiles = turnFiles;
+    // It now counts from here, so a later harness-initiated turn also reports
+    // files changed while the thread sits idle.
+    session.lastTurnEndSnapshot = turn.snapshot;
   }
   if (Array.isArray(connectorStatuses)) {
     claudeConnectorStore.record(session.threadId, connectorStatuses, {
@@ -2799,6 +2795,7 @@ export const endClaudeSession = (session, error) => {
     return;
   }
 
+  for (const { snapshot } of [...pendingTurns, { snapshot: session.lastTurnEndSnapshot }]) snapshot?.dispose?.();
   for (const turn of pendingTurns) {
     finishClaudeTurnReasoning(session, turn);
     settleOpenClaudeCompaction(session, turn, true);
@@ -3519,9 +3516,7 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
   // on freshly spawned processes so resumed sessions don't push the first
   // prompt before claude.ai MCP servers finish reconnecting.
   let [snapshot, connectorWait] = await Promise.all([
-    initialSnapshot === undefined
-      ? captureGitChangeSnapshot(input.projectPath)
-      : Promise.resolve(initialSnapshot),
+    initialSnapshot,
     startedFreshSession
       ? waitForClaudeSessionConnectors(session, { resuming: resumingSession, runId })
       : Promise.resolve(null),
@@ -3545,7 +3540,7 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     return { ok: true, runId };
   }
   // The persistent session can exit or be disposed while startup awaited
-  // syncClaudeOrionMcpServers, captureGitChangeSnapshot, or connector readiness.
+  // syncClaudeOrionMcpServers, the git snapshot, or connector readiness.
   // Never push a turn into an ended/disposed session (its input queue is closed,
   // which would leave the thread wedged in 'running' forever).
   if (session.ended || session.disposed || claudeSdkSessions.get(threadId) !== session) {

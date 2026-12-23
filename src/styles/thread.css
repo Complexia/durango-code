@@ -2461,3 +2461,101 @@
   flex-wrap: wrap;
   gap: 8px 12px;
 }
+
+/* Files a finished turn changed: one line that opens into the list. */
+.changed-files {
+  margin: 4px 0 12px;
+  font-size: 13px;
+}
+
+.changed-files-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.changed-files-toggle:hover {
+  color: var(--text-primary);
+}
+
+.changed-files ul {
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.changed-files-workspace {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.changed-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.changed-file:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.changed-file:disabled {
+  cursor: default;
+}
+
+.changed-file-status {
+  flex: none;
+  width: 12px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.changed-file-status.added,
+.changed-file-status.untracked {
+  color: var(--success);
+}
+
+.changed-file-status.deleted,
+.changed-file-status.conflicted {
+  color: var(--danger);
+}
+
+/* A long path loses its folders first, never the file's name. */
+.changed-file-path {
+  display: flex;
+  min-width: 0;
+}
+
+.changed-file-dir {
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.changed-file-name {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

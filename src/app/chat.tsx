@@ -14,6 +14,7 @@ const LazySessionImportCard = React.lazy(() =>
   import('./SessionImport').then((mod) => ({ default: mod.SessionImportCard }))
 );
 import { ThemeCard } from './themes/ThemeCard';
+import { ChangedFiles } from './ChangedFiles';
 import { ActivitySearchContext, AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker, type AgentRunSegment } from './activity';
 import { AttachmentThumb } from './attachments';
 import { BtwControls, type ContinueBtw } from './BtwControls';
@@ -1172,6 +1173,7 @@ export const AgentRunGroup = React.memo(
             </React.Fragment>
           );
         })}
+        {!running && <ChangedFiles parts={runParts} />}
       </>
     );
   },

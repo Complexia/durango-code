@@ -24,7 +24,8 @@ import { NO_PROJECT_ID, prepareAgentWorkspace } from '../agent-run-preflight.js'
 import { ACP_MAX_IMAGE_BYTES, ACP_MAX_TOTAL_BYTES, NATIVE_IMAGE_MIME_TYPES } from '../acp-prompt-blocks.js';
 import { CLAUDE_IMAGE_MIME_TYPES } from '../claude-input.js';
 import { DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES, ImageValidationError, SUPPORTED_IMAGE_MIME_TYPES, buildValidatedImageCache, validateAttachmentImages } from '../image-validation.js';
-import { captureGitChangeSnapshot, summarizeChangedFiles } from '../git-utils.js';
+import { listThreadDurangoWorkspaces } from '../durango-workspaces.js';
+import { captureTurnSnapshot, summarizeChangedFiles } from '../turn-changes.js';
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from '../fx-driver.js';
 import { prepareFxLaunch } from '../fx-provider.js';
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from '../antigravity-child-work.js';
@@ -401,7 +402,14 @@ export function registerAgentTurnIpc({
       // Claude awaits it in parallel with connector readiness; one-shot CLIs
       // await it right before spawn; `summarizeChangedFiles` awaits it safely on
       // early failure.
-      const beforeSnapshot = captureGitChangeSnapshot(input.projectPath).catch(() => null);
+      // A /btw aside runs next to the thread's turn, whose changes are not its own.
+      const beforeSnapshot = input.aside
+        ? Promise.resolve(null)
+        : captureTurnSnapshot({
+            threadId: input.threadId,
+            projectPath: input.projectPath,
+            listWorkspaces: listThreadDurangoWorkspaces,
+          }).catch(() => null);
 
       // A newly opened window can submit a turn while startup cleanup is still
       // running. Do not let a provider load the stale persistent MCP entries
@@ -1258,7 +1266,7 @@ export function registerAgentTurnIpc({
               asideSessionId !== input.resumeSessionId ? { sessionId: asideSessionId } : {}),
             type: finalExitCode === 0 ? 'done' : 'error',
             exitCode: finalExitCode,
-            changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+            changedFiles: await summarizeChangedFiles(beforeSnapshot),
             ...(runStats ? { stats: runStats } : {}),
             ...(codexCheckpoint && !wasStopped && finalExitCode === 0 ? { codexCheckpoint } : {}),
             ...(finalExitCode === 0
@@ -1608,7 +1616,7 @@ export function registerAgentTurnIpc({
                     threadId: input.threadId,
                     type: 'error',
                     exitCode: 1,
-                    changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+                    changedFiles: await summarizeChangedFiles(beforeSnapshot),
                     error: text || 'Stopped.',
                     providerId: model.providerId,
                   });
@@ -1630,7 +1638,7 @@ export function registerAgentTurnIpc({
                       threadId: input.threadId,
                       type: 'error',
                       exitCode: 1,
-                      changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+                      changedFiles: await summarizeChangedFiles(beforeSnapshot),
                       error: text || 'Stopped.',
                       providerId: model.providerId,
                     });
@@ -1662,7 +1670,7 @@ export function registerAgentTurnIpc({
                   threadId: input.threadId,
                   type: 'error',
                   exitCode: 1,
-                  changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+                  changedFiles: await summarizeChangedFiles(beforeSnapshot),
                   error: retryError?.message || text || `${model.label} failed to restart.`,
                   providerId: model.providerId,
                   retryable: true,

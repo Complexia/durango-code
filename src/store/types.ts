@@ -490,6 +490,11 @@ export type ChangedFileSummary = {
   status: 'added' | 'copied' | 'conflicted' | 'deleted' | 'modified' | 'renamed' | 'untracked';
   additions: number;
   deletions: number;
+  /** Folder `path` is in. Missing on turns from before it was recorded. */
+  root?: string;
+  /** Durango workspace the file was changed in, and the repository it lands in. */
+  workspace?: string;
+  repo?: string;
 };
 
 export type SnapShotAttachmentInfo = {

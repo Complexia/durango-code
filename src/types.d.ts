@@ -3432,12 +3432,7 @@ type OrionCodexBrowserIntegrationStatus = {
         command?: string;
         providerId?: string;
         sessionId?: string;
-        changedFiles?: Array<{
-          path: string;
-          status: 'added' | 'copied' | 'conflicted' | 'deleted' | 'modified' | 'renamed' | 'untracked';
-          additions: number;
-          deletions: number;
-        }>;
+        changedFiles?: import('./store/types').ChangedFileSummary[];
         stats?: {
           codexUsageBoundaries?: import('./store/types').TurnTokenStats['codexUsageBoundaries'];
           totalTokens?: number;

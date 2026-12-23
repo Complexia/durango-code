@@ -6,15 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createAgentChunkBatcher } from '../src/main/chunk-batcher.js';
 import {
-  captureGitChangeSnapshot,
-  clearRecentGitSnapshots,
-  getFileSignature,
-  getLineCount,
-  getRecentGitSnapshot,
   parseGitStatusOutput,
-  readNumstatMap,
   readGitStatusEntries,
-  summarizeChangedFilesWithSnapshot,
 } from '../src/main/git-utils.js';
 import {
   redactSecrets,
@@ -86,10 +79,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   assert.equal(batcher.pendingCount(), 0);
 }
 
-// 2. git-utils: size caps, binary skipping, single-pass line counts, and
-// summarizeChangedFilesWithSnapshot snapshot reuse.
+// 2. git-utils: unusual file names in git status (turn-changes.js has its own test).
 {
-  const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-git-utils-perf-'));
+  const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-git-utils-'));
   try {
     execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
@@ -99,81 +91,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     assert.deepEqual(parseGitStatusOutput('R  café.ts\0old.ts\0?? space -> copy.ts\0', repoDir).map(e => e.relativePath), names.slice(0,2));
     for (const name of names) await fs.writeFile(path.join(repoDir, name), 'initial\n');
     assert.deepEqual((await readGitStatusEntries(repoDir)).map(e => e.relativePath).sort(), [...names].sort());
-    execFileSync('git', ['add', '-A'], { cwd: repoDir });
-    execFileSync('git', ['commit', '-m', 'names'], { cwd: repoDir });
-    for (const name of names) await fs.appendFile(path.join(repoDir, name), 'more\n');
-    const stats = await readNumstatMap(repoDir);
-    for (const name of names) assert.equal(stats.get(name)?.additions, 1);
-    execFileSync('git', ['add', '-A'], { cwd: repoDir });
-    execFileSync('git', ['commit', '-m', 'updated names'], { cwd: repoDir });
-    const baseFile = path.join(repoDir, 'base.txt');
-    await fs.writeFile(baseFile, 'line1\nline2\n', 'utf8');
-    execFileSync('git', ['add', 'base.txt'], { cwd: repoDir, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
-
-    const before = await captureGitChangeSnapshot(repoDir);
-    assert.ok(before, 'before snapshot captured');
-
-    // Add a small text file, a binary file with NUL bytes, a .png file, and a file over custom maxHashBytes.
-    const textPath = path.join(repoDir, 'added.txt');
-    const nulBinPath = path.join(repoDir, 'blob.txt');
-    const pngPath = path.join(repoDir, 'image.png');
-    const largePath = path.join(repoDir, 'large.txt');
-    await fs.writeFile(textPath, 'one\ntwo\nthree\n', 'utf8');
-    await fs.writeFile(nulBinPath, Buffer.from([0x61, 0x00, 0x62, 0x0a]));
-    await fs.writeFile(pngPath, 'not-even-real-png-but-known-binary-ext\n', 'utf8');
-    await fs.writeFile(largePath, 'x'.repeat(2048), 'utf8');
-
-    const smallSig = await getFileSignature(textPath, { maxHashBytes: 1024 });
-    const nulSig = await getFileSignature(nulBinPath, { maxHashBytes: 1024 });
-    const pngSig = await getFileSignature(pngPath, { maxHashBytes: 1024 });
-    const largeSig = await getFileSignature(largePath, { maxHashBytes: 1024 });
-
-    assert.match(smallSig, /^file:\d+:[0-9a-f]{40}$/, 'small text file uses SHA-1 content signature');
-    assert.match(nulSig, /^stat:\d+:/, 'NUL-byte binary file falls back to stat signature');
-    assert.match(pngSig, /^stat:\d+:/, 'known binary extension falls back to stat signature');
-    assert.match(largeSig, /^stat:2048:/, 'large file over cap falls back to stat signature');
-
-    assert.equal(await getLineCount(textPath, { maxHashBytes: 1024 }), 3);
-    assert.equal(await getLineCount(nulBinPath, { maxHashBytes: 1024 }), 0);
-    assert.equal(await getLineCount(pngPath, { maxHashBytes: 1024 }), 0);
-    assert.equal(await getLineCount(largePath, { maxHashBytes: 1024 }), 0);
-
-    const { summaries, afterSnapshot } = await summarizeChangedFilesWithSnapshot(repoDir, before, {
-      maxHashBytes: 1024,
-    });
-    assert.ok(afterSnapshot, 'returns reusable afterSnapshot');
-    assert.equal(afterSnapshot.signatures.get('added.txt'), smallSig);
-    assert.equal(afterSnapshot.signatures.get('large.txt'), largeSig);
-
-    const byPath = new Map(summaries.map((item) => [item.path, item]));
-    assert.equal(byPath.get('added.txt')?.additions, 3, 'untracked text file counted in single pass');
-    assert.equal(byPath.get('large.txt')?.additions, 0, 'large file skips line counting');
-    assert.equal(byPath.get('blob.txt')?.additions, 0, 'binary file skips line counting');
-
-    // Reusing afterSnapshot for the next turn with no new changes reports empty summaries.
-    const nextTurn = await summarizeChangedFilesWithSnapshot(repoDir, afterSnapshot, {
-      maxHashBytes: 1024,
-    });
-    assert.deepEqual(nextTurn.summaries, []);
-
-    // Recent snapshot cache records afterSnapshot across all drivers and Promise beforeSnapshot is awaited cleanly.
-    const cachedSnap = getRecentGitSnapshot(repoDir);
-    assert.ok(cachedSnap, 'records recent afterSnapshot for directory');
-    assert.equal(cachedSnap.gitRoot, afterSnapshot.gitRoot);
-    const settledBefore = await captureGitChangeSnapshot(repoDir, { maxHashBytes: 1024 });
-    await fs.writeFile(path.join(repoDir, 'promise-after.txt'), 'world\n', 'utf8');
-    const promiseSummary = await summarizeChangedFilesWithSnapshot(
-      repoDir,
-      Promise.resolve(settledBefore),
-      { maxHashBytes: 1024 }
-    );
-    assert.ok(
-      promiseSummary.summaries.some((item) => item.path === 'promise-after.txt'),
-      'summarizeChangedFilesWithSnapshot awaits Promise beforeSnapshot cleanly'
-    );
-    clearRecentGitSnapshots();
-    assert.equal(getRecentGitSnapshot(repoDir), null);
   } finally {
     await fs.rm(repoDir, { recursive: true, force: true });
   }
