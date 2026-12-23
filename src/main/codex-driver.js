@@ -460,6 +460,7 @@ export const createCodexAppServerDriver = ({
   let threadId = null;
   let textSeen = false;
   let pendingTextBreak = false;
+  let lastTextItemId;
   // Items whose text already streamed via deltas — their item.completed
   // payload must not be emitted a second time.
   const streamedTextItems = new Set();
@@ -548,9 +549,13 @@ export const createCodexAppServerDriver = ({
     pendingRequests.clear();
   };
 
-  const emitText = (text) => {
+  const emitText = (text, itemId) => {
     if (!text) return;
-    const prefix = pendingTextBreak && textSeen ? '\n\n' : '';
+    // Background activity can finish mid-sentence. Only separate distinct
+    // items, retaining the activity-based fallback for events without IDs.
+    const continuing = itemId && itemId === lastTextItemId;
+    const prefix = pendingTextBreak && textSeen && !continuing ? '\n\n' : '';
+    lastTextItemId = itemId;
     pendingTextBreak = false;
     textSeen = true;
     callbacks.onText(`${prefix}${text}`);
@@ -1180,7 +1185,7 @@ export const createCodexAppServerDriver = ({
     }
     if (item.type === 'plan') {
       if (completed) {
-        if (!streamedTextItems.has(item.id)) emitText(item.text);
+        if (!streamedTextItems.has(item.id)) emitText(item.text, item.id);
         pendingTextBreak = true;
         const streamed = streamedPlans.get(item.id);
         streamedPlans.delete(item.id);
@@ -1192,7 +1197,7 @@ export const createCodexAppServerDriver = ({
     if (item.type === 'agentMessage') {
       if (completed) {
         if (!streamedTextItems.has(item.id) && typeof item.text === 'string' && item.text) {
-          emitText(item.text);
+          emitText(item.text, item.id);
         }
         // Astra asks questions with request_user_input_async: the turn keeps
         // running and the answer arrives as a steered user message. item.text
@@ -1857,7 +1862,7 @@ export const createCodexAppServerDriver = ({
             streamedPlans.set(params.itemId, (streamedPlans.get(params.itemId) ?? '') + params.delta);
           }
         }
-        emitText(params.delta);
+        emitText(params.delta, params.itemId);
         return;
       }
       case 'item/reasoning/summaryTextDelta':
@@ -1884,6 +1889,7 @@ export const createCodexAppServerDriver = ({
         markActionAccepted();
         wakeQueueHandoff?.();
         turnActive = true;
+        lastTextItemId = undefined;
         activeTurnId = typeof params.turn?.id === 'string' ? params.turn.id : null;
         clearContinuationTimer();
         if (textSeen) pendingTextBreak = true;

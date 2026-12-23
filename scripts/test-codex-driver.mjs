@@ -884,6 +884,21 @@ assert.equal(astraTurn.params.serviceTier, 'priority');
 assert.deepEqual(astraTurn.params.input[1], { type: 'localImage', path: screenshot.path, detail: 'original' });
 assert.equal(await astraDriver.steer('Look at this too', [screenshot]), true);
 assert.deepEqual(astraWire.find((message) => message.method === 'turn/steer').params.input[1], astraTurn.params.input[1]);
+// A background command can finish between two deltas of the same message.
+const backgroundCommand = { id: 'check', type: 'commandExecution', command: 'echo ok' };
+const streamItem = (method, params) => astraDriver.handleMessage({
+  method, params: { threadId: 'astra-native', turnId: 'astra-turn', ...params },
+});
+streamItem('item/started', { item: backgroundCommand });
+streamItem('item/agentMessage/delta', { itemId: 'update', delta: 'The check passed and' });
+streamItem('item/completed', { item: { ...backgroundCommand, exitCode: 0 } });
+streamItem('item/agentMessage/delta', { itemId: 'update', delta: ' the results match.' });
+streamItem('item/completed', { item: { type: 'agentMessage', id: 'update', text: 'The check passed and the results match.' } });
+streamItem('item/agentMessage/delta', { itemId: 'next', delta: 'Next step.' });
+streamItem('item/completed', { item: { type: 'agentMessage', id: 'next', text: 'Next step.' } });
+assert.equal(astraText.join(''), 'The check passed and the results match.\n\nNext step.');
+assert.equal(astraActivities.findLast((activity) => activity.key === 'check')?.status, 'done');
+
 const asyncItem = { id: 'async-message', type: 'agentMessage', text: 'Continuing the task.', questions: [{ title: 'Which design?', options: ['A', 'B'] }] };
 astraDriver.handleMessage({ method: 'item/completed', params: { threadId: 'astra-native', item: asyncItem } });
 assert.match(astraText.join(''), /Which design\?\n- A\n- B/);
