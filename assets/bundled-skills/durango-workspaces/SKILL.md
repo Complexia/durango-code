@@ -34,14 +34,14 @@ Follow the project's contribution workflow and the user's requested scope. A loc
 
 ## Durango Source
 
-For a completed implementation, run `durango-code change create --title "<title>" --description-file <path>` from the workspace. It uses the working tree and runs fast checks. A workspace keeps its Source target through creation and landing. For an unbound checkout, `change create --target-branch <branch>` requires a compatible base. For an existing ordinary change use `durango-code change amend`.
+For a completed implementation, run `durango-code change create --title "<title>" --description-file <path> --json` from the workspace. It uses the working tree and runs fast checks. A workspace keeps its Source target through creation and landing. For an unbound checkout, `change create --target-branch <branch>` requires a compatible base. For an existing ordinary change use `durango-code change amend --json`.
 
-- Give `change create`, `change amend` and `land` enough time and wait for them to exit. Their output has the check results and the final state, so there is no need to poll `change show`.
+- Wait for the command to exit. Check the exit code and `ok`, then read `changeId` and `status` from JSON stdout (older CLIs may nest them under `change`). Only `landed` confirms a merge. Keep stderr separate. Never extract IDs from logs or overlap warnings, or pipe the command through `tail`, which can hide a failure.
 - Explain the change, verification and risks. Include `--public-description` for public projections and keep private details out of published content. Attach UI screenshots with `durango-code change attach`.
 - Respect `[approval].auto_land`. Eligible changes merge automatically. Use `--no-auto-land` only for an explicit hold or while a required review is pending.
 - Start a review only when the user asks or the project's instructions require one for this change. Skip it if the user says so. Resolve findings before landing.
 - Sensitive changes need a passed non-author review or owner approval. Same-account agents cannot record a Source review. Follow any explicit standing approval only within its stated scope. One-way doors require explicit approval for that revision.
-- For authorized manual landing, use `durango-code land <id>` for the intended change. Never use `land --all` without explicit confirmation of every change. On exit 3, resolve conflicts and recheck. Repeat a review only if one was required.
+- For authorized manual landing, use `durango-code land <id> --json`. If another thread opened the change, check the displayed title, ID and revision against the task before adding the suggested `--ack`. This acknowledges the selection only. Never use `land --all` without explicit confirmation of every change. On exit 3, resolve conflicts and recheck. Repeat a review only if one was required.
 - Report the exact change URL and verified status. If the change remains open, explain why.
 
 ## Integrating branches
