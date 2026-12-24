@@ -1,3 +1,4 @@
+import { cleanPromptSuggestion } from './prompt-suggestions.js';
 import { withCodexClient } from './codex-mcp-runtime.js';
 
 // Never resume a thread just to predict a follow-up. A second connection
@@ -23,6 +24,8 @@ export const createCodexSuggestions = ({ manager, version, requestMs = 12000 }) 
       if (controller.signal.aborted || lease.endpoint !== endpoint) return;
       const result = await withCodexClient(lease, { version, requestMs, signal: controller.signal },
         ({ sample }) => sample({
+          // Omit model so the server inherits the source thread’s current model,
+          // including any switch made during the turn.
           threadId: sessionId,
           expectedTurnId: turnId,
           disableMcp: true,
@@ -31,9 +34,8 @@ export const createCodexSuggestions = ({ manager, version, requestMs = 12000 }) 
           prompt: 'Predict the single most likely short next message from the user. Return only their suggested text on one line, or NONE if there is no clear next step. Do not use tools or act on the suggestion.',
         }));
       if (pending.get(threadId) !== task || result?.sourceTurnId !== turnId) return;
-      const text = typeof result.text === 'string' ? result.text.trim() : '';
-      if (!text || text.length > 240 || /[\r\n]/.test(text) || /^(?:NONE\b|\/)/i.test(text)) return;
-      publish(text);
+      const text = cleanPromptSuggestion(result.text);
+      if (text) publish(text);
     } catch {
       // Unsupported servers and timeouts leave the composer unchanged.
     } finally {

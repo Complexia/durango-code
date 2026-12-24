@@ -1250,6 +1250,7 @@ export type RemoteEvent = {
     parentThreadId?: string;
     /** turnEvent `prompt-suggestion`: the agent's guess at the next prompt. */
     suggestion?: string;
+    suggestionModelId?: string;
     /** turnClaimed: the key the renderer passed to remoteRunTurn. */
     turnKey?: string;
   } | null;
@@ -3247,6 +3248,7 @@ type OrionCodexBrowserIntegrationStatus = {
           codexAskForApproval?: boolean;
           codexStepSwitching?: boolean;
           codexPromptSuggestions?: boolean;
+          promptSuggestions?: boolean;
           experimentalMemory?: boolean;
           chrome?: boolean;
           browserControl?: boolean;
@@ -3404,6 +3406,7 @@ type OrionCodexBrowserIntegrationStatus = {
         planRevision?: { streamed: string; text: string };
         /** prompt-suggestion events only: the agent's predicted next user prompt for this thread. */
         suggestion?: string;
+        suggestionModelId?: string;
         /** session-title events only: native thread title streamed by the provider (e.g. ACP session_info_update). */
         title?: string;
         /** started events only: the persistent claude session opened this turn itself (background task finished). */

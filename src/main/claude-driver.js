@@ -2388,6 +2388,7 @@ export const handleClaudeSessionMessage = async (session, message) => {
         runId: session.lastFinishedRunId,
         threadId: session.threadId,
         type: 'prompt-suggestion',
+        suggestionModelId: session.createParams?.model?.id,
         suggestion: text,
       });
     }

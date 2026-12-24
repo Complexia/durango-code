@@ -1933,7 +1933,9 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                           )}
                           {optionDefs.map((option) => {
                             if (option.type === 'boolean') {
-                              const checked = optionValues[option.key] === true;
+                              const checked = optionValues[option.key] === undefined
+                                ? option.defaultChecked === true
+                                : optionValues[option.key] === true;
                               return (
                                 <div key={option.key} className="provider-option">
                                   <span className="provider-option-text">
@@ -1944,6 +1946,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                                     <input
                                       type="checkbox"
                                       checked={checked}
+                                      aria-label={option.label}
                                       onChange={(event) => {
                                         setProviderOptions(
                                           provider.id as ProviderId,

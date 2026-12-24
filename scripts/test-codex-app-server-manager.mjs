@@ -544,6 +544,7 @@ console.log('Codex MCP runtime tests passed.');
   assert.deepEqual(messages.map((m) => m.method), ['initialize', 'initialized', 'thread/sample']);
   const sample = messages.at(-1);
   assert.equal(sample.params.expectedTurnId, 'turn');
+  assert.equal(sample.params.model, undefined, 'inherit the latest model from the loaded thread');
   assert.equal(sample.params.disableMcp, true);
   reply = { sourceTurnId: 'old', text: 'stale' };
   await predictions.start(options);

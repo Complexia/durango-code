@@ -832,10 +832,9 @@ const App: React.FC = () => {
   // One agent run may be active per thread; runs in other threads are
   // independent, so starting/stopping one never blocks the rest.
   const [activeRunsByThread, setActiveRunsByThread] = useState<Record<string, string>>({});
-  // The agent's predicted next prompt per thread (Claude or opted-in Codex),
-  // offered in the empty composer until the thread's next turn starts or the
-  // user dismisses it. Kept in memory only.
-  const [promptSuggestions, setPromptSuggestions] = useState<Record<string, string>>({});
+  // Suggestions are ephemeral and belong to the model that made them.
+  // Older remote hosts may omit the model id.
+  const [promptSuggestions, setPromptSuggestions] = useState<Record<string, { text: string; modelId?: string }>>({});
   // The run that most recently started on each thread. A suggestion lands a
   // moment after its run's result; one from an older run (the user already
   // sent again, maybe on another provider) is stale.
@@ -4248,6 +4247,7 @@ const App: React.FC = () => {
         return;
       }
       const suggestion = event.payload.suggestion?.trim();
+      const modelId = event.payload.suggestionModelId;
       if (!suggestion) return;
       // Following since before the run started: it must be the latest one.
       // (Following only since after it started: the host already drops a
@@ -4259,7 +4259,7 @@ const App: React.FC = () => {
       if (accepted.length === 0) return;
       setPromptSuggestions((current) => {
         const next = { ...current };
-        for (const id of accepted) next[id] = suggestion;
+        for (const id of accepted) next[id] = { text: suggestion, modelId };
         return next;
       });
     });
@@ -4276,7 +4276,10 @@ const App: React.FC = () => {
           suggestion &&
           latestStartedRunByThread.current.get(event.threadId) === event.runId
         ) {
-          setPromptSuggestions((current) => ({ ...current, [event.threadId]: suggestion }));
+          setPromptSuggestions((current) => ({
+            ...current,
+            [event.threadId]: { text: suggestion, modelId: event.suggestionModelId },
+          }));
         }
         return;
       }
@@ -5942,6 +5945,16 @@ const App: React.FC = () => {
         // The thread's project (project_notes reads its notes by it, wherever the run's folder is).
         projectId: project.id,
         prompt: agentPrompt,
+        humanOrigin:
+          turnOptions?.humanInput !== undefined
+            ? turnOptions.humanInput
+            : !fromAgent &&
+              botTurnTrigger !== null &&
+              botTurnTrigger?.trigger !== 'external' &&
+              !omitUserMessage &&
+              !isContinuation &&
+              !turnReportsToAgent(thread, fromAgent) &&
+              effectiveHopDepth === 0,
         ...(antigravitySystemPromptAppend ? { systemPromptAppend: antigravitySystemPromptAppend } : {}),
         modelId: model.id,
         accessMode: turnOptions?.followUpAccess ?? (
@@ -5989,16 +6002,6 @@ const App: React.FC = () => {
                 model,
                 thread.claudeContextWindow ?? defaultClaudeContextWindow
               ),
-              humanOrigin:
-                turnOptions?.humanInput !== undefined
-                  ? turnOptions.humanInput
-                  : !fromAgent &&
-                    botTurnTrigger !== null &&
-                    botTurnTrigger?.trigger !== 'external' &&
-                    !omitUserMessage &&
-                    !isContinuation &&
-                    !turnReportsToAgent(thread, fromAgent) &&
-                    effectiveHopDepth === 0,
             }
           : {}),
         ...(model.providerId === 'grok'
@@ -12832,6 +12835,11 @@ const App: React.FC = () => {
   const agentsThreadPanelVisible =
     !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');
 
+  const suggestion = selectedThread && promptSuggestions[selectedThread.id];
+  const suggestionOptions = selectedAgentModel && normalizedProviderSettings[selectedAgentModel.providerId]?.options;
+  const showSuggestion = suggestion && (!suggestion.modelId || suggestion.modelId === selectedAgentModel?.id) &&
+    (selectedThreadCodex ? suggestionOptions?.codexPromptSuggestions : suggestionOptions?.promptSuggestions) !== false;
+
   const composerNode = agentsThreadPanelVisible && selectedThread ? (
     <div className="chat-input-area">
       <AgentFamilySwitcher
@@ -12954,7 +12962,7 @@ const App: React.FC = () => {
         onDispatchReview={dispatchReviewFromComposer}
         onOpenAccountSettings={openAccountSettings}
         onThreadDragOver={hideThreadDropHint}
-        promptSuggestion={promptSuggestions[selectedThread.id] ?? null}
+        promptSuggestion={showSuggestion ? suggestion.text : null}
         onDismissPromptSuggestion={dismissPromptSuggestion}
       >
         <>

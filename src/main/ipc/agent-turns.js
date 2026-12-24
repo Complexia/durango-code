@@ -38,6 +38,7 @@ import { listSkills } from '../skills.js';
 import { checkDisconnectedCodexTurn } from '../codex-delivery.js';
 import { withCodexClient } from '../codex-mcp-runtime.js';
 import { codexSkillCommands } from '../codex-inputs.js';
+import { createPromptSuggestionStream, promptSuggestionInstruction, promptSuggestionMode } from '../prompt-suggestions.js';
 import { createCodexSuggestions } from '../codex-suggestions.js';
 import { extractSkillNameFromActivity, normalizeSkillUsageKey, recordSkillUsage } from '../skills-usage.js';
 import { createReasoningStream } from '../reasoning-stream.js';
@@ -870,8 +871,13 @@ export function registerAgentTurnIpc({
       const persistentAntigravity = Boolean(
         usePersistentAntigravity && antigravityLease?.child
       );
+      const suggestionMode = promptSuggestionMode(model.providerId, input, persistentCodexAppServer);
+      const prompt = suggestionMode === 'inline' && !useCodexAppServer
+        ? `${input.prompt}\n\n${promptSuggestionInstruction}`
+        : input.prompt;
       const args = commandForModel(model, {
         ...runtimeInput,
+        prompt,
         acp: useAcp,
         codexAppServer: useCodexAppServer,
         resumeSessionId,
@@ -1135,6 +1141,30 @@ export function registerAgentTurnIpc({
       let sessionIdReported = false;
       let reportedSessionId = null;
       let antigravityAsideSessionId = null;
+      // Codex reports its final model only for completed turns without pending
+      // questions. This also covers a model switch applied mid-turn.
+      let suggestionModelId = useCodexAppServer ? null : model.id;
+      const publishSuggestion = (suggestion) => {
+        if (!suggestionModelId || !suggestion || event.sender.isDestroyed() || isAppShutdownRequested()) return;
+        emitAgentEvent(event.sender, {
+          runId, threadId: input.threadId, type: 'prompt-suggestion', suggestionModelId, suggestion: redactSecrets(suggestion),
+        });
+      };
+      const emitText = (chunk) => emitAgentEvent(event.sender, {
+        runId, threadId: input.threadId, type: 'chunk', chunk,
+      });
+      // A resumed model can repeat the previous turn's metadata after the
+      // setting changes. Strip it without offering a stale suggestion.
+      const suggestionStream = suggestionMode === 'inline' || (resumeSessionId && model.providerId !== 'claude')
+        ? createPromptSuggestionStream(emitText)
+        : null;
+      const onText = (text) => {
+        reasoningStream.finishStep();
+        stdoutSeen = true;
+        if (suggestionStream) suggestionStream.push(text);
+        else emitText(text);
+      };
+
       let finalized = false;
       let exitFallbackTimer = null;
       let terminalEventTimer = null;
@@ -1173,7 +1203,7 @@ export function registerAgentTurnIpc({
         }
       };
 
-      const finalizeRunInner = async (exitCode, { wasStopped = false } = {}) => {
+      const finalizeRunInner = async (exitCode, { wasStopped = stoppedAgentRuns.has(runId) } = {}) => {
         // Stopping a goal run is a successful pause, not a provider failure.
         // The renderer normally untracks explicit stops, but normalizing here
         // keeps any other caller from receiving a false error event.
@@ -1245,6 +1275,7 @@ export function registerAgentTurnIpc({
               } catch {}
             }
           }
+          const suggestion = suggestionStream?.finish();
           finishReasoningActivity();
 
           if (finalExitCode !== 0 && stderr.trim() && fatalMeta?.code !== 'codex_writer_busy') {
@@ -1290,6 +1321,9 @@ export function registerAgentTurnIpc({
                     : {}),
                 }),
           });
+          if (suggestionMode === 'inline' && !wasStopped && !fatalError && finalExitCode === 0) {
+            publishSuggestion(suggestion);
+          }
         } finally {
           if (
             pendingAsideCleanup &&
@@ -1444,15 +1478,8 @@ export function registerAgentTurnIpc({
 
         const text = adapter.text(parsed, streamContext);
         if (text) {
-          reasoningStream.finishStep();
-          stdoutSeen = true;
           streamContext.textSeen = true;
-          emitAgentEvent(event.sender, {
-            runId,
-            threadId: input.threadId,
-            type: 'chunk',
-            chunk: text,
-          });
+          onText(text);
         }
 
         if (!terminalEventTimer && !finalized && isTerminalJsonEvent(model.providerId, parsed)) {
@@ -1502,16 +1529,7 @@ export function registerAgentTurnIpc({
           });
         },
         onReasoning: (delta) => reasoningStream.push(delta),
-        onText: (text) => {
-          reasoningStream.finishStep();
-          stdoutSeen = true;
-          emitAgentEvent(event.sender, {
-            runId,
-            threadId: input.threadId,
-            type: 'chunk',
-            chunk: text,
-          });
-        },
+        onText,
         onActivity: emitActivity,
         onActionAccepted: () => {
           codexActionAccepted = true;
@@ -1723,7 +1741,7 @@ export function registerAgentTurnIpc({
           ? createFxAcpDriver({
               child,
               cwd: input.projectPath,
-              promptText: input.prompt,
+              promptText: prompt,
               attachments: input.attachments,
               validatedImages,
               beforePrompt: () => beforeSnapshot,
@@ -1752,7 +1770,7 @@ export function registerAgentTurnIpc({
               model,
               reasoningEffort: input.antigravityReasoningEffort ?? legacyAntigravity?.effort,
               promptText:
-                attemptOptions.promptOverride !== undefined ? attemptOptions.promptOverride : input.prompt,
+                attemptOptions.promptOverride !== undefined ? attemptOptions.promptOverride : prompt,
               systemPromptAppend: attemptOptions.suppressSystemPromptAppend
                 ? undefined
                 : buildAntigravitySystemPromptAppend({
@@ -1903,7 +1921,7 @@ export function registerAgentTurnIpc({
               child,
               cwd: input.projectPath,
               model,
-              promptText: input.prompt,
+              promptText: prompt,
               attachments: input.attachments,
               validatedImages,
               beforePrompt: () => beforeSnapshot,
@@ -1935,7 +1953,7 @@ export function registerAgentTurnIpc({
         ? createGrokAcpDriver({
             child,
             cwd: input.projectPath,
-            promptText: input.prompt,
+            promptText: prompt,
             attachments: input.attachments,
             validatedImages,
             beforePrompt: () => beforeSnapshot,
@@ -1987,6 +2005,7 @@ export function registerAgentTurnIpc({
         : useCodexAppServer
           ? createCodexAppServerDriver({
               child,
+              suggestionInstruction: suggestionMode === 'inline' ? promptSuggestionInstruction : '',
               queueContexts: persistentCodexAppServer ? codexAppServerLease?.codexQueueContexts : undefined,
               cwd: input.projectPath,
               model,
@@ -2035,18 +2054,12 @@ export function registerAgentTurnIpc({
                     recordSkillUsage(item.name, 'codex');
                   }
                 },
-                onSuggestionSource: (sessionId, turnId) => {
-                  if (!persistentCodexAppServer || input.providerOptions?.codexPromptSuggestions !== true ||
-                      input.spawnedSubagent || input.aside || input.codexPlan || input.codexGoal ||
-                      input.codexReview || input.codexCompact || stoppedAgentRuns.has(runId) || isAppShutdownRequested()) return;
+                onSuggestionSource: (sessionId, turnId, modelId) => {
+                  suggestionModelId = modelId;
+                  if (suggestionMode !== 'sample' || stoppedAgentRuns.has(runId) || isAppShutdownRequested()) return;
                   void codexSuggestions.start({
                     threadId: input.threadId, runId, sessionId, turnId, endpoint: codexAppServerLease?.endpoint,
-                    publish: (text) => {
-                      if (event.sender.isDestroyed() || isAppShutdownRequested()) return;
-                      emitAgentEvent(event.sender, {
-                        runId, threadId: input.threadId, type: 'prompt-suggestion', suggestion: redactSecrets(text),
-                      });
-                    },
+                    publish: publishSuggestion,
                   });
                 },
                 onRetainUserInputs: (requests) => completedCodexQuestions.retain(runId, requests),

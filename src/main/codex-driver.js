@@ -434,6 +434,7 @@ export const codexReviewTarget = (review) => {
 export const createCodexAppServerDriver = ({
   child,
   queueContexts,
+  suggestionInstruction = '',
   requestTimeoutMs = 60_000,
   writerRetryDelays = [250, 500, 1000, 2000, 3000, 4000],
   cwd,
@@ -743,6 +744,7 @@ export const createCodexAppServerDriver = ({
   const userTurnParams = (options = {}) => {
     const discoveryNote = appDiscoveryNote(input.orionMcp?.onDemandAppNames, accessMode);
     const guidance =
+      (suggestionInstruction ? `${suggestionInstruction}\n\n` : '') +
       (discoveryNote ? `${discoveryNote}\n\n` : '') +
       codexBrowserEnvironmentNote(input.providerOptions, accessMode, {
         builtinAvailable: Boolean(input.orionMcp),
@@ -1126,7 +1128,7 @@ export const createCodexAppServerDriver = ({
     }
     if (!goal) {
       if (turn.status === 'completed' && textSeen && !pendingUserInputs.size) {
-        callbacks.onSuggestionSource?.(threadId, turn.id);
+        callbacks.onSuggestionSource?.(threadId, turn.id, stepModel.id);
       }
       endRun();
       return;

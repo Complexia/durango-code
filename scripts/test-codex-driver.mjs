@@ -16,6 +16,7 @@ import {
   isCodexModelCatalogError,
   isRecoverableCodexContextError,
 } from '../src/main/codex-driver.js';
+import { createPromptSuggestionStream } from '../src/main/prompt-suggestions.js';
 import { commandForModel } from '../src/main/command-for-model.js';
 import { createCompletedCodexQuestions } from '../src/main/codex-questions.js';
 import { codexActivityFromItem, isIgnorableCodexNotice } from '../src/main/stream-adapters.js';
@@ -1699,6 +1700,8 @@ await astraDriver.dispose();
   // the real driver error reaches event.error (error banners, subagents, dispatch)
   // without emitting a duplicate error chunk, and falls back to exit code when absent.
   {
+    const suggestionStart = mainSource.indexOf('let suggestionModelId =');
+    const suggestionEnd = mainSource.indexOf('let finalized = false;', suggestionStart);
     const finalizeStart = mainSource.indexOf('const finalizeRun = async (exitCode, options = {}) => {');
     const finalizeEnd = mainSource.indexOf('const maybeEmitSessionId = (parsed) => {', finalizeStart);
     const onFatalStart = mainSource.indexOf('onFatal: (message, meta) => {', finalizeEnd);
@@ -1729,6 +1732,7 @@ await astraDriver.dispose();
         'antigravityRunDrivers',
         'subagentTracker',
         'finishReasoningActivity',
+        'createPromptSuggestionStream',
         'isCodexModelCatalogError',
         'clearDiscoveredProviderModels',
         'invalidateAgentModelsCache',
@@ -1758,14 +1762,22 @@ await astraDriver.dispose();
         let codexSpawnWatcher = null;
         let kimiSpawnWatcher = null;
         const clearFinalizeTimers = () => {};
+        const isAppShutdownRequested = () => false;
+        const redactSecrets = (value) => value;
+        const reasoningStream = { finishStep: () => {} };
+        const suggestionMode = input.suggestionMode;
+        const useCodexAppServer = true;
+        const resumeSessionId = input.resumeSessionId;
+        ${mainSource.slice(suggestionStart, suggestionEnd)}
+        suggestionModelId = model.id;
         ${mainSource.slice(finalizeStart, finalizeEnd)}
         const callbacks = {
           ${mainSource.slice(onFatalStart, onFatalEnd).replace(/\};\s*$/, '')}
         };
-        return { callbacks, finalizeRun };
+        return { callbacks, finalizeRun, onText };
         `
       )(
-        { sender: {} },
+        { sender: { isDestroyed: () => false } },
         'run-1',
         { threadId: 'thread-1', projectPath: '/tmp/project', ...options },
         model,
@@ -1785,6 +1797,7 @@ await astraDriver.dispose();
         new Map(),
         { dispose: () => {} },
         () => {},
+        createPromptSuggestionStream,
         isCodexModelCatalogError,
         (providerId) => clearedProviders.push(providerId),
         () => {
@@ -1810,6 +1823,25 @@ await astraDriver.dispose();
       const result = await runMainFatalWiring(({ finalizeRun }) => finalizeRun(0), { aside, resumeSessionId });
       assert.deepEqual(result.emitted.map(event => event.type), ['done']);
       assert.equal(result.emitted[0].sessionId, expected);
+    }
+
+    for (const [code, wasStopped, expected] of [
+      [0, false, ['chunk', 'done', 'prompt-suggestion']],
+      [1, false, ['chunk', 'error']],
+      [0, true, ['chunk', 'done']],
+    ]) {
+      const result = await runMainFatalWiring(({ onText, finalizeRun }) => {
+        onText('Ready.\n<!--durango-');
+        onText('next: Run the tests-->');
+        return finalizeRun(code, { wasStopped });
+      }, { suggestionMode: 'inline' });
+      assert.deepEqual(result.emitted.map(event => event.type), expected);
+      assert.equal(result.emitted[0].chunk, 'Ready.');
+      if (expected.length === 3) {
+        assert.deepEqual(result.emitted[2], {
+          runId: 'run-1', threadId: 'thread-1', type: 'prompt-suggestion', suggestionModelId: model.id, suggestion: 'Run the tests',
+        });
+      }
     }
 
     const fromOnFatal = await runMainFatalWiring(async ({ callbacks }) => {

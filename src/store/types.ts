@@ -1184,6 +1184,7 @@ export type ProviderRuntimeOptions = {
   codexAskForApproval?: boolean;
   codexStepSwitching?: boolean;
   codexPromptSuggestions?: boolean;
+  promptSuggestions?: boolean;
   /** grok: enable cross-session memory (--experimental-memory) */
   experimentalMemory?: boolean;
   /** legacy claude toggle for Claude in Chrome; `browser: 'chrome'` replaces it */

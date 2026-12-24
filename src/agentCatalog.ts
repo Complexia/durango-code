@@ -439,6 +439,7 @@ export type ProviderOptionDef = {
     | 'codexAskForApproval'
     | 'codexStepSwitching'
     | 'codexPromptSuggestions'
+    | 'promptSuggestions'
     | 'experimentalMemory'
     | 'chrome'
     | 'browserControl'
@@ -446,6 +447,7 @@ export type ProviderOptionDef = {
   label: string;
   description: string;
   type: 'boolean' | 'string' | 'select' | 'textarea';
+  defaultChecked?: boolean;
   placeholder?: string;
   options?: Array<{ value: string; label: string }>;
 };
@@ -457,6 +459,14 @@ const extraArgsOption = (command: string): ProviderOptionDef => ({
   type: 'string',
   placeholder: '--flag value',
 });
+
+const promptSuggestionsOption: ProviderOptionDef = {
+  key: 'promptSuggestions',
+  label: 'Suggest follow-ups',
+  description: 'Let the thread’s model suggest your next prompt in the message box. Press Tab to use it or Esc to dismiss.',
+  type: 'boolean',
+  defaultChecked: true,
+};
 
 // Harness capabilities surfaced per provider. Everything here maps directly
 // onto a CLI flag or config override in main.js's commandForModel.
@@ -499,10 +509,9 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
       type: 'boolean',
     },
     {
+      ...promptSuggestionsOption,
       key: 'codexPromptSuggestions',
-      label: 'Suggest follow-ups',
-      description: 'Ask Codex for a suggested next prompt after a reply. Uses extra model tokens and requires a shared Codex app server.',
-      type: 'boolean',
+      description: 'Ask the thread’s Codex model to suggest your next prompt. Uses extra model tokens. Press Tab to use it or Esc to dismiss.',
     },
     {
       key: 'codexDeveloperInstructions',
@@ -580,6 +589,7 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
   // flags than the TUI — e.g. --experimental-memory is rejected there, so the
   // old cross-session memory toggle is gone.
   grok: [
+    promptSuggestionsOption,
     {
       key: 'extraArgs',
       label: 'Extra CLI flags',
@@ -589,11 +599,12 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
       placeholder: '--reasoning-effort high',
     },
   ],
-  cursor: [extraArgsOption('cursor-agent')],
+  cursor: [promptSuggestionsOption, extraArgsOption('cursor-agent')],
   // Kimi turns run over `kimi acp` (ACP over stdio), which takes no
   // model/permission flags — those travel in the JSON-RPC dialog. Extra flags
   // are inserted before the `acp` subcommand (e.g. --skills-dir, --add-dir).
   kimi: [
+    promptSuggestionsOption,
     {
       key: 'extraArgs',
       label: 'Extra CLI flags',
@@ -606,6 +617,7 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
   // Antigravity turns run over `agy acp`; model and permissions travel in
   // the JSON-RPC dialog. Extra flags follow the subcommand (e.g. --add-dir).
   antigravity: [
+    promptSuggestionsOption,
     {
       key: 'extraArgs',
       label: 'Extra CLI flags',
@@ -619,6 +631,7 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
   // must precede the subcommand. Routing (subscriptions, Durango credits,
   // Vercel AI Gateway) has its own panel in Settings → Providers → fx.
   fx: [
+    promptSuggestionsOption,
     {
       key: 'extraArgs',
       label: 'Extra CLI flags',
@@ -631,6 +644,7 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
   // Muse turns run over `muse exec` (headless JSONL); flags land between
   // `exec` and the prompt argument.
   muse: [
+    promptSuggestionsOption,
     {
       key: 'extraArgs',
       label: 'Extra CLI flags',
@@ -640,7 +654,7 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
       placeholder: '--sandbox-network enabled',
     },
   ],
-  opencode: [extraArgsOption('opencode')],
+  opencode: [promptSuggestionsOption, extraArgsOption('opencode')],
 };
 
 // What each harness supports for messages sent while a run is in flight.
