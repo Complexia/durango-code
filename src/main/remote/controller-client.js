@@ -2008,6 +2008,7 @@ export const runRemoteTurn = async ({
   reasoningEffort,
   codexServiceTier,
   claudeContextWindow,
+  suppressPromptSuggestions,
   spawnedBy,
   fromAgent,
   hopDepth,
@@ -2047,6 +2048,7 @@ export const runRemoteTurn = async ({
           ...(requestedReasoningEffort ? { reasoningEffort: requestedReasoningEffort } : {}),
           ...(requestedCodexServiceTier ? { codexServiceTier: requestedCodexServiceTier } : {}),
           ...(requestedClaudeContextWindow ? { claudeContextWindow: requestedClaudeContextWindow } : {}),
+          ...(suppressPromptSuggestions === true ? { suppressPromptSuggestions: true } : {}),
           ...(requestedHopDepth !== undefined ? { hopDepth: requestedHopDepth } : {}),
           ...(requestedOriginChain ? { remoteOriginChain: requestedOriginChain } : {}),
           ...(uploaded.length > 0

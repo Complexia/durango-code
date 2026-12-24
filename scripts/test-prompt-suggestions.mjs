@@ -9,6 +9,8 @@ for (const provider of ['fx', 'antigravity', 'kimi', 'grok', 'cursor', 'muse', '
   const key = provider === 'codex' ? 'codexPromptSuggestions' : 'promptSuggestions';
   for (const shared of [false, true]) {
     assert.equal(mode({ providerOptions: { [key]: false } }, shared), null);
+    assert.equal(mode({ suppressPromptSuggestions: true, providerOptions: { [key]: true } }, shared), null);
+    assert.equal(mode({ suppressPromptSuggestions: false, providerOptions: { [key]: false } }, shared), null);
     assert.equal(mode({ humanOrigin: false }, shared), null);
     for (const flag of ['aside', 'spawnedSubagent', 'codexPlan', 'codexGoal', 'codexReview', 'codexCompact']) {
       assert.equal(mode({ [flag]: true }, shared), null);
@@ -43,6 +45,12 @@ for (const invalid of ['NONE', '/goal ship', '', 'TEXT', 'x'.repeat(241), 'a\tb'
   check(answer + '\n<!--durango-next: ' + invalid + '-->', answer);
 }
 check(answer + '\n<!--durango-next: incomplete', answer);
+check(answer + '\n<!--durango-next: ' + 'x'.repeat(900) + '-->', answer);
+check(answer + '\n' + tag + '\n\nMore.', answer + '\n\nMore.');
+check(answer + '\n' + tag + '\n\nMore.\n<!--durango-next: Continue-->', answer + '\n\nMore.', 'Continue');
+check(answer + '\n' + tag + '\n\n', answer, 'Add a test for empty results');
+check(answer + '\n<!--durango-next: ' + 'x'.repeat(900) + '-->\nMore.', answer + '\nMore.');
+check('Example:\n~~~html\n' + tag + '\n~~~\n' + tag, 'Example:\n~~~html\n' + tag + '\n~~~', 'Add a test for empty results');
 check('Example:\n```html\n' + tag + '\n```');
 check('Keep ' + tag + ' inline');
 check('hello\n<!-- normal -->\n\n');

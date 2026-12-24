@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { stripPromptSuggestionInstruction, stripPromptSuggestions } from './prompt-suggestions.js';
 import { listChatGptSessions } from './chatgpt-session-import.js';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -696,19 +697,19 @@ const stripCodexCitations = (text) => text.replace(/\s*<oai-mem-citation>[\s\S]*
 
 const codexEventUserText = (payload) => {
   if (payload?.type === 'user_message' && typeof payload.message === 'string') {
-    const text = payload.message.trim();
+    const text = stripPromptSuggestionInstruction(payload.message.trim());
     const hasImage = [payload.images, payload.local_images].some((images) => Array.isArray(images) && images.length > 0);
     return text || (hasImage ? 'Attached image' : '');
   }
   if (payload?.type === 'item_completed' && payload.item?.type === 'UserMessage') {
-    return codexUserContentText(payload.item.content);
+    return stripPromptSuggestionInstruction(codexUserContentText(payload.item.content));
   }
   return null;
 };
 
 const codexResponseUserText = (payload) => {
   if (payload?.type !== 'message' || payload.role !== 'user') return null;
-  const text = codexUserContentText(payload.content);
+  const text = stripPromptSuggestionInstruction(codexUserContentText(payload.content));
   if (CODEX_INJECTED_USER_PREFIXES.some((prefix) => text.startsWith(prefix))) return null;
   return text;
 };
@@ -913,7 +914,7 @@ const convertCodexSession = async (filePath, names, { content = null } = {}) => 
           const text = hasUserEvents ? null : codexResponseUserText(payload);
           if (text !== null) builder.userPrompt(text, ts, externalId);
         } else if (payload.role === 'assistant') {
-          builder.agentText(stripCodexCitations(codexContentText(payload.content)), ts, model, externalId);
+          builder.agentText(stripPromptSuggestions(stripCodexCitations(codexContentText(payload.content))), ts, model, externalId);
         }
         break;
       }
@@ -1209,8 +1210,7 @@ export const listAntigravityAcpSessions = async ({
 const unwrapAntigravityUserText = (raw) => {
   if (typeof raw !== 'string') return '';
   const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
-  const text = (match ? match[1] : raw).trim();
-  return text;
+  return stripPromptSuggestionInstruction((match ? match[1] : raw).trim());
 };
 
 const unquoteAntigravityArg = (value) => {
@@ -1484,7 +1484,7 @@ const inspectAntigravityTranscriptSummary = async (brainRoot, sessionId) => {
         const hasThinking = typeof value.thinking === 'string' && value.thinking.trim().length > 0;
         if (replyText || hasTools || hasThinking) {
           inAgentTurn = true;
-          if (replyText) lastAgentText = replyText;
+          if (replyText) lastAgentText = stripPromptSuggestions(replyText);
         }
       }
     };
@@ -1640,7 +1640,7 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
                 ? value.text
                 : '';
         if (replyText) {
-          builder.agentText(replyText, ts, model, externalId);
+          builder.agentText(stripPromptSuggestions(replyText), ts, model, externalId);
         }
         continue;
       }

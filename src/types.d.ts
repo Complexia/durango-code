@@ -1359,6 +1359,7 @@ export type RemoteCommandRequest = {
      * controller's copies of @-mentioned threads this machine can't read).
      */
     context?: string;
+    suppressPromptSuggestions?: boolean;
     /** Files a controller sent with the turn, already saved on this machine. */
     attachments?: import('./store').FileAttachment[];
     threadId?: string;
@@ -3197,6 +3198,7 @@ type OrionCodexBrowserIntegrationStatus = {
         claudeContextWindow?: '200k' | '1m';
         /** True when the prompt was entered directly by a human (marks Claude user messages with origin: { kind: 'human' }). */
         humanOrigin?: boolean;
+        suppressPromptSuggestions?: boolean;
         grokReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
         museReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
         antigravityReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
@@ -4109,6 +4111,7 @@ type OrionCodexBrowserIntegrationStatus = {
         codexServiceTier?: 'default' | 'priority';
         claudeContextWindow?: '200k' | '1m';
         prompt: string;
+        suppressPromptSuggestions?: boolean;
         /** Agent context the transcript there doesn't show (mentioned threads it can't read). */
         context?: string;
         /** Echoed in a `turnClaimed` remote event once that machine has the turn's thread. */

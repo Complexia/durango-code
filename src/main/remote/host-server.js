@@ -2485,6 +2485,7 @@ const handleHostRequest = async (session, message) => {
             reasoningEffort: sanitizeReasoningEffort(message?.reasoningEffort),
             codexServiceTier: sanitizeCodexServiceTier(message?.codexServiceTier),
             claudeContextWindow: sanitizeClaudeContextWindow(message?.claudeContextWindow),
+            ...(message.suppressPromptSuggestions === true ? { suppressPromptSuggestions: true } : {}),
             source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
             ...(hopDepth !== undefined ? { hopDepth } : {}),
             ...(remoteOriginChain ? { remoteOriginChain } : {}),

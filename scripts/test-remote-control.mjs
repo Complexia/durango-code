@@ -2937,6 +2937,7 @@ if (
       projectId: 'p1',
       turnKey: 'turn-key-1',
       prompt: 'build the thing',
+      suppressPromptSuggestions: true,
       context: '[Thread mentions from another machine]\nnewest page',
       fromAgent: true,
     });
@@ -4146,6 +4147,7 @@ if (
     const seen = await commandSeen;
     assert.equal(seen.command.kind, 'runTurn');
     assert.equal(seen.command.prompt, 'build the thing');
+    assert.equal(seen.command.suppressPromptSuggestions, true, 'controller opt-out reaches the host renderer');
     assert.equal(seen.command.context, '[Thread mentions from another machine]\nnewest page', 'hidden context reaches the host renderer');
     assert.equal(seen.command.fromAgent, true, 'a turn an agent sent (machine_run_agent) is marked on the host');
     console.log('ok  live large-thread transfer uses one stable snapshot across chunks');
@@ -4353,12 +4355,14 @@ if (
       projectId: 'p1',
       prompt: 'run with unknown effort',
       reasoningEffort: 'ludicrous',
+      suppressPromptSuggestions: 'true',
       codexServiceTier: 'turbo',
       claudeContextWindow: '10m',
     });
     assert.equal((await nextMessage()).message.ok, true, 'unknown effort fields must not fail the turn');
     const invalidEffortCommand = (await invalidEffortSeen).command;
     assert.equal(invalidEffortCommand.reasoningEffort, undefined);
+    assert.equal(invalidEffortCommand.suppressPromptSuggestions, undefined);
     assert.equal(invalidEffortCommand.codexServiceTier, undefined);
     assert.equal(invalidEffortCommand.claudeContextWindow, undefined);
     console.log('ok  runTurn passes valid reasoning/tier/context through and drops unknown values');

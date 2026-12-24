@@ -486,6 +486,7 @@ const fakeAgent = ({
       onText: (text) => {
         events.text += text;
       },
+      onNotice: (notice) => { events.notice = notice; },
       onActivity: (activity) => events.activities.set(activity.key, activity),
       onTurnEnd: (result) => events.turnEnds.push(result),
       onFatal: (message, meta) => {
@@ -905,7 +906,8 @@ await check('fake: a subagent waiting on an approval is reported stalled; other 
     session.step(1, 3);
     await tick(4500);
     assert.equal(agent.events.turnEnds.length, 1);
-    assert.match(agent.events.text, /subagent stopped: it needed an approval/);
+    assert.match(agent.events.notice, /subagent stopped: it needed an approval/);
+    assert.doesNotMatch(agent.events.text, /subagent stopped/, 'keep app notices separate from model replies');
   });
 });
 
@@ -1932,7 +1934,7 @@ await check('fake: QW1 skips subagent stall kill when user input is pending or o
     await tick(220);
     assert.equal(agentB.events.turnEnds.length, 1);
     assert.deepEqual(agentB.events.done, [['sub-1', { status: 'done' }]], '1.5.16+ reconciliation does not falsely mark unresolved clean-turn subagent as error');
-    assert.doesNotMatch(agentB.events.text, /subagent stopped: it needed an approval/, '1.5.16+ must never inject false stall notice');
+    assert.doesNotMatch(agentB.events.notice ?? '', /subagent stopped: it needed an approval/, '1.5.16+ must never inject false stall notice');
   });
 });
 

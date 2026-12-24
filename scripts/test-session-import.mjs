@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { app } from 'electron';
 import { DatabaseSync } from 'node:sqlite';
 import { runInNewContext } from 'node:vm';
+import { promptSuggestionInstruction } from '../src/main/prompt-suggestions.js';
 import { readChatGptSession } from '../src/main/chatgpt-session-import.js';
 import { importedSessionBinding } from '../src/app/promptContext.tsx';
 
@@ -304,6 +305,11 @@ try {
       await writeFile(rewindPath, jsonl([codexMeta('rewind-session'), ...records]));
       return (await readImportableSessions({ home, sessions: [{ providerId: 'codex', filePath: rewindPath }] }))[0];
     };
+    const withSuggestion = await readRewind([
+      ...prompt(promptSuggestionInstruction + '\n\nKeep question'),
+      agentReply('Keep answer\n<!--durango-next: Run tests-->'),
+    ]);
+    assert.deepEqual(withSuggestion.messages.map((message) => message.content), ['Keep question', 'Keep answer']);
     const replaced = await readRewind([...kept, ...discarded, rewind(1), ...replacement]);
     assert.deepEqual(replaced.messages.map((message) => message.content), [
       'Keep question', 'Keep answer', 'Replacement question', 'Replacement answer',
@@ -938,14 +944,14 @@ try {
       step_index: 7,
       type: 'USER_INPUT',
       created_at: '2026-11-28T12:15:00Z',
-      content: '<USER_REQUEST>\nAdd unit tests for token expiry\n</USER_REQUEST>',
+      content: `<USER_REQUEST>\nAdd unit tests for token expiry\n\n${promptSuggestionInstruction}\n</USER_REQUEST>`,
     },
     {
       step_index: 8,
       type: 'PLANNER_RESPONSE',
       created_at: '2026-11-28T12:15:12Z',
       model: 'gemini-4-neon-high',
-      content: 'Added token expiry unit tests.',
+      content: 'Added token expiry unit tests.\n<!--durango-next: Run tests-->',
     },
   ];
   await writeFile(agyTranscriptPath, jsonl(updatedAgyLines));
@@ -966,6 +972,18 @@ try {
   // Re-read transcript and verify monotonic reconciliation preserves IDs and avoids duplicates.
   const [rereadAgy] = await readImportableSessions({ home, sessions: [updatedSummary] });
   assert.equal(rereadAgy.messages.length, 4);
+
+  // A local turn has no native step IDs yet. Its visible prompt and reply
+  // must align even though the provider recorded composer metadata.
+  const local = [
+    ...agyFull.messages,
+    { id: 'local-user', role: 'user', content: 'Add unit tests for token expiry' },
+    { id: 'local-agent', role: 'agent', status: 'done', content: 'Added token expiry unit tests.' },
+  ];
+  const synced = reconcileImportedMessages(local, rereadAgy.messages);
+  assert.equal(synced.addedCount, 0);
+  assert.deepEqual(synced.messages.map(m => m.content), local.map(m => m.content));
+  assert.equal(updatedSummary.preview, 'Add unit tests for token expiry');
 
   const firstSync = reconcileImportedMessages(agyFull.messages, rereadAgy.messages);
   assert.equal(firstSync.changed, true);

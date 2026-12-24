@@ -1006,6 +1006,7 @@ const App: React.FC = () => {
         botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
         turnOptions?: {
           followUpAccess?: RemoteCommandRequest['command']['accessMode'];
+          suppressPromptSuggestions?: boolean;
           codexCompact?: boolean;
           claudeCompact?: boolean;
           codexPlan?: boolean;
@@ -1607,6 +1608,10 @@ const App: React.FC = () => {
     }),
     [providerSettings]
   );
+  const suggestionsDisabled = (providerId?: AgentProviderId) => {
+    const options = providerId && normalizedProviderSettings[providerId]?.options;
+    return (providerId === 'codex' ? options?.codexPromptSuggestions : options?.promptSuggestions) === false;
+  };
   const normalizedInstructionsSettings = useMemo(
     () => ({
       ...defaultInstructionsSettings,
@@ -5511,6 +5516,7 @@ const App: React.FC = () => {
       // user message bubble to the main chat transcript).
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
+        suppressPromptSuggestions?: boolean;
         codexCompact?: boolean;
         claudeCompact?: boolean;
         codexPlan?: boolean;
@@ -5945,6 +5951,7 @@ const App: React.FC = () => {
         // The thread's project (project_notes reads its notes by it, wherever the run's folder is).
         projectId: project.id,
         prompt: agentPrompt,
+        ...(turnOptions?.suppressPromptSuggestions ? { suppressPromptSuggestions: true } : {}),
         humanOrigin:
           turnOptions?.humanInput !== undefined
             ? turnOptions.humanInput
@@ -6134,6 +6141,7 @@ const App: React.FC = () => {
       botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
       turnOptions?: {
         followUpAccess?: RemoteCommandRequest['command']['accessMode'];
+        suppressPromptSuggestions?: boolean;
         codexCompact?: boolean;
         claudeCompact?: boolean;
         codexPlan?: boolean;
@@ -8132,6 +8140,8 @@ const App: React.FC = () => {
         ...(remote.threadId ? { threadId: remote.threadId } : { projectId: hostProjectId }),
         turnKey,
         prompt: hostPrompt,
+        // An opt-out applies to this request only. Never override the host's own preference.
+        ...(suggestionsDisabled(agentModel?.providerId) ? { suppressPromptSuggestions: true } : {}),
         ...(mentionContext ? { context: mentionContext } : {}),
         // Uploaded to that machine first (main).
         ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
@@ -10456,6 +10466,7 @@ const App: React.FC = () => {
               {
                 shouldCancel: isRemoteTurnCancelled,
                 followUpAccess,
+                suppressPromptSuggestions: command.suppressPromptSuggestions,
                 ...(typeof command.hopDepth === 'number' ||
                 (Array.isArray(command.remoteOriginChain) && command.remoteOriginChain.length > 0) ||
                 command.fromAgent === true
@@ -12836,9 +12847,8 @@ const App: React.FC = () => {
     !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');
 
   const suggestion = selectedThread && promptSuggestions[selectedThread.id];
-  const suggestionOptions = selectedAgentModel && normalizedProviderSettings[selectedAgentModel.providerId]?.options;
   const showSuggestion = suggestion && (!suggestion.modelId || suggestion.modelId === selectedAgentModel?.id) &&
-    (selectedThreadCodex ? suggestionOptions?.codexPromptSuggestions : suggestionOptions?.promptSuggestions) !== false;
+    !suggestionsDisabled(selectedAgentModel?.providerId);
 
   const composerNode = agentsThreadPanelVisible && selectedThread ? (
     <div className="chat-input-area">

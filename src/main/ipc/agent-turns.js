@@ -1530,6 +1530,13 @@ export function registerAgentTurnIpc({
         },
         onReasoning: (delta) => reasoningStream.push(delta),
         onText,
+        // A steer supersedes the preceding reply, even if no more text arrives.
+        onResponseBoundary: () => { suggestionStream?.finish(); },
+        onNotice: (notice) => {
+          if (finalized) return;
+          suggestionStream?.finish();
+          emitText(notice);
+        },
         onActivity: emitActivity,
         onActionAccepted: () => {
           codexActionAccepted = true;
@@ -1751,15 +1758,6 @@ export function registerAgentTurnIpc({
               mcpServers: orionAcpMcpServers(orionMcp),
               callbacks: {
                 ...sharedDriverCallbacks,
-                onNotice: (notice) => {
-                  if (finalized) return;
-                  emitAgentEvent(event.sender, {
-                    runId,
-                    threadId: input.threadId,
-                    type: 'chunk',
-                    chunk: notice,
-                  });
-                },
                 onTurnEnd: finishDriverWithStats(fxStatsFromPromptResult),
               },
             })

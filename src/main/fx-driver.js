@@ -538,6 +538,7 @@ export const createFxAcpDriver = ({
     }
     if (kind === 'user_message_chunk') {
       // A steering message fx just folded in: what follows is a new paragraph.
+      callbacks.onResponseBoundary?.();
       if (textSeen) pendingTextBreak = true;
       return;
     }

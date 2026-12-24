@@ -2804,7 +2804,7 @@ export const createAntigravityAcpDriver = ({
     cancelUserInputs();
     flushHeldText();
     const notice = stalledChildrenNotice();
-    if (notice) callbacks.onText(`${textSeen ? '\n\n' : ''}${notice}`);
+    if (notice) (callbacks.onNotice ?? callbacks.onText)(`${textSeen ? '\n\n' : ''}${notice}`);
     callbacks.onTurnEnd(
       {
         ...result,

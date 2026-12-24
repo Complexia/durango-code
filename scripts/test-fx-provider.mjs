@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
 
+import { createPromptSuggestionStream } from '../src/main/prompt-suggestions.js';
 import { commandForModel } from '../src/main/command-for-model.js';
 import { createFxAcpDriver, fxStatsFromPromptResult } from '../src/main/fx-driver.js';
 import {
@@ -323,6 +324,8 @@ const update = (value) => ({
 const startSteerableTurn = ({ steering = true, onSteer }) => {
   const sent = [];
   const notices = [];
+  const reply = { text: '', suggestion: '' };
+  const stream = createPromptSuggestionStream((text) => { reply.text += text; });
   let driver;
   let promptId = null;
   const heldSteers = [];
@@ -364,9 +367,13 @@ const startSteerableTurn = ({ steering = true, onSteer }) => {
       onSessionId: () => {},
       onReasoning: () => {},
       onActivity: () => {},
-      onText: () => {},
+      onText: stream.push,
+      onResponseBoundary: () => { stream.finish(); },
       onNotice: (notice) => notices.push(notice),
-      onTurnEnd: () => turnEnded(),
+      onTurnEnd: () => {
+        reply.suggestion = stream.finish();
+        turnEnded();
+      },
       onFatal: (message) => turnEnded(message),
     },
   });
@@ -381,8 +388,23 @@ const startSteerableTurn = ({ steering = true, onSteer }) => {
     deliver({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
     return ended;
   };
-  return { driver, sent, notices, promptSent, endTurn };
+  return { driver, sent, notices, promptSent, endTurn, reply };
 };
+
+{
+  for (const continued of [false, true]) {
+    const turn = startSteerableTurn({ onSteer: () => 'hold' });
+    await turn.promptSent();
+    const send = (sessionUpdate, text) => turn.driver.handleMessage(update({ sessionUpdate, content: { type: 'text', text } }));
+    send('agent_message_chunk', 'Done.\n<!--durango-next: Run tests-->');
+    send('user_message_chunk', 'Also update the README');
+    if (continued) send('agent_message_chunk', 'Updated.\n<!--durango-next: Check links-->');
+    await turn.endTurn();
+    assert.deepEqual(turn.reply, continued
+      ? { text: 'Done.\n\nUpdated.', suggestion: 'Check links' }
+      : { text: 'Done.', suggestion: '' });
+  }
+}
 
 {
   // Accepted steer: fx holds its answer until the turn ends, so silence means taken.
