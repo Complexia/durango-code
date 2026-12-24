@@ -463,6 +463,10 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
     }
   }
 
+  if (!session.bot && Array.isArray(session.excludeTools) && session.excludeTools.includes(tool)) {
+    return finish(false, `The ${tool} tool is not available in this session.`);
+  }
+
   // The shim's tools/list (and the HTTP handler) asks which tools this run
   // gets beyond its fixed set, so the browser_* schemas live only in
   // browser-tools.js.
@@ -937,6 +941,8 @@ const getHttpMcpHandler = (session) => {
     );
     session.httpMcpHandler = createOrionMcpBridgeHandler({
       botTools: Boolean(session.bot),
+      serverName: session.serverName ?? null,
+      excludeTools: session.excludeTools ?? [],
       devicesEnabled: session.devicesEnabled === true,
       compactTools:
         session.compactTools !== undefined
@@ -1383,6 +1389,7 @@ export const registerMcpBridgeForRun = async ({
   accessMode,
   browserMode = 'off',
   memoryDisabled = false,
+  excludeTools = [],
   hopDepth = 0,
   remoteOriginChain = [],
   userServers = [],
@@ -1414,6 +1421,12 @@ export const registerMcpBridgeForRun = async ({
     // Codex lists the server as a deferred namespace: give it a one-line
     // description of what the tools are for.
     const describeServer = providerId === 'codex';
+    const excludedTools = [
+      ...new Set([
+        ...(Array.isArray(excludeTools) ? excludeTools.filter((name) => typeof name === 'string' && name.trim()) : []),
+        ...(memoryDisabled ? DURANGO_TOOL_NAMES : []),
+      ]),
+    ];
     const args = [
       shimPath,
       '--socket',
@@ -1424,6 +1437,7 @@ export const registerMcpBridgeForRun = async ({
       ...(compactTools ? ['--compact-tools'] : []),
       ...(backgroundSubagents ? ['--background-subagents'] : []),
       ...(describeServer ? ['--instructions'] : []),
+      ...(excludedTools.length > 0 ? ['--exclude-tools', excludedTools.join(',')] : []),
     ];
     // Only Cursor and Grok load the bridge through a per-run plugin directory.
     // Other providers take inline/CLI/ACP/HTTP config directly, so avoid
@@ -1458,6 +1472,7 @@ export const registerMcpBridgeForRun = async ({
       modelId,
       accessMode,
       memoryDisabled: Boolean(memoryDisabled),
+      excludeTools: excludedTools,
       browserMode,
       devicesEnabled,
       compactTools,
@@ -1584,6 +1599,7 @@ export const registerBotToolsBridge = async ({
   call,
   userServers = [],
   serverName = BOT_TOOLS_SERVER_NAME,
+  compactTools = false,
 }) => {
   try {
     const [{ shimPath, socketPath }, httpBridge] = await Promise.all([
@@ -1594,9 +1610,12 @@ export const registerBotToolsBridge = async ({
     const tokenRoot = path.join(app.getPath('userData'), 'orion-mcp-runs', token);
     let tokenRootCreated = false;
     const onDemandMcps = createOnDemandMcps(userServers);
+    const useCompact = Boolean(compactTools);
     const session = {
       token,
       bot: { tools: Array.isArray(tools) ? tools : [], call },
+      serverName,
+      compactTools: useCompact,
       providerId: serverName === CHAT_TOOLS_SERVER_NAME ? 'chat' : 'bot',
       accessMode: 'full-access',
       onDemandMcps,
@@ -1609,7 +1628,16 @@ export const registerBotToolsBridge = async ({
       name: serverName,
       token,
       command: process.execPath,
-      args: [shimPath, '--socket', socketPath, '--token', token, '--bot-tools'],
+      args: [
+        shimPath,
+        '--socket',
+        socketPath,
+        '--token',
+        token,
+        '--bot-tools',
+        ...(useCompact ? ['--compact-tools'] : []),
+        ...(serverName !== BOT_TOOLS_SERVER_NAME ? ['--server-name', serverName] : []),
+      ],
       env: { ELECTRON_RUN_AS_NODE: '1' },
       tokenRoot,
       markTokenRootCreated: () => {

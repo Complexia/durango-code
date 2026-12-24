@@ -2099,6 +2099,26 @@ const runMuseChatTurn = async ({
 // --- Public turn entrypoint --------------------------------------------------
 
 /**
+ * Orion static tools shadowed by the Durango Chat server-tool bridge:
+ * - `recall_memory`: durango_chat reads saved memory directly with 0 credits
+ *   (vs Orion's LLM-selected /api/v1/memory/recall).
+ * - `search_chats`: shadowed by profile-scoped `search_chat_history` (keep
+ *   `read_chat` on Orion so full threads can still be read).
+ * - `remember`: shadowed when durango_chat provides verbatim `remember`.
+ * - `show_html`: shadowed so HTML widgets render inline inside Durango Chat.
+ */
+export const overlappingOrionToolsForChat = (tools) => {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  const names = new Set(tools.map((t) => (typeof t?.name === 'string' ? t.name : '')).filter(Boolean));
+  const exclude = [];
+  if (names.has('recall_memory')) exclude.push('recall_memory');
+  if (names.has('search_chat_history')) exclude.push('search_chats');
+  if (names.has('remember')) exclude.push('remember');
+  if (names.has('show_html')) exclude.push('show_html');
+  return exclude;
+};
+
+/**
  * Execute one Durango Chat turn on a local official CLI harness.
  *
  * When `isolatedTextOnly` is false (default for v2 full-capability turns),
@@ -2163,6 +2183,12 @@ export const runChatInferenceTurn = async ({
     const preparedMessages = await materializeChatAttachments(messages, path.join(scratchDir, 'attachments'));
 
     if (!effectiveIsolated) {
+      const hasChatBridge =
+        typeof registerChatTools === 'function' &&
+        Array.isArray(tools) &&
+        tools.length > 0 &&
+        typeof callServerTool === 'function';
+      const excludeOrionTools = hasChatBridge ? overlappingOrionToolsForChat(tools) : [];
       const [orionRes, chatRes, claudeServers] = await Promise.all([
         typeof registerOrionMcp === 'function'
           ? Promise.resolve(
@@ -2173,12 +2199,14 @@ export const runChatInferenceTurn = async ({
                 threadId,
                 accessMode: effectiveAccessMode,
                 memoryDisabled: Boolean(memoryDisabled),
+                excludeTools: excludeOrionTools,
               })
             ).catch(() => null)
           : Promise.resolve(null),
-        typeof registerChatTools === 'function' && Array.isArray(tools) && tools.length > 0 && typeof callServerTool === 'function'
+        hasChatBridge
           ? Promise.resolve(
               registerChatTools({
+                providerId,
                 tools,
                 call: callServerTool,
               })

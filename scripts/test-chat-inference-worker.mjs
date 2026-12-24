@@ -1318,4 +1318,147 @@ const createFakeRpcChild = (handler) => {
   assert.equal(fs.existsSync(savedPath), false);
 }
 
+// 16. Compact durango_chat bridge schemas and Orion duplicate-tool trimming
+{
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const { createOrionMcpBridgeHandler } = require('../src/mcp-bridge-shim.cjs');
+  const { overlappingOrionToolsForChat } = await import('../src/main/chat-inference-harnesses.js');
+
+  const sampleChatTools = [
+    {
+      name: 'get_current_time',
+      description: 'Get the current time in the user timezone.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'show_chart',
+      description: 'Render an interactive chart card inline in Durango Chat. Supports bar, line, area, pie, and radar charts with rich styling.',
+      inputSchema: {
+        type: 'object',
+        required: ['kind', 'data', 'x', 'series'],
+        properties: {
+          kind: { type: 'string', enum: ['bar', 'line'], description: 'Chart kind' },
+          data: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Rows' },
+          x: { type: 'object', required: ['key'], properties: { key: { type: 'string' } } },
+          series: { type: 'array', items: { type: 'object' } },
+        },
+      },
+    },
+    { name: 'recall_memory', description: 'List saved facts.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'search_chat_history', description: 'Search past chats.', inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+    { name: 'remember', description: 'Save a fact.', inputSchema: { type: 'object', properties: { fact: { type: 'string' } }, required: ['fact'] } },
+    { name: 'show_html', description: 'Render interactive HTML.', inputSchema: { type: 'object', properties: { html: { type: 'string' } }, required: ['html'] } },
+  ];
+
+  // Compact durango_chat handler lists compact summaries + load_tools and validates on call.
+  const executed = [];
+  const compactChat = createOrionMcpBridgeHandler({
+    botTools: true,
+    serverName: 'durango_chat',
+    compactTools: true,
+    callOrion: async (tool, args) => {
+      if (tool === '__tools') return { ok: true, text: '', tools: sampleChatTools };
+      executed.push({ tool, args });
+      return { ok: true, text: JSON.stringify({ ok: true, tool }) };
+    },
+  });
+  const initRes = await compactChat.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  assert.equal(initRes.result.serverInfo.name, 'durango_chat');
+  const listRes = await compactChat.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  const listedNames = listRes.result.tools.map((t) => t.name);
+  assert.equal(listedNames[0], 'load_tools');
+  assert.ok(listedNames.includes('show_chart'));
+  const compactChart = listRes.result.tools.find((t) => t.name === 'show_chart');
+  assert.equal(compactChart.inputSchema.required, undefined);
+  assert.equal(compactChart.inputSchema.properties.kind.enum, undefined);
+
+  // load_tools handles mcp__durango_chat__ prefix and returns full schema.
+  const loadRes = await compactChat.handleMessage({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'load_tools', arguments: { tools: ['mcp__durango_chat__show_chart'] } },
+  });
+  assert.equal(loadRes.result.isError, false);
+  assert.ok(loadRes.result.content[0].text.includes('"enum"'));
+
+  // Missing required arguments on direct call returns validation error without executing server tool.
+  const badChart = await compactChat.handleMessage({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'show_chart', arguments: { kind: 'bar' } },
+  });
+  assert.equal(badChart.result.isError, true);
+  assert.equal(executed.length, 0);
+
+  // Valid simple call executes immediately.
+  const timeRes = await compactChat.handleMessage({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: { name: 'get_current_time', arguments: {} },
+  });
+  assert.equal(timeRes.result.isError, false);
+  assert.equal(executed.length, 1);
+
+  // Default botTools handler (durango_bot) stays full/uncompacted unless opted in.
+  const fullBot = createOrionMcpBridgeHandler({
+    botTools: true,
+    callOrion: async (tool) => (tool === '__tools' ? { ok: true, text: '', tools: sampleChatTools } : { ok: true, text: 'ok' }),
+  });
+  const botList = await fullBot.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  assert.equal(botList.result.tools.some((t) => t.name === 'load_tools'), false);
+  assert.deepEqual(botList.result.tools.find((t) => t.name === 'show_chart').inputSchema.required, ['kind', 'data', 'x', 'series']);
+
+  // Orion bridge honors excludeTools to avoid duplicate memory/chat/show_html schemas while keeping read_chat.
+  const excluded = overlappingOrionToolsForChat(sampleChatTools);
+  assert.deepEqual(excluded.sort(), ['recall_memory', 'remember', 'search_chats', 'show_html']);
+  const orionHandler = createOrionMcpBridgeHandler({
+    excludeTools: excluded,
+    compactTools: true,
+    callOrion: async () => ({ ok: true, text: '', tools: [] }),
+  });
+  const orionList = await orionHandler.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  const orionNames = orionList.result.tools.map((t) => t.name);
+  for (const name of excluded) assert.equal(orionNames.includes(name), false);
+  assert.ok(orionNames.includes('read_chat'));
+
+  // runChatInferenceTurn passes excludeTools to registerOrionMcp and providerId to registerChatTools.
+  let seenOrionExclude = null;
+  let seenChatProvider = null;
+  const fakeSdk = {
+    query: () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'result', subtype: 'success', is_error: false, result: 'Lean!', session_id: 'cl_lean_1' };
+      },
+      close() {},
+    }),
+  };
+  const leanRes = await runChatInferenceTurn({
+    provider: 'claude',
+    modelId: 'claude-opus-5-5',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'cl_lean_thread',
+    workDir: '/tmp',
+    tools: sampleChatTools,
+    callServerTool: async () => ({ ok: true, text: '{}' }),
+    registerOrionMcp: async ({ excludeTools }) => {
+      seenOrionExclude = excludeTools;
+      return { name: 'orion', command: 'node', args: ['shim.js'], release: () => {} };
+    },
+    registerChatTools: async ({ providerId }) => {
+      seenChatProvider = providerId;
+      return { name: 'durango_chat', command: 'node', args: ['shim.js'], release: () => {} };
+    },
+    messages: [{ role: 'user', content: 'Hi' }],
+    loadClaudeSdk: async () => fakeSdk,
+  });
+  assert.equal(leanRes.ok, true);
+  assert.deepEqual([...seenOrionExclude].sort(), ['recall_memory', 'remember', 'search_chats', 'show_html']);
+  assert.equal(seenChatProvider, 'claude');
+}
+
 console.log('chat inference worker & harness tests passed');

@@ -504,10 +504,10 @@ const fullDefinition = (tool) => ({
   inputSchema: tool.inputSchema ?? { type: 'object' },
 });
 
-const loadToolsTool = (appLoader) => ({
+const loadToolsTool = (appLoader, { serverLabel = 'Durango Code', exampleTool = 'spawn_subagent' } = {}) => ({
   name: LOAD_TOOLS,
   description:
-    'Load the full description and input schema of Durango Code tools. This server lists its tools with a one-line summary only: load a tool with `tools` before you first call it, then call it by its name.' +
+    `Load the full description and input schema of ${serverLabel} tools. This server lists its tools with a one-line summary only: load a tool with \`tools\` before you first call it, then call it by its name.` +
     (appLoader?.description ? ` With \`apps\`: ${appLoader.description}` : ''),
   inputSchema: {
     type: 'object',
@@ -515,7 +515,7 @@ const loadToolsTool = (appLoader) => ({
       tools: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Names of the Durango Code tools to load, e.g. ["spawn_subagent"]. Omit tools and apps to list what you can load.',
+        description: `Names of the ${serverLabel} tools to load, e.g. ["${exampleTool}"]. Omit tools and apps to list what you can load.`,
       },
       ...appLoader?.inputSchema?.properties,
     },
@@ -523,16 +523,16 @@ const loadToolsTool = (appLoader) => ({
   annotations: { readOnlyHint: true },
 });
 
-const listedToolsFor = (all, compactTools, loadedTools = null) => {
+const listedToolsFor = (all, compactTools, loadedTools = null, loaderOptions = undefined) => {
   const hasOnDemandOnly = all.some((tool) => tool.onDemandOnly === true);
   if (!compactTools) {
     const visible = all.filter((tool) => !tool.onDemandOnly || loadedTools?.has(tool.name));
     if (!hasOnDemandOnly) return visible;
     const appLoader = visible.find((tool) => tool.name === LOAD_TOOLS);
     const rest = visible.filter((tool) => tool.name !== LOAD_TOOLS);
-    return [loadToolsTool(appLoader), ...rest];
+    return [loadToolsTool(appLoader, loaderOptions), ...rest];
   }
-  const listed = [loadToolsTool(all.find((tool) => tool.name === LOAD_TOOLS))];
+  const listed = [loadToolsTool(all.find((tool) => tool.name === LOAD_TOOLS), loaderOptions)];
   for (const tool of all) {
     if (tool.name === LOAD_TOOLS) continue;
     if (tool.onDemandOnly === true && !loadedTools?.has(tool.name)) continue;
@@ -660,11 +660,14 @@ const argumentProblems = (schema, args) => {
 const bareToolName = (value) =>
   String(value ?? '')
     .trim()
-    .replace(/^(mcp__orion__|mcp_orion_|orion__|orion\.)/, '');
+    .replace(
+      /^(mcp__(?:orion|durango_chat|durango_bot)__|mcp_(?:orion|durango_chat|durango_bot)_|(?:orion|durango_chat|durango_bot)(?:__|\.))/,
+      ''
+    );
 
 const asNameList = (value) => (Array.isArray(value) ? value : typeof value === 'string' ? [value] : []);
 
-const runLoadTools = async (args, all, { loadedTools, callOrion, compactTools = true }) => {
+const runLoadTools = async (args, all, { loadedTools, callOrion, compactTools = true, serverLabel = 'Durango Code' }) => {
   const loadable = new Map(
     all
       .filter((tool) => tool.name !== LOAD_TOOLS && (tool.onDemandOnly === true || (compactTools && !FULL_IN_COMPACT.has(tool.name))))
@@ -695,7 +698,7 @@ const runLoadTools = async (args, all, { loadedTools, callOrion, compactTools = 
     ...new Set(expandAliases([...asNameList(args.tools), ...requestedApps.filter((name) => isToolOrAlias(name))])),
   ];
   if (names.length === 0 && apps.length === 0) {
-    const lines = [`Durango Code tools you can load: ${[...loadable.keys()].join(', ') || 'none'}.`];
+    const lines = [`${serverLabel} tools you can load: ${[...loadable.keys()].join(', ') || 'none'}.`];
     if (hasApps) {
       const listing = await callOrion(LOAD_TOOLS, {});
       if (listing.ok && listing.text) lines.push(listing.text);
@@ -766,9 +769,13 @@ const serverInstructions = (all) => {
 // in-process HTTP MCP endpoint (src/main/mcp-bridge.js) so tool schemas,
 // compact listing, schema validation, and server instructions never diverge.
 const createOrionMcpBridgeHandler = ({
-  // A Durango bot's reply (src/main/mcp-bridge.js registerBotToolsBridge):
-  // only the bot's own tools, all from the app (`__tools`), listed in full.
+  // A Durango bot or Durango Chat server-tools bridge (src/main/mcp-bridge.js
+  // registerBotToolsBridge): only the app-supplied tools (`__tools`), optionally
+  // listed in compact summary form (`compactTools: true`) for providers that do
+  // not natively defer MCP tool schemas.
   botTools = false,
+  serverName = null,
+  excludeTools = [],
   devicesEnabled = false,
   compactTools = false,
   describeServer = false,
@@ -779,8 +786,22 @@ const createOrionMcpBridgeHandler = ({
   onCancel = null,
   callOrion,
 } = {}) => {
-  if (botTools) compactTools = false;
-  const tools = botTools ? [] : buildStaticBridgeTools({ devicesEnabled, backgroundSubagents });
+  const resolvedServerName =
+    typeof serverName === 'string' && serverName.trim()
+      ? serverName.trim()
+      : botTools
+        ? 'durango_bot'
+        : 'orion';
+  const loaderOptions =
+    resolvedServerName === 'durango_chat'
+      ? { serverLabel: 'Durango Chat', exampleTool: 'show_chart' }
+      : resolvedServerName === 'durango_bot'
+        ? { serverLabel: 'Durango Bot', exampleTool: 'read_note' }
+        : { serverLabel: 'Durango Code', exampleTool: 'spawn_subagent' };
+  const excluded = new Set(Array.isArray(excludeTools) ? excludeTools.filter((name) => typeof name === 'string') : []);
+  const tools = botTools
+    ? []
+    : buildStaticBridgeTools({ devicesEnabled, backgroundSubagents }).filter((tool) => !excluded.has(tool.name));
   const toolNames = new Set(tools.map((tool) => tool.name));
   // Tools whose full definition this run has been given (load_tools, or a
   // call refused for its arguments).
@@ -832,6 +853,7 @@ const createOrionMcpBridgeHandler = ({
         tool &&
         typeof tool.name === 'string' &&
         !toolNames.has(tool.name) &&
+        !excluded.has(tool.name) &&
         tool.inputSchema &&
         typeof tool.inputSchema === 'object'
     );
@@ -861,12 +883,14 @@ const createOrionMcpBridgeHandler = ({
       return reply(message.id, {
         protocolVersion: typeof requested === 'string' && requested ? requested : '2024-11-05',
         capabilities: { tools: supportsListChanged ? { listChanged: true } : {} },
-        serverInfo: { name: botTools ? 'durango_bot' : 'orion', version: '1.0.0' },
+        serverInfo: { name: resolvedServerName, version: '1.0.0' },
         ...(describeServer && !botTools ? { instructions: serverInstructions([...tools, ...(await loadExtraTools())]) } : {}),
       });
     }
     if (method === 'tools/list') {
-      return reply(message.id, { tools: listedToolsFor([...tools, ...(await loadExtraTools())], compactTools, loadedTools) });
+      return reply(message.id, {
+        tools: listedToolsFor([...tools, ...(await loadExtraTools())], compactTools, loadedTools, loaderOptions),
+      });
     }
     if (method === 'tools/call') {
       const name = message.params?.name;
@@ -876,7 +900,12 @@ const createOrionMcpBridgeHandler = ({
       const hasOnDemandOnly = all.some((candidate) => candidate.onDemandOnly === true);
       if ((compactTools || hasOnDemandOnly) && name === LOAD_TOOLS) {
         const prevLoaded = new Set(loadedTools);
-        const result = await runLoadTools(Array.isArray(args) ? {} : args, all, { loadedTools, callOrion, compactTools });
+        const result = await runLoadTools(Array.isArray(args) ? {} : args, all, {
+          loadedTools,
+          callOrion,
+          compactTools,
+          serverLabel: loaderOptions.serverLabel,
+        });
         const addedOnDemand = [...loadedTools].some(
           (loadedName) => !prevLoaded.has(loadedName) && all.some((t) => t.name === loadedName && t.onDemandOnly === true)
         );
@@ -963,6 +992,11 @@ const startStdioShim = () => {
   const backgroundSubagents = argv.includes('--background-subagents');
   // A Durango bot's reply: only the bot's tools (see createOrionMcpBridgeHandler).
   const botTools = argv.includes('--bot-tools');
+  const serverName = argValue('--server-name') || null;
+  const excludeToolsArg = argValue('--exclude-tools') || '';
+  const excludeTools = excludeToolsArg
+    ? excludeToolsArg.split(',').map((name) => name.trim()).filter(Boolean)
+    : [];
 
   const write = (message) => {
     try {
@@ -1107,6 +1141,8 @@ const startStdioShim = () => {
 
   const handler = createOrionMcpBridgeHandler({
     botTools,
+    serverName,
+    excludeTools,
     devicesEnabled,
     compactTools,
     describeServer,

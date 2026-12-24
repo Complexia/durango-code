@@ -10,6 +10,7 @@ import { withClaudeEnv } from '../claude-env.js';
 import { createClaudeInputQueue, loadClaudeSdk, loadZod, resolveClaudeBinary } from '../claude-driver.js';
 import { spawnCodexServerProcess } from '../codex-server-process.js';
 import { CHAT_TOOLS_SERVER_NAME, registerBotToolsBridge, registerMcpBridgeForRun, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
+import { providerDefersMcpToolsNatively } from '../thread-reader-routing.js';
 import { DurangoError, accountKeyOf } from '../durango-client.js';
 import { activeAgentRuns } from '../run-registry.js';
 import { createDispatchWorker, dispatchOrigin, dispatchSourceLabel, dispatchSourceUrl, isProjectAllowed, normalizeDispatchSettings } from '../durango-dispatch.js';
@@ -1166,7 +1167,15 @@ export function registerDurangoIpc({
         workDir: os.homedir(),
         sessions: chatInferenceSessions,
         callServerTool,
-        registerOrionMcp: async ({ providerId, modelId: resolvedModelId, cwd, threadId: chatThreadId, accessMode: turnAccess, memoryDisabled: turnMemoryDisabled }) => {
+        registerOrionMcp: async ({
+          providerId,
+          modelId: resolvedModelId,
+          cwd,
+          threadId: chatThreadId,
+          accessMode: turnAccess,
+          memoryDisabled: turnMemoryDisabled,
+          excludeTools,
+        }) => {
           const userServers = await getResolvedUserServers(providerId, cwd, signal);
           return await registerMcpBridgeForRun({
             getSender: () => getAppWindows()[0]?.webContents ?? null,
@@ -1179,14 +1188,16 @@ export function registerDurangoIpc({
             accessMode: turnAccess,
             browserMode: turnAccess === 'read-only' ? 'off' : 'durango-chrome',
             memoryDisabled: Boolean(turnMemoryDisabled),
+            excludeTools,
             userServers,
           });
         },
-        registerChatTools: ({ tools: serverTools, call }) =>
+        registerChatTools: ({ providerId, tools: serverTools, call }) =>
           registerBotToolsBridge({
             tools: serverTools,
             call,
             serverName: CHAT_TOOLS_SERVER_NAME,
+            compactTools: providerId !== 'claude' && !providerDefersMcpToolsNatively(providerId),
           }),
         getMcpRuntimeConfig: ({ cwd }) =>
           readMcpRuntimeConfig({ cwd, shellCwd: os.homedir(), configArgs: [] }).catch(() => ({})),
