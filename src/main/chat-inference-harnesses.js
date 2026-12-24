@@ -2618,7 +2618,7 @@ export const runChatInferenceTurn = async ({
       preloadedCodexMcpConfig = codexRuntimeMcp;
     }
 
-    const environmentHint = !effectiveIsolated
+    let environmentHint = !effectiveIsolated
       ? buildLocalChatEnvironmentHint({
           timezone,
           accessMode: effectiveAccessMode,
@@ -2626,6 +2626,10 @@ export const runChatInferenceTurn = async ({
           hasChatBridge: Boolean(chatMcp),
         })
       : '';
+
+    if (chatMcp && tools.some((tool) => tool.name === 'start_code_agent')) {
+      environmentHint += '\n[For requested Durango Code project threads on this computer, use durango_chat.list_code_machines and durango_chat.start_code_agent or continue_code_thread. Chat shows the live run and posts its result automatically. Do not launch through the shell, app UI or a detached subagent.]';
+    }
 
     // Check if an existing warm session matches before materializing attachments so
     // (a) prior turns' attachments aren't redundantly re-decoded on follow-ups, and

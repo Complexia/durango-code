@@ -17,7 +17,7 @@
 import { app } from 'electron';
 import { discoverAppTools } from './app-tool-discovery.js';
 import { createDurangoMedia } from './durango-media.js';
-import { durangoCallOptions, durangoMcpHint } from './durango-mcp.js';
+import { durangoCallOptions, durangoMcpHint, isBuiltinDurango } from './durango-mcp.js';
 import { loadMcpClientSdk } from './lib/mcp-sdk.js';
 import { shellPathSyncPromise } from './shell-env.js';
 import {
@@ -135,7 +135,7 @@ const listAllTools = async (client) => {
  * headers }` or `{ name, transport: 'stdio', command, args, env, cwd }`).
  * Connections are made on first load and closed with `close()`.
  */
-export const createOnDemandMcps = (servers = [], { connect = defaultConnect, timeoutMs = CONNECT_TIMEOUT_MS, mediaRoot = null } = {}) => {
+export const createOnDemandMcps = (servers = [], { connect = defaultConnect, timeoutMs = CONNECT_TIMEOUT_MS, mediaRoot = null, chatAgentTool = null } = {}) => {
   const byName = new Map();
   for (const server of Array.isArray(servers) ? servers : []) {
     if (server?.name && !byName.has(server.name)) byName.set(server.name, server);
@@ -265,6 +265,13 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? args.arguments : {};
     try {
       const serverEntry = byName.get(name);
+      // Only the built-in connection shares the local Chat account. A
+      // user-configured MCP may point to a different account entirely.
+      if (chatAgentTool && isBuiltinDurango(serverEntry) &&
+          ['list_code_machines', 'start_code_agent', 'continue_code_thread'].includes(toolName)) {
+        const reply = await chatAgentTool(toolName, toolArgs);
+        return typeof redact === 'function' ? redact(reply) : reply;
+      }
       const remote = (input) => connection.client.callTool(
         { name: toolName, arguments: input },
         undefined,

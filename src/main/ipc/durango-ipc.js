@@ -1343,6 +1343,7 @@ export function registerDurangoIpc({
             browserMode: turnAccess === 'read-only' ? 'off' : 'durango-chrome',
             memoryDisabled: Boolean(turnMemoryDisabled),
             excludeTools: [...new Set([...(excludeTools ?? []), ...NON_CHAT_ORION_TOOLS])],
+            chatAgentTool: tools?.some((t) => t.name === 'start_code_agent') ? callServerTool : null,
             headlessSubagentRunner: (req) =>
               runHeadlessChatSubagent({ ...req, memoryDisabled: Boolean(turnMemoryDisabled) }),
             userServers,

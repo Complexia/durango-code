@@ -116,6 +116,34 @@ const size = (value) => JSON.stringify(value).length;
 const full = startShim(['--instructions']);
 const compact = startShim(['--compact-tools']);
 try {
+  // A Chat launch goes through the lease-bound bridge exactly once.
+  // Explicit connections and ordinary Code sessions keep their own MCP.
+  for (const builtinDurango of [true, false]) {
+    const called = [];
+    const agents = createOnDemandMcps([{
+      name: 'durango', transport: 'http', url: 'https://mcp.durango.sh/mcp',
+      headers: { Authorization: 'Bearer dgo_fixture' }, builtinDurango,
+    }], {
+      chatAgentTool: async (tool, input) => {
+        called.push(['chat', tool, input.project]);
+        return { ok: true, text: 'queued' };
+      },
+      connect: async () => ({
+        listTools: async () => ({ tools: [{ name: 'start_code_agent', inputSchema: { type: 'object' } }] }),
+        callTool: async ({ name, arguments: input }) => {
+          called.push(['remote', name, input.project]);
+          return { content: [{ type: 'text', text: 'queued' }] };
+        },
+        close: async () => {},
+      }),
+    });
+    const launch = { app: 'durango', tool: 'start_code_agent', arguments: { project: 'test' } };
+    assert.equal((await agents.call(launch, { accessMode: 'read-only' })).ok, false);
+    assert.equal((await agents.call(launch)).text, 'queued');
+    assert.deepEqual(called, [[builtinDurango ? 'chat' : 'remote', 'start_code_agent', 'test']]);
+    await agents.close();
+  }
+
   // --- Which providers get what -----------------------------------------------------------
   for (const id of ['codex', 'grok', 'cursor']) assert.equal(providerDefersMcpToolsNatively(id), true, id);
   for (const id of ['kimi', 'opencode', 'muse', 'fx']) {

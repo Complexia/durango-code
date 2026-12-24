@@ -481,6 +481,7 @@ export const createChatInferenceWorker = ({
       };
 
       // Bridge Durango Chat server tools (`durango_chat` MCP server) back to Durango.
+      const turnAccessMode = settings.accessMode;
       const callServerTool =
         typeof client?.callChatInferenceTool === 'function'
           ? async (name, args) => {
@@ -491,6 +492,7 @@ export const createChatInferenceWorker = ({
                   machineId,
                   leaseId: job.leaseId,
                   toolCallId,
+                  accessMode: turnAccessMode,
                   name,
                   input: args ?? {},
                   signal: jobAbort.signal,
@@ -523,7 +525,7 @@ export const createChatInferenceWorker = ({
           provider: job.provider,
           modelId: job.modelId,
           reasoningEffort: job.reasoningEffort ?? null,
-          accessMode: settings.accessMode,
+          accessMode: turnAccessMode,
           isolatedTextOnly: payload.isolatedTextOnly,
           memoryDisabled: payload.memoryDisabled,
           memoryExcerpts: payload.memoryExcerpts,

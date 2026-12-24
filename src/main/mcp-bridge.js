@@ -1490,6 +1490,7 @@ export const registerMcpBridgeForRun = async ({
   memoryDisabled = false,
   excludeTools = [],
   headlessSubagentRunner = null,
+  chatAgentTool = null,
   hopDepth = 0,
   remoteOriginChain = [],
   userServers = [],
@@ -1558,6 +1559,7 @@ export const registerMcpBridgeForRun = async ({
       tokenRootCreated = true;
     }
     const onDemandMcps = createOnDemandMcps(userServers, {
+      chatAgentTool,
       mediaRoot: accessMode === 'full-access' || accessMode === 'workspace-write' ? projectPath : null,
     });
     const session = {

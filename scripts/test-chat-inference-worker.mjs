@@ -987,6 +987,7 @@ const createFakeRpcChild = (handler) => {
     machineId: 'mach_1',
     leaseId: 'lease_1',
     toolCallId: 'ct_1',
+    accessMode: 'workspace-write',
     name: 'read_note',
     input: { date: '2026-12-19' },
   });
@@ -994,6 +995,7 @@ const createFakeRpcChild = (handler) => {
   assert.deepEqual(res.result, { title: 'Daily Note', body: 'Phase 2' });
   assert.equal(captured.url, 'https://durango.sh/api/v1/code/chat-inference/jobs/cjob_tool_1/tool');
   assert.equal(captured.body.name, 'read_note');
+  assert.equal(captured.body.accessMode, 'workspace-write');
   assert.deepEqual(captured.body.input, { date: '2026-12-19' });
 }
 

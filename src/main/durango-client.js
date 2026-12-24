@@ -1125,7 +1125,7 @@ export const createDurangoClient = ({
      * Execute one Durango Chat server tool on behalf of an active local chat job
      * (`POST /api/v1/code/chat-inference/jobs/:jobId/tool`).
      */
-    async callChatInferenceTool({ jobId, machineId, leaseId, toolCallId, name, input, signal, account } = {}) {
+    async callChatInferenceTool({ jobId, machineId, leaseId, toolCallId, name, input, accessMode, signal, account } = {}) {
       const id = str(machineId).trim();
       const data = await request('POST', chatInferenceJobPath(jobId, 'tool'), {
         body: {
@@ -1133,6 +1133,7 @@ export const createDurangoClient = ({
           leaseId: str(leaseId).trim(),
           toolCallId: str(toolCallId).trim(),
           name: str(name).trim(),
+          accessMode,
           input: input ?? {},
         },
         headers: id ? { 'x-durango-machine-id': id } : undefined,
