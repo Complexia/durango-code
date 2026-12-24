@@ -30,7 +30,7 @@ export const CHAT_INFERENCE_AUTH_COOLDOWN_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 60_000;
 const OFFLINE_RECHECK_MS = 15_000;
 const UNAVAILABLE_RECHECK_MS = 30_000;
-const FINISH_RETRY_DELAYS_MS = [0, 1_000, 3_000];
+const FINISH_RETRY_DELAYS_MS = [0, 1_000, 3_000, 7_000, 15_000];
 
 const abortableSleep = (ms, signal) =>
   new Promise((resolve) => {
@@ -104,6 +104,9 @@ export const createChatInferenceWorker = ({
   maxConcurrent = CHAT_INFERENCE_MAX_CONCURRENT,
   quotaCooldownMs = CHAT_INFERENCE_QUOTA_COOLDOWN_MS,
   authCooldownMs = CHAT_INFERENCE_AUTH_COOLDOWN_MS,
+  finishRetryDelaysMs = FINISH_RETRY_DELAYS_MS,
+  sendReasoning = false,
+  onClearSessions = null,
   onStateChange = null,
   now = () => Date.now(),
   log = (...args) => console.info('[chat inference]', ...args),
@@ -300,15 +303,15 @@ export const createChatInferenceWorker = ({
   };
 
   const finishJobWithRetry = async (payload) => {
-    for (let i = 0; i < FINISH_RETRY_DELAYS_MS.length; i += 1) {
-      const delay = FINISH_RETRY_DELAYS_MS[i];
+    for (let i = 0; i < finishRetryDelaysMs.length; i += 1) {
+      const delay = finishRetryDelaysMs[i];
       if (delay > 0) await abortableSleep(delay, null);
       try {
         await client.finishChatInferenceJob(payload);
         return true;
       } catch (error) {
         if (isTerminalApiError(error)) return false;
-        if (i === FINISH_RETRY_DELAYS_MS.length - 1) {
+        if (i === finishRetryDelaysMs.length - 1) {
           log(`failed to report finish for job ${payload.jobId}:`, error?.message ?? error);
         }
       }
@@ -395,7 +398,7 @@ export const createChatInferenceWorker = ({
               leaseId: job.leaseId,
               seq: nextSeq,
               text: textSnapshot,
-              ...(reasoningSnapshot ? { reasoning: reasoningSnapshot } : {}),
+              ...(sendReasoning && reasoningSnapshot ? { reasoning: reasoningSnapshot } : {}),
               ...(Array.isArray(activitySnapshot) && activitySnapshot.length > 0 ? { activity: activitySnapshot } : {}),
               signal: jobAbort.signal,
               account,
@@ -407,7 +410,12 @@ export const createChatInferenceWorker = ({
               jobAbort.abort();
             }
           })
-          .catch(() => {})
+          .catch((error) => {
+            if (error instanceof DurangoError && error.status === 409) {
+              serverCancelled = true;
+              jobAbort.abort();
+            }
+          })
           .finally(() => {
             inFlightProgress = null;
             if (dirty && !serverCancelled && !jobAbort.signal.aborted) {
@@ -444,9 +452,20 @@ export const createChatInferenceWorker = ({
       };
 
       const onProgress = ({ text = '', reasoning = '', activity = null } = {}) => {
-        if (typeof text === 'string' && text.length >= latestText.length) latestText = text;
-        if (typeof reasoning === 'string' && reasoning.length >= latestReasoning.length) latestReasoning = reasoning;
-        if (Array.isArray(activity) && activity.length > 0) latestActivity = activity;
+        let changed = false;
+        if (typeof text === 'string' && text.length > latestText.length) {
+          latestText = text;
+          changed = true;
+        }
+        if (sendReasoning && typeof reasoning === 'string' && reasoning.length > latestReasoning.length) {
+          latestReasoning = reasoning;
+          changed = true;
+        }
+        if (Array.isArray(activity) && activity.length > 0) {
+          latestActivity = activity;
+          changed = true;
+        }
+        if (!changed) return;
         dirty = true;
         scheduleProgress();
       };
@@ -472,6 +491,10 @@ export const createChatInferenceWorker = ({
                   : JSON.stringify(res?.result ?? { ok: true });
                 return { ok: true, text: textOut };
               } catch (error) {
+                if (error instanceof DurangoError && error.status === 409) {
+                  serverCancelled = true;
+                  jobAbort.abort();
+                }
                 return {
                   ok: false,
                   text: JSON.stringify({ ok: false, error: error?.message || String(error) }),
@@ -486,6 +509,7 @@ export const createChatInferenceWorker = ({
           jobId: job.jobId,
           leaseId: job.leaseId,
           threadId,
+          timezone: payload.timezone,
           provider: job.provider,
           modelId: job.modelId,
           reasoningEffort: job.reasoningEffort ?? null,
@@ -525,7 +549,7 @@ export const createChatInferenceWorker = ({
           ok: false,
           cancelled: true,
           ...(latestText ? { text: latestText } : {}),
-          ...(latestReasoning ? { reasoning: latestReasoning } : {}),
+          ...(sendReasoning && latestReasoning ? { reasoning: latestReasoning } : {}),
           ...(Array.isArray(finalActivity) && finalActivity.length > 0 ? { activity: finalActivity } : {}),
           errorCode: 'machine_stopped',
           errorMessage: 'Turn was cancelled.',
@@ -535,7 +559,10 @@ export const createChatInferenceWorker = ({
       }
 
       if (outcome?.ok) {
-        const finalText = typeof outcome.text === 'string' ? outcome.text : latestText;
+        const finalText =
+          typeof outcome.text === 'string' && outcome.text.startsWith(latestText)
+            ? outcome.text
+            : latestText;
         const finalReasoning = typeof outcome.reasoning === 'string' ? outcome.reasoning : latestReasoning;
         await finishJobWithRetry({
           jobId: job.jobId,
@@ -543,7 +570,7 @@ export const createChatInferenceWorker = ({
           leaseId: job.leaseId,
           ok: true,
           text: finalText,
-          ...(finalReasoning ? { reasoning: finalReasoning } : {}),
+          ...(sendReasoning && finalReasoning ? { reasoning: finalReasoning } : {}),
           ...(Array.isArray(finalActivity) && finalActivity.length > 0 ? { activity: finalActivity } : {}),
           ...(outcome.usage ? { usage: outcome.usage } : {}),
           account,
@@ -567,7 +594,7 @@ export const createChatInferenceWorker = ({
         leaseId: job.leaseId,
         ok: false,
         ...(latestText ? { text: latestText } : {}),
-        ...(latestReasoning ? { reasoning: latestReasoning } : {}),
+        ...(sendReasoning && latestReasoning ? { reasoning: latestReasoning } : {}),
         ...(Array.isArray(finalActivity) && finalActivity.length > 0 ? { activity: finalActivity } : {}),
         errorCode,
         errorMessage,
@@ -768,6 +795,9 @@ export const createChatInferenceWorker = ({
       signedIn = next;
       if (!signedIn) {
         stopLoops({ sendOffline: true, cancelJobs: true });
+        try {
+          onClearSessions?.();
+        } catch {}
         setStatus(settings.enabled ? 'signed_out' : 'off');
       } else {
         void Promise.resolve(isSignedIn?.())
@@ -795,6 +825,9 @@ export const createChatInferenceWorker = ({
     stop() {
       stopped = true;
       stopLoops({ sendOffline: true, cancelJobs: true });
+      try {
+        onClearSessions?.();
+      } catch {}
       setStatus('off');
     },
     cancelJob,

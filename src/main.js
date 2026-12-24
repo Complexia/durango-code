@@ -3228,6 +3228,7 @@ const durangoIpc = registerDurangoIpc({
   isBuildWindow: (event) => mainWindowWebContentsIds.has(event.sender.id) && event.senderFrame === event.sender.mainFrame,
   clearAccountSession,
   cloudErrorMessage,
+  codexAppServerManager,
   dispatchRemoteCommand,
   durangoClient,
   durangoIpcError,

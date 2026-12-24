@@ -1034,6 +1034,81 @@ try {
     wave24Reg.release();
   }
 
+  // Headless local-chat subagent spawning (no renderer Driver thread):
+  // spawn_subagent and stop_subagent execute via headlessSubagentRunner instead of failing with "Driver thread not found".
+  let headlessCalls = [];
+  let headlessSubAborted = false;
+  const headlessReg = await registerMcpBridgeForRun({
+    getSender: () => null,
+    threadId: 'chat_web_thread_not_in_code_store',
+    runId: 'cjob_headless_1',
+    projectPath: testRoot,
+    projectId: null,
+    providerId: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    excludeTools: ['request_user_action', 'request_secret', 'project_notes'],
+    headlessSubagentRunner: async (req) => {
+      headlessCalls.push(req);
+      if (req.prompt === 'hang') {
+        await new Promise((resolve) => {
+          req.signal.addEventListener('abort', () => {
+            headlessSubAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        return { ok: false, stopped: true, result: 'aborted' };
+      }
+      return { ok: true, result: `Reviewed by ${req.model} (${req.effort || 'default'})` };
+    },
+  });
+  try {
+    const hList = await postRpc(headlessReg.httpUrl, headlessReg.token, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+      params: {},
+    });
+    const hNames = hList.json.result.tools.map((t) => t.name);
+    assert.ok(hNames.includes('spawn_subagent'));
+    assert.equal(hNames.includes('request_user_action'), false);
+    assert.equal(hNames.includes('project_notes'), false);
+
+    const hSpawn = await postRpc(headlessReg.httpUrl, headlessReg.token, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'spawn_subagent', arguments: { model: 'gemini-4-neon', effort: 'high', prompt: 'Review local chat' } },
+    });
+    assert.equal(hSpawn.status, 200);
+    assert.equal(hSpawn.json.result.isError, false);
+    assert.equal(hSpawn.json.result.content[0].text, 'Reviewed by gemini-4-neon (high)');
+    assert.equal(headlessCalls.length, 1);
+
+    // Stopping a running headless subagent aborts its signal cleanly.
+    const hangPromise = postRpc(headlessReg.httpUrl, headlessReg.token, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'spawn_subagent', arguments: { model: 'gemini-4-neon', title: 'Neon review', prompt: 'hang' } },
+    });
+    for (let i = 0; i < 40 && headlessCalls.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const stopRes = await postRpc(headlessReg.httpUrl, headlessReg.token, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'stop_subagent', arguments: { model: 'neon' } },
+    });
+    assert.equal(stopRes.json.result.isError, false);
+    assert.match(stopRes.json.result.content[0].text, /Stopped gemini-4-neon/);
+    await hangPromise;
+    assert.equal(headlessSubAborted, true);
+  } finally {
+    headlessReg.release();
+  }
+
   console.log('mcp http bridge: ok');
 } catch (error) {
   console.error(error);

@@ -5,7 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv } from './claude-env.js';
 import { createClaudeProcessSpawner } from './claude-process.js';
-import { codexMcpBridgeConfig, codexPersonalizationConfig, codexUtilityPrivacyOptions, foldCodexMcpServers } from './codex-config.js';
+import {
+  codexMcpBridgeConfig,
+  codexPersonalizationConfig,
+  codexUtilityPrivacyOptions,
+  foldCodexMcpServers,
+  isCodexHttpMcpTransportError,
+} from './codex-config.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
 import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError } from './antigravity-driver.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
@@ -127,10 +133,15 @@ const historyFingerprint = (turns) =>
     JSON.stringify(
       turns.map((t) => {
         const value = typeof t.fingerprintContent === 'string' ? t.fingerprintContent : t.content;
-        return [t.role, value.slice(0, 500), value.length];
+        return [t.role, sha256Short(value), value.length];
       })
     )
   );
+
+const removeDirQuietly = (dir) => {
+  if (!dir) return;
+  void fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+};
 
 /**
  * In-memory per-thread session store so consecutive turns on the same Durango
@@ -141,20 +152,25 @@ export const createChatInferenceSessionStore = ({
   maxEntries = SESSION_MAX_ENTRIES,
   now = () => Date.now(),
 } = {}) => {
-  const entries = new Map(); // key -> { harnessSessionId, turnsCount, prefixHash, systemHash, updatedAt }
+  const entries = new Map(); // key -> { harnessSessionId, turnsCount, prefixHash, systemHash, attachmentsDir, updatedAt }
 
   const keyFor = ({ threadId, provider, modelSlug, accessMode }) =>
     `${str(threadId)}::${str(provider)}::${str(modelSlug)}::${str(accessMode)}`;
 
+  const evictEntry = (key, entry) => {
+    entries.delete(key);
+    if (entry?.attachmentsDir) removeDirQuietly(entry.attachmentsDir);
+  };
+
   const prune = () => {
     const cutoff = now() - idleMs;
-    for (const [key, entry] of entries.entries()) {
-      if (entry.updatedAt < cutoff) entries.delete(key);
+    for (const [key, entry] of [...entries.entries()]) {
+      if (entry.updatedAt < cutoff) evictEntry(key, entry);
     }
     while (entries.size > maxEntries) {
       const oldestKey = entries.keys().next().value;
       if (oldestKey === undefined) break;
-      entries.delete(oldestKey);
+      evictEntry(oldestKey, entries.get(oldestKey));
     }
   };
 
@@ -166,7 +182,10 @@ export const createChatInferenceSessionStore = ({
       const saved = entries.get(key);
       if (!saved) return null;
       if (now() - saved.updatedAt >= idleMs) {
-        entries.delete(key);
+        evictEntry(key, saved);
+        return null;
+      }
+      if (saved.systemHash !== sha256Short(systemPrompt)) {
         return null;
       }
       // Require strictly growing conversation whose prefix matches what the kept session saw.
@@ -178,35 +197,45 @@ export const createChatInferenceSessionStore = ({
       return {
         harnessSessionId: saved.harnessSessionId,
         newTurns,
+        attachmentsDir: saved.attachmentsDir ?? null,
       };
     },
-    save({ threadId, provider, modelSlug, accessMode, harnessSessionId, turns, assistantText, systemPrompt }) {
+    save({ threadId, provider, modelSlug, accessMode, harnessSessionId, turns, assistantText, systemPrompt, attachmentsDir = null }) {
       if (!threadId || !harnessSessionId || !Array.isArray(turns)) return;
       prune();
       const completedTurns = assistantText
         ? [...turns, { role: 'assistant', content: assistantText }]
         : [...turns];
       const key = keyFor({ threadId, provider, modelSlug, accessMode });
+      const prev = entries.get(key);
+      if (prev?.attachmentsDir && prev.attachmentsDir !== attachmentsDir) {
+        removeDirQuietly(prev.attachmentsDir);
+      }
       entries.delete(key);
       entries.set(key, {
         harnessSessionId,
         turnsCount: completedTurns.length,
         prefixHash: historyFingerprint(completedTurns),
         systemHash: sha256Short(systemPrompt),
+        attachmentsDir: attachmentsDir || prev?.attachmentsDir || null,
         updatedAt: now(),
       });
     },
     forget({ threadId, provider, modelSlug, accessMode }) {
       if (!threadId) return;
-      entries.delete(keyFor({ threadId, provider, modelSlug, accessMode }));
+      const key = keyFor({ threadId, provider, modelSlug, accessMode });
+      const entry = entries.get(key);
+      if (entry) evictEntry(key, entry);
     },
     forgetProvider(provider) {
-      for (const key of [...entries.keys()]) {
-        if (key.includes(`::${provider}::`)) entries.delete(key);
+      for (const [key, entry] of [...entries.entries()]) {
+        if (key.includes(`::${provider}::`)) evictEntry(key, entry);
       }
     },
     clear() {
-      entries.clear();
+      for (const [key, entry] of [...entries.entries()]) {
+        evictEntry(key, entry);
+      }
     },
   };
 };
@@ -536,22 +565,32 @@ const MAX_CHAT_ATTACHMENTS = 20;
 const MAX_CHAT_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES = 20 * 1024 * 1024;
 
-const materializeChatAttachments = async (messages, attachmentsDir) => {
+const materializeChatAttachments = async (messages, attachmentsDir, { skipNonUserCount = 0 } = {}) => {
   if (!Array.isArray(messages) || !messages.some((m) => Array.isArray(m?.content))) {
-    return messages;
+    return { messages, materializedAny: false };
   }
   let dirReady = false;
   let globalIdx = 0;
   let totalDecodedBytes = 0;
+  let turnIndex = 0;
   const out = [];
   for (const msg of messages) {
-    if (!msg || typeof msg !== 'object' || !Array.isArray(msg.content)) {
+    if (!msg || typeof msg !== 'object') {
       out.push(msg);
       continue;
     }
+    const role = str(msg.role).trim().toLowerCase();
+    const isTurn = role === 'user' || role === 'assistant';
+    const currentTurnIdx = isTurn ? turnIndex++ : -1;
+    if (!Array.isArray(msg.content)) {
+      out.push(msg);
+      continue;
+    }
+    const skipDiskWrite = currentTurnIdx >= 0 && currentTurnIdx < skipNonUserCount;
     const textParts = [];
     const fingerprintParts = [];
     const attachments = [];
+    let msgIdx = 0;
     for (const part of msg.content) {
       if (!part || typeof part !== 'object') continue;
       if (part.type === 'text' && typeof part.text === 'string') {
@@ -562,21 +601,35 @@ const materializeChatAttachments = async (messages, attachmentsDir) => {
         continue;
       }
       if (part.type === 'image_url' || part.type === 'file') {
-        if (globalIdx >= MAX_CHAT_ATTACHMENTS) continue;
         const isImage = part.type === 'image_url';
+        const label = isImage ? 'Attached image' : 'Attached file';
         const parsed = parseBase64DataUrl(isImage ? part.image_url?.url : part.file?.file_data);
         if (!parsed) continue;
+        msgIdx += 1;
+        const sha256 = sha256Short(parsed.base64);
+        const fingerprintFilename = sanitizeAttachmentFilename(isImage ? '' : part.file?.filename, parsed.mimeType, msgIdx);
+        if (skipDiskWrite) {
+          textParts.push(`[${label}: ${fingerprintFilename}]`);
+          fingerprintParts.push(`[${label}: ${fingerprintFilename} (${sha256})]`);
+          continue;
+        }
+        if (globalIdx >= MAX_CHAT_ATTACHMENTS) {
+          textParts.push(`[${label} omitted: turn attachment limit reached]`);
+          fingerprintParts.push(`[${label} omitted (${sha256})]`);
+          continue;
+        }
         const decoded = Buffer.from(parsed.base64, 'base64');
         if (
           decoded.length === 0 ||
           decoded.length > MAX_CHAT_ATTACHMENT_BYTES ||
           totalDecodedBytes + decoded.length > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES
         ) {
+          textParts.push(`[${label} omitted: exceeds attachment size limit]`);
+          fingerprintParts.push(`[${label} omitted (${sha256})]`);
           continue;
         }
         totalDecodedBytes += decoded.length;
         globalIdx += 1;
-        const sha256 = sha256Short(parsed.base64);
         const filename = sanitizeAttachmentFilename(isImage ? '' : part.file?.filename, parsed.mimeType, globalIdx);
         let filePath = null;
         try {
@@ -597,9 +650,8 @@ const materializeChatAttachments = async (messages, attachmentsDir) => {
           sha256,
           filePath,
         });
-        const label = isImage ? 'Attached image' : 'Attached file';
         textParts.push(filePath ? `[${label}: ${filename} (saved at ${filePath})]` : `[${label}: ${filename}]`);
-        fingerprintParts.push(`[${label}: ${filename} (${sha256})]`);
+        fingerprintParts.push(`[${label}: ${fingerprintFilename} (${sha256})]`);
       }
     }
     out.push({
@@ -609,7 +661,7 @@ const materializeChatAttachments = async (messages, attachmentsDir) => {
       attachments,
     });
   }
-  return out;
+  return { messages: out, materializedAny: dirReady };
 };
 
 const collectNativeAttachments = (turnsToInspect) => {
@@ -715,21 +767,44 @@ const formatResumedTurnsPrompt = (newTurns) => {
   return ['Messages since your last reply:', '', lines.join('\n\n')].join('\n');
 };
 
+const MAX_ACTIVITY_STEPS = 24;
+
+const extractConciseToolInput = (raw) => {
+  if (!raw) return undefined;
+  if (typeof raw === 'string') {
+    const clean = raw.replace(/\s+/g, ' ').trim();
+    return clean ? clean.slice(0, 160) : undefined;
+  }
+  if (typeof raw !== 'object') return undefined;
+  for (const key of ['query', 'url', 'command', 'app', 'tool', 'path', 'prompt', 'title', 'model']) {
+    const val = raw[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.replace(/\s+/g, ' ').trim().slice(0, 160);
+    }
+    if (Array.isArray(val) && val.length > 0 && typeof val[0] === 'string') {
+      return val.filter((v) => typeof v === 'string' && v.trim()).join(', ').slice(0, 160) || undefined;
+    }
+  }
+  return undefined;
+};
+
 const createActivityTracker = () => {
   const steps = [];
   const byId = new Map();
   return {
-    start(id, name) {
+    start(id, name, rawInput = undefined) {
       const cleanName = String(name || 'tool').replace(/^mcp__(?:durango_chat|orion)__/, '').slice(0, 80);
       const stepId = String(id || `step_${steps.length + 1}`).slice(0, 80);
+      const input = extractConciseToolInput(rawInput);
       let entry = byId.get(stepId);
       if (!entry) {
-        entry = { id: stepId, name: cleanName, status: 'running' };
+        entry = { id: stepId, name: cleanName, status: 'running', ...(input ? { input } : {}) };
         byId.set(stepId, entry);
         steps.push(entry);
       } else {
         entry.name = cleanName;
         entry.status = 'running';
+        if (input) entry.input = input;
       }
       return this.snapshot();
     },
@@ -745,9 +820,43 @@ const createActivityTracker = () => {
       return this.snapshot();
     },
     snapshot() {
-      return steps.length > 0 ? steps.map((s) => ({ ...s })) : undefined;
+      if (steps.length === 0) return undefined;
+      // Keep the most recent 24 steps (matching server MAX_STEPS = 24) so
+      // long agentic local runs continue showing live running tool steps.
+      const visible = steps.length > MAX_ACTIVITY_STEPS ? steps.slice(-MAX_ACTIVITY_STEPS) : steps;
+      return visible.map((s) => ({ ...s }));
     },
   };
+};
+
+const buildLocalChatEnvironmentHint = ({ timezone, accessMode, onDemandAppNames = [], hasChatBridge = false }) => {
+  const tz = (typeof timezone === 'string' && timezone.trim()) || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  let localDate = '';
+  try {
+    localDate = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    }).format(new Date());
+  } catch {
+    localDate = new Date().toISOString().slice(0, 10);
+  }
+  const lines = [
+    `[Local Durango Chat environment: Today is ${localDate} (${tz}).${hasChatBridge ? ' Use durango_chat.get_current_time if you need the exact current clock time.' : ''}]`,
+  ];
+  if (Array.isArray(onDemandAppNames) && onDemandAppNames.length > 0) {
+    lines.push(
+      `[Connected local apps on orion MCP: ${onDemandAppNames.join(', ')}. Load their schemas on demand with orion.load_tools({ apps: [...] }) and call them with orion.call_app_tool before falling back to browsing.]`
+    );
+  }
+  if (accessMode !== 'read-only') {
+    lines.push(
+      '[Signed-in Chrome is available via orion.browser_open({ url, target: "chrome" }) for web apps that need the user\'s existing browser logins.]'
+    );
+  }
+  return lines.join('\n');
 };
 
 const codexSandboxForAccessMode = (accessMode) => {
@@ -819,6 +928,8 @@ const runClaudeChatTurn = async ({
   accessMode,
   isolatedTextOnly,
   messages,
+  environmentHint = '',
+  attachmentsDir = null,
   threadId,
   sessions,
   orionMcp,
@@ -839,10 +950,11 @@ const runClaudeChatTurn = async ({
   ]);
   if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
 
-  const { systemPrompt, turns, prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+  const { systemPrompt: baseSystemPrompt, turns, prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+  const systemPrompt = [baseSystemPrompt, environmentHint].filter(Boolean).join('\n\n');
   const resumeCandidate =
     !isolatedTextOnly && threadId && sessions
-      ? sessions.lookup({ threadId, provider: 'claude', modelSlug, accessMode, turns, systemPrompt })
+      ? sessions.lookup({ threadId, provider: 'claude', modelSlug, accessMode, turns, systemPrompt: baseSystemPrompt })
       : null;
 
   const executeOnce = async ({ resumeSessionId, promptText, nativeAttachments }) => {
@@ -1030,7 +1142,7 @@ const runClaudeChatTurn = async ({
         // Track tool use blocks for live activity & clean paragraph breaks between pre/post-tool prose.
         const event = message?.type === 'stream_event' ? message.event : message;
         if (event?.type === 'content_block_start' && event?.content_block?.type === 'tool_use') {
-          activity.start(event.content_block.id, event.content_block.name);
+          activity.start(event.content_block.id, event.content_block.name, event.content_block.input);
           if (text.trim()) needBreakBeforeText = true;
           onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
         }
@@ -1161,7 +1273,8 @@ const runClaudeChatTurn = async ({
       harnessSessionId: result.sessionId,
       turns,
       assistantText: result.text,
-      systemPrompt,
+      systemPrompt: baseSystemPrompt,
+      attachmentsDir,
     });
   }
   return result;
@@ -1175,11 +1288,15 @@ const runCodexChatTurn = async ({
   accessMode,
   isolatedTextOnly,
   messages,
+  environmentHint = '',
+  attachmentsDir = null,
   threadId,
   sessions,
   orionMcp,
   chatMcp,
+  runtimeMcpConfig: preloadedMcpConfig = null,
   getMcpRuntimeConfig,
+  acquireCodexAppServer = null,
   signal,
   onProgress,
   spawnProcess,
@@ -1188,17 +1305,20 @@ const runCodexChatTurn = async ({
   turnInactivityTimeoutMs = TURN_INACTIVITY_TIMEOUT_MS,
 }) => {
   if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
-  const { systemPrompt, turns, prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+  const { systemPrompt: baseSystemPrompt, turns, prompt: fullPrompt } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+  const systemPrompt = [baseSystemPrompt, environmentHint].filter(Boolean).join('\n\n');
 
   const resumeCandidate =
     !isolatedTextOnly && threadId && sessions
-      ? sessions.lookup({ threadId, provider: 'codex', modelSlug, accessMode, turns, systemPrompt })
+      ? sessions.lookup({ threadId, provider: 'codex', modelSlug, accessMode, turns, systemPrompt: baseSystemPrompt })
       : null;
 
   const runtimeMcpConfig =
-    !isolatedTextOnly && typeof getMcpRuntimeConfig === 'function'
-      ? await Promise.resolve(getMcpRuntimeConfig({ cwd })).catch(() => ({}))
-      : {};
+    preloadedMcpConfig !== null
+      ? preloadedMcpConfig
+      : !isolatedTextOnly && typeof getMcpRuntimeConfig === 'function'
+        ? await Promise.resolve(getMcpRuntimeConfig({ cwd })).catch(() => ({}))
+        : {};
 
   let text = '';
   let reasoning = '';
@@ -1213,7 +1333,18 @@ const runCodexChatTurn = async ({
   let markPeerClosed;
   const peerClosed = new Promise((resolve) => { markPeerClosed = () => resolve(PEER_CLOSED); });
 
-  const child = spawnProcess(['codex', 'app-server'], { cwd });
+  let appServerLease = null;
+  if (!isolatedTextOnly && !companion && typeof acquireCodexAppServer === 'function') {
+    appServerLease = await Promise.resolve(acquireCodexAppServer()).catch(() => null);
+    if (signal?.aborted) {
+      appServerLease?.release?.();
+      return classifyChatInferenceError(null, { aborted: true });
+    }
+  }
+  const child =
+    appServerLease?.persistent && appServerLease.child
+      ? appServerLease.child
+      : spawnProcess(['codex', 'app-server'], { cwd });
   const peer = createJsonRpcPeer(child, {
     onRequest: (message) => {
       inactivityTouch();
@@ -1249,7 +1380,7 @@ const runCodexChatTurn = async ({
           }
           if (itemType === 'mcpToolCall' || itemType === 'commandExecution' || itemType === 'fileChange' || itemType === 'webSearch') {
             const label = item.tool || item.toolName || item.name || itemType;
-            activity.start(item.id || `${itemType}_${Date.now()}`, label);
+            activity.start(item.id || `${itemType}_${Date.now()}`, label, item.arguments ?? item.input ?? item.command ?? item.query);
             if (text.trim()) needBreakBeforeText = true;
             onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
           }
@@ -1376,54 +1507,61 @@ const runCodexChatTurn = async ({
       );
     }
 
-    const threadConfig = isolatedTextOnly
-      ? {
-          ...(modelSlug ? { model: modelSlug } : {}),
-          ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
-          model_reasoning_summary: companion ? 'none' : 'detailed',
-          ...(companion
-            ? {
-                web_search: 'disabled',
-                project_doc_max_bytes: 0,
-                'features.shell_tool': false,
-                'features.unified_exec': false,
-                'features.view_image': false,
-                'features.apps': false,
-                'features.multi_agent': false,
-                'features.hooks': false,
-                'features.plugin_hooks': false,
-                'features.plugins': false,
-                'features.js_repl': false,
-                'features.code_mode': false,
-                'features.remote_plugin': false,
+    const buildThreadConfig = (forceStdio = false) =>
+      isolatedTextOnly
+        ? {
+            ...(modelSlug ? { model: modelSlug } : {}),
+            ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
+            model_reasoning_summary: companion ? 'none' : 'detailed',
+            ...(companion
+              ? {
+                  web_search: 'disabled',
+                  project_doc_max_bytes: 0,
+                  'features.shell_tool': false,
+                  'features.unified_exec': false,
+                  'features.view_image': false,
+                  'features.apps': false,
+                  'features.multi_agent': false,
+                  'features.hooks': false,
+                  'features.plugin_hooks': false,
+                  'features.plugins': false,
+                  'features.js_repl': false,
+                  'features.code_mode': false,
+                  'features.remote_plugin': false,
+                }
+              : {}),
+            ...codexPersonalizationConfig(codexUtilityPrivacyOptions),
+            tools: { web_search: false },
+            mcp_servers: companion ? companionMcpServers : {},
+          }
+        : mergeDottedMcpServers({
+            ...(runtimeMcpConfig && typeof runtimeMcpConfig === 'object' ? runtimeMcpConfig : {}),
+            ...(modelSlug ? { model: modelSlug } : {}),
+            ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
+            model_reasoning_summary: 'detailed',
+            tools: { web_search: true },
+            ...codexMcpBridgeConfig('orion', forceStdio && orionMcp ? { ...orionMcp, httpUrl: undefined } : orionMcp, {
+              toolTimeoutSec: 3600,
+              defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
+            }),
+            ...codexMcpBridgeConfig(
+              chatMcp?.name || 'durango_chat',
+              forceStdio && chatMcp ? { ...chatMcp, httpUrl: undefined } : chatMcp,
+              {
+                toolTimeoutSec: 3600,
+                defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
               }
-            : {}),
-          ...codexPersonalizationConfig(codexUtilityPrivacyOptions),
-          tools: { web_search: false },
-          mcp_servers: companion ? companionMcpServers : {},
-        }
-      : mergeDottedMcpServers({
-          ...(runtimeMcpConfig && typeof runtimeMcpConfig === 'object' ? runtimeMcpConfig : {}),
-          ...(modelSlug ? { model: modelSlug } : {}),
-          ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
-          model_reasoning_summary: 'detailed',
-          tools: { web_search: true },
-          ...codexMcpBridgeConfig('orion', orionMcp, {
-            toolTimeoutSec: 3600,
-            defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
-          }),
-          ...codexMcpBridgeConfig(chatMcp?.name || 'durango_chat', chatMcp, {
-            toolTimeoutSec: 3600,
-            defaultEnv: { ELECTRON_RUN_AS_NODE: '1' },
-          }),
-        });
+            ),
+          });
+    const chatServerName = chatMcp?.name || 'durango_chat';
+    let threadConfig = buildThreadConfig(false);
 
     const sandbox = isolatedTextOnly ? 'read-only' : codexSandboxForAccessMode(accessMode);
     let promptToSend = fullPrompt;
     let resumed = false;
 
     if (resumeCandidate) {
-      const resumeRes = await peer.request(
+      let resumeRes = await peer.request(
         'thread/resume',
         {
           threadId: resumeCandidate.harnessSessionId,
@@ -1436,6 +1574,26 @@ const runCodexChatTurn = async ({
         },
         { timeoutMs: handshakeTimeoutMs }
       );
+      if (
+        resumeRes.error &&
+        !isolatedTextOnly &&
+        isCodexHttpMcpTransportError(resumeRes.error, ['orion', chatServerName])
+      ) {
+        threadConfig = buildThreadConfig(true);
+        resumeRes = await peer.request(
+          'thread/resume',
+          {
+            threadId: resumeCandidate.harnessSessionId,
+            cwd,
+            ...(modelSlug ? { model: modelSlug } : {}),
+            sandbox,
+            approvalPolicy: 'never',
+            config: threadConfig,
+            ...(systemPrompt ? { developerInstructions: systemPrompt } : {}),
+          },
+          { timeoutMs: handshakeTimeoutMs }
+        );
+      }
       if (!resumeRes.error && typeof (resumeRes.result?.thread?.id ?? resumeCandidate.harnessSessionId) === 'string') {
         codexThreadId = resumeRes.result?.thread?.id ?? resumeCandidate.harnessSessionId;
         promptToSend = formatResumedTurnsPrompt(resumeCandidate.newTurns);
@@ -1446,7 +1604,7 @@ const runCodexChatTurn = async ({
     }
 
     if (!resumed) {
-      const threadRes = await peer.request(
+      let threadRes = await peer.request(
         'thread/start',
         {
           cwd,
@@ -1460,6 +1618,27 @@ const runCodexChatTurn = async ({
         },
         { timeoutMs: handshakeTimeoutMs }
       );
+      if (
+        threadRes.error &&
+        !isolatedTextOnly &&
+        isCodexHttpMcpTransportError(threadRes.error, ['orion', chatServerName])
+      ) {
+        threadConfig = buildThreadConfig(true);
+        threadRes = await peer.request(
+          'thread/start',
+          {
+            cwd,
+            ephemeral: isolatedTextOnly || !threadId,
+            ...(companion ? { modelProvider: 'openai' } : {}),
+            ...(modelSlug ? { model: modelSlug } : {}),
+            sandbox,
+            approvalPolicy: 'never',
+            config: threadConfig,
+            ...(systemPrompt ? { developerInstructions: systemPrompt } : {}),
+          },
+          { timeoutMs: handshakeTimeoutMs }
+        );
+      }
       if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
       codexThreadId = threadRes.result?.thread?.id ?? null;
       if (threadRes.error || typeof codexThreadId !== 'string') {
@@ -1468,6 +1647,7 @@ const runCodexChatTurn = async ({
         );
       }
     }
+    if (codexThreadId) appServerLease?.rememberSession?.(codexThreadId);
 
     const request = companion ? await Promise.race([companion.readInput(), peerClosed]) : { prompt: promptToSend };
     if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
@@ -1537,7 +1717,8 @@ const runCodexChatTurn = async ({
         harnessSessionId: codexThreadId,
         turns,
         assistantText: text,
-        systemPrompt,
+        systemPrompt: baseSystemPrompt,
+        attachmentsDir,
       });
     }
     const finalActivity = activity.finishAllRunning();
@@ -1553,6 +1734,7 @@ const runCodexChatTurn = async ({
     inactivityTouch = () => {};
     signal?.removeEventListener?.('abort', onAbort);
     peer.close();
+    appServerLease?.release?.();
   }
 };
 
@@ -1567,6 +1749,8 @@ const runAcpChatTurn = async ({
   accessMode,
   isolatedTextOnly,
   messages,
+  environmentHint = '',
+  attachmentsDir = null,
   threadId,
   sessions,
   orionMcp,
@@ -1641,7 +1825,7 @@ const runAcpChatTurn = async ({
           peer.close();
           return;
         }
-        activity.start(update.toolCallId, update.title || update.name || 'tool');
+        activity.start(update.toolCallId, update.title || update.name || 'tool', update.rawInput ?? update.input);
         if (text.trim()) needBreakBeforeText = true;
         onProgress?.({ text, ...(reasoning ? { reasoning } : {}), activity: activity.snapshot() });
         return;
@@ -1731,7 +1915,8 @@ const runAcpChatTurn = async ({
     }
 
     const caps = init.result?.agentCapabilities ?? {};
-    const { systemPrompt, turns } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+    const { systemPrompt: baseSystemPrompt, turns } = formatIsolatedChatPrompt(messages, { includeSystem: false });
+    const systemPrompt = [baseSystemPrompt, environmentHint].filter(Boolean).join('\n\n');
     const nativeInstructions =
       provider === 'antigravity' &&
       caps._meta?.antigravity?.systemPrompt?.append === true &&
@@ -1741,7 +1926,7 @@ const runAcpChatTurn = async ({
 
     const resumeCandidate =
       !isolatedTextOnly && provider === 'antigravity' && threadId && sessions && caps.loadSession === true
-        ? sessions.lookup({ threadId, provider, modelSlug, accessMode, turns, systemPrompt })
+        ? sessions.lookup({ threadId, provider, modelSlug, accessMode, turns, systemPrompt: baseSystemPrompt })
         : null;
 
     let resumed = false;
@@ -1826,7 +2011,10 @@ const runAcpChatTurn = async ({
     }
     if (companion && !request) return subscriptionRequired('Antigravity');
     const { prompt: fullPrompt } = formatIsolatedChatPrompt(
-      request ? [...messages, { role: 'user', content: request.prompt }] : messages,
+      [
+        ...(environmentHint && !nativeInstructions ? [{ role: 'system', content: environmentHint }] : []),
+        ...(request ? [...messages, { role: 'user', content: request.prompt }] : messages),
+      ],
       { includeSystem: !nativeInstructions }
     );
     const promptToSend = resumed ? formatResumedTurnsPrompt(resumeCandidate.newTurns) : fullPrompt;
@@ -1896,7 +2084,8 @@ const runAcpChatTurn = async ({
         harnessSessionId: sessionId,
         turns,
         assistantText: text,
-        systemPrompt,
+        systemPrompt: baseSystemPrompt,
+        attachmentsDir,
       });
     }
 
@@ -1924,6 +2113,7 @@ const runMuseChatTurn = async ({
   accessMode,
   isolatedTextOnly,
   messages,
+  environmentHint = '',
   orionMcp,
   chatMcp,
   signal,
@@ -1934,7 +2124,10 @@ const runMuseChatTurn = async ({
 }) => {
   if (signal?.aborted) return classifyChatInferenceError(null, { aborted: true });
 
-  const { prompt } = formatIsolatedChatPrompt(messages, { includeSystem: true });
+  const { prompt } = formatIsolatedChatPrompt(
+    environmentHint ? [{ role: 'system', content: environmentHint }, ...messages] : messages,
+    { includeSystem: true }
+  );
   const promptFile = path.join(scratchDir, 'prompt.txt');
   await fs.writeFile(promptFile, prompt, { mode: 0o600 });
 
@@ -2136,6 +2329,7 @@ export const runChatInferenceTurn = async ({
   messages = [],
   tools = [],
   threadId = null,
+  timezone = null,
   accessMode = DEFAULT_CHAT_INFERENCE_ACCESS_MODE,
   isolatedTextOnly = false,
   memoryDisabled = false,
@@ -2146,6 +2340,7 @@ export const runChatInferenceTurn = async ({
   registerChatTools = null,
   getMcpRuntimeConfig = null,
   getClaudeMcpServers = null,
+  acquireCodexAppServer = null,
   signal,
   onProgress,
   loadClaudeSdk,
@@ -2177,10 +2372,12 @@ export const runChatInferenceTurn = async ({
   let orionMcp = null;
   let chatMcp = null;
   let userMcpServers = {};
+  let preloadedCodexMcpConfig = null;
+  let ownedSessionAttachmentsDir = null;
+  let keepSessionAttachmentsDir = false;
 
   try {
     const modelSlug = normalizeModelSlugForProvider(providerId, modelId);
-    const preparedMessages = await materializeChatAttachments(messages, path.join(scratchDir, 'attachments'));
 
     if (!effectiveIsolated) {
       const hasChatBridge =
@@ -2189,7 +2386,7 @@ export const runChatInferenceTurn = async ({
         tools.length > 0 &&
         typeof callServerTool === 'function';
       const excludeOrionTools = hasChatBridge ? overlappingOrionToolsForChat(tools) : [];
-      const [orionRes, chatRes, claudeServers] = await Promise.all([
+      const [orionRes, chatRes, claudeServers, codexRuntimeMcp] = await Promise.all([
         typeof registerOrionMcp === 'function'
           ? Promise.resolve(
               registerOrionMcp({
@@ -2215,12 +2412,67 @@ export const runChatInferenceTurn = async ({
         providerId === 'claude' && typeof getClaudeMcpServers === 'function'
           ? Promise.resolve(getClaudeMcpServers({ cwd, signal })).catch(() => ({}))
           : Promise.resolve({}),
+        providerId === 'codex' && typeof getMcpRuntimeConfig === 'function'
+          ? Promise.resolve(getMcpRuntimeConfig({ cwd })).catch(() => ({}))
+          : Promise.resolve(null),
       ]);
       orionMcp = orionRes;
       chatMcp = chatRes;
       userMcpServers = claudeServers || {};
+      preloadedCodexMcpConfig = codexRuntimeMcp;
     }
 
+    const environmentHint = !effectiveIsolated
+      ? buildLocalChatEnvironmentHint({
+          timezone,
+          accessMode: effectiveAccessMode,
+          onDemandAppNames: orionMcp?.onDemandAppNames ?? [],
+          hasChatBridge: Boolean(chatMcp),
+        })
+      : '';
+
+    // Check if an existing warm session matches before materializing attachments so
+    // (a) prior turns' attachments aren't redundantly re-decoded on follow-ups, and
+    // (b) Turn 1's scratch files remain readable across Turn 2+ until session eviction.
+    let attachmentsDir = path.join(scratchDir, 'attachments');
+    let skipNonUserCount = 0;
+    const canPersistAttachments = !effectiveIsolated && Boolean(threadId && sessions) && providerId !== 'muse';
+    if (canPersistAttachments) {
+      const probe = formatIsolatedChatPrompt(messages, { includeSystem: false });
+      const existingWarm = sessions.lookup({
+        threadId,
+        provider: providerId,
+        modelSlug,
+        accessMode: effectiveAccessMode,
+        turns: probe.turns,
+        systemPrompt: probe.systemPrompt,
+      });
+      if (existingWarm) {
+        skipNonUserCount = probe.turns.length - existingWarm.newTurns.length;
+        if (existingWarm.attachmentsDir) {
+          attachmentsDir = existingWarm.attachmentsDir;
+          keepSessionAttachmentsDir = true;
+        }
+      }
+      if (!keepSessionAttachmentsDir && Array.isArray(messages) && messages.some((m) => Array.isArray(m?.content))) {
+        ownedSessionAttachmentsDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'durango-chat-att-'));
+        attachmentsDir = ownedSessionAttachmentsDir;
+      }
+    }
+
+    const { messages: preparedMessages, materializedAny } = await materializeChatAttachments(
+      messages,
+      attachmentsDir,
+      { skipNonUserCount }
+    );
+    const sessionAttachmentsDir =
+      keepSessionAttachmentsDir
+        ? attachmentsDir
+        : ownedSessionAttachmentsDir && materializedAny
+          ? ownedSessionAttachmentsDir
+          : null;
+
+    let result;
     if (providerId === 'claude') {
       if (typeof loadClaudeSdk !== 'function') {
         return {
@@ -2229,7 +2481,7 @@ export const runChatInferenceTurn = async ({
           errorMessage: 'Claude Code SDK loader is unavailable on this computer.',
         };
       }
-      return await runClaudeChatTurn({
+      result = await runClaudeChatTurn({
         companion,
         cwd,
         modelSlug,
@@ -2237,6 +2489,8 @@ export const runChatInferenceTurn = async ({
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
         messages: preparedMessages,
+        environmentHint,
+        attachmentsDir: sessionAttachmentsDir,
         threadId,
         sessions,
         orionMcp,
@@ -2250,18 +2504,14 @@ export const runChatInferenceTurn = async ({
         handshakeTimeoutMs,
         turnInactivityTimeoutMs,
       });
-    }
-
-    if (typeof spawnProcess !== 'function') {
+    } else if (typeof spawnProcess !== 'function') {
       return {
         ok: false,
         errorCode: 'machine_provider_disabled',
         errorMessage: `Process spawner is unavailable for ${providerId}.`,
       };
-    }
-
-    if (providerId === 'codex') {
-      return await runCodexChatTurn({
+    } else if (providerId === 'codex') {
+      result = await runCodexChatTurn({
         companion,
         cwd,
         modelSlug,
@@ -2269,11 +2519,15 @@ export const runChatInferenceTurn = async ({
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
         messages: preparedMessages,
+        environmentHint,
+        attachmentsDir: sessionAttachmentsDir,
         threadId,
         sessions,
         orionMcp,
         chatMcp,
+        runtimeMcpConfig: preloadedCodexMcpConfig,
         getMcpRuntimeConfig,
+        acquireCodexAppServer,
         signal,
         onProgress,
         spawnProcess,
@@ -2281,9 +2535,7 @@ export const runChatInferenceTurn = async ({
         handshakeTimeoutMs,
         turnInactivityTimeoutMs,
       });
-    }
-
-    if (providerId === 'antigravity' || providerId === 'grok') {
+    } else if (providerId === 'antigravity' || providerId === 'grok') {
       let wireModelId = modelSlug;
       let thoughtLevelValue = reasoningEffort;
       if (providerId === 'antigravity' && typeof resolveAntigravityModel === 'function') {
@@ -2291,7 +2543,7 @@ export const runChatInferenceTurn = async ({
         if (resolved?.wireModelId) wireModelId = resolved.wireModelId;
         if (resolved?.thoughtLevelValue) thoughtLevelValue = resolved.thoughtLevelValue;
       }
-      return await runAcpChatTurn({
+      result = await runAcpChatTurn({
         companion,
         provider: providerId,
         cwd,
@@ -2302,6 +2554,8 @@ export const runChatInferenceTurn = async ({
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
         messages: preparedMessages,
+        environmentHint,
+        attachmentsDir: sessionAttachmentsDir,
         threadId,
         sessions,
         orionMcp,
@@ -2314,10 +2568,8 @@ export const runChatInferenceTurn = async ({
         turnInactivityTimeoutMs,
         minAntigravityVersion,
       });
-    }
-
-    if (providerId === 'muse') {
-      return await runMuseChatTurn({
+    } else if (providerId === 'muse') {
+      result = await runMuseChatTurn({
         cwd,
         scratchDir,
         modelSlug,
@@ -2325,6 +2577,7 @@ export const runChatInferenceTurn = async ({
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
         messages: preparedMessages,
+        environmentHint,
         orionMcp,
         chatMcp,
         signal,
@@ -2333,13 +2586,18 @@ export const runChatInferenceTurn = async ({
         museAuthPath,
         env,
       });
+    } else {
+      return {
+        ok: false,
+        errorCode: 'machine_provider_disabled',
+        errorMessage: `Unsupported local provider "${providerId}".`,
+      };
     }
 
-    return {
-      ok: false,
-      errorCode: 'machine_provider_disabled',
-      errorMessage: `Unsupported local provider "${providerId}".`,
-    };
+    if (result?.ok && sessionAttachmentsDir && ownedSessionAttachmentsDir === sessionAttachmentsDir) {
+      keepSessionAttachmentsDir = true;
+    }
+    return result;
   } catch (error) {
     return classifyChatInferenceError(error, { aborted: signal?.aborted === true });
   } finally {
@@ -2350,6 +2608,9 @@ export const runChatInferenceTurn = async ({
       chatMcp?.release?.();
     } catch {}
     await fs.rm(scratchDir, { recursive: true, force: true }).catch(() => {});
+    if (ownedSessionAttachmentsDir && !keepSessionAttachmentsDir) {
+      await fs.rm(ownedSessionAttachmentsDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 };
 

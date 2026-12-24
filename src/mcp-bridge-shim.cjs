@@ -881,11 +881,19 @@ const createOrionMcpBridgeHandler = ({
     if (!hasId) return null;
     if (method === 'initialize') {
       const requested = message.params?.protocolVersion;
+      const chatInstructions =
+        describeServer && resolvedServerName === 'durango_chat'
+          ? 'Durango Chat server tools: current time, saved memory, Durango notes, past chat search, Library assets, connected apps, and inline Rich UI cards (charts, tables, timelines, HTML widgets).'
+          : null;
       return reply(message.id, {
         protocolVersion: typeof requested === 'string' && requested ? requested : '2024-11-05',
         capabilities: { tools: supportsListChanged ? { listChanged: true } : {} },
         serverInfo: { name: resolvedServerName, version: '1.0.0' },
-        ...(describeServer && !botTools ? { instructions: serverInstructions([...tools, ...(await loadExtraTools())]) } : {}),
+        ...(describeServer && !botTools
+          ? { instructions: serverInstructions([...tools, ...(await loadExtraTools())]) }
+          : chatInstructions
+            ? { instructions: chatInstructions }
+            : {}),
       });
     }
     if (method === 'tools/list') {

@@ -623,6 +623,69 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
     if (args.effort !== undefined && typeof args.effort !== 'string') {
       return finish(false, 'spawn_subagent takes an optional string `effort` argument.');
     }
+    if (typeof session.headlessSubagentRunner === 'function') {
+      const spawnId = crypto.randomUUID();
+      const subAbort = new AbortController();
+      const runSignal = combineAbortSignals(subAbort.signal, effectiveSignal);
+      const entry = {
+        id: spawnId,
+        model: args.model.trim(),
+        title: typeof args.title === 'string' ? args.title.trim() : '',
+        abortController: subAbort,
+      };
+      session.headlessSubagents?.set(spawnId, entry);
+      const execute = async () => {
+        try {
+          const outcome = await session.headlessSubagentRunner({
+            spawnId,
+            model: entry.model,
+            prompt: args.prompt.trim(),
+            ...(typeof args.effort === 'string' && args.effort.trim() ? { effort: args.effort.trim() } : {}),
+            ...(entry.title ? { title: entry.title } : {}),
+            ...(typeof args.role === 'string' && args.role.trim() ? { role: args.role.trim() } : {}),
+            cwd: session.projectPath,
+            accessMode: session.accessMode,
+            signal: runSignal,
+          });
+          if (typeof outcome === 'string') return { ok: true, result: outcome };
+          if (outcome && typeof outcome === 'object') {
+            return {
+              ok: outcome.ok !== false,
+              result: String(outcome.result ?? outcome.text ?? ''),
+              stopped: outcome.stopped === true || runSignal?.aborted === true,
+            };
+          }
+          return { ok: true, result: '' };
+        } catch (error) {
+          return {
+            ok: false,
+            stopped: runSignal?.aborted === true,
+            result: error?.message || String(error),
+          };
+        } finally {
+          session.headlessSubagents?.delete(spawnId);
+        }
+      };
+      if (spawnsSubagentsInBackground(session.providerId)) {
+        const bgEntry = backgroundSubagents.start(spawnId, {
+          driverThreadId: session.threadId,
+          childThreadId: spawnId,
+          title: entry.title || entry.model,
+          model: entry.model,
+          getSender: null,
+        });
+        void execute().then((outcome) => {
+          backgroundSubagents.finish(spawnId, {
+            ok: outcome.ok,
+            stopped: outcome.stopped === true,
+            result: subagentOutcomeText(outcome),
+          });
+        });
+        return finish(true, subagentStartedText(bgEntry));
+      }
+      const outcome = await execute();
+      return finish(true, subagentOutcomeText(outcome));
+    }
     const text = await requestSubagentSpawn(session, args, {
       background: spawnsSubagentsInBackground(session.providerId),
       signal: effectiveSignal,
@@ -648,6 +711,39 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
       return finish(
         false,
         'stop_subagent takes optional string `model`/`title` and boolean `all` arguments.'
+      );
+    }
+    if (typeof session.headlessSubagentRunner === 'function') {
+      const running = [...(session.headlessSubagents?.values() ?? [])];
+      if (running.length === 0) return finish(true, 'No subagents are currently running.');
+      const modelFilter = typeof args.model === 'string' ? args.model.trim().toLowerCase() : '';
+      const titleFilter = typeof args.title === 'string' ? args.title.trim().toLowerCase() : '';
+      const matches = running.filter((item) => {
+        if (modelFilter && !item.model.toLowerCase().includes(modelFilter)) return false;
+        if (titleFilter && !item.title.toLowerCase().includes(titleFilter)) return false;
+        return true;
+      });
+      if (matches.length === 0) {
+        return finish(
+          true,
+          `No running subagent matched. Running: ${running.map((item) => `${item.model}${item.title ? ` (${item.title})` : ''}`).join(', ')}.`
+        );
+      }
+      if (matches.length > 1 && args.all !== true) {
+        return finish(
+          true,
+          `Selector matched ${matches.length} running subagents (${matches.map((item) => `${item.model}${item.title ? ` (${item.title})` : ''}`).join(', ')}). Narrow the selector or pass all: true.`
+        );
+      }
+      for (const item of matches) {
+        try {
+          item.abortController.abort(new Error('Subagent stopped by caller.'));
+        } catch {}
+        session.headlessSubagents?.delete(item.id);
+      }
+      return finish(
+        true,
+        `Stopped ${matches.map((item) => `${item.model}${item.title ? ` (${item.title})` : ''}`).join(', ')}.`
       );
     }
     const text = await requestSubagentStop(session, args, {
@@ -1390,6 +1486,7 @@ export const registerMcpBridgeForRun = async ({
   browserMode = 'off',
   memoryDisabled = false,
   excludeTools = [],
+  headlessSubagentRunner = null,
   hopDepth = 0,
   remoteOriginChain = [],
   userServers = [],
@@ -1473,6 +1570,8 @@ export const registerMcpBridgeForRun = async ({
       accessMode,
       memoryDisabled: Boolean(memoryDisabled),
       excludeTools: excludedTools,
+      headlessSubagentRunner: typeof headlessSubagentRunner === 'function' ? headlessSubagentRunner : null,
+      headlessSubagents: new Map(),
       browserMode,
       devicesEnabled,
       compactTools,
@@ -1561,6 +1660,12 @@ export const registerMcpBridgeForRun = async ({
         // no out-of-turn MCP call can execute until `rebindTurn()` starts the
         // next turn with a fresh controller.
         session.abortController.abort();
+        for (const sub of session.headlessSubagents.values()) {
+          try {
+            sub.abortController.abort();
+          } catch {}
+        }
+        session.headlessSubagents.clear();
         cancelSecretRequests({ owner: session });
       },
       release: () => {
@@ -1569,6 +1674,13 @@ export const registerMcpBridgeForRun = async ({
         mcpBridgeSessions.delete(token);
         session.httpMcpHandler = null;
         session.abortController.abort();
+        for (const sub of session.headlessSubagents.values()) {
+          try {
+            sub.abortController.abort();
+          } catch {}
+        }
+        session.headlessSubagents.clear();
+        if (session.headlessSubagentRunner) discardSubagentReports([session.threadId]);
         cancelSecretRequests({ owner: session });
         void onDemandMcps.close();
         if (tokenRootCreated) {
@@ -1600,6 +1712,7 @@ export const registerBotToolsBridge = async ({
   userServers = [],
   serverName = BOT_TOOLS_SERVER_NAME,
   compactTools = false,
+  describeServer = false,
 }) => {
   try {
     const [{ shimPath, socketPath }, httpBridge] = await Promise.all([
@@ -1611,11 +1724,13 @@ export const registerBotToolsBridge = async ({
     let tokenRootCreated = false;
     const onDemandMcps = createOnDemandMcps(userServers);
     const useCompact = Boolean(compactTools);
+    const useDescribe = Boolean(describeServer);
     const session = {
       token,
       bot: { tools: Array.isArray(tools) ? tools : [], call },
       serverName,
       compactTools: useCompact,
+      describeServer: useDescribe,
       providerId: serverName === CHAT_TOOLS_SERVER_NAME ? 'chat' : 'bot',
       accessMode: 'full-access',
       onDemandMcps,
@@ -1636,6 +1751,7 @@ export const registerBotToolsBridge = async ({
         token,
         '--bot-tools',
         ...(useCompact ? ['--compact-tools'] : []),
+        ...(useDescribe ? ['--instructions'] : []),
         ...(serverName !== BOT_TOOLS_SERVER_NAME ? ['--server-name', serverName] : []),
       ],
       env: { ELECTRON_RUN_AS_NODE: '1' },

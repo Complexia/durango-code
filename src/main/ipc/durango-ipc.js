@@ -42,7 +42,7 @@ import { killAgentChild } from '../run-registry.js';
 import { execFileAsync, shellPathSyncPromise, spawnSpecForArgv, withLoginShellEnv } from '../shell-env.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
 import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js';
-import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
+import { readCachedCodexConfigured, withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
 import { sendToAllWindows, getAppWindows } from '../events.js';
 import { externalWebUrl } from '../linked-navigation.js';
 import { canControlRemoteMachines, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, remoteUserAction, setRemoteThreadState, stopRemoteTurn, steerRemoteTurn } from '../remote-control.js';
@@ -58,6 +58,7 @@ export function registerDurangoIpc({
   isBuildWindow,
   clearAccountSession,
   cloudErrorMessage,
+  codexAppServerManager = null,
   dispatchRemoteCommand,
   durangoClient,
   durangoIpcError,
@@ -1112,6 +1113,121 @@ export function registerDurangoIpc({
       turnInactivityTimeoutMs: 20_000,
     });
   };
+  const NON_CHAT_ORION_TOOLS = Object.freeze([
+    'request_user_action',
+    'resolve_user_action',
+    'request_secret',
+    'project_notes',
+    'read_project_file',
+  ]);
+  const SUBAGENT_ORION_TOOLS = Object.freeze(['spawn_subagent', 'stop_subagent', 'wait_subagents']);
+  const cachedCodexMcpRuntimeConfig = ({ cwd }) =>
+    readMcpRuntimeConfig({
+      cwd,
+      shellCwd: os.homedir(),
+      configArgs: [],
+      readConfigured: readCachedCodexConfigured,
+    }).catch(() => ({}));
+  const acquireWarmCodexAppServer = () => codexAppServerManager?.acquire?.() ?? null;
+
+  const runHeadlessChatSubagent = async ({
+    spawnId,
+    model: requestedModel,
+    prompt,
+    effort,
+    cwd,
+    accessMode,
+    memoryDisabled = false,
+    signal,
+  }) => {
+    const models = (await getAgentModels().catch(() => [])).filter(
+      (candidate) => candidate && candidate.id !== 'claude:claude-code-cli' && CHAT_INFERENCE_PROVIDERS.includes(candidate.providerId)
+    );
+    const wanted = String(requestedModel ?? '').trim();
+    const wantedLower = wanted.toLowerCase();
+    const matched =
+      models.find((m) => m.id === wanted) ??
+      models.find((m) => String(m.slug ?? '').toLowerCase() === wantedLower) ??
+      models.find((m) => String(m.label ?? '').toLowerCase() === wantedLower) ??
+      models.find(
+        (m) =>
+          String(m.slug ?? '').toLowerCase().includes(wantedLower) ||
+          String(m.label ?? '').toLowerCase().includes(wantedLower)
+      );
+    if (!matched) {
+      const available = models
+        .slice(0, 10)
+        .map((m) => m.slug || m.id)
+        .join(', ');
+      return { ok: false, result: `Unknown model "${requestedModel}". Available: ${available || 'none'}` };
+    }
+    let resolvedEffort = null;
+    if (effort) {
+      const supported = remoteModelEfforts(matched);
+      const wantedEffort = String(effort).trim().toLowerCase();
+      const foundEffort = supported.find((candidate) => candidate.toLowerCase() === wantedEffort);
+      if (!foundEffort) {
+        return {
+          ok: false,
+          result:
+            supported.length > 0
+              ? `${matched.label || matched.slug} does not support effort "${effort}". Available: ${supported.join(', ')}`
+              : `${matched.label || matched.slug} has no reasoning effort setting; spawn it without \`effort\``,
+        };
+      }
+      resolvedEffort = foundEffort;
+    }
+    const subCwd = cwd || os.homedir();
+    const subUserServers = await resolveBotMcpServers({
+      providerId: matched.providerId,
+      cwd: subCwd,
+      signal,
+    }).catch(() => []);
+    const outcome = await runChatInferenceTurn({
+      provider: matched.providerId,
+      modelId: matched.slug || matched.id,
+      reasoningEffort: resolvedEffort,
+      accessMode,
+      isolatedTextOnly: false,
+      memoryDisabled: Boolean(memoryDisabled),
+      messages: [{ role: 'user', content: prompt }],
+      workDir: subCwd,
+      registerOrionMcp: ({ providerId: subProvider, modelId: subModel, cwd: runCwd, accessMode: subAccess }) =>
+        registerMcpBridgeForRun({
+          getSender: () => getAppWindows()[0]?.webContents ?? null,
+          threadId: `sub_${spawnId}`,
+          runId: `sub_${spawnId}`,
+          projectPath: runCwd,
+          projectId: null,
+          providerId: subProvider,
+          modelId: subModel,
+          accessMode: subAccess,
+          browserMode: subAccess === 'read-only' ? 'off' : 'durango-chrome',
+          memoryDisabled: Boolean(memoryDisabled),
+          excludeTools: [...NON_CHAT_ORION_TOOLS, ...SUBAGENT_ORION_TOOLS],
+          userServers: subUserServers,
+        }),
+      getMcpRuntimeConfig: cachedCodexMcpRuntimeConfig,
+      getClaudeMcpServers: async () => ({}),
+      acquireCodexAppServer: acquireWarmCodexAppServer,
+      signal,
+      loadClaudeSdk,
+      resolveClaudeBinary,
+      spawnProcess: spawnChatInferenceHarness,
+      resolveAntigravityModel: resolveAntigravityChatModel,
+      clientVersion: app.getVersion(),
+      museAuthPath: museAuthFilePath(),
+    });
+    if (outcome?.ok) {
+      return { ok: true, result: outcome.text || '(subagent returned no output)' };
+    }
+    return {
+      ok: false,
+      stopped: outcome?.cancelled === true,
+      result: outcome?.errorMessage || 'Subagent turn failed.',
+    };
+  };
+
   const chatInferenceWorker = createChatInferenceWorker({
     client: durangoClient,
     getMachineId: () => getDurangoDeviceId(),
@@ -1131,6 +1247,7 @@ export function registerDurangoIpc({
     runTurn: ({
       jobId,
       threadId,
+      timezone,
       provider,
       modelId,
       reasoningEffort,
@@ -1164,6 +1281,7 @@ export function registerDurangoIpc({
         tools,
         messages,
         threadId,
+        timezone,
         workDir: os.homedir(),
         sessions: chatInferenceSessions,
         callServerTool,
@@ -1188,7 +1306,9 @@ export function registerDurangoIpc({
             accessMode: turnAccess,
             browserMode: turnAccess === 'read-only' ? 'off' : 'durango-chrome',
             memoryDisabled: Boolean(turnMemoryDisabled),
-            excludeTools,
+            excludeTools: [...new Set([...(excludeTools ?? []), ...NON_CHAT_ORION_TOOLS])],
+            headlessSubagentRunner: (req) =>
+              runHeadlessChatSubagent({ ...req, memoryDisabled: Boolean(turnMemoryDisabled) }),
             userServers,
           });
         },
@@ -1197,12 +1317,14 @@ export function registerDurangoIpc({
             tools: serverTools,
             call,
             serverName: CHAT_TOOLS_SERVER_NAME,
-            compactTools: providerId !== 'claude' && !providerDefersMcpToolsNatively(providerId),
+            compactTools: !providerDefersMcpToolsNatively(providerId),
+            describeServer: providerId === 'codex',
           }),
-        getMcpRuntimeConfig: ({ cwd }) =>
-          readMcpRuntimeConfig({ cwd, shellCwd: os.homedir(), configArgs: [] }).catch(() => ({})),
-        getClaudeMcpServers: async ({ cwd, signal: mcpSignal }) =>
-          claudeOrionMcpServers(await getResolvedUserServers('claude', cwd, mcpSignal)),
+        getMcpRuntimeConfig: cachedCodexMcpRuntimeConfig,
+        // Keep user/Durango MCP servers on-demand through `orion.load_tools`
+        // rather than double-mounting them eagerly at Claude startup.
+        getClaudeMcpServers: async () => ({}),
+        acquireCodexAppServer: acquireWarmCodexAppServer,
         signal,
         onProgress,
         loadClaudeSdk,
@@ -1213,6 +1335,7 @@ export function registerDurangoIpc({
         museAuthPath: museAuthFilePath(),
       });
     },
+    onClearSessions: () => chatInferenceSessions.clear(),
     onStateChange: (state) => sendToAllWindows('durango:chatInferenceState', state),
   });
   onDispatchModelsInvalidated = () => {

@@ -1459,6 +1459,261 @@ const createFakeRpcChild = (handler) => {
   assert.equal(leanRes.ok, true);
   assert.deepEqual([...seenOrionExclude].sort(), ['recall_memory', 'remember', 'search_chats', 'show_html']);
   assert.equal(seenChatProvider, 'claude');
+
+  // describeServer emits concise instructions for durango_chat (used by Codex deferred MCP).
+  const codexChat = createOrionMcpBridgeHandler({
+    botTools: true,
+    serverName: 'durango_chat',
+    compactTools: false,
+    describeServer: true,
+    callOrion: async () => ({ ok: true, text: '', tools: sampleChatTools }),
+  });
+  const codexInit = await codexChat.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  assert.ok(typeof codexInit.result.instructions === 'string' && codexInit.result.instructions.includes('Durango Chat'));
+}
+
+// 17. Worker 409 cancellation (progress & tool), timezone forwarding, reasoning omission, and finish starts_with safety
+{
+  const { DurangoError } = await import('../src/main/durango-client.js');
+  const queued = [];
+  const finishes = [];
+  const progresses = [];
+  let sawTimezone = null;
+  let abortedFromProgress409 = false;
+  let abortedFromTool409 = false;
+
+  const client = {
+    sendChatInferenceHeartbeat: async () => ({ ok: true, now: Date.now(), cancelledJobIds: [] }),
+    reportChatInferenceOffline: async () => ({ ok: true }),
+    claimChatInferenceJob: async () => {
+      if (queued.length > 0) return { job: queued.shift() };
+      await new Promise((r) => setTimeout(r, 25));
+      return { job: null };
+    },
+    reportChatInferenceProgress: async (payload) => {
+      progresses.push(payload);
+      if (payload.jobId === 'job_409_progress') {
+        throw new DurangoError('api', 'Stale lease or sequence.', { status: 409 });
+      }
+      return { ok: true, cancelled: false };
+    },
+    callChatInferenceTool: async (payload) => {
+      if (payload.jobId === 'job_409_tool') {
+        throw new DurangoError('api', 'Stale lease.', { status: 409 });
+      }
+      return { ok: true, result: '{"ok":true}' };
+    },
+    finishChatInferenceJob: async (payload) => {
+      finishes.push(payload);
+      return { ok: true };
+    },
+  };
+
+  const worker = createChatInferenceWorker({
+    client,
+    getMachineId: () => 'mach_409',
+    isSignedIn: async () => true,
+    listModels: async () => [
+      { id: 'codex:gpt-6.3-astra', slug: 'gpt-6.3-astra', label: 'Astra', providerId: 'codex', available: true },
+    ],
+    heartbeatMs: 60_000,
+    progressThrottleMs: 10,
+    finishRetryDelaysMs: [0],
+    runTurn: async ({ jobId, timezone, onProgress, callServerTool, signal }) => {
+      if (jobId === 'job_409_progress') {
+        onProgress({ text: 'Streaming...', reasoning: 'Hidden thoughts' });
+        await waitFor(() => signal.aborted, 500);
+        abortedFromProgress409 = signal.aborted;
+        return { ok: false, cancelled: true };
+      }
+      if (jobId === 'job_409_tool') {
+        await callServerTool('get_current_time', {});
+        abortedFromTool409 = signal.aborted;
+        return { ok: false, cancelled: signal.aborted };
+      }
+      sawTimezone = timezone;
+      onProgress({ text: 'Prefix streamed text', reasoning: 'Long hidden reasoning' });
+      await new Promise((r) => setTimeout(r, 25));
+      // Return a shorter string to verify worker preserves monotonic starts_with(latestText).
+      return { ok: true, text: 'Shorter', reasoning: 'Long hidden reasoning' };
+    },
+  });
+
+  queued.push(
+    {
+      jobId: 'job_409_progress',
+      leaseId: 'l1',
+      provider: 'codex',
+      modelId: 'gpt-6.3-astra',
+      promptPayload: JSON.stringify({ version: 2, messages: [{ role: 'user', content: 'hi' }] }),
+      attempt: 1,
+    },
+    {
+      jobId: 'job_409_tool',
+      leaseId: 'l2',
+      provider: 'codex',
+      modelId: 'gpt-6.3-astra',
+      promptPayload: JSON.stringify({ version: 2, messages: [{ role: 'user', content: 'time?' }] }),
+      attempt: 1,
+    },
+    {
+      jobId: 'job_tz_and_monotonic',
+      leaseId: 'l3',
+      provider: 'codex',
+      modelId: 'gpt-6.3-astra',
+      promptPayload: JSON.stringify({
+        version: 2,
+        timezone: 'Australia/Sydney',
+        messages: [{ role: 'user', content: "What's on for today?" }],
+      }),
+      attempt: 1,
+    }
+  );
+
+  worker.accountChanged(true);
+  worker.configure({ enabled: true, allowedProviders: { codex: true } });
+  await waitFor(() => finishes.length >= 3, 3_000);
+  worker.stop();
+
+  assert.equal(abortedFromProgress409, true);
+  assert.equal(abortedFromTool409, true);
+  assert.equal(sawTimezone, 'Australia/Sydney');
+  const tzProgress = progresses.find((p) => p.jobId === 'job_tz_and_monotonic');
+  assert.equal(tzProgress?.reasoning, undefined, 'unused reasoning must not be uploaded by default');
+  const tzFinish = finishes.find((f) => f.jobId === 'job_tz_and_monotonic');
+  assert.equal(tzFinish.ok, true);
+  assert.equal(tzFinish.text, 'Prefix streamed text');
+  assert.equal(tzFinish.reasoning, undefined);
+}
+
+// 18. Warm Codex app-server reuse, HTTP transport stdio fallback, systemHash invalidation,
+//     persistent warm-session attachments, cap placeholders, and 24-step sliding activity window
+{
+  const sessions = createChatInferenceSessionStore();
+  let spawnCalls = 0;
+  let leaseReleased = 0;
+  let rememberedSession = null;
+  let sawDeveloperInstructions = null;
+  let startAttempts = 0;
+  let fallbackUsedStdio = false;
+  let savedPdfTurn1 = null;
+
+  const makeWarmChild = () =>
+    createFakeRpcChild((msg, send) => {
+      if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+      if (msg.method === 'thread/start') {
+        startAttempts += 1;
+        sawDeveloperInstructions = msg.params.developerInstructions;
+        if (startAttempts === 1) {
+          return send({
+            id: msg.id,
+            error: { code: -32602, message: 'invalid transport for mcp_servers.orion' },
+          });
+        }
+        fallbackUsedStdio = Boolean(msg.params.config?.['mcp_servers.orion.command']);
+        return send({ id: msg.id, result: { thread: { id: 'cx_warm_1' } } });
+      }
+      if (msg.method === 'thread/resume') {
+        return send({ id: msg.id, result: { thread: { id: 'cx_warm_1' } } });
+      }
+      if (msg.method === 'turn/start') {
+        const text = msg.params.input[0]?.text ?? '';
+        const pdfMatch = /saved at ([^)]+notes\.pdf)/.exec(text);
+        if (pdfMatch) savedPdfTurn1 = pdfMatch[1];
+        send({ id: msg.id, result: { turn: { id: 'turn_w1' } } });
+        // Emit 28 tool calls to verify sliding 24-step window preserves the newest steps + input.
+        for (let i = 1; i <= 28; i += 1) {
+          send({
+            method: 'item/started',
+            params: {
+              threadId: 'cx_warm_1',
+              item: { id: `step_${i}`, type: 'mcpToolCall', tool: `tool_${i}`, arguments: { query: `q${i}` } },
+            },
+          });
+          send({
+            method: 'item/completed',
+            params: {
+              threadId: 'cx_warm_1',
+              item: { id: `step_${i}`, type: 'mcpToolCall', tool: `tool_${i}`, status: 'completed' },
+            },
+          });
+        }
+        send({ method: 'item/agentMessage/delta', params: { threadId: 'cx_warm_1', delta: 'Warm reply' } });
+        send({ method: 'turn/completed', params: { threadId: 'cx_warm_1', turn: { id: 'turn_w1', status: 'completed' } } });
+      }
+    });
+
+  const turn1 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'warm_thread_1',
+    timezone: 'Australia/Sydney',
+    workDir: '/tmp',
+    sessions,
+    registerOrionMcp: async () => ({
+      name: 'orion',
+      httpUrl: 'http://127.0.0.1:9999/mcp',
+      httpHeaders: [{ name: 'Authorization', value: 'Bearer tok' }],
+      command: 'node',
+      args: ['shim.js'],
+      onDemandAppNames: ['calendar', 'futuremail'],
+      release: () => {},
+    }),
+    acquireCodexAppServer: async () => ({
+      persistent: true,
+      child: makeWarmChild(),
+      rememberSession: (id) => { rememberedSession = id; },
+      release: () => { leaseReleased += 1; },
+    }),
+    spawnProcess: () => {
+      spawnCalls += 1;
+      return makeWarmChild();
+    },
+    messages: [
+      { role: 'system', content: 'Original system prompt' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: "What's on for today?" },
+          { type: 'file', file: { filename: 'notes.pdf', file_data: 'data:application/pdf;base64,JVBERi0xLjQK' } },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(turn1.ok, true);
+  assert.equal(spawnCalls, 0, 'warm codex app-server lease must avoid cold spawn');
+  assert.equal(leaseReleased, 1);
+  assert.equal(rememberedSession, 'cx_warm_1');
+  assert.equal(fallbackUsedStdio, true, 'must retry with stdio on Codex invalid transport error');
+  assert.ok(sawDeveloperInstructions.includes('Australia/Sydney'));
+  assert.ok(sawDeveloperInstructions.includes('calendar, futuremail'));
+  assert.equal(turn1.activity.length, 24);
+  assert.equal(turn1.activity[0].id, 'step_5');
+  assert.equal(turn1.activity[23].id, 'step_28');
+  assert.equal(turn1.activity[23].input, 'q28');
+  assert.ok(savedPdfTurn1 && fs.existsSync(savedPdfTurn1), 'warm-session PDF must stay readable for follow-up turns');
+
+  // Changing systemPrompt invalidates the warm session instead of silently reusing stale instructions.
+  const staleLookup = sessions.lookup({
+    threadId: 'warm_thread_1',
+    provider: 'codex',
+    modelSlug: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    turns: [
+      { role: 'user', content: "What's on for today?" },
+      { role: 'assistant', content: 'Warm reply' },
+      { role: 'user', content: 'Follow up' },
+    ],
+    systemPrompt: 'Edited system prompt',
+  });
+  assert.equal(staleLookup, null);
+
+  // Clearing the session cleans up the persisted attachment scratch directory.
+  sessions.clear();
+  await waitFor(() => !fs.existsSync(savedPdfTurn1), 2_000);
 }
 
 console.log('chat inference worker & harness tests passed');
