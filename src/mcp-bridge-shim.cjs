@@ -792,6 +792,7 @@ const createOrionMcpBridgeHandler = ({
       : botTools
         ? 'durango_bot'
         : 'orion';
+  if (botTools && resolvedServerName !== 'durango_chat') compactTools = false;
   const loaderOptions =
     resolvedServerName === 'durango_chat'
       ? { serverLabel: 'Durango Chat', exampleTool: 'show_chart' }
