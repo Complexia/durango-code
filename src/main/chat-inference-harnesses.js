@@ -123,7 +123,14 @@ export const normalizeChatInferenceSettings = (raw) => {
 const sha256Short = (value) => crypto.createHash('sha256').update(String(value ?? '')).digest('hex').slice(0, 24);
 
 const historyFingerprint = (turns) =>
-  sha256Short(JSON.stringify(turns.map((t) => [t.role, t.content.slice(0, 500), t.content.length])));
+  sha256Short(
+    JSON.stringify(
+      turns.map((t) => {
+        const value = typeof t.fingerprintContent === 'string' ? t.fingerprintContent : t.content;
+        return [t.role, value.slice(0, 500), value.length];
+      })
+    )
+  );
 
 /**
  * In-memory per-thread session store so consecutive turns on the same Durango
@@ -448,6 +455,166 @@ export const normalizeModelSlugForProvider = (provider, modelId) => {
   return raw;
 };
 
+const DATA_URL_RE = /^data:([a-z0-9.+/-]+);base64,([a-zA-Z0-9+/=]+)$/i;
+const NATIVE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MIME_TO_EXT = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/pdf': 'pdf',
+});
+
+const parseBase64DataUrl = (url) => {
+  if (typeof url !== 'string') return null;
+  const match = DATA_URL_RE.exec(url.trim());
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase();
+  const base64 = match[2];
+  return { mimeType, base64, dataUrl: `data:${mimeType};base64,${base64}` };
+};
+
+const sanitizeAttachmentFilename = (rawName, mimeType, index) => {
+  const ext = MIME_TO_EXT[mimeType] || 'bin';
+  const base = path.basename(str(rawName).trim()).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const trimmed = base.replace(/^\.+/, '').slice(0, 120);
+  if (trimmed) return `${index}-${trimmed}`;
+  const prefix = mimeType.startsWith('image/') ? 'image' : 'file';
+  return `${index}-${prefix}.${ext}`;
+};
+
+const extractStructuredMessageContent = (content) => {
+  if (typeof content === 'string') {
+    return { text: content, fingerprintText: content, attachments: [] };
+  }
+  if (!Array.isArray(content)) {
+    return { text: '', fingerprintText: '', attachments: [] };
+  }
+  const textParts = [];
+  const fingerprintParts = [];
+  const attachments = [];
+  let idx = 0;
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      if (part.text.trim()) {
+        textParts.push(part.text);
+        fingerprintParts.push(part.text);
+      }
+      continue;
+    }
+    if (part.type === 'image_url') {
+      const parsed = parseBase64DataUrl(part.image_url?.url);
+      if (!parsed) continue;
+      idx += 1;
+      const sha256 = sha256Short(parsed.base64);
+      const filename = sanitizeAttachmentFilename('', parsed.mimeType, idx);
+      attachments.push({ kind: 'image', ...parsed, filename, sha256, filePath: null });
+      textParts.push(`[Attached image: ${filename}]`);
+      fingerprintParts.push(`[Attached image: ${filename} (${sha256})]`);
+      continue;
+    }
+    if (part.type === 'file') {
+      const parsed = parseBase64DataUrl(part.file?.file_data);
+      if (!parsed) continue;
+      idx += 1;
+      const sha256 = sha256Short(parsed.base64);
+      const filename = sanitizeAttachmentFilename(part.file?.filename, parsed.mimeType, idx);
+      attachments.push({ kind: 'file', ...parsed, filename, sha256, filePath: null });
+      textParts.push(`[Attached file: ${filename}]`);
+      fingerprintParts.push(`[Attached file: ${filename} (${sha256})]`);
+    }
+  }
+  return {
+    text: textParts.join('\n\n'),
+    fingerprintText: fingerprintParts.join('\n\n'),
+    attachments,
+  };
+};
+
+const materializeChatAttachments = async (messages, attachmentsDir) => {
+  if (!Array.isArray(messages) || !messages.some((m) => Array.isArray(m?.content))) {
+    return messages;
+  }
+  let dirReady = false;
+  let globalIdx = 0;
+  const out = [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object' || !Array.isArray(msg.content)) {
+      out.push(msg);
+      continue;
+    }
+    const textParts = [];
+    const fingerprintParts = [];
+    const attachments = [];
+    for (const part of msg.content) {
+      if (!part || typeof part !== 'object') continue;
+      if (part.type === 'text' && typeof part.text === 'string') {
+        if (part.text.trim()) {
+          textParts.push(part.text);
+          fingerprintParts.push(part.text);
+        }
+        continue;
+      }
+      if (part.type === 'image_url' || part.type === 'file') {
+        const isImage = part.type === 'image_url';
+        const parsed = parseBase64DataUrl(isImage ? part.image_url?.url : part.file?.file_data);
+        if (!parsed) continue;
+        globalIdx += 1;
+        const sha256 = sha256Short(parsed.base64);
+        const filename = sanitizeAttachmentFilename(isImage ? '' : part.file?.filename, parsed.mimeType, globalIdx);
+        let filePath = null;
+        try {
+          if (!dirReady) {
+            await fs.mkdir(attachmentsDir, { recursive: true, mode: 0o700 });
+            dirReady = true;
+          }
+          filePath = path.join(attachmentsDir, filename);
+          await fs.writeFile(filePath, Buffer.from(parsed.base64, 'base64'), { mode: 0o600 });
+        } catch {
+          filePath = null;
+        }
+        attachments.push({
+          kind: isImage ? 'image' : 'file',
+          ...parsed,
+          filename,
+          sha256,
+          filePath,
+        });
+        const label = isImage ? 'Attached image' : 'Attached file';
+        textParts.push(filePath ? `[${label}: ${filename} (saved at ${filePath})]` : `[${label}: ${filename}]`);
+        fingerprintParts.push(`[${label}: ${filename} (${sha256})]`);
+      }
+    }
+    out.push({
+      ...msg,
+      content: textParts.join('\n\n'),
+      fingerprintContent: fingerprintParts.join('\n\n'),
+      attachments,
+    });
+  }
+  return out;
+};
+
+const collectNativeAttachments = (turnsToInspect) => {
+  const images = [];
+  const documents = [];
+  if (!Array.isArray(turnsToInspect)) return { images, documents };
+  // Collect attachments from trailing user turn(s) since the previous assistant message.
+  let start = turnsToInspect.length;
+  while (start > 0 && turnsToInspect[start - 1]?.role === 'user') {
+    start -= 1;
+  }
+  for (let i = start; i < turnsToInspect.length; i += 1) {
+    const list = Array.isArray(turnsToInspect[i]?.attachments) ? turnsToInspect[i].attachments : [];
+    for (const att of list) {
+      if (att.kind === 'image' && NATIVE_IMAGE_MIMES.has(att.mimeType)) images.push(att);
+      else if (att.mimeType === 'application/pdf') documents.push(att);
+    }
+  }
+  return { images, documents };
+};
+
 /**
  * Split `messages` (`[{ role: 'system'|'user'|'assistant', content }]`) into
  * `{ systemPrompt, turns, prompt }` for local CLI harnesses.
@@ -459,12 +626,24 @@ export const formatIsolatedChatPrompt = (messages, { includeSystem = false } = {
   for (const msg of list) {
     if (!msg || typeof msg !== 'object') continue;
     const role = str(msg.role).trim().toLowerCase();
-    const content = str(msg.content);
-    if (!content.trim()) continue;
+    const extracted =
+      typeof msg.content === 'string'
+        ? {
+            text: msg.content,
+            fingerprintText: typeof msg.fingerprintContent === 'string' ? msg.fingerprintContent : msg.content,
+            attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+          }
+        : extractStructuredMessageContent(msg.content);
+    if (!extracted.text.trim()) continue;
     if (role === 'system') {
-      systemParts.push(content.trim());
+      systemParts.push(extracted.text.trim());
     } else if (role === 'user' || role === 'assistant') {
-      turns.push({ role, content });
+      turns.push({
+        role,
+        content: extracted.text,
+        ...(extracted.fingerprintText !== extracted.text ? { fingerprintContent: extracted.fingerprintText } : {}),
+        ...(extracted.attachments.length ? { attachments: extracted.attachments } : {}),
+      });
     }
   }
   const systemPrompt = systemParts.join('\n\n');
@@ -650,7 +829,7 @@ const runClaudeChatTurn = async ({
       ? sessions.lookup({ threadId, provider: 'claude', modelSlug, accessMode, turns, systemPrompt })
       : null;
 
-  const executeOnce = async ({ resumeSessionId, promptText }) => {
+  const executeOnce = async ({ resumeSessionId, promptText, nativeAttachments }) => {
     const abortController = new AbortController();
     const onAbort = () => abortController.abort();
     signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -678,6 +857,26 @@ const runClaudeChatTurn = async ({
         content.push({
           type: 'image',
           source: { type: 'base64', media_type: 'image/jpeg', data: request.jpeg },
+        });
+      }
+      yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
+    }
+    const hasNativeAttachments =
+      !companion &&
+      Boolean(nativeAttachments && (nativeAttachments.images.length > 0 || nativeAttachments.documents.length > 0));
+    async function* multimodalInput() {
+      if (signal?.aborted) return;
+      const content = [{ type: 'text', text: promptText }];
+      for (const img of nativeAttachments.images) {
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: img.mimeType, data: img.base64 },
+        });
+      }
+      for (const doc of nativeAttachments.documents) {
+        content.push({
+          type: 'document',
+          source: { type: 'base64', media_type: doc.mimeType, data: doc.base64 },
         });
       }
       yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
@@ -751,7 +950,7 @@ const runClaudeChatTurn = async ({
     };
     try {
       query = sdk.query({
-        prompt: companion ? input() : promptText,
+        prompt: companion ? input() : hasNativeAttachments ? multimodalInput() : promptText,
         options: {
           cwd,
           ...(modelSlug ? { model: modelSlug } : {}),
@@ -919,13 +1118,22 @@ const runClaudeChatTurn = async ({
     result = await executeOnce({
       resumeSessionId: resumeCandidate.harnessSessionId,
       promptText: formatResumedTurnsPrompt(resumeCandidate.newTurns),
+      nativeAttachments: collectNativeAttachments(resumeCandidate.newTurns),
     });
     if (!result.ok && result.resumeFailed && !signal?.aborted) {
       sessions.forget({ threadId, provider: 'claude', modelSlug, accessMode });
-      result = await executeOnce({ resumeSessionId: null, promptText: fullPrompt });
+      result = await executeOnce({
+        resumeSessionId: null,
+        promptText: fullPrompt,
+        nativeAttachments: collectNativeAttachments(turns),
+      });
     }
   } else {
-    result = await executeOnce({ resumeSessionId: null, promptText: fullPrompt });
+    result = await executeOnce({
+      resumeSessionId: null,
+      promptText: fullPrompt,
+      nativeAttachments: collectNativeAttachments(turns),
+    });
   }
 
   if (result.ok && !isolatedTextOnly && threadId && sessions && result.sessionId) {
@@ -1273,6 +1481,9 @@ const runCodexChatTurn = async ({
       turnWaiter = resolve;
     });
 
+    const codexAttachments = !companion
+      ? collectNativeAttachments(resumed && resumeCandidate ? resumeCandidate.newTurns : turns)
+      : { images: [], documents: [] };
     const started = await peer.request(
       'turn/start',
       {
@@ -1281,6 +1492,7 @@ const runCodexChatTurn = async ({
         input: [
           { type: 'text', text: request.prompt },
           ...(request.jpeg ? [{ type: 'image', url: `data:image/jpeg;base64,${request.jpeg}` }] : []),
+          ...codexAttachments.images.map((img) => ({ type: 'image', url: img.dataUrl })),
         ],
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
       },
@@ -1620,12 +1832,18 @@ const runAcpChatTurn = async ({
     inactivityTouch = armInactivity;
     armInactivity();
 
+    const acpAttachments = !companion
+      ? collectNativeAttachments(resumed && resumeCandidate ? resumeCandidate.newTurns : turns)
+      : { images: [], documents: [] };
     const response = await peer.request('session/prompt', {
       sessionId,
       prompt: [
         { type: 'text', text: promptToSend },
         ...(request?.jpeg && caps.promptCapabilities?.image
           ? [{ type: 'image', mimeType: 'image/jpeg', data: request.jpeg }]
+          : []),
+        ...(caps.promptCapabilities?.image
+          ? acpAttachments.images.map((img) => ({ type: 'image', mimeType: img.mimeType, data: img.base64 }))
           : []),
       ],
     });
@@ -1925,6 +2143,7 @@ export const runChatInferenceTurn = async ({
 
   try {
     const modelSlug = normalizeModelSlugForProvider(providerId, modelId);
+    const preparedMessages = await materializeChatAttachments(messages, path.join(scratchDir, 'attachments'));
 
     if (!effectiveIsolated) {
       const [orionRes, chatRes, claudeServers] = await Promise.all([
@@ -1971,7 +2190,7 @@ export const runChatInferenceTurn = async ({
         reasoningEffort,
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
-        messages,
+        messages: preparedMessages,
         threadId,
         sessions,
         orionMcp,
@@ -2003,7 +2222,7 @@ export const runChatInferenceTurn = async ({
         reasoningEffort,
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
-        messages,
+        messages: preparedMessages,
         threadId,
         sessions,
         orionMcp,
@@ -2036,7 +2255,7 @@ export const runChatInferenceTurn = async ({
         thoughtLevelValue,
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
-        messages,
+        messages: preparedMessages,
         threadId,
         sessions,
         orionMcp,
@@ -2059,7 +2278,7 @@ export const runChatInferenceTurn = async ({
         reasoningEffort,
         accessMode: effectiveAccessMode,
         isolatedTextOnly: effectiveIsolated,
-        messages,
+        messages: preparedMessages,
         orionMcp,
         chatMcp,
         signal,

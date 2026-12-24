@@ -1118,4 +1118,148 @@ const createFakeRpcChild = (handler) => {
   assert.equal(bashDeny.behavior, 'deny');
 }
 
+// 14. Multimodal image & PDF attachments pass natively and materialize to disk across harnesses
+{
+  const pngDataUrl = 'data:image/png;base64,iVBORw0KGgo=';
+  const pdfDataUrl = 'data:application/pdf;base64,JVBERi0xLjQK';
+  const multiMessages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Summarize this screenshot and PDF' },
+        { type: 'image_url', image_url: { url: pngDataUrl } },
+        { type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } },
+      ],
+    },
+  ];
+
+  // Claude receives native image + document blocks AND saved file paths.
+  let claudeYielded = null;
+  let savedPathExistedDuringTurn = false;
+  const fakeClaudeSdk = {
+    query: ({ prompt }) => ({
+      async *[Symbol.asyncIterator]() {
+        if (prompt && typeof prompt[Symbol.asyncIterator] === 'function') {
+          for await (const item of prompt) claudeYielded = item;
+        }
+        const textBlock = claudeYielded?.message?.content?.find((b) => b.type === 'text')?.text ?? '';
+        const match = /saved at ([^)]+report\.pdf)/.exec(textBlock);
+        if (match) {
+          const fs = await import('node:fs');
+          savedPathExistedDuringTurn = fs.existsSync(match[1]);
+        }
+        yield { type: 'result', subtype: 'success', is_error: false, result: 'Read both', session_id: 'cl_mm_1' };
+      },
+      close() {},
+    }),
+  };
+  const claudeRes = await runChatInferenceTurn({
+    provider: 'claude',
+    modelId: 'claude-opus-5-5',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'cl_mm_thread',
+    workDir: '/tmp',
+    messages: multiMessages,
+    loadClaudeSdk: async () => fakeClaudeSdk,
+  });
+  assert.equal(claudeRes.ok, true);
+  assert.equal(savedPathExistedDuringTurn, true);
+  const claudeContent = claudeYielded?.message?.content ?? [];
+  assert.ok(claudeContent.some((b) => b.type === 'image' && b.source?.media_type === 'image/png' && b.source?.data === 'iVBORw0KGgo='));
+  assert.ok(claudeContent.some((b) => b.type === 'document' && b.source?.media_type === 'application/pdf' && b.source?.data === 'JVBERi0xLjQK'));
+
+  // Codex receives native image input + materialized PDF path and still resumes warm sessions.
+  const codexSessions = createChatInferenceSessionStore();
+  const codexInputs = [];
+  let codexResumes = 0;
+  const spawnCodexMm = () =>
+    createFakeRpcChild((msg, send) => {
+      if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+      if (msg.method === 'thread/start') return send({ id: msg.id, result: { thread: { id: 'cx_mm_1' } } });
+      if (msg.method === 'thread/resume') {
+        codexResumes += 1;
+        return send({ id: msg.id, result: { thread: { id: 'cx_mm_1' } } });
+      }
+      if (msg.method === 'turn/start') {
+        codexInputs.push(msg.params.input);
+        send({ id: msg.id, result: { turn: { id: 'turn_1' } } });
+        send({ method: 'item/agentMessage/delta', params: { threadId: 'cx_mm_1', delta: 'Codex saw it' } });
+        send({ method: 'turn/completed', params: { threadId: 'cx_mm_1', turn: { id: 'turn_1', status: 'completed' } } });
+      }
+    });
+  const cx1 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'cx_mm_thread',
+    workDir: '/tmp',
+    sessions: codexSessions,
+    messages: multiMessages,
+    spawnProcess: spawnCodexMm,
+  });
+  assert.equal(cx1.ok, true);
+  assert.ok(codexInputs[0].some((p) => p.type === 'image' && p.url === pngDataUrl));
+  assert.ok(codexInputs[0][0].text.includes('report.pdf'));
+  const cx2 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'cx_mm_thread',
+    workDir: '/tmp',
+    sessions: codexSessions,
+    messages: [
+      ...multiMessages,
+      { role: 'assistant', content: 'Codex saw it' },
+      { role: 'user', content: 'Follow up question' },
+    ],
+    spawnProcess: spawnCodexMm,
+  });
+  assert.equal(cx2.ok, true);
+  assert.equal(codexResumes, 1);
+  assert.equal(codexInputs[1].some((p) => p.type === 'image'), false);
+
+  // Antigravity ACP receives native image blocks when capability is advertised.
+  let agyPromptBlocks = null;
+  const spawnAgyMm = () =>
+    createFakeRpcChild((msg, send) => {
+      if (msg.method === 'initialize') {
+        return send({
+          id: msg.id,
+          result: {
+            agentInfo: { version: '99.0.0' },
+            agentCapabilities: { promptCapabilities: { image: true } },
+          },
+        });
+      }
+      if (msg.method === 'session/new') return send({ id: msg.id, result: { sessionId: 'agy_mm_1' } });
+      if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/close') {
+        return send({ id: msg.id, result: {} });
+      }
+      if (msg.method === 'session/prompt') {
+        agyPromptBlocks = msg.params.prompt;
+        send({
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Agy saw it' } } },
+        });
+        send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  const agyRes = await runChatInferenceTurn({
+    provider: 'antigravity',
+    modelId: 'gemini-4-neon',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'agy_mm_thread',
+    workDir: '/tmp',
+    messages: multiMessages,
+    spawnProcess: spawnAgyMm,
+  });
+  assert.equal(agyRes.ok, true);
+  assert.ok(agyPromptBlocks.some((b) => b.type === 'image' && b.mimeType === 'image/png' && b.data === 'iVBORw0KGgo='));
+  assert.ok(agyPromptBlocks[0].text.includes('report.pdf'));
+}
+
 console.log('chat inference worker & harness tests passed');

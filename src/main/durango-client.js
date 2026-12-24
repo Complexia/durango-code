@@ -1136,7 +1136,7 @@ export const createDurangoClient = ({
           input: input ?? {},
         },
         headers: id ? { 'x-durango-machine-id': id } : undefined,
-        timeoutMs: 130_000,
+        timeout: 130_000,
         signal,
         ...(account ? { account, pinAccount: true } : {}),
       });
