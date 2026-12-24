@@ -62,6 +62,9 @@ const parsePromptPayload = (raw) => {
       memoryDisabled: obj.memoryDisabled === true,
       threadId: typeof obj.threadId === 'string' && obj.threadId.trim() ? obj.threadId.trim() : null,
       timezone: typeof obj.timezone === 'string' && obj.timezone.trim() ? obj.timezone.trim() : null,
+      memoryExcerpts: Array.isArray(obj.memoryExcerpts)
+        ? obj.memoryExcerpts.filter((item) => typeof item === 'string' && item.trim())
+        : [],
       tools: Array.isArray(obj.tools) ? obj.tools : [],
       messages: obj.messages,
     };
@@ -77,12 +80,14 @@ const parsePromptPayload = (raw) => {
 
 const isTerminalApiError = (error) =>
   error instanceof DurangoError &&
-  error.code === 'api' &&
-  typeof error.status === 'number' &&
-  error.status >= 400 &&
-  error.status < 500 &&
-  error.status !== 408 &&
-  error.status !== 429;
+  (error.code === 'not_signed_in' ||
+    error.code === 'account_changed' ||
+    (error.code === 'api' &&
+      typeof error.status === 'number' &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.status !== 408 &&
+      error.status !== 429));
 
 export const createChatInferenceWorker = ({
   client,
@@ -367,6 +372,7 @@ export const createChatInferenceWorker = ({
       let latestText = '';
       let latestReasoning = '';
       let latestActivity = null;
+      let latestActivityJson = '';
       let dirty = false;
       let lastSentAt = 0;
       let throttleTimer = null;
@@ -462,8 +468,12 @@ export const createChatInferenceWorker = ({
           changed = true;
         }
         if (Array.isArray(activity) && activity.length > 0) {
-          latestActivity = activity;
-          changed = true;
+          const nextJson = JSON.stringify(activity);
+          if (nextJson !== latestActivityJson) {
+            latestActivityJson = nextJson;
+            latestActivity = activity;
+            changed = true;
+          }
         }
         if (!changed) return;
         dirty = true;
@@ -516,6 +526,7 @@ export const createChatInferenceWorker = ({
           accessMode: settings.accessMode,
           isolatedTextOnly: payload.isolatedTextOnly,
           memoryDisabled: payload.memoryDisabled,
+          memoryExcerpts: payload.memoryExcerpts,
           tools: payload.tools,
           messages: payload.messages,
           callServerTool,

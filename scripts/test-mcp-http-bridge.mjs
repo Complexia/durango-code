@@ -1109,6 +1109,61 @@ try {
     headlessReg.release();
   }
 
+  // Headless Antigravity background subagents must be scoped per runId so an unwinding aborted subagent
+  // from Turn 1 cannot leak into Turn 2 on the same chatThreadId, and spawn_subagent uses headless-accurate copy.
+  let releaseTurn1Sub;
+  const turn1SubGate = new Promise((resolve) => { releaseTurn1Sub = resolve; });
+  const agyTurn1Reg = await registerMcpBridgeForRun({
+    getSender: () => null,
+    threadId: 'shared_chat_thread_agy',
+    runId: 'cjob_agy_turn_1',
+    projectPath: testRoot,
+    projectId: null,
+    providerId: 'antigravity',
+    modelId: 'gemini-4-neon',
+    accessMode: 'full-access',
+    headlessSubagentRunner: async () => {
+      await turn1SubGate;
+      return { ok: false, stopped: true, result: 'turn 1 stopped late' };
+    },
+  });
+  const agySpawnRes = await postRpc(agyTurn1Reg.httpUrl, agyTurn1Reg.token, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'spawn_subagent', arguments: { model: 'gemini-4-neon', prompt: 'slow work' } },
+  });
+  assert.equal(agySpawnRes.json.result.isError, false);
+  assert.match(agySpawnRes.json.result.content[0].text, /uncollected subagents stop when this turn ends/i);
+  assert.equal(agySpawnRes.json.result.content[0].text.includes('automatically resumes with it'), false);
+  // Release Turn 1 while its headless subagent is still unwinding.
+  agyTurn1Reg.release();
+
+  const agyTurn2Reg = await registerMcpBridgeForRun({
+    getSender: () => null,
+    threadId: 'shared_chat_thread_agy',
+    runId: 'cjob_agy_turn_2',
+    projectPath: testRoot,
+    projectId: null,
+    providerId: 'antigravity',
+    modelId: 'gemini-4-neon',
+    accessMode: 'full-access',
+    headlessSubagentRunner: async () => ({ ok: true, result: 'turn 2 ok' }),
+  });
+  try {
+    const waitTurn2 = await postRpc(agyTurn2Reg.httpUrl, agyTurn2Reg.token, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'wait_subagents', arguments: { timeout_seconds: 1 } },
+    });
+    assert.equal(waitTurn2.json.result.isError, false);
+    assert.match(waitTurn2.json.result.content[0].text, /No subagents are waiting/i);
+  } finally {
+    releaseTurn1Sub();
+    agyTurn2Reg.release();
+  }
+
   console.log('mcp http bridge: ok');
 } catch (error) {
   console.error(error);

@@ -52,6 +52,7 @@ import {
 
 import {
   createBackgroundSubagents,
+  headlessSubagentStartedText,
   spawnsSubagentsInBackground,
   subagentStartedText,
   waitSubagentsText,
@@ -667,8 +668,9 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
         }
       };
       if (spawnsSubagentsInBackground(session.providerId)) {
+        const bgKey = session.runId || session.threadId;
         const bgEntry = backgroundSubagents.start(spawnId, {
-          driverThreadId: session.threadId,
+          driverThreadId: bgKey,
           childThreadId: spawnId,
           title: entry.title || entry.model,
           model: entry.model,
@@ -681,7 +683,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
             result: subagentOutcomeText(outcome),
           });
         });
-        return finish(true, subagentStartedText(bgEntry));
+        return finish(true, headlessSubagentStartedText(bgEntry));
       }
       const outcome = await execute();
       return finish(true, subagentOutcomeText(outcome));
@@ -696,7 +698,8 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
     if (args.timeout_seconds !== undefined && typeof args.timeout_seconds !== 'number') {
       return finish(false, 'wait_subagents takes an optional number `timeout_seconds` argument.');
     }
-    const outcome = await backgroundSubagents.wait(session.threadId, {
+    const bgKey = typeof session.headlessSubagentRunner === 'function' ? session.runId || session.threadId : session.threadId;
+    const outcome = await backgroundSubagents.wait(bgKey, {
       timeoutMs: waitSubagentsTimeoutMs(args.timeout_seconds),
       signal: effectiveSignal,
     });
@@ -1666,6 +1669,7 @@ export const registerMcpBridgeForRun = async ({
           } catch {}
         }
         session.headlessSubagents.clear();
+        if (session.headlessSubagentRunner) discardSubagentReports([session.runId || session.threadId]);
         cancelSecretRequests({ owner: session });
       },
       release: () => {
@@ -1680,7 +1684,7 @@ export const registerMcpBridgeForRun = async ({
           } catch {}
         }
         session.headlessSubagents.clear();
-        if (session.headlessSubagentRunner) discardSubagentReports([session.threadId]);
+        if (session.headlessSubagentRunner) discardSubagentReports([session.runId || session.threadId]);
         cancelSecretRequests({ owner: session });
         void onDemandMcps.close();
         if (tokenRootCreated) {

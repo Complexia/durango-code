@@ -43,6 +43,13 @@ export const subagentStartedText = (entry) =>
   'a subagent is still running. Start every subagent you need first, then wait for them together. ' +
   'If your turn ends before a report is collected, your thread automatically resumes with it.';
 
+export const headlessSubagentStartedText = (entry) =>
+  `Started subagent ${describe(entry)} in the background (subthread ${entry.childThreadId}). ` +
+  'It keeps running after this call returns. Do not spawn it again. ' +
+  'Call wait_subagents to collect its report: each call waits up to 2.5 minutes, so call it again while it says ' +
+  'a subagent is still running. Start every subagent you need first, then wait for them together. ' +
+  'Collect all reports with wait_subagents before ending your turn; any uncollected subagents stop when this turn ends.';
+
 export const waitSubagentsText = ({ finished, running }) => {
   if (finished.length === 0 && running.length === 0) {
     return 'No subagents are waiting to be collected: every report from this thread has already been delivered.';

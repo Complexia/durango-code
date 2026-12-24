@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createDurangoClient } from '../src/main/durango-client.js';
 import {
@@ -1714,6 +1715,379 @@ const createFakeRpcChild = (handler) => {
   // Clearing the session cleans up the persisted attachment scratch directory.
   sessions.clear();
   await waitFor(() => !fs.existsSync(savedPdfTurn1), 2_000);
+}
+
+// 19. Review regression suite:
+//     (a) Focused memoryExcerpts preserves prompt framing and warm-session resume across Turn 1 -> Turn 2
+//     (b) Shared attachmentsDir namespaces per-turn files (no Turn 2 overwrite of Turn 1 same-named file)
+//     (c) Warm-session resume fallback re-materializes all turns without deleting active files mid-turn
+//     (d) Grok & sessionId-less Claude multimodal turns do not leak /tmp/durango-chat-att-* directories
+//     (e) Persistent Codex app-server awaits turn/interrupt before closing/releasing lease on abort
+//     (f) Claude UI efforts (ultracode/ultrathink), read-only Orion parity, and assistant tool_use input
+{
+  const sessions = createChatInferenceSessionStore();
+  const pdfA = `data:application/pdf;base64,${Buffer.from('PDF-TURN-1-CONTENT').toString('base64')}`;
+  const pdfB = `data:application/pdf;base64,${Buffer.from('PDF-TURN-2-CONTENT').toString('base64')}`;
+
+  // (a) + (b) Focused memoryExcerpts + per-turn attachment collision avoidance on warm resume
+  const codexPrompts = [];
+  let codexResumeHits = 0;
+  let turn1SavedPath = null;
+  let turn2SavedPath = null;
+  let shouldFailResume = false;
+  let fallbackPromptSeen = null;
+  let fallbackFilesExistedDuringTurn = false;
+
+  const spawnCodexReg = () =>
+    createFakeRpcChild((msg, send) => {
+      if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+      if (msg.method === 'thread/start') return send({ id: msg.id, result: { thread: { id: `cx_reg_${codexPrompts.length + 1}` } } });
+      if (msg.method === 'thread/resume') {
+        if (shouldFailResume) {
+          return send({ id: msg.id, error: { code: -32000, message: 'session expired' } });
+        }
+        codexResumeHits += 1;
+        return send({ id: msg.id, result: { thread: { id: msg.params.threadId } } });
+      }
+      if (msg.method === 'turn/start') {
+        const text = msg.params.input[0]?.text ?? '';
+        codexPrompts.push(text);
+        if (shouldFailResume) {
+          fallbackPromptSeen = text;
+          const allPaths = [...text.matchAll(/saved at ([^)]+notes\.pdf)/g)].map((m) => m[1]);
+          fallbackFilesExistedDuringTurn =
+            allPaths.length === 2 &&
+            allPaths[0] !== allPaths[1] &&
+            allPaths.every((p) => fs.existsSync(p)) &&
+            fs.readFileSync(allPaths[0], 'utf8') === 'PDF-TURN-1-CONTENT' &&
+            fs.readFileSync(allPaths[1], 'utf8') === 'PDF-TURN-2-CONTENT';
+        } else {
+          const match = /saved at ([^)]+notes\.pdf)/.exec(text);
+          if (match) {
+            if (!turn1SavedPath) turn1SavedPath = match[1];
+            else turn2SavedPath = match[1];
+          }
+        }
+        send({ id: msg.id, result: { turn: { id: 'turn_reg' } } });
+        send({ method: 'item/agentMessage/delta', params: { threadId: msg.params.threadId, delta: `Reply ${codexPrompts.length}` } });
+        send({ method: 'turn/completed', params: { threadId: msg.params.threadId, turn: { id: 'turn_reg', status: 'completed' } } });
+      }
+    });
+
+  const regT1 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'reg_thread_1',
+    workDir: '/tmp',
+    sessions,
+    memoryExcerpts: ['Migrated billing pipeline to Postgres.'],
+    messages: [
+      { role: 'system', content: 'Core memory: prefers concise answers.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'First question about billing?' },
+          { type: 'file', file: { filename: 'notes.pdf', file_data: pdfA } },
+        ],
+      },
+    ],
+    spawnProcess: spawnCodexReg,
+  });
+  assert.equal(regT1.ok, true);
+  assert.ok(codexPrompts[0].includes('Saved memory excerpts for reference only.'));
+  assert.ok(
+    codexPrompts[0].indexOf('Saved memory excerpts for reference only.') <
+      codexPrompts[0].indexOf('First question about billing?'),
+    'memory excerpts must precede the actual user question instead of replacing it'
+  );
+  assert.ok(turn1SavedPath && fs.existsSync(turn1SavedPath));
+
+  // Turn 2 with a same-named notes.pdf AND different memoryExcerpts must hit warm resume and not overwrite Turn 1's file.
+  const regT2 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'reg_thread_1',
+    workDir: '/tmp',
+    sessions,
+    memoryExcerpts: ['Follow-up episode excerpt.'],
+    messages: [
+      { role: 'system', content: 'Core memory: prefers concise answers.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'First question about billing?' },
+          { type: 'file', file: { filename: 'notes.pdf', file_data: pdfA } },
+        ],
+      },
+      { role: 'assistant', content: 'Reply 1' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Second question comparing both PDFs?' },
+          { type: 'file', file: { filename: 'notes.pdf', file_data: pdfB } },
+        ],
+      },
+    ],
+    spawnProcess: spawnCodexReg,
+  });
+  assert.equal(regT2.ok, true);
+  assert.equal(codexResumeHits, 1, 'focused memoryExcerpts must not bust warm-session resume on Turn 2');
+  assert.ok(turn2SavedPath && turn2SavedPath !== turn1SavedPath, 'Turn 2 same-named attachment must not collide with Turn 1');
+  assert.equal(fs.readFileSync(turn1SavedPath, 'utf8'), 'PDF-TURN-1-CONTENT');
+  assert.equal(fs.readFileSync(turn2SavedPath, 'utf8'), 'PDF-TURN-2-CONTENT');
+  assert.ok(
+    codexPrompts[1].indexOf('Follow-up episode excerpt.') <
+      codexPrompts[1].indexOf('Second question comparing both PDFs?')
+  );
+
+  // (c) Turn 3 where warm resume fails -> fallback re-materializes BOTH earlier attachments into fresh dir,
+  //     and cleans up the superseded warm dir only after the fallback turn finishes.
+  const oldWarmDir = path.dirname(path.dirname(turn1SavedPath));
+  shouldFailResume = true;
+  const regT3 = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'reg_thread_1',
+    workDir: '/tmp',
+    sessions,
+    messages: [
+      { role: 'system', content: 'Core memory: prefers concise answers.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'First question about billing?' },
+          { type: 'file', file: { filename: 'notes.pdf', file_data: pdfA } },
+        ],
+      },
+      { role: 'assistant', content: 'Reply 1' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Second question comparing both PDFs?' },
+          { type: 'file', file: { filename: 'notes.pdf', file_data: pdfB } },
+        ],
+      },
+      { role: 'assistant', content: 'Reply 2' },
+      { role: 'user', content: 'Third question after expired resume' },
+    ],
+    spawnProcess: spawnCodexReg,
+  });
+  assert.equal(regT3.ok, true);
+  assert.equal(fallbackFilesExistedDuringTurn, true, 'resume fallback must preserve and re-materialize all attachment paths');
+  assert.ok(fallbackPromptSeen?.includes('Third question after expired resume'));
+  assert.equal(fs.existsSync(oldWarmDir), false, 'superseded warm attachment directory must be removed after fallback completes');
+  sessions.clear();
+
+  // (d) Grok multimodal turns do not leak /tmp/durango-chat-att-* directories.
+  let grokAttachmentPath = null;
+  const grokRes = await runChatInferenceTurn({
+    provider: 'grok',
+    modelId: 'grok-4',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'grok_att_thread',
+    workDir: '/tmp',
+    sessions,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Inspect this file' },
+          { type: 'file', file: { filename: 'grok.pdf', file_data: pdfA } },
+        ],
+      },
+    ],
+    spawnProcess: () =>
+      createFakeRpcChild((msg, send) => {
+        if (msg.method === 'initialize') return send({ id: msg.id, result: { agentCapabilities: {} } });
+        if (msg.method === 'session/new') return send({ id: msg.id, result: { sessionId: 'grok_s1' } });
+        if (msg.method === 'session/set_mode') return send({ id: msg.id, result: {} });
+        if (msg.method === 'session/prompt') {
+          const text = msg.params.prompt?.[0]?.text ?? '';
+          const m = /saved at ([^)]+grok\.pdf)/.exec(text);
+          if (m) grokAttachmentPath = m[1];
+          send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Grok ok' } } } });
+          send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      }),
+  });
+  assert.equal(grokRes.ok, true);
+  assert.ok(grokAttachmentPath);
+  assert.equal(fs.existsSync(grokAttachmentPath), false, 'Grok attachment scratch file must be cleaned up');
+
+  // (e) Persistent Codex app-server awaits turn/interrupt before releasing the lease on abort.
+  const abortEvents = [];
+  const abortController = new AbortController();
+  const persistentAbortChild = createFakeRpcChild((msg, send) => {
+    if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+    if (msg.method === 'thread/start') return send({ id: msg.id, result: { thread: { id: 'cx_abort_1' } } });
+    if (msg.method === 'turn/start') {
+      send({ id: msg.id, result: { turn: { id: 'turn_abort_1' } } });
+      setTimeout(() => abortController.abort(), 15);
+      return;
+    }
+    if (msg.method === 'turn/interrupt') {
+      abortEvents.push(`interrupt:${msg.params.turnId}`);
+      setTimeout(() => send({ id: msg.id, result: {} }), 20);
+    }
+  });
+  const abortRes = await runChatInferenceTurn({
+    provider: 'codex',
+    modelId: 'gpt-6.3-astra',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    threadId: 'abort_thread_1',
+    workDir: '/tmp',
+    signal: abortController.signal,
+    acquireCodexAppServer: async () => ({
+      persistent: true,
+      child: persistentAbortChild,
+      rememberSession: () => {},
+      release: () => { abortEvents.push('release'); },
+    }),
+    spawnProcess: () => persistentAbortChild,
+    messages: [{ role: 'user', content: 'Long running task' }],
+  });
+  assert.equal(abortRes.ok, false);
+  assert.equal(abortRes.cancelled, true);
+  assert.deepEqual(abortEvents, ['interrupt:turn_abort_1', 'release']);
+
+  // (f) Claude UI efforts (ultracode/ultrathink), read-only Orion parity, read-only hint gating,
+  //     and assistant tool_use input extraction.
+  let claudeCaptured = null;
+  let claudeProgressSnapshots = [];
+  const claudeUiSdk = {
+    query: ({ prompt, options }) => {
+      claudeCaptured = { prompt, options };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield {
+            type: 'stream_event',
+            event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'tu_1', name: 'mcp__durango_chat__read_note', input: {} } },
+          };
+          yield {
+            type: 'assistant',
+            message: {
+              content: [{ type: 'tool_use', id: 'tu_1', name: 'mcp__durango_chat__read_note', input: { query: 'today' } }],
+            },
+          };
+          yield {
+            type: 'user',
+            message: { content: [{ type: 'tool_result', tool_use_id: 'tu_1', is_error: false }] },
+          };
+          yield { type: 'result', subtype: 'success', is_error: false, result: 'Done', session_id: 'cl_ui_1' };
+        },
+        close() {},
+      };
+    },
+  };
+  const claudeUiRes = await runChatInferenceTurn({
+    provider: 'claude',
+    modelId: 'claude-opus-5-6',
+    reasoningEffort: 'ultracode',
+    accessMode: 'read-only',
+    isolatedTextOnly: false,
+    threadId: 'cl_ui_thread',
+    workDir: '/tmp',
+    registerOrionMcp: async () => ({
+      name: 'orion',
+      command: 'node',
+      args: ['orion.js'],
+      onDemandAppNames: ['calendar', 'futuremail'],
+      release: () => {},
+    }),
+    messages: [{ role: 'user', content: 'Check today' }],
+    loadClaudeSdk: async () => claudeUiSdk,
+    onProgress: (snap) => claudeProgressSnapshots.push(snap),
+  });
+  assert.equal(claudeUiRes.ok, true);
+  assert.equal(claudeCaptured.options.effort, 'xhigh', 'ultracode must map to xhigh for Claude CLI');
+  assert.equal(claudeCaptured.options.settings, JSON.stringify({ ultracode: true }));
+  assert.equal(
+    claudeCaptured.options.systemPrompt.append.includes('Connected local apps on orion MCP'),
+    false,
+    'read-only mode must not advertise blocked on-demand app tools'
+  );
+  const roOrionRead = await claudeCaptured.options.canUseTool('mcp__orion__read_chat', {}, {});
+  assert.equal(roOrionRead.behavior, 'allow', 'read-only Claude should allow preapproved read-only Orion tools');
+  const roOrionWrite = await claudeCaptured.options.canUseTool('mcp__orion__call_app_tool', {}, {});
+  assert.equal(roOrionWrite.behavior, 'deny', 'read-only Claude must deny write/app Orion tools');
+  assert.equal(claudeUiRes.activity?.[0]?.input, 'today', 'assistant block tool_use input must populate activity step');
+}
+
+// 20. Worker finish stops immediately on terminal auth errors (not_signed_in / account_changed)
+//     and ignores duplicate activity/reasoning-only progress ticks when sendReasoning is false
+{
+  const { DurangoError } = await import('../src/main/durango-client.js');
+  let finishAttempts = 0;
+  let progressUploads = 0;
+  const queued = [
+    {
+      jobId: 'job_auth_term',
+      leaseId: 'l_auth',
+      provider: 'codex',
+      modelId: 'gpt-6.3-astra',
+      promptPayload: JSON.stringify({
+        version: 2,
+        memoryExcerpts: ['Excerpt 1'],
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+      attempt: 1,
+    },
+  ];
+  let sawExcerpts = null;
+  const worker = createChatInferenceWorker({
+    client: {
+      sendChatInferenceHeartbeat: async () => ({ ok: true, cancelledJobIds: [] }),
+      reportChatInferenceOffline: async () => ({ ok: true }),
+      claimChatInferenceJob: async () => {
+        if (queued.length > 0) return { job: queued.shift() };
+        await new Promise((r) => setTimeout(r, 25));
+        return { job: null };
+      },
+      reportChatInferenceProgress: async () => {
+        progressUploads += 1;
+        return { ok: true, cancelled: false };
+      },
+      finishChatInferenceJob: async () => {
+        finishAttempts += 1;
+        throw new DurangoError('not_signed_in', 'Signed out');
+      },
+    },
+    getMachineId: () => 'mach_auth_term',
+    isSignedIn: async () => true,
+    listModels: async () => [
+      { id: 'codex:gpt-6.3-astra', slug: 'gpt-6.3-astra', label: 'Astra', providerId: 'codex', available: true },
+    ],
+    heartbeatMs: 60_000,
+    progressThrottleMs: 5,
+    finishRetryDelaysMs: [0, 5_000, 10_000],
+    runTurn: async ({ memoryExcerpts, onProgress }) => {
+      sawExcerpts = memoryExcerpts;
+      const step = [{ id: 's1', name: 'read_note', status: 'running' }];
+      onProgress({ text: '', reasoning: 'r1', activity: step });
+      await new Promise((r) => setTimeout(r, 20));
+      // Reasoning-only ticks with identical activity must not trigger additional progress uploads.
+      onProgress({ text: '', reasoning: 'r1 r2', activity: [{ id: 's1', name: 'read_note', status: 'running' }] });
+      onProgress({ text: '', reasoning: 'r1 r2 r3', activity: [{ id: 's1', name: 'read_note', status: 'running' }] });
+      await new Promise((r) => setTimeout(r, 20));
+      return { ok: true, text: 'done' };
+    },
+  });
+  worker.accountChanged(true);
+  worker.configure({ enabled: true, allowedProviders: { codex: true } });
+  await waitFor(() => finishAttempts >= 1, 2_000);
+  await new Promise((r) => setTimeout(r, 40));
+  worker.stop();
+  assert.deepEqual(sawExcerpts, ['Excerpt 1']);
+  assert.equal(finishAttempts, 1, 'not_signed_in must fail fast without retrying finish');
+  assert.equal(progressUploads, 1, 'duplicate activity + hidden reasoning ticks must not upload redundant progress');
 }
 
 console.log('chat inference worker & harness tests passed');

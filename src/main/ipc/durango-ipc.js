@@ -37,7 +37,7 @@ import { clipMiddle, compactFileLinks } from '../../report-clip.js';
 import { botThreadTitle } from '../bot-thread-title.js';
 import { createDeployWatcher, createSourceConfigFetcher, createSourceDeploysFetcher, normalizeDeployWatcherSettings, startBundledDeployRunner } from '../durango-deploy-watcher.js';
 import { readThreadById, readThreadsIndex } from '../thread-storage.js';
-import { antigravityReasoningEffortForModel, antigravityWireModelId, clampReasoningEffort, codexReasoningEffortForModel, getAgentModels, listAgentModelsWithAvailability, onAgentModelsChanged } from '../models.js';
+import { antigravityReasoningEffortForModel, antigravityWireModelId, clampReasoningEffort, codexReasoningEffortForModel, getAgentModels, listAgentModelsWithAvailability, onAgentModelsChanged, resolveLegacyAntigravityModelId } from '../models.js';
 import { killAgentChild } from '../run-registry.js';
 import { execFileAsync, shellPathSyncPromise, spawnSpecForArgv, withLoginShellEnv } from '../shell-env.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
@@ -1130,6 +1130,8 @@ export function registerDurangoIpc({
     }).catch(() => ({}));
   const acquireWarmCodexAppServer = () => codexAppServerManager?.acquire?.() ?? null;
 
+  let currentChatInferenceSettings = normalizeChatInferenceSettings(null);
+
   const runHeadlessChatSubagent = async ({
     spawnId,
     model: requestedModel,
@@ -1140,20 +1142,51 @@ export function registerDurangoIpc({
     memoryDisabled = false,
     signal,
   }) => {
-    const models = (await getAgentModels().catch(() => [])).filter(
-      (candidate) => candidate && candidate.id !== 'claude:claude-code-cli' && CHAT_INFERENCE_PROVIDERS.includes(candidate.providerId)
+    const models = (await listDispatchModels().catch(() => [])).filter(
+      (candidate) =>
+        candidate &&
+        candidate.available !== false &&
+        candidate.id !== 'claude:claude-code-cli' &&
+        CHAT_INFERENCE_PROVIDERS.includes(candidate.providerId) &&
+        currentChatInferenceSettings.allowedProviders[candidate.providerId] === true
     );
     const wanted = String(requestedModel ?? '').trim();
     const wantedLower = wanted.toLowerCase();
-    const matched =
-      models.find((m) => m.id === wanted) ??
+    const stripVendor = (raw) => {
+      const colonIdx = raw.indexOf(':');
+      const noProvider = colonIdx > 0 ? raw.slice(colonIdx + 1) : raw;
+      const slashMatch = noProvider.match(/^(?:openai|anthropic|google|x-ai|xai|meta)\/(.+)$/i);
+      return (slashMatch ? slashMatch[1] : noProvider).trim();
+    };
+    const strippedWanted = stripVendor(wanted);
+    const strippedLower = strippedWanted.toLowerCase();
+    let inferredEffort = null;
+    let matched =
+      models.find((m) => String(m.id ?? '').toLowerCase() === wantedLower) ??
       models.find((m) => String(m.slug ?? '').toLowerCase() === wantedLower) ??
-      models.find((m) => String(m.label ?? '').toLowerCase() === wantedLower) ??
-      models.find(
+      models.find((m) => String(m.slug ?? '').toLowerCase() === strippedLower) ??
+      models.find((m) => String(m.label ?? '').toLowerCase() === wantedLower);
+    if (!matched && strippedWanted) {
+      const legacyCandidates = [
+        ...(wantedLower.startsWith('antigravity:') ? [wanted] : []),
+        `antigravity:${strippedWanted}`,
+      ];
+      for (const candidateId of legacyCandidates) {
+        const legacy = resolveLegacyAntigravityModelId(models, candidateId);
+        if (legacy?.model) {
+          matched = legacy.model;
+          if (legacy.effort) inferredEffort = legacy.effort;
+          break;
+        }
+      }
+    }
+    if (!matched && strippedLower) {
+      matched = models.find(
         (m) =>
-          String(m.slug ?? '').toLowerCase().includes(wantedLower) ||
+          String(m.slug ?? '').toLowerCase().includes(strippedLower) ||
           String(m.label ?? '').toLowerCase().includes(wantedLower)
       );
+    }
     if (!matched) {
       const available = models
         .slice(0, 10)
@@ -1161,17 +1194,18 @@ export function registerDurangoIpc({
         .join(', ');
       return { ok: false, result: `Unknown model "${requestedModel}". Available: ${available || 'none'}` };
     }
+    const effectiveEffortInput = effort || inferredEffort;
     let resolvedEffort = null;
-    if (effort) {
+    if (effectiveEffortInput) {
       const supported = remoteModelEfforts(matched);
-      const wantedEffort = String(effort).trim().toLowerCase();
+      const wantedEffort = String(effectiveEffortInput).trim().toLowerCase();
       const foundEffort = supported.find((candidate) => candidate.toLowerCase() === wantedEffort);
       if (!foundEffort) {
         return {
           ok: false,
           result:
             supported.length > 0
-              ? `${matched.label || matched.slug} does not support effort "${effort}". Available: ${supported.join(', ')}`
+              ? `${matched.label || matched.slug} does not support effort "${effectiveEffortInput}". Available: ${supported.join(', ')}`
               : `${matched.label || matched.slug} has no reasoning effort setting; spawn it without \`effort\``,
         };
       }
@@ -1254,6 +1288,7 @@ export function registerDurangoIpc({
       accessMode,
       isolatedTextOnly,
       memoryDisabled,
+      memoryExcerpts,
       tools,
       messages,
       callServerTool,
@@ -1278,6 +1313,7 @@ export function registerDurangoIpc({
         accessMode,
         isolatedTextOnly,
         memoryDisabled,
+        memoryExcerpts,
         tools,
         messages,
         threadId,
@@ -1380,6 +1416,7 @@ export function registerDurangoIpc({
     localBotsAccessMode = botSettings.accessMode;
     botAllowedProjectIds = settings.allowedProjectIds;
     const chatInferenceSettings = normalizeChatInferenceSettings(input?.chatInference);
+    currentChatInferenceSettings = chatInferenceSettings;
     if (!chatInferenceSettings.enabled) {
       chatInferenceSessions.clear();
     }
