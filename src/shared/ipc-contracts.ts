@@ -66,6 +66,7 @@ export const IPC_CHANNELS = {
   sessionImport: {
     scan: 'sessionImport:scan',
     read: 'sessionImport:read',
+    readChatGpt: 'sessionImport:readChatGpt',
   },
   fs: {
     openDirectory: 'dialog:openDirectory',

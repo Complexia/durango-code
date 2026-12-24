@@ -73,6 +73,7 @@ import { attachTextContextMenu } from './main/text-context-menu.js';
 import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBridge, invalidateMcpBridgeExtraTools, listMcpToolsFromBridgeSession, mcpBridgeSessions, readMcpResourceFromBridgeSession, startLegacyMcpCleanup } from './main/mcp-bridge.js';
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
+import { readChatGptSession } from './main/chatgpt-session-import.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
 import { externalizeActivityHtmlBlobsSync, readThreadBlob, readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
@@ -3105,6 +3106,17 @@ ipcMain.handle('sessionImport:scan', async (_event, input) => {
     };
   } catch (error) {
     console.error('sessionImport:scan error', error);
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+// Hosted chats require a separate, explicit per-conversation Chrome action.
+ipcMain.handle('sessionImport:readChatGpt', async (_event, sessionId) => {
+  try {
+    const home = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+    const transcript = await readChatGptSession(home, sessionId, chromeBridge);
+    return { ok: true, transcript };
+  } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 });

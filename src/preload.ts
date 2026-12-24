@@ -88,6 +88,7 @@ const orionApi: OrionBridgeApi = {
 
   // Claude Code / Codex conversation import
   scanImportableSessions: (input) => ipcRenderer.invoke(IPC_CHANNELS.sessionImport.scan, input),
+  readChatGptSession: (sessionId) => ipcRenderer.invoke(IPC_CHANNELS.sessionImport.readChatGpt, sessionId),
   readImportableSessions: (input) => ipcRenderer.invoke(IPC_CHANNELS.sessionImport.read, input),
 
   // Dialog

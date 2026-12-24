@@ -67,6 +67,8 @@ type ProviderUpdateProgress = {
 
 /** A Claude Code, Codex, or Antigravity session found locally that Orion can import. */
 export type ImportableSessionSummary = {
+  /** Hosted text snapshots require a separate user-initiated Chrome read. */
+  source?: 'chatgpt';
   providerId: 'claude' | 'codex' | 'antigravity';
   sessionId: string;
   filePath: string;
@@ -83,6 +85,7 @@ export type ImportableSessionSummary = {
 };
 
 export type ImportedSessionTranscript = {
+  source?: 'chatgpt';
   providerId: 'claude' | 'codex' | 'antigravity';
   sessionId: string;
   cwd: string;
@@ -2157,6 +2160,10 @@ type OrionCodexBrowserIntegrationStatus = {
             missingDirectory: number;
             warnings?: SessionImportWarning[];
           }
+        | { ok: false; error: string }
+      >;
+      readChatGptSession: (sessionId: string) => Promise<
+        | { ok: true; transcript: ImportedSessionTranscript }
         | { ok: false; error: string }
       >;
       /** Converts scanned sessions to transcripts; null entries could not be read. */

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { listChatGptSessions } from './chatgpt-session-import.js';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -1780,6 +1781,8 @@ export const scanImportableSessions = async ({
     }
     if (++scanned % 50 === 0) await yieldToEventLoop();
   }
+
+  for (const session of await listChatGptSessions(codexHome(home))) await consider(session);
 
   // `agy acp` reads the OS user's own Antigravity store, so only invoke the
   // real CLI when scanning the user's real home (unless a test injects a mock).

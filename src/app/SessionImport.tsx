@@ -23,6 +23,7 @@ import {
   useOrionStore,
 } from '../store';
 import type { ImportableSessionSummary, ImportedSessionTranscript, SessionImportWarning } from '../types';
+import { importedSessionBinding } from './promptContext';
 import { SelectMenu } from './SelectMenu';
 import { deriveTranscriptSourceCounts, runSerializedThreadSync } from './sessionSync';
 
@@ -130,7 +131,7 @@ const toThread = (
     modelId: resolveImportedModelId(models, transcript.providerId, transcript.model),
     accessMode: 'full-access',
     createdAt: transcript.createdAt ?? transcript.messages[0]?.ts ?? new Date().toISOString(),
-    agentSessionIds: { [transcript.providerId]: transcript.sessionId },
+    ...importedSessionBinding(transcript),
     importedFrom: {
       providerId: transcript.providerId,
       sessionId: transcript.sessionId,
@@ -220,7 +221,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     const actionableCount = result.sessions.filter((session) => {
       const linked = currentLinked.get(providerSessionKey(session.providerId, session.sessionId))?.thread;
       if (!linked) return true;
-      return detectImportedSessionUpdate(session, linked).hasUpdates;
+      return session.source !== 'chatgpt' && detectImportedSessionUpdate(session, linked).hasUpdates;
     }).length;
 
     if (!keepOpen && result.sessions.length === 0) {
@@ -276,6 +277,14 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
       return { imported: 0, resynced: 0, projectsAdded: 0, failed: batch.length };
     }
 
+    return applyTranscripts(batch, result.sessions, mode);
+  };
+
+  const applyTranscripts = async (
+    batch: ImportableSessionSummary[],
+    transcripts: Array<ImportedSessionTranscript | null>,
+    mode: 'import' | 'resync'
+  ) => {
     const state = useOrionStore.getState();
     const linked = indexLinkedImportThreads(state.threads);
     const projectsByPath = new Map(
@@ -286,8 +295,8 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     let resynced = 0;
     let failed = 0;
 
-    for (let index = 0; index < result.sessions.length; index += 1) {
-      const transcript = result.sessions[index];
+    for (let index = 0; index < transcripts.length; index += 1) {
+      const transcript = transcripts[index];
       const source = batch[index];
       if (!transcript) {
         failed += 1;
@@ -296,6 +305,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
       const sessionKey = providerSessionKey(transcript.providerId, transcript.sessionId);
       const existingThread = linked.get(sessionKey)?.thread ?? null;
       if (existingThread) {
+        if (transcript.source === 'chatgpt') continue;
         if (mode === 'resync' || detectImportedSessionUpdate(source, existingThread).hasUpdates) {
           const expectedAgentSessionId = existingThread.agentSessionIds?.[transcript.providerId] ?? null;
           const expectedImportedSessionId =
@@ -430,6 +440,29 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     const rowKey = providerSessionKey(session.providerId, session.sessionId);
     setBusySessionKeys((prev) => ({ ...prev, [rowKey]: true }));
     try {
+      if (session.source === 'chatgpt') {
+        if (linkedThread) {
+          useOrionStore.getState().selectThread(linkedThread.id);
+          return;
+        }
+        try {
+          const seq = scanSeqRef.current;
+          const result = await window.orion.readChatGptSession(session.sessionId);
+          if (!result.ok) throw new Error(result.error);
+          await applyTranscripts([session], [result.transcript], 'import');
+          if (seq !== scanSeqRef.current) {
+            toast.success('Imported ChatGPT conversation', { description: session.title });
+            return;
+          }
+          const imported = indexLinkedImportThreads(useOrionStore.getState().threads).get(rowKey)?.thread;
+          if (imported) useOrionStore.getState().selectThread(imported.id);
+        } catch (error) {
+          toast.error('Could not import ChatGPT conversation', {
+            description: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return;
+      }
       if (linkedThread) {
         const readFn = window.orion?.readImportableSessions;
         if (!readFn) return;
@@ -551,7 +584,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     const enriched: EnrichedSession[] = filtered.map((session) => {
       const linkedThread =
         linkedByProviderSession.get(providerSessionKey(session.providerId, session.sessionId))?.thread ?? null;
-      const updateCheck = linkedThread
+      const updateCheck = linkedThread && session.source !== 'chatgpt'
         ? detectImportedSessionUpdate(session, linkedThread)
         : { hasUpdates: false, newMessagesEstimate: 0, reason: null };
       return {
@@ -563,6 +596,9 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     });
 
     const newEntries = enriched.filter((item) => !item.linkedThread);
+    // Bulk import only reads local sessions. Each hosted chat needs its own
+    // explicit click before opening the conversation in signed-in Chrome.
+    const localNewEntries = newEntries.filter((item) => item.session.source !== 'chatgpt');
     const updatedEntries = enriched.filter((item) => item.linkedThread && item.hasUpdates);
     const upToDateEntries = enriched.filter((item) => item.linkedThread && !item.hasUpdates);
     const visibleEntries =
@@ -581,6 +617,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
       projectOptions,
       availableProviders,
       newEntries,
+      localNewEntries,
       updatedEntries,
       upToDateEntries,
       visibleEntries,
@@ -831,6 +868,11 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
                           {session.preview}
                         </div>
                       )}
+                      {session.source === 'chatgpt' && (
+                        <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                          ChatGPT · {linkedThread ? 'Text copy' : 'Copy text into a new Codex thread'}
+                        </div>
+                      )}
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
                         <span className="inline-flex min-w-0 items-center gap-1 truncate" title={session.cwd}>
                           <Folder size={10} className="shrink-0" />
@@ -842,7 +884,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
                     </div>
 
                     <div className="shrink-0 pt-0.5">
-                      {linkedThread ? (
+                      {linkedThread && session.source !== 'chatgpt' ? (
                         <button
                           type="button"
                           disabled={rowBusy || phase.refreshing}
@@ -863,7 +905,9 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
                           onClick={() => void handleSingleAction(entry)}
                           className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-hover)] px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] disabled:opacity-50"
                         >
-                          <span>{rowBusy ? 'Importing…' : 'Import'}</span>
+                          <span>
+                            {rowBusy ? 'Importing…' : linkedThread ? 'Open' : session.source === 'chatgpt' ? 'Import via Chrome' : 'Import'}
+                          </span>
                         </button>
                       )}
                     </div>
@@ -898,19 +942,17 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
                 Re-sync {viewModel.updatedEntries.length.toLocaleString()} updated
               </button>
             )}
-            <button
-              type="button"
-              className="btn small"
-              disabled={viewModel.newEntries.length === 0 || phase.refreshing}
-              onClick={() =>
-                void runBatch(
-                  viewModel.newEntries.map((item) => item.session),
-                  'import'
-                )
-              }
-            >
-              Import {viewModel.newEntries.length > 0 ? viewModel.newEntries.length.toLocaleString() : ''}
-            </button>
+            {viewModel.localNewEntries.length > 0 && (
+              <button
+                type="button"
+                className="btn small"
+                disabled={phase.refreshing}
+                onClick={() => void runBatch(viewModel.localNewEntries.map((item) => item.session), 'import')}
+              >
+                {viewModel.localNewEntries.length === viewModel.newEntries.length ? 'Import' : 'Import local'}{' '}
+                {viewModel.localNewEntries.length.toLocaleString()}
+              </button>
+            )}
           </div>
         </div>
       )}

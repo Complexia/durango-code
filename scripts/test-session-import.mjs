@@ -5,6 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { app } from 'electron';
+import { DatabaseSync } from 'node:sqlite';
+import { runInNewContext } from 'node:vm';
+import { readChatGptSession } from '../src/main/chatgpt-session-import.js';
+import { importedSessionBinding } from '../src/app/promptContext.tsx';
 
 import {
   listAntigravityAcpSessions,
@@ -1329,6 +1333,88 @@ try {
   assert.ok(largeCodexSummary, 'scans large Codex session');
   assert.equal(largeCodexSummary.title, 'First head prompt');
   assert.equal(largeCodexSummary.preview, 'Newest tail prompt wins', 'tail prompt wins over head prompt on large Codex sessions');
+
+  // ChatGPT Desktop can pair a project without writing any local rollout.
+  const hostedId = '00000000-0000-4000-8000-000000000123';
+  const desktopState = new DatabaseSync(path.join(customCodex, 'state_5.sqlite'));
+  desktopState.exec(`
+    CREATE TABLE projects (id, metadata);
+    CREATE TABLE project_roots (project_id, position, path);
+  `);
+  desktopState.prepare('INSERT INTO projects VALUES (1, ?)').run(JSON.stringify({
+    'codex.chatGptBacking': JSON.stringify({ accountId: 'account', userId: 'user', projectId: 'p1' }),
+  }));
+  desktopState.prepare('INSERT INTO project_roots VALUES (1, 0, ?)').run(project);
+  desktopState.close();
+  await fs.mkdir(path.join(customCodex, 'sqlite'));
+  const catalog = new DatabaseSync(path.join(customCodex, 'sqlite', 'codex.db'));
+  catalog.exec(`CREATE TABLE local_thread_catalog (
+    host_id, project_id, thread_id, display_title, source_created_at, source_updated_at, source_kind, missing_candidate
+  )`);
+  const now = Date.now();
+  const addChat = catalog.prepare("INSERT INTO local_thread_catalog VALUES (?, ?, ?, 'Example chat', ?, ?, 'chatgpt', ?)");
+  addChat.run('chatgpt:account:user', 'p1', hostedId, now / 1000, now / 1000, 0);
+  addChat.run('chatgpt:account:other', 'p1', hostedId.replace('123', '126'), now / 1000, now / 1000, 0);
+  addChat.run('chatgpt:account:user', 'p2', hostedId.replace('123', '124'), now / 1000, now / 1000, 0);
+  addChat.run('chatgpt:account:user', 'p1', hostedId.replace('123', '125'), now / 1000, now / 1000, 1);
+  catalog.close();
+  const hostedScan = await scanImportableSessions({ home, includeAntigravity: false });
+  const hosted = hostedScan.sessions.filter((summary) => summary.source === 'chatgpt');
+  assert.equal(hosted.length, 1);
+  assert.equal(hosted[0].sessionId, 'chatgpt:' + hostedId);
+  assert.equal(hosted[0].updatedAt, new Date(now).toISOString());
+  assert.deepEqual(filterImportableSessions(hosted, {
+    query: 'Example chat', dateRange: 'today', projectCwd: project, nowMs: now,
+  }), hosted);
+  assert.deepEqual(await readImportableSessions({ home, sessions: hosted }), [null], 'bulk reads stay local');
+  await assert.rejects(readChatGptSession(customCodex, 'chatgpt:unknown'), /no longer available/);
+  await assert.rejects(readChatGptSession(customCodex, hosted[0].sessionId), /Chrome Extension/);
+
+  let closed = false;
+  const turn = {
+    querySelector: (selector) => ({
+      '[data-talvt-turn-state="complete"]': {},
+      '[data-accepted-prompt-id] [data-user-message-bubble]': { innerText: 'My question' },
+      '[data-final-response] [data-response-body]': { innerText: 'My answer' },
+    })[selector],
+  };
+  const tab = {
+    controller: 'agent',
+    cdp: { send: async (method, { expression }) => {
+      assert.equal(method, 'Runtime.evaluate');
+      const render = (turns, origin = 'https://chatgpt.com') => runInNewContext(expression, {
+        location: { origin, pathname: '/g/project/c/' + hostedId },
+        document: { querySelector: (selector) =>
+          selector === '[data-chatgpt-conversation-selection-target="' + hostedId + '"]'
+            ? { querySelectorAll: () => turns } : null },
+      });
+      assert.equal(render([turn], 'https://example.org'), null);
+      assert.equal(render([turn, { querySelector: () => null }]), null, 'never import a partial turn');
+      return { result: { value: Array.from(render([turn])) } };
+    } },
+  };
+  const bridge = {
+    isConnected: () => true,
+    openTabForAgent: async (_, { url }) => {
+      assert.equal(url, 'https://chatgpt.com/c/' + hostedId);
+      return { tab, ok: true };
+    },
+    runOnTab: (_, __, run) => run(),
+    closeTab: async () => { closed = true; },
+  };
+  const copy = await readChatGptSession(customCodex, hosted[0].sessionId, bridge);
+  assert.equal(closed, true);
+  assert.deepEqual(copy.messages.map((m) => [m.role, m.content]), [['user', 'My question'], ['agent', 'My answer']]);
+  const copiedThread = {
+    id: 'copied', importedFrom: { providerId: copy.providerId, sessionId: copy.sessionId },
+    ...importedSessionBinding(copy),
+  };
+  assert.equal(copiedThread.agentSessionIds?.codex, undefined);
+  assert.match(copiedThread.pendingResumeContext, /User:\nMy question[\s\S]*Assistant:\nMy answer/);
+  assert.equal(findLinkedImportThread([copiedThread], 'codex', hosted[0].sessionId), copiedThread);
+  const localBinding = importedSessionBinding(customTranscripts.find((t) => t.providerId === 'codex'));
+  assert.equal(localBinding.agentSessionIds.codex, codexId);
+  assert.equal(localBinding.pendingResumeContext, undefined);
 } finally {
   for (const [key, value] of Object.entries(originalProviderEnv)) {
     if (value === undefined) delete process.env[key];

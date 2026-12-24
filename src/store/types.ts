@@ -916,7 +916,8 @@ export type Thread = {
   /**
    * Set on threads imported from a Claude Code, Codex, or Antigravity session
    * the user ran outside Orion. The session id doubles as the dedupe key for
-   * re-imports; agentSessionIds carries the same id so the next turn resumes it.
+   * re-imports. Local sessions resume using agentSessionIds. Hosted ChatGPT
+   * copies have no local session and start with pendingResumeContext.
    */
   importedFrom?: {
     providerId: 'claude' | 'codex' | 'antigravity';
