@@ -1135,6 +1135,7 @@ export function registerDurangoIpc({
       reasoningEffort,
       accessMode,
       isolatedTextOnly,
+      memoryDisabled,
       tools,
       messages,
       callServerTool,
@@ -1158,13 +1159,14 @@ export function registerDurangoIpc({
         reasoningEffort,
         accessMode,
         isolatedTextOnly,
+        memoryDisabled,
         tools,
         messages,
         threadId,
         workDir: os.homedir(),
         sessions: chatInferenceSessions,
         callServerTool,
-        registerOrionMcp: async ({ providerId, modelId: resolvedModelId, cwd, threadId: chatThreadId, accessMode: turnAccess }) => {
+        registerOrionMcp: async ({ providerId, modelId: resolvedModelId, cwd, threadId: chatThreadId, accessMode: turnAccess, memoryDisabled: turnMemoryDisabled }) => {
           const userServers = await getResolvedUserServers(providerId, cwd, signal);
           return await registerMcpBridgeForRun({
             getSender: () => getAppWindows()[0]?.webContents ?? null,
@@ -1176,6 +1178,7 @@ export function registerDurangoIpc({
             modelId: resolvedModelId,
             accessMode: turnAccess,
             browserMode: turnAccess === 'read-only' ? 'off' : 'durango-chrome',
+            memoryDisabled: Boolean(turnMemoryDisabled),
             userServers,
           });
         },

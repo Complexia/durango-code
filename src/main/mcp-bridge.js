@@ -663,6 +663,9 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
     }
   }
   if (DURANGO_TOOL_NAMES.includes(tool)) {
+    if (session.memoryDisabled) {
+      return finish(false, 'Memory and past chat access are disabled for this chat.');
+    }
     // Resolves (never rejects) with readable text, including when the
     // user is signed out or Durango is unreachable.
     try {
@@ -1379,6 +1382,7 @@ export const registerMcpBridgeForRun = async ({
   modelId,
   accessMode,
   browserMode = 'off',
+  memoryDisabled = false,
   hopDepth = 0,
   remoteOriginChain = [],
   userServers = [],
@@ -1453,6 +1457,7 @@ export const registerMcpBridgeForRun = async ({
       providerId,
       modelId,
       accessMode,
+      memoryDisabled: Boolean(memoryDisabled),
       browserMode,
       devicesEnabled,
       compactTools,

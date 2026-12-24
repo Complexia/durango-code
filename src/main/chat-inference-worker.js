@@ -19,7 +19,7 @@ import {
 // 4. Sends a proactive `offline` beacon on disable, sign-out, suspend, or quit.
 
 export const CHAT_INFERENCE_PROTOCOL_VERSION = 2;
-export const CHAT_INFERENCE_CAPABILITIES = Object.freeze(['full-agent', 'chat-tools', 'warm-sessions']);
+export const CHAT_INFERENCE_CAPABILITIES = Object.freeze(['full-agent', 'chat-tools', 'warm-sessions', 'multimodal']);
 export const CHAT_INFERENCE_HEARTBEAT_MS = 20_000;
 export const CHAT_INFERENCE_PROGRESS_THROTTLE_MS = 350;
 export const CHAT_INFERENCE_LEASE_KEEPALIVE_MS = 30_000;
@@ -59,6 +59,7 @@ const parsePromptPayload = (raw) => {
     return {
       version,
       isolatedTextOnly,
+      memoryDisabled: obj.memoryDisabled === true,
       threadId: typeof obj.threadId === 'string' && obj.threadId.trim() ? obj.threadId.trim() : null,
       timezone: typeof obj.timezone === 'string' && obj.timezone.trim() ? obj.timezone.trim() : null,
       tools: Array.isArray(obj.tools) ? obj.tools : [],
@@ -490,6 +491,7 @@ export const createChatInferenceWorker = ({
           reasoningEffort: job.reasoningEffort ?? null,
           accessMode: settings.accessMode,
           isolatedTextOnly: payload.isolatedTextOnly,
+          memoryDisabled: payload.memoryDisabled,
           tools: payload.tools,
           messages: payload.messages,
           callServerTool,

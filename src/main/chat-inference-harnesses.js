@@ -532,12 +532,17 @@ const extractStructuredMessageContent = (content) => {
   };
 };
 
+const MAX_CHAT_ATTACHMENTS = 20;
+const MAX_CHAT_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES = 20 * 1024 * 1024;
+
 const materializeChatAttachments = async (messages, attachmentsDir) => {
   if (!Array.isArray(messages) || !messages.some((m) => Array.isArray(m?.content))) {
     return messages;
   }
   let dirReady = false;
   let globalIdx = 0;
+  let totalDecodedBytes = 0;
   const out = [];
   for (const msg of messages) {
     if (!msg || typeof msg !== 'object' || !Array.isArray(msg.content)) {
@@ -557,9 +562,19 @@ const materializeChatAttachments = async (messages, attachmentsDir) => {
         continue;
       }
       if (part.type === 'image_url' || part.type === 'file') {
+        if (globalIdx >= MAX_CHAT_ATTACHMENTS) continue;
         const isImage = part.type === 'image_url';
         const parsed = parseBase64DataUrl(isImage ? part.image_url?.url : part.file?.file_data);
         if (!parsed) continue;
+        const decoded = Buffer.from(parsed.base64, 'base64');
+        if (
+          decoded.length === 0 ||
+          decoded.length > MAX_CHAT_ATTACHMENT_BYTES ||
+          totalDecodedBytes + decoded.length > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES
+        ) {
+          continue;
+        }
+        totalDecodedBytes += decoded.length;
         globalIdx += 1;
         const sha256 = sha256Short(parsed.base64);
         const filename = sanitizeAttachmentFilename(isImage ? '' : part.file?.filename, parsed.mimeType, globalIdx);
@@ -570,8 +585,9 @@ const materializeChatAttachments = async (messages, attachmentsDir) => {
             dirReady = true;
           }
           filePath = path.join(attachmentsDir, filename);
-          await fs.writeFile(filePath, Buffer.from(parsed.base64, 'base64'), { mode: 0o600 });
-        } catch {
+          await fs.writeFile(filePath, decoded, { mode: 0o600 });
+        } catch (error) {
+          console.warn('[chat inference] failed to materialize attachment:', error?.message ?? error);
           filePath = null;
         }
         attachments.push({
@@ -2102,6 +2118,7 @@ export const runChatInferenceTurn = async ({
   threadId = null,
   accessMode = DEFAULT_CHAT_INFERENCE_ACCESS_MODE,
   isolatedTextOnly = false,
+  memoryDisabled = false,
   workDir = null,
   sessions = null,
   callServerTool = null,
@@ -2155,6 +2172,7 @@ export const runChatInferenceTurn = async ({
                 cwd,
                 threadId,
                 accessMode: effectiveAccessMode,
+                memoryDisabled: Boolean(memoryDisabled),
               })
             ).catch(() => null)
           : Promise.resolve(null),

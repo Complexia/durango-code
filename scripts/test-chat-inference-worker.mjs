@@ -644,7 +644,7 @@ const createFakeRpcChild = (handler) => {
   assert.ok(heartbeats.length >= 1);
   assert.equal(heartbeats[0].machineId, 'mach_test_1');
   assert.equal(heartbeats[0].protocolVersion, 2);
-  assert.deepEqual(heartbeats[0].capabilities, ['full-agent', 'chat-tools', 'warm-sessions']);
+  assert.deepEqual(heartbeats[0].capabilities, ['full-agent', 'chat-tools', 'warm-sessions', 'multimodal']);
 
   const job1Progress = progressCalls.filter((p) => p.jobId === 'job_1');
   assert.ok(job1Progress.length >= 1);
@@ -1260,6 +1260,62 @@ const createFakeRpcChild = (handler) => {
   assert.equal(agyRes.ok, true);
   assert.ok(agyPromptBlocks.some((b) => b.type === 'image' && b.mimeType === 'image/png' && b.data === 'iVBORw0KGgo='));
   assert.ok(agyPromptBlocks[0].text.includes('report.pdf'));
+}
+
+// 15. Multimodal capability, path traversal sanitization, scratch cleanup, defensive caps, and memoryDisabled forwarding
+{
+  const { CHAT_INFERENCE_CAPABILITIES } = await import('../src/main/chat-inference-worker.js');
+  assert.ok(CHAT_INFERENCE_CAPABILITIES.includes('multimodal'));
+
+  let savedPath = null;
+  let receivedMemoryDisabled = null;
+  let blockCount = 0;
+  const manyParts = [
+    { type: 'text', text: 'check traversal and cap' },
+    { type: 'file', file: { filename: '../../../etc/passwd.pdf', file_data: 'data:application/pdf;base64,JVBERi0xLjQK' } },
+    ...Array.from({ length: 24 }, () => ({
+      type: 'image_url',
+      image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' },
+    })),
+  ];
+  const fakeSdk = {
+    query: ({ prompt }) => ({
+      async *[Symbol.asyncIterator]() {
+        if (prompt && typeof prompt[Symbol.asyncIterator] === 'function') {
+          for await (const item of prompt) {
+            const blocks = item?.message?.content ?? [];
+            blockCount = blocks.filter((b) => b.type === 'image' || b.type === 'document').length;
+            const textBlock = blocks.find((b) => b.type === 'text')?.text ?? '';
+            const match = /saved at ([^)]+passwd\.pdf)/.exec(textBlock);
+            if (match) savedPath = match[1];
+          }
+        }
+        yield { type: 'result', subtype: 'success', is_error: false, result: 'Safe', session_id: 'cl_safe_1' };
+      },
+      close() {},
+    }),
+  };
+  const res = await runChatInferenceTurn({
+    provider: 'claude',
+    modelId: 'claude-opus-5-5',
+    accessMode: 'full-access',
+    isolatedTextOnly: false,
+    memoryDisabled: true,
+    threadId: 'cl_safe_thread',
+    workDir: '/tmp',
+    registerOrionMcp: async ({ memoryDisabled }) => {
+      receivedMemoryDisabled = memoryDisabled;
+      return { name: 'orion', command: 'node', args: ['shim.js'], release: () => {} };
+    },
+    messages: [{ role: 'user', content: manyParts }],
+    loadClaudeSdk: async () => fakeSdk,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(receivedMemoryDisabled, true);
+  assert.equal(blockCount, 20);
+  assert.ok(savedPath && !savedPath.includes('..') && savedPath.includes('durango-chat-'));
+  const fs = await import('node:fs');
+  assert.equal(fs.existsSync(savedPath), false);
 }
 
 console.log('chat inference worker & harness tests passed');
