@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {
   buildLegacyMacManifest,
   buildPlatformManifest,
+  compareReleaseVersionsDesc,
+  defaultRetainedReleases,
   isPrereleaseVersion,
   isReleaseArtifact,
   isReleaseVersion,
@@ -10,7 +12,9 @@ import {
   publishLinuxPackages,
   releaseArtifactLocation,
   releaseOsName,
+  releaseVersionFromKey,
   selectPlatformArtifacts,
+  selectReleaseKeysToPrune,
 } from './release-manifest.mjs';
 import { maxReleaseNotes, parseReleaseNotes, releaseNotesFromSubjects } from './release-notes.mjs';
 
@@ -195,5 +199,40 @@ assert.deepEqual(
   parseReleaseNotes('- **Your bots, answered here:** set `ORION_X=1`, see [bots](https://durango.sh/bots)\n* *Sidebar v3* (experimental)\n'),
   ['**Your bots, answered here:** set `ORION_X=1`, see [bots](https://durango.sh/bots)', '*Sidebar v3* (experimental)'],
 );
+
+// Release retention: keep the latest N semver releases and never touch pointers.
+assert.equal(defaultRetainedReleases, 10);
+assert.equal(releaseVersionFromKey('releases/v1.0.331/macos/arm64/manifest.json'), '1.0.331');
+assert.equal(releaseVersionFromKey('releases/v1.0.152-rc.1/windows/x64/manifest.json'), '1.0.152-rc.1');
+assert.equal(releaseVersionFromKey('releases/latest/macos-arm64.json'), null);
+assert.equal(releaseVersionFromKey('releases/latest.json'), null);
+assert.equal(releaseVersionFromKey('other/file.txt'), null);
+assert.deepEqual(
+  ['1.0.2', '1.0.10', '1.0.9', '1.0.10-rc.1', '1.0.10-rc.2'].sort(compareReleaseVersionsDesc),
+  ['1.0.10', '1.0.10-rc.2', '1.0.10-rc.1', '1.0.9', '1.0.2'],
+);
+
+const sampleKeys = [
+  'releases/latest.json',
+  'releases/latest/macos-arm64.json',
+  'releases/latest/windows-x64.json',
+  'releases/latest/linux-x64.json',
+  ...['1.0.8', '1.0.9', '1.0.10-rc.1', '1.0.10', '1.0.11'].flatMap((v) => [
+    `releases/v${v}/macos/arm64/manifest.json`,
+    `releases/v${v}/macos/arm64/Durango-Code-${v}-macos-arm64.dmg`,
+  ]),
+];
+const pruned = selectReleaseKeysToPrune(sampleKeys, { keepCount: 2 });
+assert.deepEqual(pruned.keptVersions, ['1.0.11', '1.0.10']);
+assert.deepEqual(pruned.prunedVersions, ['1.0.10-rc.1', '1.0.9', '1.0.8']);
+assert.equal(pruned.keysToDelete.length, 6);
+assert.equal(pruned.keysToDelete.some((key) => key.startsWith('releases/latest')), false);
+
+const protectedPrune = selectReleaseKeysToPrune(sampleKeys, { keepCount: 2, protectVersions: ['1.0.8'] });
+assert.deepEqual(protectedPrune.keptVersions, ['1.0.11', '1.0.10', '1.0.8']);
+assert.deepEqual(protectedPrune.prunedVersions, ['1.0.10-rc.1', '1.0.9']);
+
+assert.deepEqual(selectReleaseKeysToPrune(sampleKeys, { keepCount: 0 }).keysToDelete, []);
+assert.deepEqual(selectReleaseKeysToPrune(sampleKeys, { keepCount: 10 }).keysToDelete, []);
 
 console.log('release manifest tests passed');

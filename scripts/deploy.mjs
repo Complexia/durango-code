@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 
-import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectsCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -14,6 +20,7 @@ import {
   buildLegacyMacManifest,
   buildPlatformManifest,
   contentTypeFor,
+  defaultRetainedReleases,
   isPrereleaseVersion,
   isReleaseArtifact,
   isReleaseVersion,
@@ -25,6 +32,7 @@ import {
   releaseArtifactLocation,
   releaseOsName,
   selectPlatformArtifacts,
+  selectReleaseKeysToPrune,
 } from './release-manifest.mjs';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -172,6 +180,10 @@ if (osName === 'linux' && !isResume) {
   await publishManifest();
 }
 
+if (publishLatest) {
+  await pruneOldReleases();
+}
+
 if (ciRelease) {
   await watchCiRelease(rootDir, ciRelease);
 }
@@ -248,6 +260,53 @@ async function publishManifest({ pendingArch = false } = {}) {
     console.log(`Published ${productName} ${version} for ${osName}-${arch}`);
   } else {
     console.log(`Uploaded prerelease ${productName} ${version} for ${osName}-${arch}; the latest ${osName} release is unchanged`);
+  }
+}
+
+async function pruneOldReleases() {
+  const rawKeep = process.env.ORION_R2_KEEP_RELEASES;
+  const keepCount = rawKeep === undefined || rawKeep === '' ? defaultRetainedReleases : Number.parseInt(rawKeep, 10);
+  if (!Number.isInteger(keepCount) || keepCount <= 0) return;
+
+  try {
+    const keys = [];
+    let continuationToken;
+    do {
+      const response = await sendWithRetry(
+        () => client.send(new ListObjectsV2Command({
+          Bucket: config.bucket,
+          Prefix: 'releases/',
+          ContinuationToken: continuationToken,
+        })),
+        'list releases for pruning',
+      );
+      for (const object of response.Contents ?? []) {
+        if (object.Key) keys.push(object.Key);
+      }
+      continuationToken = response.IsTruncated ? response.NextContinuationToken : undefined;
+    } while (continuationToken);
+
+    const { prunedVersions, keysToDelete } = selectReleaseKeysToPrune(keys, {
+      keepCount,
+      protectVersions: [version],
+    });
+    if (keysToDelete.length === 0) return;
+
+    for (let offset = 0; offset < keysToDelete.length; offset += 1000) {
+      const batch = keysToDelete.slice(offset, offset + 1000).map((Key) => ({ Key }));
+      await sendWithRetry(
+        () => client.send(new DeleteObjectsCommand({
+          Bucket: config.bucket,
+          Delete: { Objects: batch, Quiet: true },
+        })),
+        `prune old releases (${offset + 1}-${offset + batch.length}/${keysToDelete.length})`,
+      );
+    }
+    console.log(
+      `Pruned ${prunedVersions.length} old release(s) (${keysToDelete.length} object(s)); kept latest ${keepCount}`,
+    );
+  } catch (error) {
+    console.warn(`Warning: failed to prune old releases from ${config.bucket}: ${error?.message ?? error}`);
   }
 }
 

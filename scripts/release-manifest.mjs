@@ -17,6 +17,7 @@ import path from 'node:path';
 export const productName = 'Durango Code';
 export const artifactBaseName = 'Durango-Code';
 export const legacyLatestKey = 'releases/latest.json';
+export const defaultRetainedReleases = 10;
 
 const osNames = { darwin: 'macos', win32: 'windows', linux: 'linux' };
 
@@ -144,4 +145,61 @@ export const buildLegacyMacManifest = (manifest) => {
     updates: { macos: { [manifest.arch]: update } },
     artifacts: [download, update],
   };
+};
+
+export const releaseVersionFromKey = (key) => {
+  if (typeof key !== 'string' || !key.startsWith('releases/v')) return null;
+  const slash = key.indexOf('/', 'releases/v'.length);
+  if (slash === -1) return null;
+  const version = key.slice('releases/v'.length, slash);
+  return isReleaseVersion(version) ? version : null;
+};
+
+const parseVersionParts = (version) => {
+  const dash = version.indexOf('-');
+  const core = dash === -1 ? version : version.slice(0, dash);
+  const prerelease = dash === -1 ? null : version.slice(dash + 1);
+  const [major, minor, patch] = core.split('.').map(Number);
+  return { major, minor, patch, prerelease };
+};
+
+export const compareReleaseVersionsDesc = (a, b) => {
+  const pa = parseVersionParts(a);
+  const pb = parseVersionParts(b);
+  if (pb.major !== pa.major) return pb.major - pa.major;
+  if (pb.minor !== pa.minor) return pb.minor - pa.minor;
+  if (pb.patch !== pa.patch) return pb.patch - pa.patch;
+  if (pa.prerelease === null && pb.prerelease !== null) return -1;
+  if (pa.prerelease !== null && pb.prerelease === null) return 1;
+  if (pa.prerelease === null && pb.prerelease === null) return 0;
+  return pb.prerelease.localeCompare(pa.prerelease, 'en', { numeric: true });
+};
+
+// Choose old versioned release objects to remove while preserving the newest
+// `keepCount` versions, any explicitly protected versions (such as the release
+// currently being published), and all non-versioned keys (`releases/latest/*`).
+export const selectReleaseKeysToPrune = (
+  keys,
+  { keepCount = defaultRetainedReleases, protectVersions = [] } = {},
+) => {
+  if (!Number.isInteger(keepCount) || keepCount <= 0) {
+    return { keptVersions: [], prunedVersions: [], keysToDelete: [] };
+  }
+  const byVersion = new Map();
+  for (const key of keys) {
+    const version = releaseVersionFromKey(key);
+    if (!version) continue;
+    const list = byVersion.get(version) ?? [];
+    list.push(key);
+    byVersion.set(version, list);
+  }
+  const sorted = [...byVersion.keys()].sort(compareReleaseVersionsDesc);
+  const keepSet = new Set(sorted.slice(0, keepCount));
+  for (const version of protectVersions) {
+    if (byVersion.has(version)) keepSet.add(version);
+  }
+  const keptVersions = sorted.filter((version) => keepSet.has(version));
+  const prunedVersions = sorted.filter((version) => !keepSet.has(version));
+  const keysToDelete = prunedVersions.flatMap((version) => byVersion.get(version));
+  return { keptVersions, prunedVersions, keysToDelete };
 };
