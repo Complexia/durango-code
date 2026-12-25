@@ -2120,34 +2120,35 @@ app.whenReady().then(async () => {
       .catch((error) => console.error('Could not start remote control', error));
   });
   ensureRemoteControlReady = () => remoteControlTask.run();
-  // Quietly pre-warm 1 spare workspace per eligible Durango project shortly after
-  // startup, prioritizing the active project first so handovers and new
-  // workspaces claim in ~1s instead of waiting for on-demand dependency clones.
-  const warmSpareStartupTimer = setTimeout(() => {
-    void (async () => {
-      try {
-        const persisted = (await readPersistedStoreState?.()) ?? {};
-        const projects = Array.isArray(persisted.projects) ? persisted.projects : [];
-        const selectedId = typeof persisted.selectedProjectId === 'string' ? persisted.selectedProjectId : null;
-        const prioritized = [
-          ...projects.filter((project) => selectedId && project?.id === selectedId),
-          ...projects.filter((project) => !(selectedId && project?.id === selectedId)),
-        ];
-        const seenPaths = new Set();
-        let warmed = 0;
-        for (const project of prioritized) {
-          if (warmed >= 3) break;
-          if (!project?.path || typeof project.path !== 'string') continue;
-          if (seenPaths.has(project.path)) continue;
-          seenPaths.add(project.path);
-          const res = await warmDurangoWorkspaceSpare({ projectPath: project.path }).catch(() => null);
-          if (res?.unsupported) break;
-          if (res?.ok) warmed += 1;
-        }
-      } catch {}
-    })();
-  }, 15_000);
-  warmSpareStartupTimer.unref?.();
+  // Opt-in startup warm-spare seeding (`DURANGO_AUTO_WARM=1`): keeps background
+  // disk I/O quiet by default while letting users opt into instant unscoped claims.
+  if (process.env.DURANGO_AUTO_WARM === '1') {
+    const warmSpareStartupTimer = setTimeout(() => {
+      void (async () => {
+        try {
+          const persisted = (await readPersistedStoreState?.()) ?? {};
+          const projects = Array.isArray(persisted.projects) ? persisted.projects : [];
+          const selectedId = typeof persisted.selectedProjectId === 'string' ? persisted.selectedProjectId : null;
+          const prioritized = [
+            ...projects.filter((project) => selectedId && project?.id === selectedId),
+            ...projects.filter((project) => !(selectedId && project?.id === selectedId)),
+          ];
+          const seenPaths = new Set();
+          let warmed = 0;
+          for (const project of prioritized) {
+            if (warmed >= 3) break;
+            if (!project?.path || typeof project.path !== 'string') continue;
+            if (seenPaths.has(project.path)) continue;
+            seenPaths.add(project.path);
+            const res = await warmDurangoWorkspaceSpare({ projectPath: project.path }).catch(() => null);
+            if (res?.unsupported) break;
+            if (res?.ok) warmed += 1;
+          }
+        } catch {}
+      })();
+    }, 15_000);
+    warmSpareStartupTimer.unref?.();
+  }
   // Agents reach the user's other machines through it (machine-tools.js).
   configureMachineTools({
     ready: () => ensureRemoteControlReady(),

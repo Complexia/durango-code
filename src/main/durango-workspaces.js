@@ -673,8 +673,9 @@ export const createDurangoWorkspace = async ({
           cliRunner,
         }).catch(() => {});
       }
+      const autoWarmEnabled = (env?.DURANGO_AUTO_WARM ?? process.env.DURANGO_AUTO_WARM) === '1';
       const shouldReplenish =
-        replenishSpare !== undefined ? Boolean(replenishSpare) : cliRunner === runBundledCli && supportsWarm;
+        replenishSpare !== undefined ? Boolean(replenishSpare) : autoWarmEnabled && cliRunner === runBundledCli && supportsWarm;
       if (shouldReplenish && (claimedFromSpare || fast)) {
         scheduleWarmDurangoWorkspaceSpare(project.baseRoot, { env, cliRunner, cliVersion });
       }
