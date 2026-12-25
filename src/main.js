@@ -2121,17 +2121,25 @@ app.whenReady().then(async () => {
   });
   ensureRemoteControlReady = () => remoteControlTask.run();
   // Quietly pre-warm 1 spare workspace per eligible Durango project shortly after
-  // startup so machine handovers and new workspaces claim in ~1s instead of
-  // waiting for on-demand dependency clones.
+  // startup, prioritizing the active project first so handovers and new
+  // workspaces claim in ~1s instead of waiting for on-demand dependency clones.
   const warmSpareStartupTimer = setTimeout(() => {
     void (async () => {
       try {
         const persisted = (await readPersistedStoreState?.()) ?? {};
         const projects = Array.isArray(persisted.projects) ? persisted.projects : [];
+        const selectedId = typeof persisted.selectedProjectId === 'string' ? persisted.selectedProjectId : null;
+        const prioritized = [
+          ...projects.filter((project) => selectedId && project?.id === selectedId),
+          ...projects.filter((project) => !(selectedId && project?.id === selectedId)),
+        ];
+        const seenPaths = new Set();
         let warmed = 0;
-        for (const project of projects) {
+        for (const project of prioritized) {
           if (warmed >= 3) break;
           if (!project?.path || typeof project.path !== 'string') continue;
+          if (seenPaths.has(project.path)) continue;
+          seenPaths.add(project.path);
           const res = await warmDurangoWorkspaceSpare({ projectPath: project.path }).catch(() => null);
           if (res?.unsupported) break;
           if (res?.ok) warmed += 1;
