@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { NO_PROJECT_ID, type Project } from '../store';
+import { formatShortcut, isMacPlatform } from './keyboardShortcuts';
 import { ProjectBadge } from './ProjectBadge';
 import { normalizeSearchText, parseSearchQuery } from './threadSearch';
 
@@ -21,10 +22,13 @@ import { normalizeSearchText, parseSearchQuery } from './threadSearch';
 // with its path, "No project" and "Add project"; ⌘1–⌘9 pick the first nine
 // projects and ⌥⌘N picks No project while it is open. The add view browses
 // the disk from the search field itself: type or Tab through folders, Enter
-// opens one, ⌘Enter (or the Add button) adds the folder as a project, and
-// "Open in Finder" falls back to the system folder dialog.
+// opens one, ⌘Enter (or an Add button) adds the folder as a project, and
+// "Open in Finder" falls back to the system folder dialog. ⌘ is Ctrl on
+// Windows and Linux.
 
 const EXIT_MS = 140;
+const IS_MAC = isMacPlatform();
+const MOD_KEY = IS_MAC ? '⌘' : 'Ctrl';
 
 export type ProjectPickerView = 'projects' | 'add-project';
 
@@ -173,10 +177,10 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
     const rows: ProjectRow[] = projects.map((project, index) => ({
       kind: 'project',
       project,
-      shortcut: index < 9 ? `⌘${index + 1}` : null,
+      shortcut: index < 9 ? formatShortcut(String(index + 1)) : null,
     }));
     // Like T3: No project sits right after the first project.
-    rows.splice(Math.min(1, rows.length), 0, { kind: 'no-project', shortcut: '⌥⌘N' });
+    rows.splice(Math.min(1, rows.length), 0, { kind: 'no-project', shortcut: formatShortcut('N', { alt: true }) });
     rows.push({ kind: 'add-project' });
     if (tokens.length === 0) return rows;
     return rows.filter((row) => {
@@ -464,7 +468,7 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
             </span>
           )}
           {row.kind === 'add-project' && (
-            <span className="truncate text-[12px] text-neutral-500">Browse to a folder on this Mac</span>
+            <span className="truncate text-[12px] text-neutral-500">Browse to a folder on this {IS_MAC ? 'Mac' : 'computer'}</span>
           )}
         </span>
         {row.kind === 'project' && onRemoveProject && (
@@ -494,12 +498,11 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
     const active = index === activeIndex;
     const added = row.kind === 'directory' && projectPaths.has(row.fullPath);
     return (
-      <button
+      <div
         key={row.kind === 'up' ? '..' : row.fullPath}
-        type="button"
         role="option"
         aria-selected={active}
-        className={rowClass(active)}
+        className={`cursor-pointer ${rowClass(active)}`}
         onClick={() => enterDirectory(row)}
         {...rowPointerProps(index)}
       >
@@ -513,23 +516,43 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
         </span>
         {added && <span className="shrink-0 text-[11.5px] text-neutral-500">Added</span>}
         {active && row.kind === 'directory' && (
-          <span className="flex shrink-0 items-center gap-1 text-[11.5px] text-neutral-500">
-            <Kbd>⌘</Kbd>
+          <button
+            type="button"
+            title={`Add ${row.fullPath}`}
+            className="-my-0.5 flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-neutral-400 hover:bg-white/[0.09] hover:text-neutral-100"
+            onClick={(event) => {
+              event.stopPropagation();
+              addProject(row.fullPath);
+            }}
+          >
+            <Kbd>{MOD_KEY}</Kbd>
             <Kbd>⏎</Kbd>
             to add
-          </span>
+          </button>
         )}
-      </button>
+      </div>
     );
   };
 
-  const emptyBrowseMessage = !listingCurrent
+  // Enter opens the highlighted row (".." included), so only an empty list
+  // leaves plain Enter free to add the folder.
+  const addKeys = browseRows.length > 0 ? formatShortcut('⏎') : 'Enter';
+  const activeBrowseRow = browseRows[activeIndex];
+  // The header button adds the typed folder; ⌘Enter adds the highlighted one.
+  const headerAddKeys =
+    activeBrowseRow?.kind === 'directory' && activeBrowseRow.fullPath !== addTarget
+      ? null
+      : activeBrowseRow
+        ? [MOD_KEY, '⏎']
+        : ['⏎'];
+
+  const emptyBrowseMessage = !listingCurrent || browseRows.some((row) => row.kind === 'directory')
     ? null
     : !listing?.exists
-      ? 'That folder doesn’t exist yet — press Enter to create it and add it as a project.'
+      ? `That folder doesn’t exist yet — press ${addKeys} to create it and add it as a project.`
       : addTargetMissing
-        ? 'No folder by that name — press Enter to create it and add it as a project.'
-        : 'No folders here — press Enter to add this one.';
+        ? `No folder by that name — press ${addKeys} to create it and add it as a project.`
+        : `No folders here — press ${addKeys} to add this one.`;
 
   return createPortal(
     <div
@@ -570,7 +593,7 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
             onChange={(event) => onQueryChange(event.target.value)}
             placeholder={browsing ? 'Enter path (e.g. ~/projects/my-app)' : 'Search…'}
             className={`h-9 min-w-0 flex-1 bg-transparent text-[14.5px] text-neutral-100 outline-none placeholder:text-neutral-500 ${
-              browsing ? 'pr-20 font-mono text-[13.5px]' : ''
+              browsing ? 'pr-28 font-mono text-[13.5px]' : ''
             }`}
             role="combobox"
             aria-expanded="true"
@@ -589,7 +612,8 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => addProject(addTarget)}
             >
-              Add <Kbd>⏎</Kbd>
+              Add
+              {headerAddKeys?.map((key) => <Kbd key={key}>{key}</Kbd>)}
             </button>
           )}
         </div>
@@ -610,7 +634,7 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
                 {addTargetIsProject && <span className="font-normal">Already a project</span>}
               </div>
               {browseRows.map(renderBrowseRow)}
-              {browseRows.length === 0 && emptyBrowseMessage && (
+              {emptyBrowseMessage && (
                 <div className="px-3 py-4 text-[12.5px] text-neutral-500">{emptyBrowseMessage}</div>
               )}
             </>
@@ -657,13 +681,13 @@ const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: b
           {browsing && (
             <button
               type="button"
-              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] text-neutral-400 transition-colors hover:bg-white/[0.06] hover:text-neutral-100"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] text-neutral-400 transition-colors hover:bg-white/[0.06] hover:text-neutral-100"
               onClick={() => {
                 onClose();
                 onAddProjectWithDialog();
               }}
             >
-              <FolderOpen size={13} /> Open in Finder
+              <FolderOpen size={13} /> {IS_MAC ? 'Open in Finder' : 'Choose folder…'}
             </button>
           )}
         </div>
