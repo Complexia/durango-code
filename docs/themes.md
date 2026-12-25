@@ -37,20 +37,26 @@ thread then shapes that theme.
 People share themes on **durango.sh/code/themes**. The gallery, the theme pages and the shared files
 live on durango.sh, so the app only gains an upload and a download path.
 
-- **Share** (a theme's ⋯ menu → Share…, or `manage_app_themes` `share`). `theme-community.js`:
-  - hashes every file the theme uses (backdrop, poster, variants, `theme-asset()` in its CSS);
-  - asks durango.sh which files it lacks (`POST /api/v1/themes/uploads`);
-  - PUTs those straight to storage with presigned URLs that sign the exact size and type;
-  - publishes the theme without its local fields (`POST /api/v1/themes`). The fields left out are
+- **Share publicly** on a custom theme in Settings → Themes publishes it directly to the gallery.
+  **Shared** opens sharing controls and **Update** publishes edits at the same link.
+  For a link only, use ⋯ → Share… or `manage_app_themes` with `share` and `listed: false`.
+
+  During sharing, `theme-community.js` handles four steps.
+
+  - Hash every file the theme uses (backdrop, poster, variants, `theme-asset()` in its CSS).
+  - Ask durango.sh which files it lacks (`POST /api/v1/themes/uploads`).
+  - Upload those files to storage with presigned URLs that sign the exact size and type.
+  - Publish the theme without its local fields (`POST /api/v1/themes`). The fields left out are
     `id`, `threadId`, `saved`, `revision`, the dates, `published` and `origin`.
 
   It also uploads a ~960px JPEG of the backdrop (`community-thumbnail.jpg`, made with `nativeImage`)
   for the gallery. The theme remembers `published: { slug, version, listed, revision }`. Sharing it
-  again updates the same link and bumps the version. The dialog offers Update when the theme's
-  revision moved past the shared one. Themes are link-only unless "List in the community gallery"
-  is on. Stop sharing deletes the shared copy; installed copies stay with the people who have them.
-  Sharing needs no account. Signed in, the theme belongs to the Durango account (the desktop's
-  `code`-scoped key); signed out, to this device: a random owner key made on first use
+  again updates the same link and bumps the version. The dialog can switch between link-only
+  and gallery listing. Stop sharing deletes the shared copy. Installed copies stay with their users.
+
+  Sharing needs no account. The gallery credits your public username or account name when
+  signed in and shows “a Durango Code user” when signed out. Account shares use the desktop's
+  `code`-scoped key. Signed-out shares use a random device key made on first use
   (`<userData>/community-theme-owner.key`) and sent as `X-Durango-Theme-Owner`, which durango.sh stores
   only as a hash. `published.anonymous` remembers which, so updates and Stop sharing keep using the
   owner the theme was shared as, even after signing in. Anonymous sharing is rate limited per network

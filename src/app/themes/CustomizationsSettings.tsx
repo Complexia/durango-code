@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, FileDown, MessageSquare, MoreHorizontal, Pencil, PartyPopper, RotateCcw, Share2, Sparkles, Trash2, Wand2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { UiTheme } from '../../ui-themes.js';
-import { CommunityThemesSection, ShareThemeDialog } from './CommunityThemes';
+import { CommunityThemesSection, GalleryShareButton, ShareThemeDialog } from './CommunityThemes';
 import { ThemeControlsSettings } from './ThemeControlsSettings';
 import { ThemePreview } from './ThemePreview';
 import { previewThemeCelebration } from './ThemeLayer';
@@ -169,37 +169,37 @@ const ThemeTile: React.FC<{
   onApply: () => void;
   badge?: string;
   menu?: React.ReactNode;
+  share?: React.ReactNode;
   renaming?: boolean;
   onRenamed?: (name: string | null) => void;
   extra?: React.ReactNode;
-}> = ({ theme, active, onApply, badge, menu, renaming, onRenamed, extra }) => {
+}> = ({ theme, active, onApply, badge, menu, share, renaming, onRenamed, extra }) => {
   const [draft, setDraft] = useState(theme?.name ?? '');
   useEffect(() => setDraft(theme?.name ?? ''), [theme?.name, renaming]);
   const name = theme ? theme.name : 'Stock';
   const description = theme ? theme.description : 'The original Durango Code look.';
   return (
     <div
-      role="button"
-      tabIndex={0}
-      aria-pressed={active}
-      onClick={() => !renaming && onApply()}
-      onKeyDown={(event) => {
-        if (renaming) return;
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          onApply();
-        }
-      }}
-      className={`group flex cursor-pointer flex-col rounded-[var(--radius-lg)] border bg-[var(--bg-raised)] text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+      className={`group relative flex flex-col rounded-[var(--radius-lg)] border bg-[var(--bg-raised)] text-left transition ${
         active
           ? 'border-[var(--accent)] shadow-[0_0_0_3px_var(--accent-soft)]'
           : 'border-[var(--border-default)] hover:border-[var(--border-strong)]'
       }`}
     >
       {/* The card does not clip, so its ⋯ menu can hang below it; the preview rounds its own corners. */}
-      <ThemePreview theme={theme} className="aspect-[16/10] w-full rounded-t-[calc(var(--radius-lg)-1px)]" />
+      <button
+        type="button"
+        aria-label={name}
+        aria-pressed={active}
+        disabled={renaming}
+        onClick={onApply}
+        className="w-full rounded-t-[calc(var(--radius-lg)-1px)] focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+      >
+        <ThemePreview theme={theme} className="aspect-[16/10] w-full rounded-t-[calc(var(--radius-lg)-1px)]" />
+      </button>
+      {share}
       <div className="flex min-h-[58px] items-start gap-2 px-3 py-2.5">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 cursor-pointer self-stretch" onClick={() => !renaming && onApply()}>
           <div className="flex items-center gap-1.5">
             {renaming ? (
               <input
@@ -282,6 +282,9 @@ export const CustomizationsSettings: React.FC<Props> = ({ onCustomizeWithAgent, 
           void runThemeAction((api) => api.rename(theme.id, name)).then((error) => error && toast.error(error));
         }
       }}
+      share={!theme.builtIn && window.orion?.themes?.share && (
+        <GalleryShareButton theme={theme} onManage={() => setSharingId(theme.id)} />
+      )}
       menu={
         <ThemeMenu
           theme={theme}

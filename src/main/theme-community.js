@@ -226,11 +226,13 @@ const shareThemeNow = async (id, { listed } = {}) => {
     }
     // The same theme for T3 Code, so its page can offer it there too.
     const t3 = await t3FileForTheme(theme).then(({ file }) => file, () => null);
+    const inGallery = typeof listed === 'boolean' ? listed : theme.published?.listed === true;
     const body = {
       theme: shareableTheme(theme),
+      ...(inGallery && !as.anonymousKey ? { creditAccount: true } : {}),
       ...(t3 ? { t3 } : {}),
       assets,
-      listed: typeof listed === 'boolean' ? listed : theme.published?.listed === true,
+      listed: inGallery,
       ...(thumbnail ? { thumbnail: thumbnail.name } : {}),
       ...(theme.origin?.slug && theme.origin.slug !== theme.published?.slug ? { remixedFrom: theme.origin.slug } : {}),
     };

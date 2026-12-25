@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Download, ExternalLink, FileUp, Globe, Link2, Loader2, Share2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { themeShareFingerprint, type UiTheme } from '../../ui-themes.js';
@@ -43,6 +43,48 @@ const Switch: React.FC<{ checked: boolean; disabled?: boolean; onChange: (value:
 const linkFor = (theme: UiTheme, url?: string | null) =>
   url ?? (theme.published ? `https://durango.sh/code/themes/${theme.published.slug}` : '');
 
+// Renaming a theme changes its content without advancing the revision.
+const useChangedSinceShared = (theme: UiTheme) => useMemo(() => {
+  const { published } = theme;
+  return Boolean(published && (published.fingerprint
+    ? published.fingerprint !== themeShareFingerprint(theme)
+    : (published.revision ?? 0) !== theme.revision));
+}, [theme]);
+
+export const GalleryShareButton: React.FC<{ theme: UiTheme; onManage: () => void }> = ({ theme, onManage }) => {
+  const [busy, setBusy] = useState(false);
+  const changed = useChangedSinceShared(theme);
+  const listed = theme.published?.listed;
+  const manage = listed && !changed;
+  const label = busy ? 'Sharing…' : manage ? 'Shared' : listed ? 'Update' : 'Share publicly';
+  const Icon = busy ? Loader2 : manage ? Check : Globe;
+  const credit = theme.published?.anonymous ? 'as a Durango Code user' : 'with your account name if signed in';
+  const share = async () => {
+    if (busy) return;
+    if (manage) return onManage();
+    setBusy(true);
+    try {
+      const error = await runThemeAction((api) => api.share!(theme.id, { listed: true }));
+      if (error) toast.error(error);
+      else toast.success(`${listed ? 'Updated' : 'Shared'} “${theme.name}” in the community gallery`);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      className="absolute right-2 top-2 inline-flex h-6 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 text-[11.5px] font-medium text-[var(--text-primary)] shadow-sm backdrop-blur-md hover:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+      title={manage ? 'Manage sharing' : `Publish this theme and its media to durango.sh/code/themes ${credit}`}
+      aria-label={manage ? `Manage sharing for ${theme.name}` : `${label} · ${theme.name} · Community gallery`}
+      disabled={busy}
+      onClick={() => void share()}
+    >
+      <Icon size={12} className={busy ? 'animate-spin' : undefined} /> {label}
+    </button>
+  );
+};
+
 /** Share one of the user's themes, or manage its shared copy. */
 export const ShareThemeDialog: React.FC<{ theme: UiTheme; onClose: () => void }> = ({ theme, onClose }) => {
   const published = theme.published ?? null;
@@ -51,11 +93,7 @@ export const ShareThemeDialog: React.FC<{ theme: UiTheme; onClose: () => void }>
   const [url, setUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   useEscape(onClose);
-  // Compares content, so a rename counts too (it is not a new revision).
-  const changedSinceShared = Boolean(
-    published &&
-      (published.fingerprint ? published.fingerprint !== themeShareFingerprint(theme) : (published.revision ?? 0) !== theme.revision)
-  );
+  const changedSinceShared = useChangedSinceShared(theme);
   const link = linkFor(theme, url);
 
   const copy = (value: string) => {
@@ -358,8 +396,8 @@ export const CommunityThemesSection: React.FC = () => {
           <div className="setting-label">
             <div className="setting-label-title">Community themes</div>
             <div className="setting-label-desc">
-              Themes other people made, on durango.sh. Install one in a click, then ask an agent to remix it. Share your
-              own from a theme's ⋯ menu.
+              Themes other people made, on durango.sh. Install one in a click, then ask an agent to remix it. Use Share publicly
+              on your theme to add it to the gallery, or choose Share… from its ⋯ menu for a link only.
             </div>
           </div>
           <button type="button" className="provider-auth-button" onClick={() => void window.orion?.themes?.openGallery?.()}>

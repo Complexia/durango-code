@@ -53,6 +53,7 @@ const fakeClient = (account, { signedIn = true } = {}) => ({
   async publishTheme(body, as) {
     const ownerId = ownerOf(account, as, signedIn);
     calls.push(['publish', body.slug ?? null, ownerId]);
+    assert.equal(body.creditAccount, body.listed && !as?.anonymousKey ? true : undefined);
     for (const field of ['id', 'threadId', 'saved', 'revision', 'published', 'origin']) {
       assert.ok(!(field in body.theme), `${field} is not shared`);
     }
@@ -284,7 +285,8 @@ assert.equal((await setSharedThemeListed(lone, false)).theme.published.anonymous
 await unshareTheme(lone);
 assert.ok(!shared.has(anonShare.shared.slug));
 // Signed in: a new share belongs to the account.
-const withAccount = await shareTheme(lone);
+const withAccount = await shareTheme(lone, { listed: true });
+assert.equal(withAccount.theme.published.listed, true);
 assert.equal(withAccount.theme.published.anonymous, undefined);
 assert.equal(shared.get(withAccount.shared.slug).ownerId, 'owner');
 configureCommunityThemes({ anonymousKey: null });
