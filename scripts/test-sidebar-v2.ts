@@ -15,12 +15,14 @@ Object.assign(globalThis, {
 });
 const { useOrionStore, defaultSidebarV2Settings, sidebarTabFromPersisted } = await import('../src/store');
 const {
+  compareSidebarV2Placed,
   compareSidebarV2Recent,
   countSidebarThreadsStatus,
   filterSidebarThreads,
   formatWorkedDuration,
   mergeAttentionSince,
   pendingUserActions,
+  planSidebarMove,
   sidebarDateGroup,
   sidebarThreadDateGroup,
   sidebarV2ThreadLists,
@@ -543,6 +545,91 @@ assert.equal(
   const parsed = parseThreadMentions(`Check ${copied} for context`, [source, other], other.id);
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].thread.id, source.id);
+}
+
+// Dragging a thread in the sidebar puts it where it was dropped.
+{
+  const noon = new Date(2026, 9, 28, 12).getTime();
+  const hour = 3_600_000;
+  const isoAt = (ms: number) => new Date(ms).toISOString();
+  const none = new Map<string, number>();
+  type Row = typeof base;
+  const row = (id: string, ms: number, extra: Record<string, unknown> = {}) =>
+    make(id, { createdAt: isoAt(ms), messages: [], ...extra }) as Row;
+  const listsOf = (rows: Row[]) => sidebarV2ThreadLists(rows, () => false, compareSidebarV2Placed(none));
+  const ids = (rows: Row[], view: 'recent' | 'pinned' = 'recent') => listsOf(rows)[view].map((entry) => entry.id);
+  const move = (rows: Row[], id: string, target: string, edge: 'before' | 'after', view: 'recent' | 'pinned' = 'recent') => {
+    const planned = planSidebarMove(view, listsOf(rows)[view], id, { id: target, edge }, none, noon);
+    if (!planned) return null;
+    return rows.map((entry) => {
+      const placement = planned.placements.get(entry.id);
+      return placement ? { ...entry, [planned.field]: placement } : entry;
+    });
+  };
+  const active = (rows: Row[], id: string, ms: number) =>
+    rows.map((entry) => (entry.id === id ? { ...entry, createdAt: isoAt(ms) } : entry));
+  const group = (rows: Row[], id: string, at = noon) =>
+    sidebarThreadDateGroup('recent', rows.find((entry) => entry.id === id)!, undefined, at);
+
+  const rows = [
+    row('a', noon - hour), row('b', noon - 2 * hour), row('c', noon - 3 * hour),
+    row('y1', noon - 24 * hour), row('y2', noon - 25 * hour),
+  ];
+  const up = move(rows, 'c', 'b', 'before')!;
+  assert.deepEqual(ids(up), ['a', 'c', 'b', 'y1', 'y2']);
+  assert.deepEqual(ids(move(rows, 'a', 'c', 'after')!), ['b', 'c', 'a', 'y1', 'y2'], 'last of a date group');
+  assert.deepEqual(ids(move(rows, 'c', 'a', 'before')!), ['c', 'a', 'b', 'y1', 'y2'], 'top of the list');
+  assert.equal(move(rows, 'b', 'a', 'after'), null, 'dropped where it already is');
+  assert.equal(move(rows, 'b', 'b', 'after'), null, 'dropped on itself');
+
+  // Activity the same day keeps the arrangement; new threads still go on top.
+  assert.deepEqual(ids(active(up, 'b', noon + hour)), ['a', 'c', 'b', 'y1', 'y2']);
+  assert.deepEqual(ids([...active(up, 'c', noon + hour), row('new', noon + 2 * hour)]), ['new', 'a', 'c', 'b', 'y1', 'y2']);
+  // Untouched older threads still rise, and a later day starts over.
+  assert.deepEqual(ids(active(up, 'y2', noon + hour)), ['y2', 'a', 'c', 'b', 'y1']);
+  assert.deepEqual(ids(active(up, 'b', noon + 24 * hour)), ['b', 'a', 'c', 'y1', 'y2']);
+  // Picking it from search brings it up regardless.
+  assert.deepEqual(
+    ids(up.map((entry) => (entry.id === 'c' ? { ...entry, surfacedAt: isoAt(noon + hour) } : entry))),
+    ['c', 'a', 'b', 'y1', 'y2']
+  );
+
+  // Across a date header, the side it was dropped on decides the group.
+  const intoToday = move(rows, 'y1', 'c', 'after')!;
+  assert.deepEqual(ids(intoToday), ['a', 'b', 'c', 'y1', 'y2']);
+  assert.equal(group(intoToday, 'y1'), 'Today');
+  const intoYesterday = move(rows, 'a', 'y1', 'before')!;
+  assert.deepEqual(ids(intoYesterday), ['b', 'c', 'a', 'y1', 'y2']);
+  assert.equal(group(intoYesterday, 'a'), 'Yesterday');
+  assert.equal(ids(active(intoYesterday, 'a', noon + hour))[0], 'a', 'new activity brings it back to Today');
+
+  // Threads with the same time, and many drops into one gap, still separate.
+  const tied = ['t1', 't2', 't3', 't4'].map((id) => row(id, noon - hour));
+  assert.deepEqual(ids(move(tied, 't4', 't2', 'before')!), ['t1', 't4', 't2', 't3']);
+  let shuffled = rows;
+  for (let index = 0; index < 60; index += 1) {
+    shuffled = move(shuffled, index % 2 ? 'b' : 'c', index % 2 ? 'c' : 'b', 'before') ?? shuffled;
+    assert.equal(ids(shuffled)[0], 'a');
+    assert.equal(ids(shuffled)[1], index % 2 ? 'b' : 'c');
+  }
+
+  // Pinned has its own order, and pinning again starts at the top.
+  const pins = ['p1', 'p2', 'p3'].map((id, index) => row(id, noon, { pinnedAt: isoAt(noon - index * hour) }));
+  const pinned = move(pins, 'p3', 'p1', 'before', 'pinned')!;
+  assert.deepEqual(ids(pinned, 'pinned'), ['p3', 'p1', 'p2']);
+  assert.ok(pinned.every((entry) => !entry.recentPlacement), 'Recent is not reordered by it');
+  const repinned = pinned.map((entry) => (entry.id === 'p2' ? { ...entry, pinnedAt: isoAt(noon + hour) } : entry));
+  assert.deepEqual(ids(repinned, 'pinned'), ['p2', 'p3', 'p1']);
+}
+
+// The store saves placements on their threads and leaves the others alone.
+{
+  const first = store().createThread(projectId, 'Placed', { select: false });
+  const second = store().createThread(projectId, 'Not placed', { select: false });
+  const before = thread(second);
+  store().placeSidebarThreads('recentPlacement', new Map([[first, { rank: 2, base: 1 }]]));
+  assert.deepEqual(thread(first).recentPlacement, { rank: 2, base: 1 });
+  assert.equal(thread(second), before);
 }
 
 console.log('sidebar v2 tests passed');

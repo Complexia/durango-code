@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { type Message, type Thread, type UserAction } from '../store';
+import type { SidebarPlacement } from '../store/types';
 import type { SubagentQuestionSource } from './CodexQuestions';
 import { isSteer, workStartedAt } from '../thread-shell.js';
 import { getThreadActivityTime } from './time';
@@ -35,7 +36,7 @@ export const sidebarThreadDateGroup = (
   attentionSince?: number,
   now = Date.now()
 ): SidebarDateGroup | null => {
-  if (view === 'recent') return sidebarDateGroup(sidebarV2RecentRank(thread, attentionSince), now);
+  if (view === 'recent') return sidebarDateGroup(sidebarV2PlacedRank(thread, attentionSince), now);
   if (view === 'settled') {
     const settledMs = thread.settledAt ? Date.parse(thread.settledAt) : NaN;
     return sidebarDateGroup(Number.isFinite(settledMs) ? settledMs : getThreadActivityTime(thread).getTime(), now);
@@ -85,7 +86,7 @@ export const sidebarV2ThreadLists = (
   }
   const newest = (key: 'pinnedAt' | 'snoozedAt' | 'settledAt') => (a: Thread, b: Thread) =>
     new Date(b[key] ?? 0).getTime() - new Date(a[key] ?? 0).getTime();
-  lists.pinned.sort(newest('pinnedAt'));
+  lists.pinned.sort((a, b) => pinnedRank(b) - pinnedRank(a));
   lists.working.sort(compareRecent);
   lists.recent.sort(compareRecent);
   lists.snoozed.sort(newest('snoozedAt'));
@@ -142,6 +143,99 @@ export const surfaceThreadInSidebarPatch = (
 export const compareSidebarV2Recent =
   (attentionSince: ReadonlyMap<string, number>) => (a: Thread, b: Thread) =>
     sidebarV2RecentRank(b, attentionSince.get(b.id)) - sidebarV2RecentRank(a, attentionSince.get(a.id));
+
+const startOfDay = (ms: number) => new Date(ms).setHours(0, 0, 0, 0);
+
+/**
+ * A thread's spot in Recent and Working once dragging is counted. A dragged
+ * thread keeps its spot through further activity on the day it was placed in;
+ * an event on a later day, or explicitly surfacing it (waking, unpinning,
+ * picking it from search), sends it back to its own time.
+ */
+export const sidebarV2PlacedRank = (thread: Thread, attentionSince?: number) => {
+  const natural = sidebarV2RecentRank(thread, attentionSince);
+  const placed = thread.recentPlacement;
+  if (!placed) return natural;
+  if (natural <= placed.base) return placed.rank;
+  const surfaced = [thread.wokeAt, thread.unpinnedAt, thread.surfacedAt].some(
+    (at) => !!at && Date.parse(at) > placed.base
+  );
+  return !surfaced && startOfDay(natural) <= startOfDay(placed.rank) ? placed.rank : natural;
+};
+
+/** compareSidebarV2Recent, with the threads the user dragged where they put them. */
+export const compareSidebarV2Placed =
+  (attentionSince: ReadonlyMap<string, number>) => (a: Thread, b: Thread) =>
+    sidebarV2PlacedRank(b, attentionSince.get(b.id)) - sidebarV2PlacedRank(a, attentionSince.get(a.id));
+
+const pinnedTime = (thread: Thread) => new Date(thread.pinnedAt ?? 0).getTime();
+// Pinning again starts over at the top.
+const pinnedRank = (thread: Thread) =>
+  thread.pinnedPlacement?.base === pinnedTime(thread) ? thread.pinnedPlacement.rank : pinnedTime(thread);
+
+/** The views whose threads can be dragged into another order. */
+export const isReorderableSidebarView = (view: SidebarV2View) =>
+  view === 'recent' || view === 'working' || view === 'pinned';
+
+export type SidebarDropTarget = { id: string; edge: 'before' | 'after' };
+export type SidebarMove = {
+  field: 'recentPlacement' | 'pinnedPlacement';
+  placements: Map<string, SidebarPlacement>;
+};
+
+/**
+ * What to save so `movedId` lands at `target` in `list` (the view's whole
+ * list, in order), or null when that is where it already is. In Recent it
+ * joins the target's date group. The rest of today's threads are placed where
+ * they stand, so one of them finishing doesn't undo the arrangement.
+ */
+export const planSidebarMove = (
+  view: SidebarV2View,
+  list: readonly Thread[],
+  movedId: string,
+  target: SidebarDropTarget,
+  attentionSince: ReadonlyMap<string, number>,
+  now = Date.now()
+): SidebarMove | null => {
+  const from = list.findIndex((thread) => thread.id === movedId);
+  const targetThread = list.find((thread) => thread.id === target.id);
+  if (from < 0 || !targetThread || target.id === movedId || !isReorderableSidebarView(view)) return null;
+  const pinned = view === 'pinned';
+  const moved = list[from];
+  const rankOf = (thread: Thread) =>
+    pinned ? pinnedRank(thread) : sidebarV2PlacedRank(thread, attentionSince.get(thread.id));
+  const groupOf = (thread: Thread) =>
+    view === 'recent' ? sidebarThreadDateGroup(view, thread, attentionSince.get(thread.id), now) : null;
+
+  const group = groupOf(targetThread);
+  const rest = list.filter((thread) => thread.id !== movedId);
+  const at = rest.indexOf(targetThread) + (target.edge === 'after' ? 1 : 0);
+  if (at === from && groupOf(moved) === group) return null;
+
+  const order = [...rest.slice(0, at), moved, ...rest.slice(at)].filter(
+    (thread) => thread === moved || groupOf(thread) === group
+  );
+  const ranks = order.map(rankOf);
+  const spot = order.indexOf(moved);
+  const above = ranks[spot - 1];
+  const below = ranks[spot + 1];
+  ranks[spot] = above === undefined ? below + 1 : below === undefined ? above - 1 : (above + below) / 2;
+  // No room between equal times: nudge the ones above up.
+  for (let index = ranks.length - 2; index >= 0; index -= 1) {
+    if (!(ranks[index] > ranks[index + 1])) ranks[index] = ranks[index + 1] + 1;
+  }
+
+  const today = startOfDay(now);
+  const placements = new Map<string, SidebarPlacement>();
+  order.forEach((thread, index) => {
+    const rank = ranks[index];
+    const holdsToday = !pinned && startOfDay(rank) >= today;
+    if (thread !== moved && rank === rankOf(thread) && !holdsToday) return;
+    const base = pinned ? pinnedTime(thread) : sidebarV2RecentRank(thread, attentionSince.get(thread.id));
+    placements.set(thread.id, { rank, base });
+  });
+  return { field: pinned ? 'pinnedPlacement' : 'recentPlacement', placements };
+};
 
 // When the work leading up to an agent run began, and which user messages
 // were steered into a running turn (see thread-shell.js).

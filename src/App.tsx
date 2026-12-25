@@ -184,7 +184,7 @@ import { SidebarV2, type SidebarV2Actions } from './app/SidebarV2';
 import ThemeSlot from './app/themes/ThemeSlot';
 import type { ProjectPickerView } from './app/ProjectPickerModal';
 import {
-  compareSidebarV2Recent,
+  compareSidebarV2Placed,
   countSidebarThreadsStatus,
   mergeAttentionSince,
   pendingUserActions,
@@ -695,6 +695,7 @@ const App: React.FC = () => {
     setDeploymentSettings,
     sidebarV2Settings,
     setSidebarV2Settings,
+    placeSidebarThreads,
     addProject,
     removeProject,
     createThread,
@@ -768,6 +769,7 @@ const App: React.FC = () => {
       setDeploymentSettings: state.setDeploymentSettings,
       sidebarV2Settings: state.sidebarV2Settings,
       setSidebarV2Settings: state.setSidebarV2Settings,
+      placeSidebarThreads: state.placeSidebarThreads,
       addProject: state.addProject,
       removeProject: state.removeProject,
       createThread: state.createThread,
@@ -2557,7 +2559,7 @@ const App: React.FC = () => {
             typedDraftThreadIds.has(thread.id)
         ),
         (thread) => childThreadIds.has(thread.id),
-        compareSidebarV2Recent(attentionThreadIds)
+        compareSidebarV2Placed(attentionThreadIds)
       ),
     [attentionThreadIds, childThreadIds, sidebarV2Settled, threads, typedDraftThreadIds]
   );
@@ -14454,6 +14456,7 @@ const App: React.FC = () => {
                 threadsByView={sidebarV2Lists}
                 views={sidebarV2Views}
                 setViewVisible={setSidebarV2ViewVisible}
+                placeThreads={placeSidebarThreads}
                 attentionThreadIds={attentionThreadIds}
                 selectProject={stableAgentsSidebarActions.handleCreateThread}
                 handleNewAgent={stableAgentsSidebarActions.handleNewAgent}

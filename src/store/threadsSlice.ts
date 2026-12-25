@@ -49,6 +49,7 @@ export type ThreadsSlice = Pick<
   | 'openSavedView'
   | 'deleteSavedView'
   | 'updateThread'
+  | 'placeSidebarThreads'
   | 'setComposerDraft'
   | 'setBotDraft'
   | 'deleteThread'
@@ -520,6 +521,14 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
           : {}),
       };
     }),
+
+  placeSidebarThreads: (field, placements) =>
+    set((state) => ({
+      threads: state.threads.map((thread) => {
+        const placement = placements.get(thread.id);
+        return placement ? { ...thread, [field]: placement } : thread;
+      }),
+    })),
 
   setComposerDraft: (threadId, draft) =>
     set((state) => {

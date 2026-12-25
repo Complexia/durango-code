@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { isNoProjectId, NO_PROJECT_ID, NO_PROJECT_NAME, type Project, type Thread } from '../store';
+import type { OrionState } from '../store/types';
 import { agentProviders } from '../agentCatalog';
 import { InlineRenameInput } from './fileTree';
 import { ProjectBadge } from './ProjectBadge';
@@ -32,6 +33,7 @@ import { SidebarFooter, type SidebarFooterProps } from './SidebarFooter';
 import { SidebarSearchPanel, warmSearchIndex } from './threadSearch';
 import { formatShortTime, getThreadActivityTime } from './time';
 import { useSidebarResize } from './useSidebarResize';
+import { useThreadRowReorder } from './useThreadRowReorder';
 import { THREAD_DRAG_MIME } from './SavedViewsSection';
 import {
   countSidebarThreadsStatus,
@@ -117,6 +119,8 @@ export type SidebarV2Model = {
   threadsByView: SidebarV2Lists;
   views: SidebarV2ViewsSettings;
   setViewVisible: (view: SidebarV2View, visible: boolean) => void;
+  /** Saves where dragged threads were put. */
+  placeThreads: OrionState['placeSidebarThreads'];
   /** Threads with a question or approval waiting on the user. */
   attentionThreadIds: ReadonlyMap<string, number>;
   /** A project picked in search: v2 starts a new thread there. */
@@ -565,6 +569,8 @@ export type ThreadRowProps = {
   onEndRename: () => void;
   /** The hover card at the pointer instead of beside the row (wide rows, e.g. Sidebar v3's project page). */
   hoverAtPointer?: boolean;
+  /** Being dragged: dimmed where it was. */
+  dragging?: boolean;
 };
 
 const EMPTY_ROW_MENU_ACTIONS: RowMenuAction[] = [];
@@ -582,6 +588,7 @@ export const ThreadRow = React.memo(function ThreadRow({
   onStartRename,
   onEndRename,
   hoverAtPointer = false,
+  dragging = false,
 }: ThreadRowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuContextPoint, setMenuContextPoint] = useState<{ x: number; y: number } | null>(null);
@@ -735,14 +742,15 @@ export const ThreadRow = React.memo(function ThreadRow({
       data-thread-id={thread.id}
       className={`group relative mx-1.5 cursor-pointer rounded-lg px-2.5 py-[7px] transition-colors duration-100 ${toneClass} ${selectedRing} ${
         menuOpen ? 'bg-white/[0.06]' : ''
-      }`}
+      } ${dragging ? 'opacity-40' : ''}`}
       draggable={!renaming}
       onDragStart={(event) => {
         clearHoverTimer();
         setHoverAnchor(null);
         event.dataTransfer.setData(THREAD_DRAG_MIME, thread.id);
         event.dataTransfer.setData('text/plain', thread.id);
-        event.dataTransfer.effectAllowed = 'copy';
+        // Copy: split view and @mentions. Move: another spot in the sidebar.
+        event.dataTransfer.effectAllowed = 'copyMove';
       }}
       onMouseEnter={(event) => {
         clearHoverTimer();
@@ -1096,6 +1104,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     threadsByView,
     views,
     setViewVisible,
+    placeThreads,
     attentionThreadIds,
     handleNewAgent,
     handleAddProject,
@@ -1185,6 +1194,13 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     }
     return map;
   }, [noProject, projects]);
+
+  const { draggingId, dropLine, reorderHandlers } = useThreadRowReorder({
+    contentRef: sidebarContentRef,
+    threadsByView,
+    attentionThreadIds,
+    placeThreads,
+  });
 
   const revealSearchedThread = useCallback(
     (threadId: string) => {
@@ -1342,7 +1358,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
         </div>
       )}
 
-      <div className="sidebar-content agents-sidebar-content !pt-0" ref={sidebarContentRef}>
+      <div className="sidebar-content agents-sidebar-content !pt-0" ref={sidebarContentRef} {...reorderHandlers}>
         {extraSections}
         {shownViews.map((view) => {
           const threads = filteredThreadsByView[view];
@@ -1351,7 +1367,14 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
           const visibleThreads = threads.slice(0, limit);
           let previousDateGroup: SidebarDateGroup | null = null;
           return (
-            <section key={view} className="mb-2" aria-label={VIEW_LABELS[view]}>
+            <section key={view} data-sidebar-view={view} className="relative mb-2" aria-label={VIEW_LABELS[view]}>
+              {dropLine?.view === view && (
+                <div
+                  className="bots-drop-indicator"
+                  style={{ transform: `translate3d(0, ${dropLine.y.toFixed(1)}px, 0)` }}
+                  aria-hidden
+                />
+              )}
               {showHeader && (
                 <div className="flex items-center justify-between px-4 pb-1 pt-2 text-[11.5px] font-medium text-neutral-500">
                   <span>{VIEW_LABELS[view]}</span>
@@ -1393,6 +1416,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
                           actions={actions}
                           onStartRename={setRenamingId}
                           onEndRename={endRename}
+                          dragging={draggingId === thread.id}
                         />
                       </React.Fragment>
                     );

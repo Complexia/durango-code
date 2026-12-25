@@ -1,4 +1,5 @@
-/* Bots sidebar drag-and-drop reorder (src/app/BotsWorkspace.tsx, useSidebarDragReorder.ts). */
+/* Bots sidebar drag-and-drop reorder (src/app/BotsWorkspace.tsx, useSidebarDragReorder.ts).
+   The Threads sidebar shares .bots-drop-indicator (useThreadRowReorder.ts). */
 body.bots-dragging {
   user-select: none !important;
   -webkit-user-select: none !important;

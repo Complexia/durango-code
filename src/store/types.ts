@@ -87,6 +87,14 @@ export type DeploymentSettings = {
  */
 export type SidebarTab = 'threads' | 'bots';
 
+/** A spot a thread was dragged to in the Threads sidebar. */
+export type SidebarPlacement = {
+  /** Epoch ms it sorts by instead of its own time. */
+  rank: number;
+  /** Its own time when it was placed: tells later events from earlier ones. */
+  base: number;
+};
+
 /**
  * The Threads tab: one flat thread list with snooze and settle. `views` are
  * the lists toggled from its header menu.
@@ -878,6 +886,10 @@ export type Thread = {
   unpinnedAt?: string;
   /** Set when explicitly surfaced to the top of Recent (e.g. selected from sidebar search). */
   surfacedAt?: string;
+  /** Where it was dragged to in Recent and Working (threadLists.ts sidebarV2PlacedRank). */
+  recentPlacement?: SidebarPlacement;
+  /** Where it was dragged to in Pinned. */
+  pinnedPlacement?: SidebarPlacement;
   /**
    * Set when a run finished while the user was looking at something else, and
    * cleared once the thread is opened. Drives the green sidebar dot.
@@ -1471,6 +1483,11 @@ export interface OrionState {
   setSplitViewSettings: (updates: Partial<SplitViewSettings>) => void;
   setBrowserSettings: (updates: Partial<BrowserSettings>) => void;
   updateThread: (id: string, updates: Partial<Omit<Thread, 'id' | 'summary'>>) => void;
+  /** Saves the spots threads were dragged to in the sidebar. */
+  placeSidebarThreads: (
+    field: 'recentPlacement' | 'pinnedPlacement',
+    placements: ReadonlyMap<string, SidebarPlacement>
+  ) => void;
   /**
    * Replace a thread's transcript with `recipe(transcript)`. When it isn't
    * loaded the change waits for it (loading it now), so it is never lost.
