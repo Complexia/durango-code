@@ -1,7 +1,7 @@
 {
   "name": "orion",
   "productName": "Durango Code",
-  "version": "1.0.331",
+  "version": "1.0.332",
   "description": "Durango Code - Agentic IDE",
   "main": ".vite/build/main-boot.cjs",
   "desktopName": "durango-code.desktop",
@@ -232,7 +232,7 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-webgl": "0.19.0",
     "@xterm/xterm": "^6.0.0",
-    "durango-code": "0.17.5",
+    "durango-code": "0.17.6",
     "electron-updater": "^6.8.11",
     "libheif-js": "^1.23.7",
     "lucide-react": "^1.94.0",
