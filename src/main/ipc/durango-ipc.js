@@ -36,6 +36,7 @@ import { createBotThreadTools, withThreadReportFooter } from '../bot-thread-tool
 import { clipMiddle, compactFileLinks } from '../../report-clip.js';
 import { botThreadTitle } from '../bot-thread-title.js';
 import { createDeployWatcher, createSourceConfigFetcher, createSourceDeploysFetcher, normalizeDeployWatcherSettings, startBundledDeployRunner } from '../durango-deploy-watcher.js';
+import { createDurangoRealtimeClient } from '../durango-realtime.js';
 import { readThreadById, readThreadsIndex } from '../thread-storage.js';
 import { antigravityReasoningEffortForModel, antigravityWireModelId, clampReasoningEffort, codexReasoningEffortForModel, getAgentModels, listAgentModelsWithAvailability, onAgentModelsChanged, resolveLegacyAntigravityModelId } from '../models.js';
 import { killAgentChild } from '../run-registry.js';
@@ -70,6 +71,7 @@ export function registerDurangoIpc({
   isPathInput,
   publishAccountState,
   readAccountSession,
+  recheckAccountSessionIfSignedIn = () => {},
   getRemoteCommandRenderer,
   ensureRemoteCommandRenderer = null,
   getAntigravityOptions = null,
@@ -258,6 +260,19 @@ export function registerDurangoIpc({
   const botRepliesAvailable = async () =>
     (await listDispatchModels()).some((model) => model.providerId === 'claude' && model.available !== false);
 
+  // Shared realtime wakeup client: demand-driven (no socket while all
+  // consumers are disabled or signed out). Workers slow down polling only when
+  // their exact topic is actively subscribed, reverting immediately on drop.
+  const durangoRealtime = createDurangoRealtimeClient({
+    readSession: () => readAccountSession(),
+    baseUrl: () => getDurangoWebUrl().toString(),
+    isPackaged: () => app.isPackaged,
+    isOnline: () => net.isOnline(),
+    onRevoked: () => {
+      void recheckAccountSessionIfSignedIn();
+    },
+  });
+
   const dispatchWorker = createDispatchWorker({
     client: durangoClient,
     getMachineId: () => getDurangoDeviceId(),
@@ -266,6 +281,7 @@ export function registerDurangoIpc({
     isSignedIn: isDispatchSignedIn,
     activeThreadIds: () => Array.from(activeAgentRuns.values(), run => run.threadId),
     isOnline: () => net.isOnline(),
+    isRealtimeSubscribed: () => durangoRealtime.isTopicSubscribed('dispatch'),
     canStart: () =>
       Boolean(
         (getRemoteCommandRenderer() && !getRemoteCommandRenderer().isDestroyed()) ||
@@ -764,6 +780,7 @@ export function registerDurangoIpc({
     platform: process.platform,
     isSignedIn: isDispatchSignedIn,
     isOnline: () => net.isOnline(),
+    isRealtimeSubscribed: () => durangoRealtime.isTopicSubscribed('bots'),
     // Any available, allowed, non-cooldown local harness can answer here.
     isAvailable: async () => (await getAvailableBotProviders()).length > 0,
     runLane: botLaneRunner,
@@ -1035,8 +1052,34 @@ export function registerDurangoIpc({
     startRunner: startDeployRunner,
     isSignedIn: async () => !durangoMock && (await isDispatchSignedIn()),
     isOnline: () => net.isOnline(),
+    isRealtimeSubscribed: () => durangoRealtime.isTopicSubscribed('deploys'),
     notify: notifyDeployStarted,
     onStateChange: (state) => sendToAllWindows('durango:deployWatcherState', state),
+  });
+
+  durangoRealtime.registerConsumer('deploys', {
+    enabled: false,
+    topics: ['deploys'],
+    onWake: () => deployWatcher.wake(),
+    onConnectedChange: (connected) => {
+      if (!connected) deployWatcher.wake();
+    },
+  });
+  durangoRealtime.registerConsumer('dispatch', {
+    enabled: false,
+    topics: ['dispatch'],
+    onWake: () => dispatchWorker.wake(),
+    onConnectedChange: (connected) => {
+      if (!connected) dispatchWorker.wake();
+    },
+  });
+  durangoRealtime.registerConsumer('bots', {
+    enabled: false,
+    topics: ['bots'],
+    onWake: () => botReplyWorker.wake(),
+    onConnectedChange: (connected) => {
+      if (!connected) botReplyWorker.wake();
+    },
   });
 
   // --- Durango Chat local inference (chat-inference-worker.js) ----------------
@@ -1389,10 +1432,12 @@ export function registerDurangoIpc({
     // and only while it is on.
     const deploySettings = normalizeDeployWatcherSettings(input?.deployWatcher);
     deployWatcher.configure({ settings: deploySettings, projects: deployWatcherProjects(input?.projects) });
+    durangoRealtime.updateConsumer('deploys', { enabled: deploySettings.enabled });
     // Resolve repo ids only when they matter (the worker is on).
     const projects = settings.enabled ? await dispatchProjectsWithRepoIds(input?.projects) : [];
     if (seq !== dispatchConfigureSeq) return { ok: true, superseded: true };
     dispatchWorker.configure({ settings, projects });
+    durangoRealtime.updateConsumer('dispatch', { enabled: settings.enabled });
     // Bots have their own switch, per-provider switches, and unattended-trigger opt-in;
     // the projects they see are the ones allowed for Durango.
     const previousBotSettings = currentBotSettings;
@@ -1400,6 +1445,7 @@ export function registerDurangoIpc({
     currentBotSettings = botSettings;
     botMachineInfoCache = null;
     botReplyWorker.configure({ settings: botSettings });
+    durangoRealtime.updateConsumer('bots', { enabled: botSettings.enabled });
     if (!botSettings.enabled) {
       botWarmProcesses.closeAll('bot replies turned off');
       botWarmHarnessProcesses.closeAll('bot replies turned off');
@@ -1844,6 +1890,7 @@ export function registerDurangoIpc({
     deployWatcher,
     dispatchWorker,
     durangoAccountKey,
+    durangoRealtime,
     getAvailableBotProviders,
     getBotAllowedProviders: () => currentBotSettings.allowedBotProviders,
     getConfiguredProjects: () => configuredProjects,

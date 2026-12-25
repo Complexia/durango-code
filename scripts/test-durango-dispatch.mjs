@@ -2924,6 +2924,76 @@ try {
     assert.match(outcome.summary, /full report is in thread thread_ship_compact; call read_thread to read it in full/);
   });
 
+  await test('realtime subscription switches dispatch worker to waitMs: 0 + interruptible sweep, wakes active heartbeats on wake(), and reverts to 25s long-poll on disconnect', async () => {
+    let realtimeSubscribed = true;
+    let stopOnNextBeat = false;
+    const claimWaitArgs = [];
+    server.always('POST', '/api/v1/code/machines', () => ({ json: { ok: true } }));
+    server.always('POST', '/api/v1/code/dispatches/claim', (_req, body) => {
+      claimWaitArgs.push(body.waitMs);
+      if (claimWaitArgs.length === 2) return { json: { dispatch: dispatchWire({ id: 'disp_rt_1' }) } };
+      return { json: { dispatch: null } };
+    });
+    server.always('POST', '/api/v1/code/dispatches/disp_rt_1', (_req, body) => {
+      if (stopOnNextBeat && body.status === 'running') {
+        return { status: 409, json: durangoErrorBody('Stopped from chat', 'stop_requested') };
+      }
+      return { json: { ok: true } };
+    });
+
+    const { worker, calls } = makeWorker({
+      heartbeatMs: 60_000,
+      deps: {
+        isRealtimeSubscribed: () => realtimeSubscribed,
+        realtimeSweepMs: 45_000,
+        stopRun: async (threadId) => {
+          calls.stops.push(threadId);
+          return { ok: true };
+        },
+        sleep: (ms, signal) =>
+          new Promise((resolve) => {
+            calls.sleeps.push(ms);
+            if (signal?.aborted) return resolve();
+            const timer = setTimeout(resolve, 60_000);
+            signal?.addEventListener('abort', () => {
+              clearTimeout(timer);
+              resolve();
+            }, { once: true });
+          }),
+      },
+    });
+    worker.configure({ settings: { enabled: true }, projects });
+    worker.accountChanged(true);
+
+    // First claim uses waitMs: 0, gets null, enters 45s realtime safety sweep.
+    await waitUntil(() => calls.sleeps.length === 1, 'entered realtime sweep');
+    assert.equal(claimWaitArgs[0], 0, 'fast claim (waitMs: 0) while realtime-subscribed');
+    assert.equal(calls.sleeps[0], 45_000, 'sleeps 45s safety/presence sweep');
+
+    // wake() interrupts the 45s sweep immediately and claims disp_rt_1.
+    worker.wake();
+    await waitUntil(() => reports('disp_rt_1').some((r) => r.status === 'running'), 'disp_rt_1 started');
+    assert.equal(claimWaitArgs[1], 0);
+    assert.equal(worker.getState().running.length, 1);
+
+    // wake() while a run is active triggers an immediate watchRun heartbeat (without waiting 60s), delivering stop_requested!
+    stopOnNextBeat = true;
+    worker.wake();
+    await waitUntil(() => calls.stops.length === 1 && worker.getState().running.length === 0, 'wake triggered immediate stop heartbeat');
+    assert.deepEqual(calls.stops, ['thread-1']);
+    assert.ok(reports('disp_rt_1').some((r) => r.status === 'cancelled'));
+
+    // Wait for next idle sweep, then drop realtime and wake -> reverts immediately to 25s long-poll.
+    await waitUntil(() => calls.sleeps.length >= 2, 'idle after run cancelled');
+    const beforeDisconnect = claimWaitArgs.length;
+    realtimeSubscribed = false;
+    worker.wake();
+    await waitUntil(() => claimWaitArgs.length > beforeDisconnect, 'claim after disconnect');
+    assert.equal(claimWaitArgs[beforeDisconnect], 25_000, 'reverts immediately to 25s long-poll on disconnect');
+    worker.stop();
+    await worker.idle();
+  });
+
 } finally {
   await server.close();
   await fs.rm(testRoot, { recursive: true, force: true });

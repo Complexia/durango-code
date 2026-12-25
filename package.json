@@ -78,6 +78,7 @@
     "test:bot-thread-window": "bun scripts/test-bot-thread-window.mjs",
     "test:chat-scroll": "bun scripts/test-chat-scroll.ts",
     "test:durango-deploy-watcher": "node --no-warnings scripts/test-durango-deploy-watcher.mjs",
+    "test:durango-realtime": "node --no-warnings scripts/test-durango-realtime.mjs",
     "test:editor-files": "bun scripts/test-editor-files.ts",
     "test:thread-search": "bun scripts/test-thread-search.tsx",
     "test:subagent-report": "bun scripts/test-subagent-report.ts",

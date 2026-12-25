@@ -4666,6 +4666,61 @@ try {
     assert.equal(offlineBeacons[0].machineId, 'mach_obs');
     if (releaseCancellable) releaseCancellable();
   });
+
+  await test('realtime subscription switches bot replies to waitMs: 0 + 60s interruptible sweep, wakes on wake(), and reverts to 25s long-poll on disconnect', async () => {
+    let realtimeSubscribed = true;
+    const sleeps = [];
+    const lanes = [null, makeLane({ laneId: 'lane_rt_1' })];
+    const client = createFakeClient({
+      claim: async (input) => {
+        const next = lanes.length ? lanes.shift() : null;
+        if (next) return { lane: next };
+        if (input.waitMs > 0) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 20);
+            input.signal?.addEventListener('abort', () => {
+              clearTimeout(timer);
+              resolve();
+            }, { once: true });
+          });
+        }
+        return { lane: null };
+      },
+    });
+    const worker = startWorker({
+      client,
+      isRealtimeSubscribed: () => realtimeSubscribed,
+      realtimeSweepMs: 60_000,
+      sleep: (ms, signal) =>
+        new Promise((resolve) => {
+          sleeps.push(ms);
+          if (signal?.aborted) return resolve();
+          const timer = setTimeout(resolve, 60_000);
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        }),
+      runLane: async () => ({ text: 'realtime reply' }),
+    });
+
+    await waitFor(() => sleeps.length === 1, { label: 'entered 60s realtime sweep' });
+    assert.equal(client.calls.claim[0].waitMs, 0, 'fast claim (waitMs: 0) while realtime-subscribed');
+    assert.equal(sleeps[0], 60_000, 'sleeps 60s safety sweep');
+
+    // wake() interrupts the 60s sleep and claims lane_rt_1 immediately.
+    worker.wake();
+    await waitFor(() => client.calls.finish.some((f) => f.laneId === 'lane_rt_1'), { label: 'lane_rt_1 finished' });
+    assert.equal(client.calls.claim[1].waitMs, 0);
+
+    // Wait for next 60s sweep, then drop realtime + wake -> reverts immediately to 25s long-poll.
+    await waitFor(() => sleeps.length >= 2, { label: 'second realtime sweep' });
+    const beforeDisconnect = client.calls.claim.length;
+    realtimeSubscribed = false;
+    worker.wake();
+    await waitFor(() => client.calls.claim.length > beforeDisconnect, { label: 'reverted claim after disconnect' });
+    assert.equal(client.calls.claim[beforeDisconnect].waitMs, 25_000, 'reverts immediately to 25s long-poll on disconnect');
+  });
 } finally {
   await fs.rm(testRoot, { recursive: true, force: true });
 }

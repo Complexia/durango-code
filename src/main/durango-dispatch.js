@@ -75,6 +75,7 @@ export const canCheckoutDispatch = (dispatch, allowedProjectIds, checkoutAvailab
 export const DISPATCH_SUMMARY_MAX_CHARS = 4_000;
 export const DISPATCH_ERROR_MAX_CHARS = 1_000;
 export const DISPATCH_HEARTBEAT_MS = 60_000;
+export const DISPATCH_REALTIME_SWEEP_MS = 45_000;
 const MAX_BACKOFF_MS = 60_000;
 const OFFLINE_RECHECK_MS = 15_000;
 const WINDOW_RECHECK_MS = 5_000;
@@ -437,6 +438,7 @@ export const createDispatchWorker = ({
   stopRun = async () => {},
   notify = () => {},
   isOnline = () => true,
+  isRealtimeSubscribed = () => false,
   canStart = () => true,
   activeThreadIds = () => [],
   onStateChange = () => {},
@@ -444,6 +446,7 @@ export const createDispatchWorker = ({
   sleep = abortableSleep,
   random = Math.random,
   heartbeatMs = DISPATCH_HEARTBEAT_MS,
+  realtimeSweepMs = DISPATCH_REALTIME_SWEEP_MS,
   reportRetryDelaysMs = REPORT_RETRY_DELAYS_MS,
   log = (...args) => console.warn('[durango dispatch]', ...args),
 }) => {
@@ -453,6 +456,8 @@ export const createDispatchWorker = ({
   let suspended = false;
   let generation = 0;
   let controller = null;
+  let idleWait = null;
+  let pendingWake = false;
   let loopPromise = null;
   let status = 'off';
   let lastError = null;
@@ -677,25 +682,33 @@ export const createDispatchWorker = ({
     }
   };
 
+  const beatEntry = (entry) => {
+    if (entry.settled || entry.stopping || !signedIn) return;
+    if (entry.interrupted) {
+      void cancelFromChat(entry, 'stop');
+      return;
+    }
+    if (entry.heartbeatPending) return;
+    entry.heartbeatPending = true;
+    void queueReport(entry, {
+      status: 'running', codeThreadId: entry.threadId, effective: entry.effective,
+      ...(entry.steerRunId && shouldRun() ? { steerRunId: entry.steerRunId } : {}),
+    }, {
+      onSteer: (offer, machineId) => {
+        void handleSteer(entry, offer, machineId).catch(error => log('steer receipt failed', error?.message));
+      },
+    })
+      .then((beat) => {
+        if (beat === 'conflict' || beat === 'stop') void cancelFromChat(entry, beat);
+      })
+      .finally(() => {
+        entry.heartbeatPending = false;
+      });
+  };
+
   const watchRun = (entry) => {
     if (!signedIn || entry.heartbeat) return;
-    entry.heartbeat = setInterval(() => {
-      if (entry.settled || entry.stopping) return;
-      if (entry.interrupted) {
-        void cancelFromChat(entry, 'stop');
-        return;
-      }
-      void queueReport(entry, {
-        status: 'running', codeThreadId: entry.threadId, effective: entry.effective,
-        ...(entry.steerRunId && shouldRun() ? { steerRunId: entry.steerRunId } : {}),
-      }, {
-        onSteer: (offer, machineId) => {
-          void handleSteer(entry, offer, machineId).catch(error => log('steer receipt failed', error?.message));
-        },
-      }).then((beat) => {
-        if (beat === 'conflict' || beat === 'stop') void cancelFromChat(entry, beat);
-      });
-    }, beatInterval(entry));
+    entry.heartbeat = setInterval(() => beatEntry(entry), beatInterval(entry));
     entry.heartbeat.unref?.();
   };
 
@@ -734,6 +747,7 @@ export const createDispatchWorker = ({
         abort.abort();
       }
     };
+    entry.beatCheckout = () => void beat();
     void beat();
     const timer = setInterval(() => void beat(), beatInterval(entry));
     timer.unref?.();
@@ -750,6 +764,7 @@ export const createDispatchWorker = ({
       const reason = truncateText(error?.message ?? String(error), DISPATCH_ERROR_MAX_CHARS - 120);
       return { ok: false, error: `Could not check out ${wanted.name || wanted.repoId} from Durango Source: ${reason}` };
     } finally {
+      entry.beatCheckout = null;
       clearInterval(timer);
       abort.abort();
       if (entry.replacement || (cancelledFromChat === 'conflict' && dispatch.claimAttempt)) {
@@ -1070,7 +1085,15 @@ export const createDispatchWorker = ({
         account = await client.currentAccount?.();
         if (!current()) break;
         if (client.currentAccount && !account) throw new DurangoError('not_signed_in', 'Sign in to Durango.');
-        claimed = await client.claimDispatch({ machineId, signal, account, listener: listener(), ...(busy ? { settingsOnly: true, waitMs: 2500 } : {}) });
+        const realtimeActive = Boolean(isRealtimeSubscribed());
+        claimed = await client.claimDispatch({
+          machineId,
+          signal,
+          account,
+          listener: listener(),
+          ...(realtimeActive ? { waitMs: 0 } : {}),
+          ...(busy ? { settingsOnly: true, ...(realtimeActive ? {} : { waitMs: 2500 }) } : {}),
+        });
         failures = 0;
         reRegistered = false;
       } catch (error) {
@@ -1091,7 +1114,22 @@ export const createDispatchWorker = ({
         continue;
       }
       const dispatch = claimed?.dispatch;
-      if (!dispatch) continue;
+      if (!dispatch) {
+        if (pendingWake) {
+          pendingWake = false;
+          continue;
+        }
+        if (isRealtimeSubscribed()) {
+          const waiter = new AbortController();
+          idleWait = waiter;
+          try {
+            await sleep(realtimeSweepMs, AbortSignal.any([signal, waiter.signal]));
+          } finally {
+            if (idleWait === waiter) idleWait = null;
+          }
+        }
+        continue;
+      }
       if (!current() || cancelled.has(dispatch.id)) continue;
       const previous = running.get(dispatch.id);
       if (previous) {
@@ -1113,6 +1151,9 @@ export const createDispatchWorker = ({
 
   const restart = () => {
     generation += 1;
+    idleWait?.abort();
+    idleWait = null;
+    pendingWake = false;
     controller?.abort();
     controller = null;
     wakeSlotWaiters();
@@ -1193,6 +1234,20 @@ export const createDispatchWorker = ({
         }
       }
       restart();
+    },
+    /**
+     * Interrupt the idle sweep (never an in-flight claim) and wake active-run
+     * heartbeats immediately so stop/steer commands arrive near-instantly.
+     */
+    wake() {
+      if (!shouldRun()) return;
+      if (idleWait) idleWait.abort();
+      else pendingWake = true;
+      for (const entry of running.values()) {
+        if (entry.settled || entry.stopping) continue;
+        if (entry.threadId || entry.interrupted) beatEntry(entry);
+        else entry.beatCheckout?.();
+      }
     },
     suspend() {
       if (suspended) return;

@@ -24,6 +24,7 @@ import { execFileAsync } from './shell-env.js';
 // command with this Mac's logins and exits when nothing is left.
 
 export const DEPLOY_WATCH_INTERVAL_MS = 45_000;
+export const DEPLOY_WATCH_FALLBACK_INTERVAL_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 10 * 60_000;
 const OFFLINE_RECHECK_MS = 15_000;
 /** Projects are re-read (git link, durango.toml) this often, and whenever the project list changes. */
@@ -397,12 +398,14 @@ export const createDeployWatcher = ({
   startRunner,
   isSignedIn = async () => true,
   isOnline = () => true,
+  isRealtimeSubscribed = () => false,
   notify = () => {},
   onStateChange = () => {},
   sleep = abortableSleep,
   random = Math.random,
   now = () => Date.now(),
   intervalMs = DEPLOY_WATCH_INTERVAL_MS,
+  fallbackIntervalMs = DEPLOY_WATCH_FALLBACK_INTERVAL_MS,
   reinspectMs = DEPLOY_REINSPECT_MS,
   sameWorkRetryMs = DEPLOY_SAME_WORK_RETRY_MS,
   log = (...args) => console.warn('[durango deploys]', ...args),
@@ -416,6 +419,8 @@ export const createDeployWatcher = ({
   let suspended = false;
   let generation = 0;
   let controller = null;
+  let wakeController = null;
+  let pendingWake = false;
   let loopPromise = null;
   let status = 'off';
   let lastError = null;
@@ -654,12 +659,26 @@ export const createDeployWatcher = ({
       status = 'watching';
       lastError = null;
       publish();
-      await sleep(jitter(intervalMs), signal);
+      if (pendingWake) {
+        pendingWake = false;
+        continue;
+      }
+      const nextIntervalMs = isRealtimeSubscribed() ? fallbackIntervalMs : intervalMs;
+      const waiter = new AbortController();
+      wakeController = waiter;
+      try {
+        await sleep(jitter(nextIntervalMs), AbortSignal.any([signal, waiter.signal]));
+      } finally {
+        if (wakeController === waiter) wakeController = null;
+      }
     }
   };
 
   const restart = () => {
     generation += 1;
+    wakeController?.abort();
+    wakeController = null;
+    pendingWake = false;
     controller?.abort();
     controller = null;
     if (!shouldRun()) {
@@ -719,6 +738,12 @@ export const createDeployWatcher = ({
       if (next === signedIn && !(next && (status === 'signed_out' || status === 'error'))) return;
       signedIn = next;
       restart();
+    },
+    /** Interrupt only the inter-poll sleep (never an in-flight check or runner). */
+    wake() {
+      if (!shouldRun()) return;
+      if (wakeController) wakeController.abort();
+      else pendingWake = true;
     },
     suspend() {
       if (suspended) return;

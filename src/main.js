@@ -948,6 +948,7 @@ const clearAccountSession = async ({ preserveRepository = false } = {}) => {
   botWarmHarnessProcesses.closeAll('signed out');
   localBots.setActive(!durangoMock);
   deployWatcher.accountChanged(false);
+  durangoRealtime.accountChanged(false);
   await Promise.all([repositoryClear, durangoClear.catch(() => {})]);
   await fs.rm(getAccountSessionFilePath(), { force: true });
 };
@@ -987,6 +988,7 @@ const publishAccountState = async (session) => {
   localBots.setActive(!(durangoMock || account.authenticated));
   if (account.authenticated && wasAuthenticated !== true) void syncLocalBotsToDurango();
   deployWatcher.accountChanged(account.authenticated);
+  durangoRealtime.accountChanged(!durangoMock && account.authenticated);
   return account;
 };
 
@@ -2247,6 +2249,7 @@ app.whenReady().then(async () => {
         // A sync that failed last time is retried at start.
         if (signedIn) void syncLocalBotsToDurango();
         deployWatcher.accountChanged(signedIn && !durangoMock);
+        durangoRealtime.accountChanged(signedIn && !durangoMock);
       })
       .catch((error) => console.error('Could not start Durango Chat dispatch', error));
 
@@ -2307,6 +2310,7 @@ app.whenReady().then(async () => {
     botWarmProcesses.closeAll('the computer went to sleep');
     botWarmHarnessProcesses.closeAll('the computer went to sleep');
     deployWatcher.suspend();
+    durangoRealtime.suspend();
     suspendWorkspaceSync();
     setOpenFileWatchersSuspended(true);
     handleRemoteControlSystemSuspend();
@@ -2316,6 +2320,7 @@ app.whenReady().then(async () => {
     botReplyWorker.resume();
     chatInferenceWorker.resume();
     deployWatcher.resume();
+    durangoRealtime.resume();
     resumeWorkspaceSync();
     setOpenFileWatchersSuspended(false);
     handleRemoteControlSystemResume();
@@ -2666,6 +2671,7 @@ app.on('will-quit', (event) => {
   botWarmProcesses.closeAll();
   botWarmHarnessProcesses.closeAll();
   deployWatcher.stop();
+  durangoRealtime.stop();
   disposeForQuit();
   if (quitBarrierSatisfied) return;
 
@@ -2707,6 +2713,7 @@ const settleQuitBarrierForUpdate = async () => {
   botWarmProcesses.closeAll();
   botWarmHarnessProcesses.closeAll();
   deployWatcher.stop();
+  durangoRealtime.stop();
   disposeForQuit('update');
   // If a quit is already draining this same work, waiting on it here settles at
   // the same time; either way the barrier is open once the work has landed.
@@ -3249,6 +3256,7 @@ const durangoIpc = registerDurangoIpc({
   isPathInput,
   publishAccountState,
   readAccountSession,
+  recheckAccountSessionIfSignedIn,
   getRemoteCommandRenderer: () => remoteCommandRenderer,
   ensureRemoteCommandRenderer,
   getAntigravityOptions: async () => {
@@ -3275,6 +3283,7 @@ const {
   configureDurango,
   deployWatcher,
   dispatchWorker,
+  durangoRealtime,
   getConfiguredProjects,
   getDispatchConfigureSeq,
   isDispatchRendererCommand,

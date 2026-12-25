@@ -970,6 +970,68 @@ await test('watcher clears startSignature on idle so back-to-back hotfixes and r
   await waitFor(() => calls.starts.length === 5, 'second rollback starts immediately at same wantedAt');
 });
 
+await test('realtime subscription slows inter-poll sleep to fallbackIntervalMs; wake() interrupts only sleep and disconnect reverts to fast polling', async () => {
+  let realtimeSubscribed = true;
+  let fetchSignalAborted = false;
+  let releaseFetch = null;
+  let inFlightFetch = false;
+  const { watcher, calls, world, enable } = harness({
+    isRealtimeSubscribed: () => realtimeSubscribed,
+    fallbackIntervalMs: 5 * 60_000,
+    fetchDeploys: async (repoId, { signal }) => {
+      calls.fetches.push(repoId);
+      if (calls.fetches.length === 2) {
+        inFlightFetch = true;
+        await new Promise((resolve) => {
+          releaseFetch = resolve;
+          signal?.addEventListener('abort', () => {
+            fetchSignalAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        inFlightFetch = false;
+      }
+      return { targets: world.targets[repoId] ?? [] };
+    },
+    // Long sleep that only completes when aborted by wake() or stop().
+    sleep: (ms, signal) =>
+      new Promise((resolve) => {
+        calls.sleeps.push(ms);
+        if (signal?.aborted) return resolve();
+        const timer = setTimeout(resolve, 60_000);
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      }),
+  });
+  watcher.accountChanged(true);
+  enable();
+
+  // First sweep finishes and enters the 5-minute fallback sleep.
+  await waitFor(() => calls.sleeps.length === 1, 'entered fallback sleep');
+  assert.equal(calls.sleeps[0], 5 * 60_000, 'uses 5m fallback interval while realtime-subscribed');
+  assert.equal(calls.fetches.length, 1);
+
+  // wake() interrupts the sleep and triggers sweep #2.
+  watcher.wake();
+  await waitFor(() => inFlightFetch, 'sweep #2 in flight');
+
+  // Calling wake() while sweep #2 is in flight must NOT abort the fetch, and triggers sweep #3 right after!
+  watcher.wake();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(fetchSignalAborted, false, 'wake() never aborts an in-flight check');
+  releaseFetch();
+  await waitFor(() => calls.fetches.length === 3 && calls.sleeps.length === 2, 'sweep #3 completed and entered sleep');
+  assert.equal(calls.sleeps[1], 5 * 60_000);
+
+  // Realtime disconnects + wakes -> reverts immediately to 45s polling.
+  realtimeSubscribed = false;
+  watcher.wake();
+  await waitFor(() => calls.sleeps.length === 3, 'reverted to fast polling interval');
+  assert.equal(calls.sleeps[2], 45_000, 'reverts immediately to 45s interval on realtime disconnect');
+});
+
 await fs.rm(testRoot, { recursive: true, force: true });
 
 if (failures > 0) {

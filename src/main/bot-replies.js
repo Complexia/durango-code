@@ -235,6 +235,7 @@ export const BOT_MAX_LANES = boundedInteger(process.env.DURANGO_BOT_LANES, 3, 1,
 export const BOT_MCP_SERVER = 'durango_bot';
 export const BOT_PROGRESS_THROTTLE_MS = 1_000;
 export const BOT_CLAIM_WAIT_MS = 25_000;
+export const BOT_REALTIME_SWEEP_MS = 60_000;
 export const BOT_INBOX_HEADER =
   "(Bot inbox: arrived while you were working. Take it into what you're doing and answer it in this reply too.)";
 export const BOT_FINAL_INBOX_HEADER =
@@ -1784,6 +1785,8 @@ export const createBotReplyWorker = ({
   uploadReplyFile = null,
   maxLanes = BOT_MAX_LANES,
   claimWaitMs = BOT_CLAIM_WAIT_MS,
+  realtimeSweepMs = BOT_REALTIME_SWEEP_MS,
+  isRealtimeSubscribed = () => false,
   throttleMs = BOT_PROGRESS_THROTTLE_MS,
   heartbeatIntervalMs = 20_000,
   reportRetryDelaysMs = REPORT_RETRY_DELAYS_MS,
@@ -1804,8 +1807,9 @@ export const createBotReplyWorker = ({
   let lastError = null;
   const running = new Map(); // laneId -> entry
   let slotWaiters = [];
-  // Set while the loop waits out an idle period (an account with no bots).
+  // Set while the loop waits out an idle period (an account with no bots, or realtime sweep).
   let idleWait = null;
+  let pendingWake = false;
   // Periodic machine heartbeat (`POST /api/v1/code/bots/heartbeat`) for quota/cooldown signals & cancellations.
   let machineHeartbeatTimer = null;
   let machineHeartbeatUnsupported = false;
@@ -3066,6 +3070,7 @@ export const createBotReplyWorker = ({
         const acks = [...stopAcks];
         const settled = [...settleAcks];
         const actionAcks = [...threadActionAcks];
+        const realtimeActive = Boolean(isRealtimeSubscribed());
         claimed = await client.claimBotLane({
           machineId,
           platform,
@@ -3083,7 +3088,7 @@ export const createBotReplyWorker = ({
             BOT_THREAD_REQUESTS_FEATURE,
             ...(threadTools ? [BOT_THREAD_CALLS_FEATURE] : []),
           ],
-          waitMs: claimWaitMs,
+          waitMs: realtimeActive ? 0 : claimWaitMs,
           signal,
         });
         for (const id of acks) stopAcks.delete(id);
@@ -3109,13 +3114,36 @@ export const createBotReplyWorker = ({
       // No bots on the account: nothing to answer, so check back much later
       // (wake() — a bot made or messaged here — or a sign-in restarts sooner).
       if (claimed?.idleMs) {
-        idleWait = new AbortController();
-        await sleep(claimed.idleMs, AbortSignal.any([signal, idleWait.signal]));
-        idleWait = null;
+        if (pendingWake) {
+          pendingWake = false;
+          continue;
+        }
+        const waiter = new AbortController();
+        idleWait = waiter;
+        try {
+          await sleep(claimed.idleMs, AbortSignal.any([signal, waiter.signal]));
+        } finally {
+          if (idleWait === waiter) idleWait = null;
+        }
         continue;
       }
       const lane = claimed?.lane;
-      if (!lane || running.has(lane.laneId)) continue;
+      if (!lane || running.has(lane.laneId)) {
+        if (pendingWake) {
+          pendingWake = false;
+          continue;
+        }
+        if (isRealtimeSubscribed()) {
+          const waiter = new AbortController();
+          idleWait = waiter;
+          try {
+            await sleep(realtimeSweepMs, AbortSignal.any([signal, waiter.signal]));
+          } finally {
+            if (idleWait === waiter) idleWait = null;
+          }
+        }
+        continue;
+      }
       if (!current()) {
         // Turned off during the claim: let Durango send it elsewhere now.
         void client
@@ -3129,6 +3157,9 @@ export const createBotReplyWorker = ({
 
   const restart = () => {
     generation += 1;
+    idleWait?.abort();
+    idleWait = null;
+    pendingWake = false;
     controller?.abort();
     controller = null;
     stopMachineHeartbeat();
@@ -3245,7 +3276,8 @@ export const createBotReplyWorker = ({
      * Only that wait ends: a claim in flight (a reply being handed over) is left alone.
      */
     wake() {
-      idleWait?.abort();
+      if (idleWait) idleWait.abort();
+      else if (shouldRun()) pendingWake = true;
     },
     accountChanged(isSignedInNow) {
       const next = Boolean(isSignedInNow);
