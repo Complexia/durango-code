@@ -60,7 +60,7 @@ class FakeWebSocket {
   }
   send(data) {
     if (this.closed) throw new Error('socket closed');
-    this.sent.push(JSON.parse(data));
+    this.sent.push(data === "ping" ? { type: "ping" } : JSON.parse(data));
   }
   close(code = 1000, reason = '') {
     if (this.closed) return;
@@ -136,9 +136,10 @@ const makeHarness = (overrides = {}) => {
         headers: { 'content-type': 'application/json' },
       });
     },
-    createWebSocket: async (wsUrl, protocols) => {
+    createWebSocket: (wsUrl, protocols) => {
       const ws = new FakeWebSocket(wsUrl, protocols, { protocol: world.wsProtocol });
       sockets.push(ws);
+      queueMicrotask(() => ws._emit("open", {}));
       return {
         socket: ws,
         destroy() {
@@ -613,6 +614,74 @@ await test('dynamic consumer enable/disable subscribes and unsubscribes on the o
   assert.equal(h.client.isTopicSubscribed('bots'), false);
   assert.deepEqual(botsChanges, [true, false]);
   assert.equal(ws.closed, false, 'deploys still active');
+});
+
+await test('primary loss during rotation replays once from the last delivered sequence', async () => {
+  const h = makeHarness({ backoffBaseMs: 10, backoffMaxMs: 15 });
+  const topic = 'user:user_42:bots';
+  const wakes = [];
+  h.world.grantOverrides = { expiresIn: 0.5 };
+  h.client.registerConsumer('bots', { enabled: true, topics: ['bots'], onWake: event => wakes.push(event) });
+  h.client.accountChanged(true);
+  await waitFor(() => h.sockets.length === 1, 'primary');
+  await completeHandshake(h.sockets[0]);
+  h.world.grantOverrides = { expiresIn: 300 };
+  await waitFor(() => h.sockets.length === 2, 'overlap');
+  const pending = h.sockets[1];
+  pending.serverSend({ type: 'hello', project: 'proj_live', user: { id: 'user_42' }, connId: 'pending' });
+  await waitFor(() => pending.sent.some(frame => frame.type === 'subscribe'), 'pending subscribe');
+  h.sockets[0].serverClose();
+  const event = { type: 'event', topic, seq: 11, kind: 'invalidate', event: 'bot.changed' };
+  pending.serverSend({ type: 'subscribed', topic, seq: 10, peers: [] });
+  pending.serverSend(event);
+  await waitFor(() => h.sockets.length === 3, 'recovery');
+  const [sub] = await completeHandshake(h.sockets[2]);
+  assert.equal(sub.since, 10);
+  assert.ok(pending.closed && pending.destroyed);
+  assert.deepEqual(wakes, []);
+  h.sockets[2].serverSend(event);
+  assert.deepEqual(wakes, [{ topic, seq: 11, kind: 'event' }]);
+  assert.equal(h.sockets.filter(ws => !ws.closed).length, 1);
+});
+
+await test('a pending overlap revocation stops both sockets without retrying', async () => {
+  const h = makeHarness({ backoffBaseMs: 10, backoffMaxMs: 15 });
+  h.world.grantOverrides = { expiresIn: 0.15 };
+  h.client.registerConsumer('bots', { enabled: true, topics: ['bots'] });
+  h.client.accountChanged(true);
+  await waitFor(() => h.sockets.length === 1, 'primary');
+  await completeHandshake(h.sockets[0]);
+  await waitFor(() => h.sockets.length === 2, 'overlap');
+  h.sockets[1].serverClose(4001, 'revoked');
+  assert.equal(h.revocations, 1);
+  assert.ok(h.sockets.every(ws => ws.closed && ws.destroyed));
+  await delay(50);
+  assert.equal(h.tokenRequests.length, 2);
+});
+
+await test('a changed grant cannot send the new token to the previous endpoint', async () => {
+  const h = makeHarness({ backoffBaseMs: 10, backoffMaxMs: 15 });
+  h.client.registerConsumer('bots', { enabled: true, topics: ['bots'] });
+  h.client.accountChanged(true);
+  await waitFor(() => h.sockets.length === 1, 'primary');
+  await completeHandshake(h.sockets[0]);
+  h.world.grantOverrides = { url: 'https://moved.example.test' };
+  h.sockets[0].serverClose();
+  await waitFor(() => h.sockets.length === 2, 'new endpoint');
+  assert.equal(new URL(h.sockets[1].url).hostname, 'moved.example.test');
+  const subs = await completeHandshake(h.sockets[1]);
+  assert.equal(subs[0].since, undefined);
+});
+
+await test('socket constructor failure retries and demand cancellation stops retries', async () => {
+  const h = makeHarness({ backoffBaseMs: 10, backoffMaxMs: 15, createWebSocket() { throw Error('unavailable'); } });
+  const unsubscribe = h.client.registerConsumer('bots', { enabled: true, topics: ['bots'] });
+  h.client.accountChanged(true);
+  await waitFor(() => h.tokenRequests.length >= 2, 'retry');
+  unsubscribe();
+  const count = h.tokenRequests.length;
+  await delay(50);
+  assert.equal(h.tokenRequests.length, count);
 });
 
 if (failures > 0) {

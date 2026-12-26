@@ -1,3 +1,4 @@
+import { createAndromedusClient, WS_SUBPROTOCOL_V1, WS_SUBPROTOCOL_AUTH_PREFIX } from 'andromedus-sdk';
 import { loadUndici } from './lib/mcp-sdk.js';
 
 // Shared main-process realtime wakeup client for Durango Code desktop workers
@@ -8,8 +9,8 @@ import { loadUndici } from './lib/mcp-sdk.js';
 // enabled. Every WebSocket endpoint and project slug comes dynamically from
 // the token grant — no private hostnames or project slugs are hardcoded here.
 
-export const REALTIME_PROTOCOL = 'durango-live.v1';
-export const REALTIME_AUTH_PREFIX = 'durango-live.auth.';
+export const REALTIME_PROTOCOL = WS_SUBPROTOCOL_V1;
+export const REALTIME_AUTH_PREFIX = WS_SUBPROTOCOL_AUTH_PREFIX;
 export const REALTIME_GRANT_TIMEOUT_MS = 15_000;
 export const REALTIME_HANDSHAKE_TIMEOUT_MS = 12_000;
 export const REALTIME_PING_INTERVAL_MS = 30_000;
@@ -86,8 +87,7 @@ export const validateRealtimeGrant = (grant, { isPackaged = false } = {}) => {
   };
 };
 
-const defaultCreateWebSocket = async (wsUrl, protocols) => {
-  const { Agent } = await loadUndici();
+const defaultCreateWebSocket = (Agent, wsUrl, protocols) => {
   const dispatcher = new Agent({
     webSocket: {
       maxFragments: 16,
@@ -118,15 +118,6 @@ const normalizeTopics = (topics) => {
     if (suffix) out.add(suffix);
   }
   return out;
-};
-
-const addSocketListener = (socket, event, handler) => {
-  if (typeof socket.addEventListener === 'function') {
-    socket.addEventListener(event, handler);
-    return;
-  }
-  const prop = `on${event}`;
-  socket[prop] = handler;
 };
 
 const validHelloFrame = (socket, projectSlug, userId, frame) =>
@@ -179,10 +170,9 @@ export const createDurangoRealtimeClient = ({
 
   let generation = 0;
   let activeConn = null;
-  let pendingConn = null;
   let inFlightAttempt = null;
   let reconnectTimer = null;
-  let rotateTimer = null;
+  let expiryTimer = null;
   let offlineTimer = null;
   let lastPublishedSignature = null;
 
@@ -200,7 +190,7 @@ export const createDurangoRealtimeClient = ({
   const canRun = () => signedIn && !suspended && !stopped && !revoked && hasDemand();
 
   const isConnLive = (conn) =>
-    Boolean(conn && !conn.closed && conn.subscribedAt > 0 && now() < conn.expiresAt);
+    Boolean(conn && conn.subscribedAt > 0 && now() < conn.expiresAt);
 
   const isTopicSubscribed = (suffix) => {
     if (!suffix || !isConnLive(activeConn)) return false;
@@ -272,44 +262,17 @@ export const createDurangoRealtimeClient = ({
     return null;
   };
 
-  const clearIntervalTimer = (timer) => {
-    if (timer) clearInterval(timer);
-    return null;
-  };
-
-  const clearScheduledTimers = () => {
-    reconnectTimer = clearTimer(reconnectTimer);
-    rotateTimer = clearTimer(rotateTimer);
-    offlineTimer = clearTimer(offlineTimer);
-  };
-
-  const teardownConn = (conn, { closeCode, closeReason } = {}) => {
-    if (!conn || conn.closed) return;
-    conn.closed = true;
-    conn.handshakeTimer = clearTimer(conn.handshakeTimer);
-    conn.idleTimer = clearTimer(conn.idleTimer);
-    conn.healthyTimer = clearTimer(conn.healthyTimer);
-    conn.pingTimer = clearIntervalTimer(conn.pingTimer);
-    if (activeConn === conn) activeConn = null;
-    if (pendingConn === conn) pendingConn = null;
-    try {
-      if (closeCode !== undefined) conn.socket.close(closeCode, closeReason);
-      else conn.socket.close();
-    } catch {}
-    try {
-      conn.destroy?.();
-    } catch {}
-  };
-
   const teardownAll = () => {
-    generation += 1;
-    clearScheduledTimers();
-    if (inFlightAttempt) {
-      inFlightAttempt.controller.abort();
-      inFlightAttempt = null;
-    }
-    teardownConn(pendingConn);
-    teardownConn(activeConn);
+    generation++;
+    reconnectTimer = clearTimer(reconnectTimer);
+    offlineTimer = clearTimer(offlineTimer);
+    expiryTimer = clearTimer(expiryTimer);
+    inFlightAttempt?.abort();
+    inFlightAttempt = null;
+    const conn = activeConn;
+    activeConn = null;
+    conn?.client.dispose();
+    conn?.releaseAll();
     notifyConsumers();
   };
 
@@ -321,7 +284,7 @@ export const createDurangoRealtimeClient = ({
       if (myGen !== generation || !canRun()) return;
       if (isOnline()) {
         failures = 0;
-        void connect(false);
+        void connect();
       } else {
         scheduleOfflineRecheck();
       }
@@ -338,7 +301,7 @@ export const createDurangoRealtimeClient = ({
   };
 
   const scheduleReconnect = () => {
-    if (reconnectTimer || activeConn || pendingConn || inFlightAttempt || !canRun()) return;
+    if (reconnectTimer || activeConn || inFlightAttempt || !canRun()) return;
     if (!isOnline()) {
       setStatus('offline', null);
       scheduleOfflineRecheck();
@@ -349,99 +312,9 @@ export const createDurangoRealtimeClient = ({
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (myGen !== generation || !canRun()) return;
-      void connect(false);
+      void connect();
     }, delay);
     reconnectTimer.unref?.();
-  };
-
-  const scheduleRotation = (conn) => {
-    rotateTimer = clearTimer(rotateTimer);
-    if (!conn || conn.closed || conn !== activeConn || !canRun()) return;
-    const early = Math.min(20_000, conn.grant.expiresIn * 200);
-    const delay = Math.max(10, Math.round(conn.expiresAt - early - now()));
-    const myGen = generation;
-    rotateTimer = setTimeout(() => {
-      rotateTimer = null;
-      if (myGen !== generation || activeConn !== conn || conn.closed || !canRun()) return;
-      void connect(true);
-    }, delay);
-    rotateTimer.unref?.();
-  };
-
-  const armIdleWatchdog = (conn) => {
-    if (!conn || conn.closed) return;
-    conn.idleTimer = clearTimer(conn.idleTimer);
-    const myGen = generation;
-    conn.idleTimer = setTimeout(() => {
-      conn.idleTimer = null;
-      if (myGen !== generation || conn.closed) return;
-      const wasActive = conn === activeConn;
-      if (conn.subscribedAt > 0 && now() - conn.subscribedAt >= healthyConnectionMs) {
-        failures = 0;
-      }
-      teardownConn(conn);
-      if (wasActive) {
-        notifyConsumers();
-        if (!pendingConn) {
-          setStatus('reconnecting', 'Realtime connection went quiet; reconnecting.');
-          scheduleReconnect();
-        }
-      } else if (activeConn && !activeConn.closed && now() < activeConn.expiresAt) {
-        scheduleRotationRetry(activeConn);
-      } else {
-        teardownConn(activeConn);
-        notifyConsumers();
-        setStatus('reconnecting', 'Realtime connection went quiet; reconnecting.');
-        scheduleReconnect();
-      }
-    }, idleTimeoutMs);
-    conn.idleTimer.unref?.();
-  };
-
-  const startPingLoop = (conn) => {
-    conn.pingTimer = clearIntervalTimer(conn.pingTimer);
-    if (!conn || conn.closed || !(pingIntervalMs > 0)) return;
-    const myGen = generation;
-    conn.pingTimer = setInterval(() => {
-      if (myGen !== generation || conn.closed || conn !== activeConn) {
-        conn.pingTimer = clearIntervalTimer(conn.pingTimer);
-        return;
-      }
-      if (now() >= conn.expiresAt) {
-        teardownConn(conn);
-        notifyConsumers();
-        setStatus('reconnecting', 'Realtime grant expired; reconnecting.');
-        scheduleReconnect();
-        return;
-      }
-      try {
-        if (conn.socket.readyState === undefined || conn.socket.readyState === 1) {
-          conn.socket.send(JSON.stringify({ type: 'ping' }));
-        }
-      } catch {}
-    }, pingIntervalMs);
-    conn.pingTimer.unref?.();
-  };
-
-  const scheduleRotationRetry = (conn) => {
-    rotateTimer = clearTimer(rotateTimer);
-    if (!conn || conn.closed || conn !== activeConn || !canRun()) return;
-    const remaining = conn.expiresAt - now();
-    if (remaining <= 0) {
-      teardownConn(conn);
-      notifyConsumers();
-      setStatus('reconnecting', 'Realtime grant expired; reconnecting.');
-      scheduleReconnect();
-      return;
-    }
-    const myGen = generation;
-    const delay = Math.min(1_500, Math.max(50, Math.floor(remaining / 2)));
-    rotateTimer = setTimeout(() => {
-      rotateTimer = null;
-      if (myGen !== generation || activeConn !== conn || conn.closed || !canRun()) return;
-      void connect(true);
-    }, delay);
-    rotateTimer.unref?.();
   };
 
   const handleRevoked = () => {
@@ -456,18 +329,6 @@ export const createDurangoRealtimeClient = ({
     try {
       onRevoked();
     } catch {}
-  };
-
-  const sendSubscribe = (conn, topic) => {
-    const since = lastSeqByTopic.get(topic);
-    conn.hadCursorOnSubscribe.set(topic, since !== undefined);
-    conn.socket.send(
-      JSON.stringify({
-        type: 'subscribe',
-        topic,
-        ...(since !== undefined ? { since } : {}),
-      })
-    );
   };
 
   const mintGrant = async (signal) => {
@@ -507,393 +368,237 @@ export const createDurangoRealtimeClient = ({
     return { kind: 'ok', userId, grant: validated };
   };
 
-  const failConn = (conn, reason) => {
-    if (conn.closed) return;
-    const isPending = conn === pendingConn;
-    const isActive = conn === activeConn;
-    if (conn.subscribedAt > 0 && now() - conn.subscribedAt >= healthyConnectionMs) {
-      failures = 0;
-    }
-    teardownConn(conn);
-    if (isPending) {
-      if (activeConn && !activeConn.closed && now() < activeConn.expiresAt) {
-        scheduleRotationRetry(activeConn);
-      } else {
-        teardownConn(activeConn);
-        notifyConsumers();
-        setStatus('reconnecting', reason);
-        scheduleReconnect();
-      }
-      return;
-    }
-    if (isActive) {
-      notifyConsumers();
-      if (!pendingConn) {
-        setStatus('reconnecting', reason);
-        scheduleReconnect();
-      }
-    }
-  };
-
-  const completeAllSubscribed = (conn) => {
-    conn.handshakeTimer = clearTimer(conn.handshakeTimer);
-    const wasPending = conn === pendingConn;
-    const seamless = wasPending && Boolean(activeConn && !activeConn.closed);
-    if (wasPending) {
-      const previous = activeConn;
-      pendingConn = null;
-      activeConn = conn;
-      teardownConn(previous, { closeCode: 1000, closeReason: 'rotated' });
-    }
-    conn.subscribedAt = now();
-    conn.healthyTimer = clearTimer(conn.healthyTimer);
-    const myGen = generation;
-    conn.healthyTimer = setTimeout(() => {
-      conn.healthyTimer = null;
-      if (myGen !== generation || activeConn !== conn || conn.closed) return;
-      failures = 0;
-    }, Math.max(1, healthyConnectionMs));
-    conn.healthyTimer.unref?.();
-    startPingLoop(conn);
-    armIdleWatchdog(conn);
-    scheduleRotation(conn);
-
-    const reconnected = hasConnectedOnce;
-    hasConnectedOnce = true;
-    const shouldWakeForResume = wakeOnResume;
-    wakeOnResume = false;
-
-    setStatus('connected', null);
-    notifyConsumers();
-    syncActiveSubscriptions();
-
-    if (!seamless) {
-      if (shouldWakeForResume) {
-        for (const topic of conn.subscribed) {
-          wakeConsumersForTopic(conn, topic, 'resume', lastSeqByTopic.get(topic));
-        }
-      } else if (reconnected) {
-        for (const topic of conn.subscribed) {
-          if (!conn.hadCursorOnSubscribe.get(topic)) {
-            wakeConsumersForTopic(conn, topic, 'reconnect', lastSeqByTopic.get(topic));
-          }
-        }
-      }
-    }
-  };
-
-  const handleMessage = (conn, data) => {
-    if (conn.closed || (conn !== activeConn && conn !== pendingConn)) return;
-    armIdleWatchdog(conn);
-    if (typeof data !== 'string') {
-      failConn(conn, 'Realtime server sent a non-text frame.');
-      return;
-    }
-    if (Buffer.byteLength(data, 'utf8') > REALTIME_MAX_PAYLOAD_BYTES) {
-      failConn(conn, 'Realtime frame exceeded payload limit.');
-      return;
-    }
-    let frame;
-    try {
-      frame = JSON.parse(data);
-    } catch {
-      failConn(conn, 'Realtime server sent malformed JSON.');
-      return;
-    }
-    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
-      failConn(conn, 'Realtime server sent a malformed frame.');
-      return;
-    }
-
-    if (!conn.hello) {
-      if (!validHelloFrame(conn.socket, conn.grant.projectSlug, conn.userId, frame)) {
-        failConn(conn, 'Realtime hello verification failed.');
-        return;
-      }
-      conn.hello = true;
-      try {
-        for (const topic of conn.allowed) sendSubscribe(conn, topic);
-      } catch (error) {
-        failConn(conn, error?.message ?? 'Failed to subscribe to realtime topics.');
-      }
-      return;
-    }
-
-    if (frame.type === 'pong') return;
-    if (frame.type === 'hello' || frame.type === 'error' || frame.type === 'unsubscribed') {
-      failConn(conn, frame.message || `Realtime received ${frame.type}.`);
-      return;
-    }
-
-    const topic = typeof frame.topic === 'string' ? frame.topic : '';
-    if (!topic || !conn.allowed.has(topic)) return;
-
-    if (frame.type === 'subscribed') {
-      const seq = typeof frame.seq === 'number' && Number.isFinite(frame.seq) ? frame.seq : undefined;
-      if (seq !== undefined) {
-        const prev = lastSeqByTopic.get(topic);
-        if (prev === undefined || seq > prev) lastSeqByTopic.set(topic, seq);
-      }
-      const alreadyReady = conn.subscribedAt > 0;
-      conn.subscribed.add(topic);
-      if (alreadyReady) {
-        // Dynamically subscribed topic on an already-connected socket.
-        publish();
-        notifyConsumers();
-        return;
-      }
-      if (conn.subscribed.size === conn.allowed.size) {
-        completeAllSubscribed(conn);
-      }
-      return;
-    }
-
-    if (frame.type === 'resync') {
-      const seq = typeof frame.seq === 'number' && Number.isFinite(frame.seq) ? frame.seq : undefined;
-      if (seq !== undefined) {
-        const prev = lastSeqByTopic.get(topic);
-        if (prev === undefined || seq > prev) lastSeqByTopic.set(topic, seq);
-      }
-      wakeConsumersForTopic(conn, topic, 'resync', seq);
-      return;
-    }
-
-    if (frame.type === 'event') {
-      const seq = typeof frame.seq === 'number' && Number.isFinite(frame.seq) ? frame.seq : undefined;
-      if (seq !== undefined) {
-        const prev = lastSeqByTopic.get(topic);
-        if (prev !== undefined && seq <= prev) return;
-        lastSeqByTopic.set(topic, seq);
-      }
-      wakeConsumersForTopic(conn, topic, 'event', seq);
-    }
-  };
-
-  async function connect(rotating = false) {
-    if (!canRun() || inFlightAttempt || pendingConn) return;
-    if (!rotating && activeConn) return;
-    if (rotating && !activeConn) rotating = false;
-    if (!isOnline()) {
-      if (!activeConn) {
-        setStatus('offline', null);
-        scheduleOfflineRecheck();
-      }
-      return;
-    }
-
-    reconnectTimer = clearTimer(reconnectTimer);
-    offlineTimer = clearTimer(offlineTimer);
-    if (!rotating) setStatus('connecting', null);
-
-    const myGen = generation;
-    const attempt = { controller: new AbortController(), rotating };
-    inFlightAttempt = attempt;
-    const startMs = now();
-
-    let minted;
-    try {
-      minted = await mintGrant(attempt.controller.signal);
-    } catch (error) {
-      if (inFlightAttempt === attempt) inFlightAttempt = null;
-      if (myGen !== generation || !canRun()) return;
-      const message = error?.message ?? String(error);
-      log('grant request failed:', message);
-      if (rotating && activeConn && !activeConn.closed && now() < activeConn.expiresAt) {
-        scheduleRotationRetry(activeConn);
-        return;
-      }
-      teardownConn(activeConn);
-      notifyConsumers();
-      setStatus('reconnecting', message);
-      scheduleReconnect();
-      return;
-    }
-
-    if (inFlightAttempt === attempt) inFlightAttempt = null;
-    if (myGen !== generation || !canRun()) return;
-
-    if (minted.kind === 'revoked') {
-      handleRevoked();
-      return;
-    }
-    if (minted.kind === 'signed_out') {
-      signedIn = false;
-      lastSeqByTopic.clear();
-      teardownAll();
-      setStatus('signed_out', null);
-      return;
-    }
-
-    const { userId, grant } = minted;
-    const expiresAt = startMs + grant.expiresIn * 1000;
-    if (!Number.isFinite(expiresAt) || expiresAt <= now()) {
-      if (rotating && activeConn && !activeConn.closed && now() < activeConn.expiresAt) {
-        scheduleRotationRetry(activeConn);
-        return;
-      }
-      teardownConn(activeConn);
-      notifyConsumers();
-      setStatus('reconnecting', 'Realtime grant already expired.');
-      scheduleReconnect();
-      return;
-    }
-
-    const demanded = requestedSuffixes();
-    const allowed = new Set();
-    const topicToSuffix = new Map();
-    const grantedSet = new Set(grant.topics);
-    for (const suffix of demanded) {
-      const fullTopic = `user:${userId}:${suffix}`;
-      if (grantedSet.has(fullTopic)) {
-        allowed.add(fullTopic);
-        topicToSuffix.set(fullTopic, suffix);
-      }
-    }
-
-    if (allowed.size === 0) {
-      // Server did not grant any requested desktop wakeup topics: keep workers on polling.
-      noGrantKey = [...demanded].sort().join(',');
-      if (rotating) {
-        teardownConn(activeConn);
-        notifyConsumers();
-      }
-      setStatus('idle', null);
-      return;
-    }
-    noGrantKey = null;
-
-    const protocols = [REALTIME_PROTOCOL, `${REALTIME_AUTH_PREFIX}${grant.token}`];
-    const wsFactory = createWebSocket ?? defaultCreateWebSocket;
-    let created;
-    try {
-      created = await wsFactory(grant.wsUrl, protocols);
-    } catch (error) {
-      if (myGen !== generation || !canRun()) return;
-      const message = error?.message ?? String(error);
-      log('WebSocket creation failed:', message);
-      if (rotating && activeConn && !activeConn.closed && now() < activeConn.expiresAt) {
-        scheduleRotationRetry(activeConn);
-        return;
-      }
-      teardownConn(activeConn);
-      notifyConsumers();
-      setStatus('reconnecting', message);
-      scheduleReconnect();
-      return;
-    }
-
-    const socket = created?.socket ?? created;
-    const destroy = typeof created?.destroy === 'function' ? created.destroy : null;
-
-    if (myGen !== generation || !canRun() || (!rotating && activeConn) || (rotating && pendingConn)) {
-      try {
-        socket?.close?.();
-      } catch {}
-      try {
-        destroy?.();
-      } catch {}
-      return;
-    }
-
-    const conn = {
-      socket,
-      destroy,
-      grant,
-      userId,
-      expiresAt,
-      allowed,
-      topicToSuffix,
-      subscribed: new Set(),
-      hadCursorOnSubscribe: new Map(),
-      hello: false,
-      subscribedAt: 0,
-      closed: false,
-      handshakeTimer: null,
-      pingTimer: null,
-      idleTimer: null,
-      healthyTimer: null,
-    };
-
-    if (rotating && activeConn && !activeConn.closed) pendingConn = conn;
-    else activeConn = conn;
-
-    conn.handshakeTimer = setTimeout(() => {
-      conn.handshakeTimer = null;
-      if (myGen !== generation || conn.closed) return;
-      failConn(conn, 'Realtime handshake timed out.');
-    }, handshakeTimeoutMs);
-    conn.handshakeTimer.unref?.();
-
-    addSocketListener(socket, 'message', (event) => {
-      if (myGen !== generation) return;
-      handleMessage(conn, event?.data);
-    });
-
-    addSocketListener(socket, 'error', () => {
-      // `close` follows with the authoritative code.
-    });
-
-    addSocketListener(socket, 'close', (event) => {
-      if (myGen !== generation || conn.closed) return;
-      if (event?.code === 4001) {
-        handleRevoked();
-        return;
-      }
-      failConn(conn, event?.reason || `Realtime socket closed (${event?.code ?? 1006}).`);
-    });
-  }
+  // Keep the grant boundary in desktop. The SDK handles framing, replay, keepalive,
+  // rotation and socket retries. Re-bootstrap if a refresh changes the routing scope.
+  const scopeKey = ({ userId, grant }) =>
+    JSON.stringify([userId, grant.wsUrl, [...grant.topics].sort()]);
 
   const syncActiveSubscriptions = () => {
-    if (!activeConn || activeConn.closed || !activeConn.hello) return;
-    const demanded = requestedSuffixes();
-    const grantedSet = new Set(activeConn.grant.topics);
-
-    // Unsubscribe topics no longer demanded by any enabled consumer.
-    for (const [topic, suffix] of [...activeConn.topicToSuffix.entries()]) {
-      if (demanded.has(suffix)) continue;
-      activeConn.allowed.delete(topic);
-      activeConn.subscribed.delete(topic);
-      activeConn.topicToSuffix.delete(topic);
-      try {
-        if (activeConn.socket.readyState === undefined || activeConn.socket.readyState === 1) {
-          activeConn.socket.send(JSON.stringify({ type: 'unsubscribe', topic }));
-        }
-      } catch {}
+    const conn = activeConn;
+    if (!conn) return;
+    const wanted = new Map();
+    for (const suffix of requestedSuffixes()) {
+      const topic = `user:${conn.userId}:${suffix}`;
+      if (conn.grant.topics.includes(topic)) wanted.set(topic, suffix);
     }
-
-    // Subscribe newly demanded topics that are already included in the active grant.
-    for (const suffix of demanded) {
-      const fullTopic = `user:${activeConn.userId}:${suffix}`;
-      if (activeConn.allowed.has(fullTopic) || !grantedSet.has(fullTopic)) continue;
-      activeConn.allowed.add(fullTopic);
-      activeConn.topicToSuffix.set(fullTopic, suffix);
-      try {
-        if (activeConn.socket.readyState === undefined || activeConn.socket.readyState === 1) {
-          sendSubscribe(activeConn, fullTopic);
-        }
-      } catch (error) {
-        failConn(activeConn, error?.message ?? 'Failed to subscribe to realtime topic.');
-        return;
-      }
-    }
-
-    if (activeConn.allowed.size === 0) {
-      teardownConn(activeConn);
-      notifyConsumers();
-      noGrantKey = [...demanded].sort().join(',');
-      setStatus('idle', null);
+    if (!wanted.size) {
+      noGrantKey = [...requestedSuffixes()].sort().join(',');
+      teardownAll();
+      setStatus('idle');
       return;
     }
-
+    for (const [topic, unsubscribe] of conn.subscriptions) {
+      if (wanted.has(topic)) continue;
+      conn.subscriptions.delete(topic);
+      conn.topicToSuffix.delete(topic);
+      conn.subscribed.delete(topic);
+      unsubscribe();
+    }
+    for (const [topic, suffix] of wanted) {
+      if (conn.subscriptions.has(topic)) continue;
+      conn.topicToSuffix.set(topic, suffix);
+      const wake = (kind, seq) => {
+        if (conn !== activeConn || !conn.verified) return;
+        if (Number.isSafeInteger(seq)) lastSeqByTopic.set(topic, seq);
+        wakeConsumersForTopic(conn, topic, kind, seq);
+      };
+      conn.subscriptions.set(topic, conn.client.subscribe(topic, {
+        since: lastSeqByTopic.get(topic),
+        onEvent: event => wake('event', event.seq),
+        onResync: (_, seq) => wake('resync', seq),
+      }));
+    }
     publish();
     notifyConsumers();
   };
+
+  function startClient(initial, Agent) {
+    const { userId, grant } = initial;
+    const releases = new Set();
+    const conn = {
+      grant, userId, subscribedAt: 0, expiresAt: 0, verified: false,
+      subscribed: new Set(), topicToSuffix: new Map(), subscriptions: new Map(),
+      releaseAll: () => { for (const release of releases) release(); },
+    };
+    let first = true;
+    let expiresAt = initial.expiresAt;
+    const previousCursors = new Set(lastSeqByTopic.keys());
+    function disconnected() {
+      if (conn !== activeConn) return;
+      if (conn.subscribedAt && now() - conn.subscribedAt >= healthyConnectionMs) failures = 0;
+      if (conn.subscribedAt) failures++;
+      conn.subscribedAt = 0;
+      conn.verified = false;
+      conn.subscribed.clear();
+      previousCursors.clear();
+      for (const topic of lastSeqByTopic.keys()) previousCursors.add(topic);
+      expiryTimer = clearTimer(expiryTimer);
+      setStatus('reconnecting');
+      notifyConsumers();
+    }
+    function restart() {
+      if (conn !== activeConn) return;
+      teardownAll();
+      setStatus('reconnecting');
+      scheduleReconnect();
+    }
+    function Socket(url, protocols) {
+      // Match the exact URL returned by the validated grant. Each rotation
+      // owns its dispatcher until the corresponding socket closes.
+      try {
+        if (conn !== activeConn || url !== grant.wsUrl) throw new Error('Unexpected realtime endpoint');
+        const { socket, destroy } = createWebSocket
+          ? createWebSocket(url, protocols)
+          : defaultCreateWebSocket(Agent, url, protocols);
+        const release = () => {
+          if (releases.delete(release)) destroy?.();
+        };
+        releases.add(release);
+        socket.addEventListener('close', release);
+        return socket;
+      } catch {
+        // Surface synchronous Undici setup errors through the SDK's normal close path.
+        const failed = new EventTarget();
+        failed.readyState = 3;
+        failed.close = () => {};
+        queueMicrotask(() => failed.dispatchEvent(new Event('close')));
+        return failed;
+      }
+    }
+    conn.client = createAndromedusClient({
+      url: new URL(grant.wsUrl).origin.replace(/^ws/, 'http'),
+      project: grant.projectSlug,
+      WebSocket: Socket,
+      authTransport: 'subprotocol',
+      tokenRotation: 'reconnect-overlap',
+      tokenRefreshLeadMs: ttl => Math.min(20000, ttl / 5),
+      getTokenExpiresAt: () => Date.now() + expiresAt - now(),
+      async getToken(signal) {
+        if (first) {
+          first = false;
+          return grant.token;
+        }
+        if (!isOnline()) {
+          restart();
+          throw new Error('Offline');
+        }
+        const started = now();
+        const next = await mintGrant(signal);
+        if (conn !== activeConn || signal?.aborted) throw new Error('Superseded');
+        if (next.kind === 'revoked') handleRevoked();
+        else if (next.kind === 'signed_out') {
+          signedIn = false;
+          lastSeqByTopic.clear();
+          teardownAll();
+          setStatus('signed_out');
+        } else if (scopeKey(next) !== scopeKey(initial)) {
+          lastSeqByTopic.clear();
+          restart();
+        } else {
+          expiresAt = started + next.grant.expiresIn * 1000;
+          if (Number.isFinite(expiresAt) && expiresAt > now()) return next.grant.token;
+        }
+        throw new Error('Invalid or changed realtime grant');
+      },
+      strictFrames: true,
+      handshakeTimeoutMs,
+      stableResetMs: healthyConnectionMs,
+      pingIntervalMs,
+      pongTimeoutMs: Math.max(1, idleTimeoutMs - pingIntervalMs),
+      baseBackoffMs: backoffBaseMs,
+      maxBackoffMs: backoffMaxMs,
+      lifecycle: { subscribe: () => () => {} },
+      validateHello(frame, socket) {
+        if (conn !== activeConn || !validHelloFrame(socket, grant.projectSlug, userId, frame)) return false;
+        conn.verified = true;
+        return true;
+      },
+      onSubscribed(topic, seq) {
+        if (conn !== activeConn || !conn.verified) return;
+        lastSeqByTopic.set(topic, seq);
+        conn.subscribed.add(topic);
+        if (conn.subscribedAt) {
+          publish();
+          notifyConsumers();
+        }
+      },
+      onReady({ seamless }) {
+        if (conn !== activeConn || !conn.verified) return;
+        conn.subscribedAt = now();
+        conn.expiresAt = expiresAt;
+        clearTimer(expiryTimer);
+        expiryTimer = setTimeout(restart, Math.max(1, expiresAt - now()));
+        expiryTimer.unref?.();
+        setStatus('connected');
+        notifyConsumers();
+        if (!seamless) {
+          for (const topic of conn.subscribed) {
+            const kind = wakeOnResume ? 'resume' : hasConnectedOnce && !previousCursors.has(topic) ? 'reconnect' : null;
+            if (kind) wakeConsumersForTopic(conn, topic, kind, lastSeqByTopic.get(topic));
+          }
+        }
+        hasConnectedOnce = true;
+        wakeOnResume = false;
+      },
+      onClose({ code, pending }) {
+        if (conn !== activeConn) return 'stop';
+        if (code === 4001) {
+          handleRevoked();
+          return 'stop';
+        }
+        if (!pending) disconnected();
+        return 'retry';
+      },
+    });
+    activeConn = conn;
+    conn.client.onStatus(next => {
+      if (next === 'reconnecting' || (next === 'connecting' && conn.subscribedAt)) disconnected();
+    });
+    syncActiveSubscriptions();
+  }
+
+  async function connect() {
+    if (!canRun() || activeConn || inFlightAttempt) return;
+    if (!isOnline()) {
+      setStatus('offline');
+      scheduleOfflineRecheck();
+      return;
+    }
+    const attempt = new AbortController();
+    inFlightAttempt = attempt;
+    const started = now();
+    setStatus('connecting');
+    try {
+      const [initial, transport] = await Promise.all([
+        mintGrant(attempt.signal), createWebSocket ? null : loadUndici(),
+      ]);
+      if (attempt !== inFlightAttempt || !canRun()) return;
+      inFlightAttempt = null;
+      if (initial.kind === 'revoked') return handleRevoked();
+      if (initial.kind === 'signed_out') {
+        signedIn = false;
+        lastSeqByTopic.clear();
+        setStatus('signed_out');
+        return;
+      }
+      const expiresAt = started + initial.grant.expiresIn * 1000;
+      if (!Number.isFinite(expiresAt) || expiresAt <= now()) throw new Error('Expired grant');
+      startClient({ ...initial, expiresAt }, transport?.Agent);
+    } catch {
+      if (attempt.signal.aborted || !canRun()) return;
+      inFlightAttempt = null;
+      teardownAll();
+      log('Unable to start realtime. Retrying.');
+      setStatus('reconnecting', 'Realtime connection failed.');
+      scheduleReconnect();
+    }
+  }
 
   const reconcile = () => {
     if (stopped) return;
     if (!hasDemand()) {
       noGrantKey = null;
-      if (activeConn || pendingConn || inFlightAttempt || reconnectTimer || rotateTimer || offlineTimer) {
+      if (activeConn || inFlightAttempt || reconnectTimer || expiryTimer || offlineTimer) {
         teardownAll();
       }
       setStatus(!signedIn ? 'signed_out' : suspended ? 'paused' : revoked ? 'revoked' : 'idle', null);
@@ -901,19 +606,19 @@ export const createDurangoRealtimeClient = ({
     }
     if (!signedIn || suspended || revoked) return;
     if (!isOnline()) {
-      if (activeConn || pendingConn || inFlightAttempt) teardownAll();
+      if (activeConn || inFlightAttempt) teardownAll();
       setStatus('offline', null);
       scheduleOfflineRecheck();
       return;
     }
-    if (activeConn && !activeConn.closed) {
+    if (activeConn) {
       syncActiveSubscriptions();
       return;
     }
     const key = [...requestedSuffixes()].sort().join(',');
     if (noGrantKey === key) return;
     if (!inFlightAttempt && !reconnectTimer) {
-      void connect(false);
+      void connect();
     }
   };
 
@@ -976,15 +681,20 @@ export const createDurangoRealtimeClient = ({
         reconcile();
         return;
       }
+      if (inFlightAttempt) {
+        teardownAll();
+        reconcile();
+        return;
+      }
       // If already connected, verify the signed-in user did not switch accounts.
-      if (activeConn && !activeConn.closed) {
+      if (activeConn) {
         const myGen = generation;
         void Promise.resolve(readSession?.())
           .catch(() => null)
           .then((session) => {
-            if (myGen !== generation || !activeConn || activeConn.closed) return;
+            if (myGen !== generation || !activeConn) return;
             const nextUserId = typeof session?.user?.id === 'string' ? session.user.id.trim() : null;
-            if (nextUserId && nextUserId !== activeConn.userId) {
+            if (nextUserId !== activeConn.userId) {
               failures = 0;
               hasConnectedOnce = false;
               lastSeqByTopic.clear();

@@ -15,6 +15,7 @@
         "@xterm/addon-fit": "^0.11.0",
         "@xterm/addon-webgl": "0.19.0",
         "@xterm/xterm": "^6.0.0",
+        "andromedus-sdk": "npm:andromedus@0.10.5",
         "durango-code": "0.17.6",
         "electron-updater": "^6.8.11",
         "libheif-js": "^1.23.7",
@@ -528,6 +529,8 @@
     "ajv-formats": ["ajv-formats@3.0.1", "", { "dependencies": { "ajv": "^8.0.0" } }, "sha512-8iUql50EUR+uUcdRQ3HDqa6EVyo3docL8g5WJ3FNcWmu62IbkGUue/pEyLBW8VGKKucTPgqeks4fIU1DA4yowQ=="],
 
     "ajv-keywords": ["ajv-keywords@3.5.2", "", { "peerDependencies": { "ajv": "^6.9.1" } }, "sha512-5p6WTN0DdTGVQk6VjcEju19IgaHudalcfabD7yhDGeA6bcQnmL+CpveLJq/3hvfwd1aof6L386Ougkx6RfyMIQ=="],
+
+    "andromedus-sdk": ["andromedus@0.10.5", "", { "optionalDependencies": { "esbuild": "0.28.2" }, "peerDependencies": { "@tanstack/react-query": ">=5.0.0", "react": ">=18.0.0", "react-native": ">=0.70.0" }, "optionalPeers": ["@tanstack/react-query", "react", "react-native"], "bin": { "andromedus": "dist/cli.js" } }, "sha512-TZwJZEb4F2h5M9UnIzBYKJJPJ6nHLDhua5Req9ThKziU5iVcxBl12ZBKvRdwNtfSqxtPF30KSNMzjy2xVJzckA=="],
 
     "ansi-escapes": ["ansi-escapes@7.3.0", "", { "dependencies": { "environment": "^1.0.0" } }, "sha512-BvU8nYgGQBxcmMuEeUEmNTvrMVjJNSH7RgW24vXexN4Ven6qCvy4TntnvlnwnMLTVlcRQQdbRY8NKnaIoeWDNg=="],
 
