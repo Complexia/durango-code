@@ -161,6 +161,8 @@ export const IPC_CHANNELS = {
     pushSkillToRemote: 'skills:pushToRemote',
     listMcps: 'mcps:list',
     setMcpEnabled: 'mcps:setEnabled',
+    assetLibraryEnabled: 'assetLibrary:enabled',
+    setAssetLibraryEnabled: 'assetLibrary:setEnabled',
     listOrionMcps: 'orionMcps:list',
     listAccountConnectors: 'accountConnectors:list',
     addOrionMcp: 'orionMcps:add',

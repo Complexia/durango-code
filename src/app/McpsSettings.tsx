@@ -940,9 +940,54 @@ const AccountConnectorsSection = React.memo(function AccountConnectorsSection() 
   );
 });
 
+function AssetLibrarySetting() {
+  const [enabled, setEnabled] = React.useState(false);
+  const [busy, setBusy] = React.useState(true);
+  const [error, setError] = React.useState(false);
+  React.useEffect(() => {
+    void window.orion.assetLibraryEnabled().then(setEnabled).catch(() => setError(true)).finally(() => setBusy(false));
+  }, []);
+
+  async function toggle(next: boolean) {
+    setBusy(true);
+    setError(false);
+    try {
+      setEnabled(await window.orion.setAssetLibraryEnabled(next));
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="settings-group-label">Optional tools</div>
+      <div className="settings-group">
+        <div className="setting-row">
+          <div className="setting-label">
+            <div className="setting-label-title">Asset Library</div>
+            <div className="setting-label-desc">
+              Let agents search Poly Haven, ambientCG and Sketchfab for CC0 assets. Import models, materials and
+              lighting into your project. Sketchfab downloads require sign-in on its site.
+            </div>
+            {error && <div role="alert" className="skills-message error">Couldn’t access the Asset Library setting.</div>}
+          </div>
+          <label className="provider-toggle">
+            <input type="checkbox" aria-label="Asset Library" checked={enabled} disabled={busy}
+              onChange={(event) => void toggle(event.target.checked)} />
+            <span />
+          </label>
+        </div>
+      </div>
+    </>
+  );
+}
+
 const McpsSettings = React.memo(function McpsSettings() {
   return (
     <>
+      <AssetLibrarySetting />
       <OrionMcpsSection />
       <AccountConnectorsSection />
       <CodexMcpSettings />

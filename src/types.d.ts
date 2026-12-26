@@ -2761,6 +2761,8 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       listMcps: () => Promise<McpsListResult>;
       setMcpEnabled: (input: { id: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
+      assetLibraryEnabled: () => Promise<boolean>;
+      setAssetLibraryEnabled: (enabled: boolean) => Promise<boolean>;
       listOrionMcps: () => Promise<OrionMcpsListResult>;
       listAccountConnectors: () => Promise<AccountConnectorsListResult>;
       /** Signs in through the browser when the server requires OAuth, then lists its tools. */

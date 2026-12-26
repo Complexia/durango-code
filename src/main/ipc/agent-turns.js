@@ -55,6 +55,7 @@ import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns
 import { checkCommandAvailable, spawnInShell, spawnSpecForArgv, withLoginShellEnv } from '../shell-env.js';
 import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvider, sendsJsonEvents, stringifySummary } from '../stream-adapters.js';
 import { recordCodexLimitUpdate } from '../provider-usage-limits.js';
+import { createAssetLibrary } from '../asset-library.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
 import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js';
 import { readCachedCodexConfigured, withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
@@ -142,6 +143,10 @@ export function registerAgentTurnIpc({
   disposeTerminalSessionAndWait,
   invalidateTerminalSession,
 }) {
+  const library = createAssetLibrary(app);
+  ipcMain.handle('assetLibrary:enabled', () => library.enabled());
+  ipcMain.handle('assetLibrary:setEnabled', (_event, enabled) => library.setEnabled(enabled));
+
   ipcMain.handle('agent:listModels', async (_event, input) => {
     const fresh = input?.force === true;
     return listAgentModelsWithAvailability({ fresh });
@@ -501,7 +506,7 @@ export function registerAgentTurnIpc({
       }
       // Connectors from the Durango account join Durango Code's own servers.
       // Best effort: they never make a turn fail.
-      const accountMcps =
+      const connectors =
         input.aside || input.codexReview
           ? []
           : await accountConnectors.forRun({ threadMcps: orionMcps });
@@ -509,6 +514,8 @@ export function registerAgentTurnIpc({
         const aborted = startingAgentRuns.get(runId);
         return aborted?.abortError ? { ok: false, error: aborted.abortError } : { ok: true, runId };
       }
+      const assets = input.projectId === NO_PROJECT_ID ? null : library.forTurn(input, orionMcps.servers, connectors);
+      const accountMcps = assets ? [...connectors, assets] : connectors;
       if (orionMcps.needsSignIn.length > 0) {
         emitAgentEvent(event.sender, {
           runId,

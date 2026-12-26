@@ -45,6 +45,7 @@ module.exports = {
     tmpdir: packagerTmpdir,
     ...(isLinuxBuild ? { executableName: linuxExecutableName } : {}),
     extraResource: [
+      path.join(__dirname, '.vite', 'build', 'asset-library.cjs'),
       path.join(__dirname, 'assets', 'bundled-skills'),
       path.join(__dirname, 'extensions', 'chrome'),
       // Tells electron-updater to update Linux installs through the .deb.
@@ -262,6 +263,11 @@ module.exports = {
           {
             // `entry` is just an alias for `build.lib.entry` in the corresponding file of `config`.
             entry: 'src/main.js',
+            config: 'vite.main.config.mjs',
+            target: 'main',
+          },
+          {
+            entry: 'extensions/asset-library/asset-library.mjs',
             config: 'vite.main.config.mjs',
             target: 'main',
           },

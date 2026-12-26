@@ -1,0 +1,13 @@
+{
+  "name": "durango-asset-library",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node asset-library.mjs" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "yauzl": "^2.10.0",
+    "zod": "^4.6.7"
+  }
+}
