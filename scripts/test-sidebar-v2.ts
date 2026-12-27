@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { startThreadHover } from '../src/app/threadHover';
 
 // Sidebar v2 (the Threads tab): snoozed threads wake when their run ends, settled threads come
 // back when they run again, and the four lists partition the threads. All
@@ -630,6 +631,52 @@ assert.equal(
   store().placeSidebarThreads('recentPlacement', new Map([[first, { rank: 2, base: 1 }]]));
   assert.deepEqual(thread(first).recentPlacement, { rank: 2, base: 1 });
   assert.equal(thread(second), before);
+}
+
+// Moving a keyed row can skip mouseleave. Simulate the pointerover Chromium
+// sends to the replacement, both during the delay and with a visible card.
+{
+  const previousWindow = window;
+  let pending: (() => void) | undefined;
+  const events = Object.assign(new EventTarget(), {
+    setTimeout: (fn: () => void) => {
+      pending = fn;
+      return 1;
+    },
+    clearTimeout: () => {
+      pending = undefined;
+    },
+  });
+  Object.assign(globalThis, { window: events });
+  let hovered = true;
+  let visible = false;
+  const row = { matches: () => hovered, contains: () => hovered } as HTMLElement;
+  const start = () =>
+    startThreadHover(
+      row,
+      () => { visible = true; },
+      () => { visible = false; }
+    );
+
+  start();
+  pending!();
+  events.dispatchEvent(new Event('pointerover'));
+  assert.equal(visible, true, 'moving to a button inside the row keeps the card');
+  hovered = false;
+  events.dispatchEvent(new Event('pointerover'));
+  assert.equal(visible, false, 'the previous row loses its card even without mouseleave');
+
+  hovered = true;
+  start();
+  hovered = false;
+  pending!();
+  assert.equal(visible, false, 'a delayed callback cannot open a card for a displaced row');
+
+  hovered = true;
+  start();
+  events.dispatchEvent(new Event('blur'));
+  assert.equal(pending, undefined, 'switching windows cancels the pending preview');
+  Object.assign(globalThis, { window: previousWindow });
 }
 
 console.log('sidebar v2 tests passed');

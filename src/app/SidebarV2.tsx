@@ -33,6 +33,7 @@ import { SidebarFooter, type SidebarFooterProps } from './SidebarFooter';
 import { SidebarSearchPanel, warmSearchIndex } from './threadSearch';
 import { formatShortTime, getThreadActivityTime } from './time';
 import { useSidebarResize } from './useSidebarResize';
+import { startThreadHover } from './threadHover';
 import { useThreadRowReorder } from './useThreadRowReorder';
 import { THREAD_DRAG_MIME } from './SavedViewsSection';
 import {
@@ -59,7 +60,6 @@ import { confirmDeleteThreadDialog } from './deleteThreadDialog';
 // you) or settled (archived until you restore it or send it a new message).
 
 const PAGE_SIZE = 40;
-const HOVER_CARD_DELAY_MS = 550;
 
 const VIEW_LABELS: Record<SidebarV2View, string> = {
   pinned: 'Pinned',
@@ -605,12 +605,9 @@ export const ThreadRow = React.memo(function ThreadRow({
     if (hoverAtPointer && pointer) return new DOMRect(pointer.x + 6, pointer.y + 10, 0, 0);
     return rowRef.current?.getBoundingClientRect() ?? null;
   };
-  const hoverTimerRef = useRef<number | null>(null);
-  const clearHoverTimer = () => {
-    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
-    hoverTimerRef.current = null;
-  };
-  useEffect(() => clearHoverTimer, []);
+  const dismissHoverRef = useRef<(() => void) | null>(null);
+  const dismissHover = () => dismissHoverRef.current?.();
+  useEffect(() => dismissHover, []);
 
   const tone = threadSidebarTone(thread, needsAttention);
   // Running threads can't be settled until their run ends (snoozing is fine:
@@ -745,22 +742,26 @@ export const ThreadRow = React.memo(function ThreadRow({
       } ${dragging ? 'opacity-40' : ''}`}
       draggable={!renaming}
       onDragStart={(event) => {
-        clearHoverTimer();
-        setHoverAnchor(null);
+        dismissHover();
         event.dataTransfer.setData(THREAD_DRAG_MIME, thread.id);
         event.dataTransfer.setData('text/plain', thread.id);
         // Copy: split view and @mentions. Move: another spot in the sidebar.
         event.dataTransfer.effectAllowed = 'copyMove';
       }}
       onMouseEnter={(event) => {
-        clearHoverTimer();
+        dismissHover();
         pointerRef.current = { x: event.clientX, y: event.clientY };
         // Hovered on the way to a click: another machine's thread starts
         // loading now, so it opens current.
         if (thread.remote) model.readAheadRemoteThread(thread.id);
-        hoverTimerRef.current = window.setTimeout(() => {
-          setHoverAnchor(hoverAnchorNow());
-        }, HOVER_CARD_DELAY_MS);
+        dismissHoverRef.current = startThreadHover(
+          event.currentTarget,
+          () => setHoverAnchor(hoverAnchorNow()),
+          () => {
+            dismissHoverRef.current = null;
+            setHoverAnchor(null);
+          }
+        );
       }}
       onMouseMove={
         hoverAtPointer
@@ -771,14 +772,8 @@ export const ThreadRow = React.memo(function ThreadRow({
             }
           : undefined
       }
-      onMouseLeave={() => {
-        clearHoverTimer();
-        setHoverAnchor(null);
-      }}
-      onMouseDown={() => {
-        clearHoverTimer();
-        setHoverAnchor(null);
-      }}
+      onMouseLeave={dismissHover}
+      onMouseDown={dismissHover}
       onClick={(event) => {
         if (renaming) return;
         if (event.metaKey || event.ctrlKey) {
@@ -792,8 +787,7 @@ export const ThreadRow = React.memo(function ThreadRow({
         if (renaming) return;
         event.preventDefault();
         event.stopPropagation();
-        clearHoverTimer();
-        setHoverAnchor(null);
+        dismissHover();
         setMenuContextPoint({ x: event.clientX, y: event.clientY });
         setMenuOpen(true);
       }}
