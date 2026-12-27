@@ -2398,6 +2398,7 @@ type OrionCodexBrowserIntegrationStatus = {
         eligible: boolean; repoId: string; gitRoot: string;
       }>;
       durangoSourceBranches: (input: SourceCheckout & { forWorkspace?: boolean }) => SourceResult<SourceBranches>;
+      onDurangoSourceWake: (repoId: string, callback: () => void) => () => void;
       durangoSourceActivity: (input: SourceCheckout & {
         branch: string; view: SourceActivityView; cursor?: string | number;
       }) => SourceResult<SourceActivityPage>;

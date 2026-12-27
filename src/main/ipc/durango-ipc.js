@@ -1054,7 +1054,46 @@ export function registerDurangoIpc({
     isOnline: () => net.isOnline(),
     isRealtimeSubscribed: () => durangoRealtime.isTopicSubscribed('deploys'),
     notify: notifyDeployStarted,
-    onStateChange: (state) => sendToAllWindows('durango:deployWatcherState', state),
+    onStateChange: (state) => {
+      durangoRealtime.updateConsumer('source-deploys', {
+        enabled: state.enabled,
+        topics: state.repos.map(repo => `source:${repo.repoId}:deploys`),
+      });
+      sendToAllWindows('durango:deployWatcherState', state);
+    },
+  });
+
+  durangoRealtime.registerConsumer('source-deploys', { onWake: () => deployWatcher.wake() });
+
+  // Match the lifetime of the visible Source lists, including renderer reloads.
+  const sourceViews = new Map();
+  ipcMain.on('durangoWorkspace:watchSource', ({ sender }, repoId, enabled) => {
+    if (typeof repoId !== 'string' || !/^[\w.-]{1,128}$/.test(repoId)) return;
+    let views = sourceViews.get(sender);
+    if (!views) {
+      if (!enabled) return;
+      views = new Map();
+      sourceViews.set(sender, views);
+      const cleanup = () => {
+        for (const dispose of views.values()) dispose();
+        sourceViews.delete(sender);
+        sender.removeListener('destroyed', cleanup);
+        sender.removeListener('did-start-navigation', navigate);
+      };
+      const navigate = (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) cleanup(); };
+      sender.once('destroyed', cleanup);
+      sender.on('did-start-navigation', navigate);
+    }
+    if (!enabled) {
+      views.get(repoId)?.();
+      views.delete(repoId);
+    } else if (!views.has(repoId) && views.size < 8) {
+      views.set(repoId, durangoRealtime.registerConsumer(`source:${sender.id}:${repoId}`, {
+        enabled: true,
+        topics: [`source:${repoId}:changes`, `source:${repoId}:deploys`],
+        onWake: () => { if (!sender.isDestroyed()) sender.send('durangoWorkspace:sourceWake', repoId); },
+      }));
+    }
   });
 
   durangoRealtime.registerConsumer('deploys', {

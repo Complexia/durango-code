@@ -109,6 +109,8 @@ export const IPC_CHANNELS = {
     inspect: 'durangoWorkspace:inspect',
     sourceCheckout: 'durangoWorkspace:sourceCheckout',
     sourceBranches: 'durangoWorkspace:sourceBranches',
+    watchSource: 'durangoWorkspace:watchSource',
+    sourceWake: 'durangoWorkspace:sourceWake',
     sourceActivity: 'durangoWorkspace:sourceActivity',
     compareBranches: 'durangoWorkspace:compareBranches',
     integrateBranches: 'durangoWorkspace:integrateBranches',

@@ -1293,7 +1293,9 @@ const startCodePoll = () => {
   if (codePollTimer || suspended) return;
   codePollTimer = setInterval(() => {
     // The full pass cheaply skips repos whose complete branch-ref state is unchanged.
-    void runSync();
+    // A save may already have scheduled the same full pass. Keep its
+    // options and deadline, and never queue a second pass behind an upload.
+    if (!syncTimer && !syncInFlight) scheduleSync(0);
   }, CODE_POLL_MS);
   codePollTimer.unref?.();
 };

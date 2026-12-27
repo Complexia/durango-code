@@ -27,6 +27,8 @@ import {
   cancelHostUploadTransfers,
 } from './controller-uploads.js';
 
+export { wakeRelayMachines } from './controller-client.js';
+
 // Wire cross-module lifecycle hooks once at module initialization.
 remoteState.hooks.startServer = startServer;
 remoteState.hooks.stopServer = stopServer;

@@ -176,6 +176,34 @@ const completeHandshake = async (ws, { project = 'proj_live', userId = 'user_42'
   return subs;
 };
 
+await test('relay and Source use exact grants and re-mint on scope changes', async () => {
+  const h = makeHarness();
+  const wakes = [];
+  const relay = 'user:user_42:relay';
+  const changes = 'source:repo1:changes';
+  h.world.grantOverrides = { topics: [relay, changes, 'source:other:changes'] };
+  h.client.registerConsumer('relay', { enabled: true, topics: ['relay'], onWake: ev => wakes.push(ev.topic) });
+  const stop = h.client.registerConsumer('changes', {
+    enabled: true, topics: [changes, 'source:repo1:deploys'], onWake: ev => wakes.push(ev.topic),
+  });
+  h.client.accountChanged(true);
+  await waitFor(() => h.sockets.length === 1, 'first socket');
+  assert.deepEqual(JSON.parse(h.tokenRequests[0].body), { sourceRepoIds: ['repo1'] });
+  const subscriptions = await completeHandshake(h.sockets[0]);
+  assert.deepEqual(subscriptions.map(s => s.topic).sort(), [changes, relay]);
+  assert.equal(h.client.isTopicSubscribed('source:repo1:deploys'), false);
+  assert.equal(h.client.isTopicSubscribed(changes), true);
+  for (const topic of [changes, relay]) {
+    h.sockets[0].serverSend({ type: 'event', topic, seq: 11, kind: 'invalidate', event: 'changed' });
+  }
+  assert.deepEqual(wakes, [changes, relay]);
+  stop();
+  await waitFor(() => h.sockets.length === 2, 'reduced scope');
+  assert.deepEqual(JSON.parse(h.tokenRequests[1].body), {});
+  assert.equal(h.sockets[0].closed, true);
+  h.client.stop();
+});
+
 // --- Grant validation ---------------------------------------------------------------
 
 await test('validateRealtimeGrant enforces HTTPS in packaged builds, loopback HTTP in dev, and rejects bad fields', () => {

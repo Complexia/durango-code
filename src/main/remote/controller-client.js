@@ -1191,6 +1191,18 @@ export const probeClientSessionsOnResume = () => {
   }
 };
 
+// A relay presence change is only a hint. Never disturb a live session,
+// pair a new device or trust the event to authenticate a machine.
+export const wakeRelayMachines = () => {
+  if (!remoteState.settings.enabled || !relayEnabled() || !remoteState.currentUserId ||
+      remoteState.shuttingDown || remoteState.suspendedAt != null) return;
+  for (const machine of remoteState.remoteMachines) {
+    const session = remoteState.clientSessions.get(machine.id);
+    if (session?.ready || session?.connecting) continue;
+    void ensureClientSession(machine.id).catch(() => {});
+  }
+};
+
 const attemptClientRoute = async (route, routeSignal, machineId, session, machine) => {
   if (routeSignal?.aborted || !clientSessionCanContinue(machineId, session, machine, route)) {
     throw cancelledClientSessionError();

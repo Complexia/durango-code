@@ -127,7 +127,7 @@ import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-ap
 import { codexThreadUrl } from './shared/codex-thread.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
-import { configureRemoteControl, fetchRemoteLinkedMedia, fetchRemoteThread, forwardAgentEventToRemote, handleRemoteControlSystemResume, handleRemoteControlSystemSuspend, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
+import { canControlRemoteMachines, wakeRelayMachines, configureRemoteControl, fetchRemoteLinkedMedia, fetchRemoteThread, forwardAgentEventToRemote, handleRemoteControlSystemResume, handleRemoteControlSystemSuspend, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
 import {
   createDurangoWorkspace,
   findDurangoWorkspace,
@@ -2053,7 +2053,14 @@ app.whenReady().then(async () => {
       // so a remote `models` request never triggers a CLI re-probe by itself.
       listAgentModels: () => listAgentModelsWithAvailability(),
       getAntigravityHealth: (opts) => remoteAntigravityHealthCollector.getCachedSnapshot(opts),
-      broadcast: (channel, payload) => sendToAllWindows(channel, payload),
+      broadcast: (channel, payload) => {
+        if (channel === 'remote:state') {
+          durangoRealtime.updateConsumer('relay', {
+            enabled: payload?.connectionMode === 'relay' && canControlRemoteMachines(),
+          });
+        }
+        sendToAllWindows(channel, payload);
+      },
       dispatchRendererCommand: (payload) => dispatchRemoteCommand(payload),
       stopTurn: (input) => stopRemoteOwnedThreadTurn(input),
       hasLiveRenderer: () => getAppWindows().length > 0,
@@ -3293,6 +3300,18 @@ const {
   sourceCheckoutAvailable,
   syncLocalBotsToDurango,
 } = durangoIpc;
+let relayWakeTimer;
+durangoRealtime.registerConsumer('relay', {
+  topics: ['relay'],
+  onWake: () => {
+    if (relayWakeTimer) return;
+    relayWakeTimer = setTimeout(() => {
+      relayWakeTimer = null;
+      wakeRelayMachines();
+    }, 500);
+    relayWakeTimer.unref?.();
+  },
+});
 
 botsIpc = registerBotsIpc({
   LOCAL_BOTS_MACHINE: durangoIpc.LOCAL_BOTS_MACHINE,

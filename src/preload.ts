@@ -137,6 +137,16 @@ const orionApi: OrionBridgeApi = {
   inspectDurangoWorkspaceProject: (input) => ipcRenderer.invoke(IPC_CHANNELS.durangoWorkspace.inspect, input),
   durangoSourceCheckout: (input) => ipcRenderer.invoke(IPC_CHANNELS.durangoWorkspace.sourceCheckout, input),
   durangoSourceBranches: (input) => ipcRenderer.invoke(IPC_CHANNELS.durangoWorkspace.sourceBranches, input),
+  onDurangoSourceWake: (repoId, callback) => {
+    const off = subscribe<string>(IPC_CHANNELS.durangoWorkspace.sourceWake, (id) => {
+      if (id === repoId) callback();
+    });
+    ipcRenderer.send(IPC_CHANNELS.durangoWorkspace.watchSource, repoId, true);
+    return () => {
+      off();
+      ipcRenderer.send(IPC_CHANNELS.durangoWorkspace.watchSource, repoId, false);
+    };
+  },
   durangoSourceActivity: (input) => ipcRenderer.invoke(IPC_CHANNELS.durangoWorkspace.sourceActivity, input),
   compareDurangoSourceBranches: (input) => ipcRenderer.invoke(IPC_CHANNELS.durangoWorkspace.compareBranches, input),
   integrateDurangoSourceBranches: (input) => ipcRenderer.invoke(IPC_CHANNELS.durangoWorkspace.integrateBranches, input),

@@ -120,6 +120,11 @@ const normalizeTopics = (topics) => {
   return out;
 };
 
+// Source watchers use absolute, independently authorized repo topics.
+// Bound the request so the token stays within the server's header budget.
+const SOURCE_TOPIC = /^source:([\w.-]{1,128}):(changes|deploys)$/;
+const fullTopic = (userId, suffix) => SOURCE_TOPIC.test(suffix) ? suffix : `user:${userId}:${suffix}`;
+
 const validHelloFrame = (socket, projectSlug, userId, frame) =>
   socket.protocol === REALTIME_PROTOCOL &&
   frame?.type === 'hello' &&
@@ -185,6 +190,9 @@ export const createDurangoRealtimeClient = ({
     return suffixes;
   };
 
+  const requestedRepos = () => [...new Set([...requestedSuffixes()]
+    .map(suffix => SOURCE_TOPIC.exec(suffix)?.[1]).filter(Boolean))].sort().slice(0, 8);
+  let requestedScope = '';
   const hasDemand = () => requestedSuffixes().size > 0;
 
   const canRun = () => signedIn && !suspended && !stopped && !revoked && hasDemand();
@@ -194,7 +202,7 @@ export const createDurangoRealtimeClient = ({
 
   const isTopicSubscribed = (suffix) => {
     if (!suffix || !isConnLive(activeConn)) return false;
-    return activeConn.subscribed.has(`user:${activeConn.userId}:${suffix}`);
+    return activeConn.subscribed.has(fullTopic(activeConn.userId, suffix));
   };
 
   const isConnected = () => isConnLive(activeConn) && activeConn.subscribed.size > 0;
@@ -342,6 +350,7 @@ export const createDurangoRealtimeClient = ({
     const endpoint = new URL('/api/realtime/token', resolvedBase);
     const timeout = AbortSignal.timeout(grantTimeoutMs);
     const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const sourceRepoIds = requestedRepos();
     const response = await fetchImpl(endpoint, {
       method: 'POST',
       headers: {
@@ -349,7 +358,7 @@ export const createDurangoRealtimeClient = ({
         accept: 'application/json',
         'content-type': 'application/json',
       },
-      body: '{}',
+      body: sourceRepoIds.length ? JSON.stringify({ sourceRepoIds }) : '{}',
       signal: combinedSignal,
       redirect: 'error',
     });
@@ -378,7 +387,7 @@ export const createDurangoRealtimeClient = ({
     if (!conn) return;
     const wanted = new Map();
     for (const suffix of requestedSuffixes()) {
-      const topic = `user:${conn.userId}:${suffix}`;
+      const topic = fullTopic(conn.userId, suffix);
       if (conn.grant.topics.includes(topic)) wanted.set(topic, suffix);
     }
     if (!wanted.size) {
@@ -610,6 +619,12 @@ export const createDurangoRealtimeClient = ({
       setStatus('offline', null);
       scheduleOfflineRecheck();
       return;
+    }
+    const scope = requestedRepos().join(',');
+    if (scope !== requestedScope) {
+      requestedScope = scope;
+      noGrantKey = null;
+      teardownAll();
     }
     if (activeConn) {
       syncActiveSubscriptions();

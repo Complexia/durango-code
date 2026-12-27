@@ -68,6 +68,19 @@ export function SourceActivity({ projectPath, repoId, branch, view, highlightedI
   const [loading, setLoading] = useState(true);
   const [attempt, retry] = useState(0);
   useEffect(() => {
+    // Keep a reader's pagination cursor stable. Refresh only the live first page.
+    if (cursor != null) return;
+    let pending: ReturnType<typeof setTimeout> | undefined;
+    const off = window.orion?.onDurangoSourceWake?.(repoId, () => {
+      if (pending) return;
+      pending = setTimeout(() => {
+        pending = undefined;
+        retry(n => n + 1);
+      }, 400);
+    });
+    return () => { clearTimeout(pending); off?.(); };
+  }, [repoId, cursor]);
+  useEffect(() => {
     let active = true;
     setLoading(true);
     setError('');
