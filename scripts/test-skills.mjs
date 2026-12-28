@@ -179,6 +179,44 @@ try {
   assert.deepEqual(bundledAgain.installed, []);
   assert.equal(await lstatOrNull(bundledAgentsLink), null, 're-running bundled install must not re-enable disabled link');
 
+  // Optional first-party skills are available in Settings without being
+  // discoverable in any active harness directory, including after upgrades.
+  {
+    const id = 'andromedus';
+    const source = path.join(bundledRoot, id);
+    await fs.cp(new URL('../assets/bundled-skills/andromedus/', import.meta.url), source, { recursive: true });
+    const claudePath = path.join(skillsDirectory(), id);
+    await writeSkill(claudePath, id, 'user installation');
+    await installBundledSkillsFrom(bundledRoot);
+    assert.match(await fs.readFile(path.join(claudePath, 'SKILL.md'), 'utf8'), /user installation/);
+    assert.equal(await lstatOrNull(path.join(agentsSkillsDirectory(), id)), null);
+    await fs.rm(claudePath, {recursive: true});
+    const inactive = async () => {
+      for (const root of managedSkillRoots()) assert.equal(await lstatOrNull(path.join(root.activeDir, id)), null);
+      const rows = (await listSkills({ bundledSourceRoot: bundledRoot })).skills.filter(s => s.id === id);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].enabled, false);
+      assert.equal(rows[0].isBundled, true);
+      assert.deepEqual(rows[0].providers, ['claude', 'antigravity', 'codex']);
+    };
+    await installBundledSkillsFrom(bundledRoot);
+    await inactive();
+    await writeSkill(source, id, 'updated skill');
+    await installBundledSkillsFrom(bundledRoot);
+    await inactive();
+    assert.match(await fs.readFile(path.join(disabledSkillsDirectory(), id, 'SKILL.md'), 'utf8'), /updated skill/);
+    assert.deepEqual(await setSkillEnabled({id, enabled:true, provider:'claude'}), {ok:true});
+    await installBundledSkillsFrom(bundledRoot);
+    assert.ok(await lstatOrNull(claudePath));
+    assert.equal(await lstatOrNull(path.join(agentsSkillsDirectory(), id)), null);
+    assert.deepEqual(await setSkillEnabled({id, enabled:false}), {ok:true});
+    await inactive();
+    assert.equal((await deleteSkill({ id, skillPath: path.join(disabledSkillsDirectory(), id), confirmHandler: () => true })).ok, true);
+    await installBundledSkillsFrom(bundledRoot);
+    assert.equal((await listSkills()).skills.some(s => s.id === id), false);
+    await fs.rm(source, {recursive:true});
+  }
+
   // 2. Import + staged failure + replacement + disabled replacement.
   const originalSource = path.join(testHome, 'sources', 'original');
   await writeSkill(originalSource, 'replace-me', 'original');

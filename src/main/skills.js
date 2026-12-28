@@ -637,12 +637,13 @@ export const replaceSymlinkInPlace = async (linkPath, newTarget, { forceBackupSw
  *
  * Returns `{ status: 'created' | 'exists' | 'collision' | 'redirected' | 'error', error? }`.
  */
-const ensureAgentsSymlink = async (id, canonicalTarget, roots = managedSkillRoots()) => {
+const ensureAgentsSymlink = async (id, canonicalTarget, roots = managedSkillRoots(), disabled = false) => {
   if (!isSafeSkillId(id)) return { status: 'error', error: 'Invalid skill name.' };
   const agentsRoot = roots.find((root) => root.key === 'agents');
   if (!agentsRoot) return { status: 'error', error: 'No .agents/skills root configured.' };
-  if (await isRootRedirected(agentsRoot.activeDir, agentsRoot.baseDir)) return { status: 'redirected' };
-  const linkPath = path.join(agentsRoot.activeDir, id);
+  const linkDir = disabled ? agentsRoot.disabledDir : agentsRoot.activeDir;
+  if (await isRootRedirected(linkDir, agentsRoot.baseDir)) return { status: 'redirected' };
+  const linkPath = path.join(linkDir, id);
   const existing = await safeLstat(linkPath);
   if (existing) {
     if (existing.isSymbolicLink() && (await isDirectory(linkPath))) {
@@ -800,6 +801,10 @@ const findExistingCanonicalForId = (id, userGroups) => {
   return preferred.canonicalEntry;
 };
 
+// Optional bundles start in Settings only. Never stage them in an active
+// root, even briefly, or extend an existing user install to another provider.
+const optInBundles = new Set(['andromedus']);
+
 /**
  * Install first-party skills exactly once. Existing active or inactive skills
  * win, so the Settings toggle is authoritative and deleting a bundled skill
@@ -823,6 +828,7 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
       const source = path.join(sourceRoot, entry.name);
       if (!(await hasSkillFile(source))) continue;
 
+      const optIn = optInBundles.has(entry.name);
       const sourceHash = await hashSkillTree(source);
       const active = path.join(skillsDirectory(), entry.name);
       const inactive = path.join(disabledSkillsDirectory(), entry.name);
@@ -832,12 +838,17 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
       const existingCanonical = findExistingCanonicalForId(entry.name, userGroups);
 
       if (receipts.installed.has(entry.name) || hasActiveEntry || hasInactiveEntry || existingCanonical) {
+        if (optIn && !receipts.hashes[entry.name]) {
+          // A pre-existing copy is user-owned, even if it matches this release.
+          skipped.push(entry.name);
+          continue;
+        }
         receipts.installed.add(entry.name);
         // Existing active bundled installs that predate Antigravity/Codex linking
         // get a one-time managed `~/.agents/skills/<id>` link when both the active
         // and disabled slots in `~/.agents` are free. Parked or deliberately
         // deleted bundles stay untouched.
-        if (!receipts.mirrored.has(entry.name)) {
+        if (!optIn && !receipts.mirrored.has(entry.name)) {
           if (
             hasActiveDir &&
             !(await lstatExists(path.join(agentsSkillsDirectory(), entry.name))) &&
@@ -887,18 +898,20 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
         continue;
       }
 
-      if (await isRootRedirected(skillsDirectory())) {
+      const installDir = optIn ? disabledSkillsDirectory() : skillsDirectory();
+      if (await isRootRedirected(installDir)) {
         skipped.push(entry.name);
         continue;
       }
 
-      await fs.mkdir(skillsDirectory(), { recursive: true });
-      const staging = await fs.mkdtemp(path.join(skillsDirectory(), '.orion-bundled-skill-'));
+      await fs.mkdir(installDir, { recursive: true });
+      const staging = await fs.mkdtemp(path.join(installDir, '.orion-bundled-skill-'));
       try {
         const staged = path.join(staging, entry.name);
         await fs.cp(source, staged, { recursive: true, dereference: true });
-        await fs.rename(staged, active);
-        const mirrorOutcome = await ensureAgentsSymlink(entry.name, active);
+        const destination = optIn ? inactive : active;
+        await fs.rename(staged, destination);
+        const mirrorOutcome = await ensureAgentsSymlink(entry.name, destination, undefined, optIn);
         if (mirrorOutcome.status === 'created') mirroredAny = true;
         receipts.installed.add(entry.name);
         if (mirrorOutcome.status !== 'error') {
@@ -954,18 +967,20 @@ export const updateBundledSkill = async ({ id, sourceRoot } = {}) => {
         return { ok: true, id };
       }
 
-      if (await isRootRedirected(skillsDirectory())) {
+      const optIn = optInBundles.has(id);
+      const installDir = optIn ? disabledSkillsDirectory() : skillsDirectory();
+      if (await isRootRedirected(installDir)) {
         return { ok: false, error: 'Target skills directory is symlinked outside its allowed root.' };
       }
-      const active = path.join(skillsDirectory(), id);
-      if (await lstatExists(active)) {
+      const destination = path.join(installDir, id);
+      if (await lstatExists(destination)) {
         return {
           ok: false,
-          error: `"${id}" already exists as a symlink or non-managed entry in ${skillsDirectory()}.`,
+          error: `"${id}" already exists as a symlink or non-managed entry in ${installDir}.`,
         };
       }
-      await replaceSkillDirectoryAtomically(source, active);
-      const mirrorOutcome = await ensureAgentsSymlink(id, active);
+      await replaceSkillDirectoryAtomically(source, destination);
+      const mirrorOutcome = await ensureAgentsSymlink(id, destination, undefined, optIn);
       receipts.installed.add(id);
       if (mirrorOutcome.status !== 'error') {
         receipts.mirrored.add(id);

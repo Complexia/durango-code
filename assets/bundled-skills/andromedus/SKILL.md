@@ -1,0 +1,70 @@
+---
+name: andromedus
+description: Build, run and verify local Andromedus apps. Use when the user requests Andromedus or the repository already uses it, including local SQLite, live queries and explicitly requested previews.
+---
+
+# Andromedus
+
+## Start locally
+
+Inspect the repository and its AGENTS.md first. Use a trusted directory. Check
+for an existing andromedus.json, package scripts and backend before scaffolding.
+Respect the project's package manager, framework, database and identity provider.
+Check the installed CLI version. Commands marked 0.12+ depend on that version.
+
+- New full-stack app with Bun and Node 22.13+ available? Run
+  `bunx andromedus@latest create taskboard --start --json` in its parent. Pick an
+  unused lowercase name. Keep @latest so Bun skips older cached CLIs. The command installs dependencies and runs both
+  servers in the foreground. Keep it alive. Read the first JSON line from stdout.
+- Existing installed starter? Run `bunx andromedus start --json` inside it.
+  Use `--frontend-port 5174 --port 8788` if the default ports are busy.
+- Existing frontend? Use `andromedus init --detect --json` (0.12+). Inspect
+  `andromedus add realtime --dry-run` or choose database, auth or storage.
+  Add only the requested integration. Keep existing data and auth intact.
+  For an older public backend demo, use `andromedus init --backend` and
+  `andromedus dev`. Run the frontend separately.
+- If the project has the MCP server with `--allow-local`, use create_local
+  with a name or start_local instead of launching a second process.
+  Use inspect_local to verify it and stop_local when done.
+
+No account, login, cloud project or payment details are required locally.
+Wait for ready and accountRequired=false. Open the reported frontend URL.
+Check the backend /healthz and the database engine. If the runtime falls
+back to JSON, use Node 22.13+ or Bun for SQLite. If installation fails, fix
+dependencies in the created directory and run start there.
+
+## Change and test
+
+Read the generated AGENTS.md. Edit app.jsx, andromedus/schema.ts and
+andromedus/tasks.ts as needed. Keep generated files machine-owned. Use
+validated queries for reads and mutations for transactional changes.
+Check authorization in backend functions before handling private data.
+Version 0.11 generates a shared board. In 0.12+ the full starter is private by
+default. Use `andromedus templates --json` to find examples and add
+`--template <id>` to create. Use only synthetic data. Test as Alice and Bob
+with ?as=alice and ?as=bob, then try ?as=guest. For team apps, Alice and Alex
+share an organization. Anyone with local access can switch identities.
+Keep the dev server on loopback. Test direct-ID edits across users.
+
+On 0.12+, use `andromedus inspect --json` and `andromedus explain tasks:list`
+to understand a backend. Run `andromedus verify --json`, checking findings,
+skips and exit status. Run `andromedus test` for failure output. Review
+`andromedus doctor --local` before using --fix to regenerate types. Use Studio
+only locally and keep its URL private. Run `andromedus handoff` for owner steps.
+
+Run `bunx andromedus codegen --check` and `bun run build` in the starter.
+Add a task in one tab, check it off in another and reload to verify persistence.
+Report the working URL, checks and restart command. Ctrl+C stops both servers.
+
+## Publishing is separate
+
+Only publish on explicit request. Use `andromedus production-check` (0.12+)
+and review actual sign-in, permissions and recovery before launch.
+A guest preview cannot open a private board. For an intentionally shared demo,
+create a separate project with --auth guest. Its `bun run preview` uploads a
+publicly editable demo that expires after 72 hours if unclaimed. Use synthetic data. The owner
+signs in to claim a hosted project. Never show tokens, server keys, claim links,
+.env.local, .andromedus or raw diagnostic output in shared messages.
+
+Read [agent setup](https://andromedus.dev/docs/agents) or the
+[SDK reference](https://andromedus.dev/llms-full.txt) for details.
