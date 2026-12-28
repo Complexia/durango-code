@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -22,6 +22,7 @@ import {
   getAgentModels,
   groupAntigravityModelRows,
   grokModelsFromCache,
+  readGrokModelsFromCaches,
   invalidateAgentModelsCache,
   listAntigravityModels,
   listCodexModels,
@@ -1479,6 +1480,114 @@ assert.equal(
     await new Promise((resolve) => setTimeout(resolve, 30));
   } finally {
     await rm(dedupeCacheDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// Grok 2.0 unified agent-host model cache parsing & freshness preference.
+{
+  const unifiedModels = grokModelsFromCache({
+    fetched_at: '2026-12-28T22:22:12.000Z',
+    models: {
+      '0000': {
+        name: 'default',
+        serverModelName: 'default',
+        clientDisplayName: 'Auto',
+        tagline: 'Balanced quality and speed, recommended for most tasks',
+        supportsAgent: true,
+      },
+      '0001': {
+        name: 'grok-4.7',
+        serverModelName: 'grok-4.7',
+        clientDisplayName: 'Grok 4.7',
+        contextTokenLimit: 256000,
+        supportsAgent: true,
+        parameterDefinitions: [
+          {
+            id: 'reasoning_effort',
+            parameterType: {
+              enumParameter: {
+                values: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }],
+              },
+            },
+          },
+        ],
+        variants: [
+          {
+            isDefaultNonMaxConfig: true,
+            parameterValues: [{ id: 'reasoning_effort', value: 'high' }],
+            tooltipData: {
+              markdownContent:
+                "**Grok 4.7**<br />SpaceXAI's most powerful model, built for complex coding.<br /><br />256k context window",
+            },
+          },
+        ],
+      },
+      '0002': {
+        name: 'claude-opus-5-6',
+        serverModelName: 'claude-opus-5-6',
+        clientDisplayName: 'Claude Opus 5.6',
+        contextTokenLimit: 300000,
+        supportsAgent: true,
+        parameterDefinitions: [
+          {
+            id: 'effort',
+            parameterType: {
+              enumParameter: {
+                values: [{ value: 'low' }, { value: 'high' }, { value: 'max' }],
+              },
+            },
+          },
+        ],
+        variants: [
+          {
+            isDefaultNonMaxConfig: true,
+            parameterValues: [{ id: 'effort', value: 'high' }],
+          },
+        ],
+      },
+      '0003': {
+        name: 'non-agent-only',
+        serverModelName: 'non-agent-only',
+        supportsAgent: false,
+      },
+    },
+  });
+  assert.deepEqual(
+    unifiedModels.map((m) => m.slug),
+    ['default', 'grok-4.7', 'claude-opus-5-6'],
+    'unified Grok 2.0 cache should preserve order and skip supportsAgent: false entries'
+  );
+  assert.equal(unifiedModels[0].label, 'Auto');
+  assert.equal(unifiedModels[0].description, 'Balanced quality and speed, recommended for most tasks');
+  assert.equal(unifiedModels[1].contextWindow, 256000);
+  assert.equal(unifiedModels[1].description, "SpaceXAI's most powerful model, built for complex coding.");
+  assert.deepEqual(unifiedModels[1].reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
+  assert.equal(unifiedModels[1].defaultReasoningEffort, 'high');
+  assert.equal(unifiedModels[1].favorite, true);
+  assert.deepEqual(unifiedModels[2].reasoningEfforts, ['low', 'high', 'max']);
+  assert.equal(unifiedModels[2].contextWindow, 300000);
+
+  const grokHome = await mkdtemp(path.join(os.tmpdir(), 'orion-grok-cache-'));
+  try {
+    await mkdir(path.join(grokHome, 'agent-host'), { recursive: true });
+    await writeFile(
+      path.join(grokHome, 'models_cache.json'),
+      JSON.stringify({
+        fetched_at: '2026-11-30T18:16:55.000Z',
+        models: { 'grok-legacy': { info: { id: 'grok-legacy', name: 'Legacy', context_window: 128000 } } },
+      })
+    );
+    await writeFile(
+      path.join(grokHome, 'agent-host', 'models_cache.json'),
+      JSON.stringify({
+        fetched_at: '2026-12-28T22:22:12.000Z',
+        models: { '0000': { name: 'grok-4.7', serverModelName: 'grok-4.7', clientDisplayName: 'Grok 4.7', contextTokenLimit: 256000, supportsAgent: true } },
+      })
+    );
+    const chosen = await readGrokModelsFromCaches({ env: { GROK_HOME: grokHome } });
+    assert.deepEqual(chosen.map((m) => m.slug), ['grok-4.7'], 'fresher agent-host cache should win over stale legacy cache');
+  } finally {
+    await rm(grokHome, { recursive: true, force: true }).catch(() => {});
   }
 }
 

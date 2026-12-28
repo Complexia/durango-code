@@ -522,15 +522,13 @@ export const commandForModel = (model, input) => {
 
   if (model.providerId === 'grok') {
     // Real turns speak ACP (JSON-RPC over `grok agent stdio`): the prompt,
-    // cwd, session resume, and permission answers travel over the dialog, not
-    // flags. The headless streaming-json format only ever emits thought/text/
-    // end, so ACP is the only way to stream tool calls, plans, and diffs.
+    // cwd, session resume, MCP servers (HTTP when advertised, else stdio),
+    // and permission answers travel over the dialog, not flags. The headless
+    // streaming-json format only ever emits thought/text/end, so ACP is the
+    // only way to stream tool calls, plans, and diffs.
     if (input.acp) {
       const effortArgs = input.grokReasoningEffort
         ? ['--reasoning-effort', input.grokReasoningEffort]
-        : [];
-      const pluginArgs = input.orionMcp?.pluginDir
-        ? ['--plugin-dir', input.orionMcp.pluginDir]
         : [];
       const permissionMode = grokPermissionModeForAccessMode(accessMode);
       return [
@@ -542,7 +540,6 @@ export const commandForModel = (model, input) => {
         '-m',
         modelArg,
         ...effortArgs,
-        ...pluginArgs,
         ...extraArgs,
         'stdio',
       ];

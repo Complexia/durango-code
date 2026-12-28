@@ -35,15 +35,21 @@ const CACHE_VERSION = 2;
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const RESCAN_AFTER_MS = 20_000;
 
-export const usageLogRoots = (env = process.env, home = os.homedir()) => ({
-  claude: path.join(path.resolve(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')), 'projects'),
-  codex: [
-    path.join(path.resolve(env.CODEX_HOME || path.join(home, '.codex')), 'sessions'),
-    path.join(path.resolve(env.CODEX_HOME || path.join(home, '.codex')), 'archived_sessions'),
-  ],
-  antigravity: path.join(path.resolve(env.ANTIGRAVITY_CLI_HOME || path.join(home, '.gemini', 'antigravity-cli')), 'brain'),
-  grok: path.join(home, '.grok', 'sessions'),
-});
+export const usageLogRoots = (env = process.env, home = os.homedir()) => {
+  const grokHome = path.resolve(env.GROK_HOME || path.join(home, '.grok'));
+  return {
+    claude: path.join(path.resolve(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')), 'projects'),
+    codex: [
+      path.join(path.resolve(env.CODEX_HOME || path.join(home, '.codex')), 'sessions'),
+      path.join(path.resolve(env.CODEX_HOME || path.join(home, '.codex')), 'archived_sessions'),
+    ],
+    antigravity: path.join(path.resolve(env.ANTIGRAVITY_CLI_HOME || path.join(home, '.gemini', 'antigravity-cli')), 'brain'),
+    grok: [
+      path.join(grokHome, 'agent-host', 'sessions'),
+      path.join(grokHome, 'sessions'),
+    ],
+  };
+};
 
 // Record layout (arrays keep the cache small):
 //   [timeMs, model, input, cacheRead, cacheWrite5m, cacheWrite1h, output,
@@ -734,34 +740,66 @@ export const discoverUsageFiles = async (roots = usageLogRoots(), { antigravityC
       });
     }
   }
-  let projects = [];
-  try {
-    projects = await fs.readdir(roots.grok, { withFileTypes: true });
-  } catch {
-    projects = [];
-  }
-  for (const project of projects) {
-    if (!project.isDirectory()) continue;
-    let sessions = [];
+  const grokRoots = Array.isArray(roots.grok) ? roots.grok : roots.grok ? [roots.grok] : [];
+  const seenGrokSessions = new Set();
+  for (const grokRoot of grokRoots) {
+    let entries = [];
     try {
-      sessions = await fs.readdir(path.join(roots.grok, project.name), { withFileTypes: true });
+      entries = await fs.readdir(grokRoot, { withFileTypes: true });
     } catch {
       continue;
     }
-    for (const session of sessions) {
-      if (!session.isDirectory()) continue;
-      files.push({
-        path: path.join(roots.grok, project.name, session.name, 'usage.json'),
-        provider: 'grok',
-        sessionId: session.name,
-        cwd: (() => {
-          try {
-            return decodeURIComponent(project.name);
-          } catch {
-            return null;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const entryDir = path.join(grokRoot, entry.name);
+      // Grok 2.0 unified (`agent-host/sessions/<sessionId>/usage.json`)
+      const directUsagePath = path.join(entryDir, 'usage.json');
+      const hasDirectUsage = await fs
+        .stat(directUsagePath)
+        .then((stat) => stat.isFile())
+        .catch(() => false);
+      if (hasDirectUsage) {
+        if (seenGrokSessions.has(entry.name)) continue;
+        seenGrokSessions.add(entry.name);
+        let cwd = null;
+        try {
+          const meta = JSON.parse(await fs.readFile(path.join(entryDir, 'meta.json'), 'utf8'));
+          if (Array.isArray(meta?.workspacePaths) && typeof meta.workspacePaths[0] === 'string' && meta.workspacePaths[0]) {
+            cwd = meta.workspacePaths[0];
           }
-        })(),
-      });
+        } catch {}
+        files.push({
+          path: directUsagePath,
+          provider: 'grok',
+          sessionId: entry.name,
+          cwd,
+        });
+        continue;
+      }
+      // Legacy layout (`sessions/<encoded-cwd>/<sessionId>/usage.json`)
+      let sessions = [];
+      try {
+        sessions = await fs.readdir(entryDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const decodedCwd = (() => {
+        try {
+          return decodeURIComponent(entry.name);
+        } catch {
+          return null;
+        }
+      })();
+      for (const session of sessions) {
+        if (!session.isDirectory() || seenGrokSessions.has(session.name)) continue;
+        seenGrokSessions.add(session.name);
+        files.push({
+          path: path.join(entryDir, session.name, 'usage.json'),
+          provider: 'grok',
+          sessionId: session.name,
+          cwd: decodedCwd,
+        });
+      }
     }
   }
   return files;

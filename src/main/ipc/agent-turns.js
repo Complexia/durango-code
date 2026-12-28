@@ -66,7 +66,7 @@ import { browserModeFor, builtinBrowserTips, hasBuiltinBrowser, isChromeBridgeCo
 import { noteAgentRunOutputMessage, forgetAgentRunOutputMessage, getRemoteControlState } from '../remote-control.js';
 import { readThreadForAgent } from '../thread-reader.js';
 import { codexSubagentTitle, createSubagentTracker, cursorAgentTranscriptFile, handleCodexRolloutLine, handleCursorSubagentLine, watchCodexSubagentSpawns } from '../subagent-trackers.js';
-import { createGrokAcpDriver, grokStatsFromPromptMeta, grokSubagentUpdatesFile, handleGrokSubagentLine } from '../grok-driver.js';
+import { cancelGrokRun, createGrokAcpDriver, grokRunDrivers, grokStatsFromPromptResult, grokSubagentUpdatesCandidates, handleGrokSubagentLine } from '../grok-driver.js';
 
 const BUILTIN_SLASH_COMMAND_NAMES = new Set([
   'goal',
@@ -1219,7 +1219,7 @@ export function registerAgentTurnIpc({
         // A Codex recovery may have rolled back the failed user turn while its
         // compaction is still active. Let the driver restore that prompt before
         // closing its app-server transport.
-        if (model.providerId === 'antigravity' && !persistentAntigravity) {
+        if ((model.providerId === 'antigravity' && !persistentAntigravity) || model.providerId === 'grok') {
           await acpDriver?.closeSession?.().catch(() => {});
         }
         const delivery = !wasStopped && !fatalError && finalExitCode !== 0 && acpDriver?.pendingDelivery?.();
@@ -1262,6 +1262,7 @@ export function registerAgentTurnIpc({
           codexSteerableRunDrivers.delete(runId);
           fxSteerableRunDrivers.delete(runId);
           antigravityRunDrivers.delete(runId);
+          grokRunDrivers.delete(runId);
           codexAppServerLease?.release();
           codexAppServerLease = null;
           codexSpawnWatcher?.stop();
@@ -1716,10 +1717,9 @@ export function registerAgentTurnIpc({
             invalidateAgentModelsCache();
             void getAgentModels({ fresh: true }).catch(() => {});
           }
-          // Non-persistent Antigravity runs send bounded `session/close` inside
-          // finalizeRun before killing the child so `--process-per-session` workers
-          // exit cleanly.
-          if (!persistentAntigravity && model.providerId !== 'antigravity') killAgentChild(child);
+          // Non-persistent Antigravity and Grok runs send bounded `session/close`
+          // inside finalizeRun before killing the child so ACP workers exit cleanly.
+          if (!persistentAntigravity && model.providerId !== 'antigravity' && model.providerId !== 'grok') killAgentChild(child);
           finalizeRun(1);
         },
       };
@@ -1732,7 +1732,7 @@ export function registerAgentTurnIpc({
         if (!terminalEventTimer && !finalized) {
           terminalEventTimer = setTimeout(async () => {
             terminalEventTimer = null;
-            if (model.providerId === 'antigravity' && !persistentAntigravity) {
+            if ((model.providerId === 'antigravity' && !persistentAntigravity) || model.providerId === 'grok') {
               await acpDriver?.closeSession?.().catch(() => {});
             }
             if (!persistentAntigravity) killAgentChild(child);
@@ -1964,9 +1964,27 @@ export function registerAgentTurnIpc({
             beforePrompt: () => beforeSnapshot,
             resumeSessionId,
             accessMode: input.accessMode || 'full-access',
+            mcpServers: orionAcpMcpServers(orionMcp),
+            httpMcpServers: orionAcpHttpMcpServers(orionMcp),
             callbacks: {
               ...sharedDriverCallbacks,
-              onTurnEnd: finishDriverWithStats((result) => grokStatsFromPromptMeta(result?._meta)),
+              onStats: (stats) => {
+                if (!stats || finalized) return;
+                runStats = { ...(runStats ?? {}), ...stats };
+                if (!input.aside) {
+                  emitAgentEvent(event.sender, {
+                    runId,
+                    threadId: input.threadId,
+                    type: 'turn-stats',
+                    stats: runStats,
+                  });
+                }
+              },
+              onTurnEnd: finishDriverWithStats((result) => {
+                const stats = grokStatsFromPromptResult(result);
+                if (!stats) return runStats;
+                return runStats ? { ...runStats, ...stats } : stats;
+              }),
               onSubagent: (update) => {
                 const childId =
                   (typeof update.child_session_id === 'string' && update.child_session_id) ||
@@ -1986,10 +2004,10 @@ export function registerAgentTurnIpc({
                       model: typeof update.model === 'string' ? update.model : undefined,
                     },
                     {
-                      resolveFile: async () => {
-                        const file = grokSubagentUpdatesFile(input.projectPath, childId);
-                        return existsSync(file) ? file : null;
-                      },
+                      resolveFile: async () =>
+                        grokSubagentUpdatesCandidates(input.projectPath, childId).find((file) =>
+                          existsSync(file)
+                        ) ?? null,
                       handleLine: handleGrokSubagentLine,
                     }
                   );
@@ -2081,6 +2099,9 @@ export function registerAgentTurnIpc({
       if (model.providerId === 'antigravity' && acpDriver) {
         acpDriver.aside = Boolean(input.aside);
         antigravityRunDrivers.set(runId, acpDriver);
+      }
+      if (model.providerId === 'grok' && acpDriver) {
+        grokRunDrivers.set(runId, acpDriver);
       }
       // Stop needs the live driver even for review and compaction. Closing
       // a shared socket alone leaves those turns running. The driver rejects
@@ -2238,6 +2259,7 @@ export function registerAgentTurnIpc({
           codexSteerableRunDrivers.delete(runId);
           fxSteerableRunDrivers.delete(runId);
           antigravityRunDrivers.delete(runId);
+          grokRunDrivers.delete(runId);
           await acpDriver?.dispose?.();
           codexSpawnWatcher?.stop();
           kimiSpawnWatcher?.stop();
@@ -2275,6 +2297,7 @@ export function registerAgentTurnIpc({
           codexSteerableRunDrivers.delete(runId);
           fxSteerableRunDrivers.delete(runId);
           antigravityRunDrivers.delete(runId);
+          grokRunDrivers.delete(runId);
           await acpDriver?.dispose?.();
           codexSpawnWatcher?.stop();
           kimiSpawnWatcher?.stop();
@@ -2604,6 +2627,12 @@ export function registerAgentTurnIpc({
         await cancelAntigravityRun(runId);
       } catch {}
       antigravityRunDrivers.delete(runId);
+    }
+    if (grokRunDrivers.has(runId)) {
+      try {
+        await cancelGrokRun(runId);
+      } catch {}
+      grokRunDrivers.delete(runId);
     }
     // Stopping a goal run = pausing the goal: ask the app-server to record the
     // pause (so the stored goal matches reality and /goal resume works) before

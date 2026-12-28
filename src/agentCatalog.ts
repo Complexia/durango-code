@@ -65,7 +65,15 @@ export type ClaudeReasoningEffort =
   | 'ultracode'
   | 'ultrathink';
 export type ClaudeContextWindow = '200k' | '1m';
-export type GrokReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export type GrokReasoningEffort =
+  | 'none'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
 export type MuseReasoningEffort =
   | 'none'
   | 'minimal'
@@ -306,11 +314,19 @@ export const grokReasoningOptions: GrokReasoningOption[] = [
   { value: 'xhigh', label: 'Extra High', description: 'Highest effort and reasoning level' },
 ];
 
+const grokAllReasoningOptions: GrokReasoningOption[] = [
+  { value: 'none', label: 'None' },
+  { value: 'minimal', label: 'Minimal' },
+  ...grokReasoningOptions,
+  { value: 'max', label: 'Max' },
+  { value: 'ultra', label: 'Ultra' },
+];
+
 export const grokReasoningOptionsForModel = (
   model: AgentModel | undefined
 ): GrokReasoningOption[] =>
   effortMenu(
-    grokReasoningOptions,
+    grokAllReasoningOptions,
     liveEfforts(model) ??
       grokReasoningOptions
         .map((option) => option.value)

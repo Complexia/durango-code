@@ -24,12 +24,104 @@ export const forkCursorChatDir = async (sessionId) => {
   return null;
 };
 
-// Grok sessions live at ~/.grok/sessions/<urlencoded-cwd>/<sessionId>/ as a
-// directory of jsonl/json files; `session/load` accepts a copied directory
-// under a fresh uuid (verified live on grok 0.2.93).
-export const forkGrokSessionDir = async (sessionId) => {
-  const sessionsRoot = path.join(app.getPath('home'), '.grok', 'sessions');
-  for (const encodedCwd of await fs.readdir(sessionsRoot)) {
+let sqliteModule;
+const loadSqlite = async () => {
+  if (sqliteModule === undefined) {
+    try {
+      sqliteModule = await import('node:sqlite');
+    } catch {
+      sqliteModule = null;
+    }
+  }
+  return sqliteModule;
+};
+
+const rewriteJsonSessionId = async (filePath, newId) => {
+  let raw;
+  try {
+    raw = await fs.readFile(filePath, 'utf8');
+  } catch {
+    return;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && typeof parsed.sessionId === 'string') {
+      parsed.sessionId = newId;
+      await fs.writeFile(filePath, JSON.stringify(parsed));
+    }
+  } catch {}
+};
+
+const rewriteGrokAgentHostSqliteSessionId = async (sqlitePath, newId) => {
+  const exists = await fs
+    .stat(sqlitePath)
+    .then((stat) => stat.isFile())
+    .catch(() => false);
+  if (!exists) return;
+  const sqlite = await loadSqlite();
+  if (!sqlite?.DatabaseSync) return;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(sqlitePath);
+    const row = db
+      .prepare('SELECT value FROM ItemTable WHERE key = ?')
+      .get('agentHost:sessionManifest');
+    if (row?.value) {
+      const parsed = JSON.parse(Buffer.from(row.value).toString('utf8'));
+      if (parsed && typeof parsed === 'object') {
+        parsed.sessionId = newId;
+        db.prepare('UPDATE ItemTable SET value = ? WHERE key = ?').run(
+          Buffer.from(JSON.stringify(parsed), 'utf8'),
+          'agentHost:sessionManifest'
+        );
+      }
+    }
+  } catch {}
+  try {
+    db?.close();
+  } catch {}
+};
+
+// Grok 2.0 unified sessions live at `$GROK_HOME/agent-host/sessions/<sessionId>/`
+// (meta.json + session.sqlite); legacy sessions live at
+// `$GROK_HOME/sessions/<urlencoded-cwd>/<sessionId>/`. Copy whichever exists
+// under a fresh UUID and rewrite its embedded sessionId metadata so the branch
+// never mutates the parent session.
+export const forkGrokSessionDir = async (
+  sessionId,
+  { env = process.env, home = app.getPath('home') } = {}
+) => {
+  const grokHome = path.resolve(env.GROK_HOME || path.join(home, '.grok'));
+
+  const agentHostRoot = path.join(grokHome, 'agent-host', 'sessions');
+  const agentHostSource = path.join(agentHostRoot, sessionId);
+  const isAgentHostDir = await fs
+    .stat(agentHostSource)
+    .then((stat) => stat.isDirectory())
+    .catch(() => false);
+  if (isAgentHostDir) {
+    const newId = crypto.randomUUID();
+    const targetDir = path.join(agentHostRoot, newId);
+    await fs.cp(agentHostSource, targetDir, {
+      recursive: true,
+      filter: (src) => !src.endsWith('.lock'),
+    });
+    await Promise.all([
+      rewriteJsonSessionId(path.join(targetDir, 'meta.json'), newId),
+      rewriteJsonSessionId(path.join(targetDir, 'usage.json'), newId),
+      rewriteGrokAgentHostSqliteSessionId(path.join(targetDir, 'session.sqlite'), newId),
+    ]);
+    return newId;
+  }
+
+  const sessionsRoot = path.join(grokHome, 'sessions');
+  let encodedCwds = [];
+  try {
+    encodedCwds = await fs.readdir(sessionsRoot);
+  } catch {
+    return null;
+  }
+  for (const encodedCwd of encodedCwds) {
     const sourceDir = path.join(sessionsRoot, encodedCwd, sessionId);
     const isSessionDir = await fs
       .stat(sourceDir)

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildUsageReport, createUsageStore, latestCodexLimits } from '../src/main/usage-stats.js';
+import { buildUsageReport, createUsageStore, latestCodexLimits, usageLogRoots } from '../src/main/usage-stats.js';
 import { priceUsage, pricesForModel } from '../src/main/usage-pricing.js';
 import { claudeRateLimits, configureUsageLimits, recordClaudeRateLimit } from '../src/main/usage-limits.js';
 import {
@@ -616,6 +616,66 @@ const apiKeyOnly = await readGrokLimits({
   },
 });
 assert.equal(apiKeyOnly.status, 'unavailable');
+
+// 5. Grok 2.0 agent-host usage.json discovery, meta.json cwd, and multi-vendor pricing.
+{
+  const grokHome = path.join(root, 'grok2-home');
+  const ahSess = path.join(grokHome, 'agent-host', 'sessions', 'grok-ah-1');
+  await fs.mkdir(ahSess, { recursive: true });
+  await fs.writeFile(
+    path.join(ahSess, 'meta.json'),
+    JSON.stringify({ sessionId: 'grok-ah-1', workspacePaths: ['/repo-unified'] })
+  );
+  await fs.writeFile(
+    path.join(ahSess, 'usage.json'),
+    JSON.stringify({
+      sessionId: 'grok-ah-1',
+      turns: [
+        {
+          turnNumber: 1,
+          endedAt: at(1),
+          modelUsage: {
+            'claude-opus-5-5': { inputTokens: 1000, cachedReadTokens: 200, cacheCreationTokens: 0, outputTokens: 100 },
+          },
+        },
+      ],
+    })
+  );
+  const resolvedRoots = usageLogRoots({ GROK_HOME: grokHome }, root);
+  assert.deepEqual(resolvedRoots.grok, [
+    path.join(grokHome, 'agent-host', 'sessions'),
+    path.join(grokHome, 'sessions'),
+  ]);
+  const grok2Store = createUsageStore({
+    cacheFile: path.join(root, 'grok2-cache.json'),
+    roots: {
+      claude: path.join(root, 'empty-claude'),
+      codex: [],
+      antigravity: path.join(root, 'empty-agy'),
+      grok: resolvedRoots.grok,
+    },
+  });
+  await grok2Store.scan({ force: true });
+  const grok2Report = buildUsageReport(grok2Store.entries(), { range: '24h', now });
+  const grok2Provider = grok2Report.providers.find((row) => row.id === 'grok');
+  assert.ok(grok2Provider, 'Grok 2.0 agent-host usage.json should be discovered');
+  assert.equal(grok2Provider.tokens.input, 800);
+  assert.equal(grok2Provider.tokens.cacheRead, 200);
+  assert.equal(grok2Provider.tokens.output, 100);
+  assert.ok(grok2Provider.cost > 0, 'unified Grok run using Claude should receive non-zero API estimate');
+  assert.ok(
+    [...grok2Store.entries().values()].some((entry) => entry.sessionId === 'grok-ah-1' && entry.meta?.cwd === '/repo-unified'),
+    'Grok 2.0 agent-host meta.json workspacePaths should populate entry cwd'
+  );
+  assert.ok(
+    pricesForModel('grok', 'claude-opus-5-5'),
+    'unified Grok runs using Claude models should resolve Anthropic list pricing'
+  );
+  assert.ok(
+    pricesForModel('grok', 'gpt-6.2-sol'),
+    'unified Grok runs using GPT models should resolve OpenAI list pricing'
+  );
+}
 
 await fs.rm(root, { recursive: true, force: true });
 console.log('usage stats: ok');

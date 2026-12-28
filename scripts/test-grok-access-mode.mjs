@@ -15,8 +15,14 @@ assert.equal(grokPermissionModeForAccessMode('read-only'), 'default');
 assert.equal(grokPermissionModeForAccessMode('workspace-write'), 'acceptEdits');
 assert.equal(grokPermissionModeForAccessMode('full-access'), null);
 
-const { createGrokAcpDriver } = await import('../src/main/grok-driver.js');
+const {
+  createGrokAcpDriver,
+  grokStatsFromPromptResult,
+  grokStatsFromUsageUpdate,
+  grokSubagentUpdatesCandidates,
+} = await import('../src/main/grok-driver.js');
 const { commandForModel } = await import('../src/main/command-for-model.js');
+const { forkGrokSessionDir } = await import('../src/main/session-fork.js');
 
 const runDriver = async (accessMode, { attachments = [], promptCapabilities } = {}) => {
   const requests = [];
@@ -399,9 +405,300 @@ try {
     assert.equal(turnEndCalled, false, 'dispose settles pending start without firing onTurnEnd');
     assert.equal(activities.length, countBeforeDispose, 'dispose clears throttled emit timers');
   }
+
+  // 8. Pre-approved Orion MCP tools work for both `orion__*` (use_tool) and `mcp__orion__*` (direct ACP MCP).
+  {
+    const { written } = runPermissionCheck('read-only', [
+      {
+        jsonrpc: '2.0',
+        id: 16,
+        method: 'session/request_permission',
+        params: {
+          toolCall: {
+            toolCallId: 'tc-mcp-direct',
+            kind: 'other',
+            _meta: { 'x.ai/tool': { name: 'mcp__orion__read_thread' } },
+          },
+          options: permOptions,
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 17,
+        method: 'session/request_permission',
+        params: {
+          toolCall: {
+            toolCallId: 'tc-mcp-remember-ro',
+            kind: 'other',
+            _meta: { 'x.ai/tool': { name: 'mcp__orion__remember' } },
+          },
+          options: permOptions,
+        },
+      },
+    ]);
+    assert.deepEqual(written[0]?.result?.outcome, { outcome: 'selected', optionId: 'allow_once' });
+    assert.deepEqual(written[1]?.result?.outcome, { outcome: 'selected', optionId: 'reject_once' });
+  }
 } finally {
   await fs.rm(permRoot, { recursive: true, force: true });
 }
 
-console.log('ok  Grok access modes enforce workspace boundary and dispose cleanly');
+// 9. Grok ACP command omits legacy --plugin-dir even when orionMcp has a pluginDir.
+{
+  const cmdWithMcp = commandForModel(grokModel, {
+    acp: true,
+    accessMode: 'full-access',
+    projectPath: '/tmp/orion-grok-driver-test',
+    prompt: 'Hello',
+    orionMcp: { pluginDir: '/tmp/legacy-plugin-dir' },
+  });
+  assert.equal(cmdWithMcp.includes('--plugin-dir'), false, 'Grok ACP should pass MCP servers over ACP, not --plugin-dir');
+}
+
+// 10. HTTP MCP over ACP, session/resume preference + fallback, usage_update stats, cancel() & closeSession().
+{
+  const stdioMcp = [{ name: 'orion', command: '/usr/bin/node', args: ['shim.cjs'], env: [] }];
+  const httpMcp = [{ type: 'http', name: 'orion', url: 'http://127.0.0.1:4555/mcp', headers: [{ name: 'Authorization', value: 'Bearer tok' }] }];
+
+  // 10a. HTTP MCP selected when mcpCapabilities.http === true, and session/resume used when advertised.
+  {
+    const sent = [];
+    const liveStats = [];
+    let endedResult = null;
+    let driver;
+    const child = {
+      stdin: {
+        write(raw) {
+          const msg = JSON.parse(raw);
+          sent.push(msg);
+          queueMicrotask(() => {
+            if (msg.method === 'initialize') {
+              driver.handleMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentCapabilities: {
+                    loadSession: true,
+                    mcpCapabilities: { http: true, sse: true },
+                    sessionCapabilities: { resume: {}, close: {} },
+                    promptCapabilities: { image: true, embeddedContext: true },
+                  },
+                },
+              });
+              return;
+            }
+            if (msg.method === 'session/resume') {
+              driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+              return;
+            }
+            if (msg.method === 'session/prompt') {
+              driver.handleMessage({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: { update: { sessionUpdate: 'usage_update', used: 42000, size: 256000 } },
+              });
+              driver.handleMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  usage: { inputTokens: 1200, outputTokens: 300, thoughtTokens: 50 },
+                  _meta: { totalTokens: 1500, modelId: 'grok-4.7' },
+                },
+              });
+              return;
+            }
+            if (msg.method === 'session/close') {
+              driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+            }
+          });
+        },
+      },
+    };
+    driver = createGrokAcpDriver({
+      child,
+      cwd: '/tmp/orion-grok-driver-test',
+      promptText: 'Continue',
+      resumeSessionId: 'sess-prev',
+      accessMode: 'full-access',
+      mcpServers: stdioMcp,
+      httpMcpServers: httpMcp,
+      callbacks: {
+        onSessionId() {},
+        onReasoning() {},
+        onText() {},
+        onActivity() {},
+        onStats(stats) {
+          liveStats.push(stats);
+        },
+        onFatal(err) {
+          throw new Error(err);
+        },
+        onTurnEnd(result) {
+          endedResult = result;
+        },
+      },
+    });
+    await driver.start();
+    await driver.closeSession();
+    const resumeReq = sent.find((m) => m.method === 'session/resume');
+    assert.ok(resumeReq, 'should prefer session/resume when advertised');
+    assert.equal(sent.some((m) => m.method === 'session/load'), false, 'should skip session/load when session/resume succeeds');
+    assert.deepEqual(resumeReq.params.mcpServers, httpMcp, 'should pass HTTP MCP servers when mcpCapabilities.http is true');
+    assert.deepEqual(liveStats, [{ contextTokens: 42000, contextWindow: 256000 }]);
+    assert.deepEqual(grokStatsFromPromptResult(endedResult), {
+      inputTokens: 1200,
+      outputTokens: 300,
+      reasoningTokens: 50,
+      totalTokens: 1500,
+      modelId: 'grok-4.7',
+    });
+    assert.ok(sent.some((m) => m.method === 'session/close' && m.params?.sessionId === 'sess-prev'), 'closeSession should send session/close');
+  }
+
+  // 10b. Fallback to stdio MCP and session/load when http/resume are absent; cancel() sends session/cancel then session/close.
+  {
+    const sent = [];
+    let promptReqId = null;
+    let driver;
+    const child = {
+      stdin: {
+        write(raw) {
+          const msg = JSON.parse(raw);
+          sent.push(msg);
+          queueMicrotask(() => {
+            if (msg.method === 'initialize') {
+              driver.handleMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentCapabilities: {
+                    loadSession: true,
+                    sessionCapabilities: { close: {} },
+                  },
+                },
+              });
+              return;
+            }
+            if (msg.method === 'session/load') {
+              driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+              return;
+            }
+            if (msg.method === 'session/prompt') {
+              promptReqId = msg.id;
+              return;
+            }
+            if (msg.method === 'session/cancel' && promptReqId !== null) {
+              driver.handleMessage({ jsonrpc: '2.0', id: promptReqId, result: { stopReason: 'cancelled' } });
+              return;
+            }
+            if (msg.method === 'session/close') {
+              driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+            }
+          });
+        },
+      },
+    };
+    let fatalCalled = false;
+    driver = createGrokAcpDriver({
+      child,
+      cwd: '/tmp/orion-grok-driver-test',
+      promptText: 'Long turn',
+      resumeSessionId: 'sess-legacy',
+      accessMode: 'full-access',
+      mcpServers: stdioMcp,
+      httpMcpServers: httpMcp,
+      callbacks: {
+        onSessionId() {},
+        onReasoning() {},
+        onText() {},
+        onActivity() {},
+        onFatal() {
+          fatalCalled = true;
+        },
+        onTurnEnd() {
+          throw new Error('cancelled turn should not fire onTurnEnd');
+        },
+      },
+    });
+    const startPromise = driver.start();
+    // Wait until session/prompt is in flight.
+    for (let i = 0; i < 20 && promptReqId === null; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(promptReqId !== null, 'session/prompt should be active');
+    const settled = await driver.cancel();
+    await startPromise;
+    assert.equal(settled, true, 'cancel should settle cleanly after session/cancel');
+    assert.equal(fatalCalled, false);
+    const loadReq = sent.find((m) => m.method === 'session/load');
+    assert.deepEqual(loadReq?.params?.mcpServers, stdioMcp, 'should fall back to stdio MCP when http is not advertised');
+    assert.ok(sent.some((m) => m.method === 'session/cancel' && m.params?.sessionId === 'sess-legacy'));
+    assert.ok(sent.some((m) => m.method === 'session/close' && m.params?.sessionId === 'sess-legacy'));
+  }
+
+  assert.deepEqual(grokStatsFromUsageUpdate({ used: 1000, size: 500000 }), {
+    contextTokens: 1000,
+    contextWindow: 500000,
+  });
+}
+
+// 11. Grok 2.0 agent-host session forking (meta.json + usage.json + session.sqlite manifest) & subagent candidates.
+{
+  const fakeGrokHome = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-grok-fork-'));
+  try {
+    const origId = '11111111-1111-4111-8111-111111111111';
+    const srcDir = path.join(fakeGrokHome, 'agent-host', 'sessions', origId);
+    await fs.mkdir(srcDir, { recursive: true });
+    await fs.writeFile(
+      path.join(srcDir, 'meta.json'),
+      JSON.stringify({ schemaVersion: 1, sessionId: origId, workspacePaths: ['/tmp/ws'] })
+    );
+    await fs.writeFile(
+      path.join(srcDir, 'usage.json'),
+      JSON.stringify({ sessionId: origId, turns: [] })
+    );
+    await fs.writeFile(path.join(srcDir, 'usage.json.lock'), '');
+
+    let sqliteAvailable = false;
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      sqliteAvailable = true;
+      const db = new DatabaseSync(path.join(srcDir, 'session.sqlite'));
+      db.exec('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
+      db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+        'agentHost:sessionManifest',
+        Buffer.from(JSON.stringify({ sessionId: origId, origin: 'host-native' }), 'utf8')
+      );
+      db.close();
+    } catch {}
+
+    const forkedId = await forkGrokSessionDir(origId, { env: { GROK_HOME: fakeGrokHome } });
+    assert.ok(forkedId && forkedId !== origId, 'forkGrokSessionDir should return a fresh session id for agent-host sessions');
+    const forkedDir = path.join(fakeGrokHome, 'agent-host', 'sessions', forkedId);
+    const forkedMeta = JSON.parse(await fs.readFile(path.join(forkedDir, 'meta.json'), 'utf8'));
+    const forkedUsage = JSON.parse(await fs.readFile(path.join(forkedDir, 'usage.json'), 'utf8'));
+    assert.equal(forkedMeta.sessionId, forkedId);
+    assert.equal(forkedUsage.sessionId, forkedId);
+    await assert.rejects(fs.stat(path.join(forkedDir, 'usage.json.lock')), { code: 'ENOENT' });
+
+    if (sqliteAvailable) {
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(path.join(forkedDir, 'session.sqlite'), { readOnly: true });
+      const row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get('agentHost:sessionManifest');
+      const manifest = JSON.parse(Buffer.from(row.value).toString('utf8'));
+      db.close();
+      assert.equal(manifest.sessionId, forkedId);
+    }
+
+    const candidates = grokSubagentUpdatesCandidates('/tmp/ws', 'child-1', { env: { GROK_HOME: fakeGrokHome } });
+    assert.equal(candidates[0], path.join(fakeGrokHome, 'agent-host', 'sessions', 'child-1', 'updates.jsonl'));
+    assert.equal(candidates[1], path.join(fakeGrokHome, 'sessions', encodeURIComponent('/tmp/ws'), 'child-1', 'updates.jsonl'));
+  } finally {
+    await fs.rm(fakeGrokHome, { recursive: true, force: true });
+  }
+}
+
+console.log('ok  Grok access modes, ACP HTTP MCP, resume/cancel/close, stats, and agent-host fork verified');
 app.quit();

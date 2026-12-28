@@ -840,7 +840,7 @@ export const createAcpBotHarness = ({
     let nativeInstructions = false;
     let setupResult = null;
     const closeSessionAndPeer = async () => {
-      if (provider === 'antigravity' && sessionId && !sessionClosed && !peer.closed) {
+      if ((provider === 'antigravity' || (provider === 'grok' && caps?.sessionCapabilities?.close)) && sessionId && !sessionClosed && !peer.closed) {
         sessionClosed = true;
         await closeAntigravitySession({ sessionId, request: peer.request });
       }

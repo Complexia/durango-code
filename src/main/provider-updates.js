@@ -80,7 +80,11 @@ export const providerUpdaterConfigs = [
     fallbackInstallCommand: process.platform === 'win32' ? null : 'curl -fsSL https://x.ai/cli/install.sh | bash',
     verifyAfterUpdate: true,
     authCommands: [['login', '--oauth']],
-    statusCommand: ['models'],
+    // `grok whoami` checks local auth state and prints the signed-in account
+    // without fetching the full model catalog; fall back to `grok models` on
+    // older CLI builds that lack `whoami`.
+    statusCommand: ['whoami'],
+    statusFallbackCommand: ['models'],
   },
   {
     id: 'kimi',
@@ -767,14 +771,32 @@ export const parseProviderAuthStatusOutput = (
   }
 
   if (config.id === 'grok') {
+    const cleanOutput = output.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+    const firstLine =
+      cleanOutput
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean) || '';
+    const explicitlySignedOut =
+      /\b(?:not logged in|not signed in|unauthenticated|login required|sign in required|please sign in)\b/i.test(
+        cleanOutput
+      );
+    if (explicitlySignedOut) {
+      return {
+        authenticated: false,
+        status: 'unauthenticated',
+        label: 'Not authenticated',
+        detail: firstLine || 'Not signed in to Grok.',
+      };
+    }
     const authenticated =
-      /logged in|available models|default model/i.test(output) &&
-      !/not logged|unauthenticated|login required|sign in required/i.test(output);
+      !failed &&
+      /logged in|signed in|available models|default model/i.test(cleanOutput);
     return {
       authenticated,
       status: authenticated ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
       label: authenticated ? 'Authenticated' : 'Not authenticated',
-      detail: output.split(/\r?\n/).find((line) => line.trim()) || output,
+      detail: firstLine || cleanOutput,
     };
   }
 

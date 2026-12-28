@@ -628,6 +628,7 @@ const replyBaseDirs = (thread: Thread | undefined, projectPath?: string, extraDi
     for (const dir of [...dirs]) {
       pushDir(`~/.grok/sessions/${encodeURIComponent(dir)}/${grokSessionId}`);
     }
+    pushDir(`~/.grok/agent-host/sessions/${grokSessionId}`);
   }
   return dirs;
 };

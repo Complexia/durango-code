@@ -1343,50 +1343,174 @@ export const listCodexModels = async ({
   });
 };
 
-// Grok Build caches the account's model catalog (what `grok models` prints)
-// in ~/.grok/models_cache.json, keyed by model id in picker order, with each
-// model's reasoning tiers and default.
-export const grokModelsCachePath = () => path.join(os.homedir(), '.grok', 'models_cache.json');
+// Grok Build caches the account's model catalog in either
+// `$GROK_HOME/agent-host/models_cache.json` (Grok 2.0 unified) or the legacy
+// `$GROK_HOME/models_cache.json` (x.ai shell route), keyed in picker order.
+export const grokHomeDir = (env = process.env, home = os.homedir()) =>
+  path.resolve(env.GROK_HOME || path.join(home, '.grok'));
+
+export const grokModelsCachePath = (env = process.env, home = os.homedir()) =>
+  path.join(grokHomeDir(env, home), 'models_cache.json');
+
+export const grokAgentHostModelsCachePath = (env = process.env, home = os.homedir()) =>
+  path.join(grokHomeDir(env, home), 'agent-host', 'models_cache.json');
 
 export const grokFavoriteModelSlugs = new Set(['grok-4.7']);
+
+const GROK_EFFORT_PARAM_IDS = new Set(['reasoning_effort', 'effort', 'reasoning']);
+
+const descriptionFromGrokTooltip = (markdown) => {
+  if (typeof markdown !== 'string' || !markdown.trim()) return undefined;
+  const parts = markdown
+    .split(/<br\s*\/?>|\r?\n/gi)
+    .map((part) => part.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*]+)\*/g, '$1').trim())
+    .filter(Boolean);
+  // First segment is usually the bolded model title (`**Grok 4.7**`); pick the
+  // descriptive sentence that follows, skipping context/version metadata lines.
+  const body = parts
+    .slice(1)
+    .find(
+      (part) =>
+        !/^\d+[km]\s+context\s+window$/i.test(part) &&
+        !/^version:\s*/i.test(part)
+    );
+  return normalizeModelDescription(body ?? parts[0]);
+};
+
+const grokUnifiedModelEntry = (key, value) => {
+  if (!value || typeof value !== 'object') return null;
+  if (value.hidden === true || value.supportsAgent === false) return null;
+  const slug = String(value.serverModelName || value.name || key || '').trim();
+  if (!slug) return null;
+
+  const params = Array.isArray(value.parameterDefinitions) ? value.parameterDefinitions : [];
+  const effortParam = params.find((param) => GROK_EFFORT_PARAM_IDS.has(param?.id));
+  const rawEffortOptions = effortParam?.parameterType?.enumParameter?.values;
+  const reasoningEfforts = effortValues(rawEffortOptions, 'value');
+
+  const variants = Array.isArray(value.variants) ? value.variants : [];
+  const defaultVariant =
+    variants.find((variant) => variant?.isDefaultNonMaxConfig === true) ??
+    variants.find((variant) => variant?.isDefaultMaxConfig === true) ??
+    null;
+  const defaultParamValue =
+    effortParam && Array.isArray(defaultVariant?.parameterValues)
+      ? defaultVariant.parameterValues.find((param) => param?.id === effortParam.id)?.value
+      : null;
+  const defaultReasoningEffort =
+    typeof defaultParamValue === 'string' && reasoningEfforts.includes(defaultParamValue)
+      ? defaultParamValue
+      : undefined;
+
+  const label =
+    (typeof value.clientDisplayName === 'string' && value.clientDisplayName.trim()) ||
+    (typeof value.inputboxShortModelName === 'string' && value.inputboxShortModelName.trim()) ||
+    humanizeModelSlug(slug);
+  const description =
+    normalizeModelDescription(value.tagline) ||
+    descriptionFromGrokTooltip(value.tooltipData?.markdownContent) ||
+    descriptionFromGrokTooltip(variants[0]?.tooltipData?.markdownContent);
+  const contextWindow =
+    typeof value.contextTokenLimit === 'number' &&
+    Number.isFinite(value.contextTokenLimit) &&
+    value.contextTokenLimit > 0
+      ? value.contextTokenLimit
+      : undefined;
+
+  return {
+    slug,
+    label,
+    ...(description ? { description } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
+    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+  };
+};
 
 export const grokModelsFromCache = (cache) => {
   const models = [];
   const entries = cache?.models && typeof cache.models === 'object' ? Object.entries(cache.models) : [];
   for (const [key, value] of entries) {
-    const info = value?.info && typeof value.info === 'object' ? value.info : {};
-    const slug = String(info.id || key || '').trim();
-    if (!slug || info.hidden === true || models.some((model) => model.slug === slug)) continue;
-    const reasoningEfforts =
-      info.supports_reasoning_effort === false ? [] : effortValues(info.reasoning_efforts, 'value');
-    const defaultReasoningEffort =
-      (Array.isArray(info.reasoning_efforts) && info.reasoning_efforts.find((effort) => effort?.default)?.value) ||
-      info.reasoning_effort;
+    if (!value || typeof value !== 'object') continue;
+    const isLegacy = Boolean(value.info && typeof value.info === 'object');
+    let parsed;
+    if (isLegacy) {
+      const info = value.info;
+      const slug = String(info.id || key || '').trim();
+      if (!slug || info.hidden === true) continue;
+      const reasoningEfforts =
+        info.supports_reasoning_effort === false ? [] : effortValues(info.reasoning_efforts, 'value');
+      const defaultReasoningEffort =
+        (Array.isArray(info.reasoning_efforts) && info.reasoning_efforts.find((effort) => effort?.default)?.value) ||
+        info.reasoning_effort;
+      const description = normalizeModelDescription(info.description);
+      const contextWindow =
+        typeof info.context_window === 'number' &&
+        Number.isFinite(info.context_window) &&
+        info.context_window > 0
+          ? info.context_window
+          : undefined;
+      parsed = {
+        slug,
+        label: (typeof info.name === 'string' && info.name.trim()) || humanizeModelSlug(slug),
+        ...(description ? { description } : {}),
+        ...(contextWindow ? { contextWindow } : {}),
+        ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
+        ...(reasoningEfforts.length > 0 && typeof defaultReasoningEffort === 'string' && defaultReasoningEffort
+          ? { defaultReasoningEffort }
+          : {}),
+      };
+    } else {
+      parsed = grokUnifiedModelEntry(key, value);
+    }
+    if (!parsed || models.some((model) => model.slug === parsed.slug)) continue;
     const index = models.length;
-    const description = normalizeModelDescription(info.description);
     models.push({
-      id: `grok:${slug}`,
+      id: `grok:${parsed.slug}`,
       providerId: 'grok',
       providerLabel: 'Grok',
-      label: (typeof info.name === 'string' && info.name.trim()) || humanizeModelSlug(slug),
-      slug,
+      label: parsed.label,
+      slug: parsed.slug,
       command: 'grok',
-      ...(description ? { description } : {}),
-      ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
-      ...(reasoningEfforts.length > 0 && typeof defaultReasoningEffort === 'string' && defaultReasoningEffort
-        ? { defaultReasoningEffort }
-        : {}),
+      ...(parsed.description ? { description: parsed.description } : {}),
+      ...(parsed.contextWindow ? { contextWindow: parsed.contextWindow } : {}),
+      ...(parsed.reasoningEfforts ? { reasoningEfforts: parsed.reasoningEfforts } : {}),
+      ...(parsed.defaultReasoningEffort ? { defaultReasoningEffort: parsed.defaultReasoningEffort } : {}),
       ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
-      favorite: grokFavoriteModelSlugs.has(slug),
+      favorite: grokFavoriteModelSlugs.has(parsed.slug),
     });
   }
   return models;
 };
 
+export const readGrokModelsFromCaches = async ({ env = process.env, home = os.homedir() } = {}) => {
+  const candidates = [
+    { path: grokAgentHostModelsCachePath(env, home), priority: 1 },
+    { path: grokModelsCachePath(env, home), priority: 0 },
+  ];
+  const loaded = [];
+  for (const candidate of candidates) {
+    try {
+      const [stat, data] = await Promise.all([
+        fs.stat(candidate.path),
+        readJsonFile(candidate.path),
+      ]);
+      const models = grokModelsFromCache(data);
+      if (models.length === 0) continue;
+      const fetchedAtMs = typeof data?.fetched_at === 'string' ? Date.parse(data.fetched_at) : NaN;
+      const timestamp = Number.isFinite(fetchedAtMs) ? fetchedAtMs : stat.mtimeMs;
+      loaded.push({ models, timestamp, priority: candidate.priority });
+    } catch {}
+  }
+  if (loaded.length === 0) return [];
+  loaded.sort((a, b) => (b.timestamp - a.timestamp) || (b.priority - a.priority));
+  return loaded[0].models;
+};
+
 export const listGrokModels = async () => {
   if (!(await checkCommandAvailable('grok'))) return [];
   try {
-    return grokModelsFromCache(await readJsonFile(grokModelsCachePath()));
+    return await readGrokModelsFromCaches();
   } catch {
     return [];
   }

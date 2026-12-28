@@ -118,6 +118,13 @@ const candidateVendors = (provider, model) => {
     if (/^(gpt-|o[1-9])/.test(model)) return ['openai', 'google'];
     return ['google', 'anthropic', 'openai'];
   }
+  if (provider === 'grok') {
+    if (model.startsWith('claude-')) return ['anthropic', 'spacexai', 'xai'];
+    if (/^(gpt-|o[1-9])/.test(model)) return ['openai', 'spacexai', 'xai'];
+    if (model.startsWith('gemini-')) return ['google', 'spacexai', 'xai'];
+    if (model.startsWith('kimi-')) return ['moonshotai', 'spacexai', 'xai'];
+    return ['spacexai', 'xai'];
+  }
   const vendor = VENDOR_BY_PROVIDER[provider];
   if (!vendor) return [];
   return vendor === 'spacexai' ? ['spacexai', 'xai'] : [vendor];

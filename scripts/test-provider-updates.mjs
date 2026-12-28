@@ -1749,6 +1749,35 @@ exit 1
   assert.equal(claudeLoggedOutExit1.authenticated, false);
   assert.equal(claudeLoggedOutExit1.status, 'unauthenticated');
   assert.equal(claudeLoggedOutExit1.label, 'Not authenticated');
+
+  // Grok uses fast `grok whoami` with `grok models` fallback on older CLIs.
+  const grokConfig = providerUpdaterConfigs.find((entry) => entry.id === 'grok');
+  assert.deepEqual(grokConfig?.statusCommand, ['whoami']);
+  assert.deepEqual(grokConfig?.statusFallbackCommand, ['models']);
+  const grokWhoamiOk = parseProviderAuthStatusOutput(grokConfig, {
+    stdout: '✓ Logged in as user@example.com\n',
+    stderr: '',
+    failed: false,
+  });
+  assert.equal(grokWhoamiOk.authenticated, true);
+  assert.equal(grokWhoamiOk.status, 'authenticated');
+  assert.equal(grokWhoamiOk.detail, '✓ Logged in as user@example.com');
+
+  const grokSignedOut = parseProviderAuthStatusOutput(grokConfig, {
+    stdout: '',
+    stderr: 'Error: Not signed in. Run `grok login` to authenticate.\n',
+    failed: true,
+  });
+  assert.equal(grokSignedOut.authenticated, false);
+  assert.equal(grokSignedOut.status, 'unauthenticated');
+
+  const grokModelsFallbackOk = parseProviderAuthStatusOutput(grokConfig, {
+    stdout: 'You are logged in with cursor.com.\n\nDefault model: grok-4.7\n',
+    stderr: '',
+    failed: false,
+  });
+  assert.equal(grokModelsFallbackOk.authenticated, true);
+  assert.equal(grokModelsFallbackOk.status, 'authenticated');
 }
 
 console.log('Provider update regression tests passed.');

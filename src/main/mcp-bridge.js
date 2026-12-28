@@ -1455,7 +1455,11 @@ export const writeMcpBridgePlugin = async ({ token, command, args, userServers }
 
 export const runPluginSupportPromises = new Map();
 export const providerSupportsRunPlugin = (providerId) => {
-  if (providerId !== 'cursor' && providerId !== 'grok') return Promise.resolve(true);
+  // Grok passes MCP servers directly over ACP (`session/new` / `session/resume`)
+  // — preferring HTTP when advertised — instead of `--plugin-dir`, which Grok
+  // 2.0 unified disables (`x.ai/pluginDirs: false`). Only Cursor still needs
+  // the per-run plugin probe.
+  if (providerId !== 'cursor') return Promise.resolve(true);
   if (!runPluginSupportPromises.has(providerId)) {
     runPluginSupportPromises.set(
       providerId,
@@ -1540,14 +1544,15 @@ export const registerMcpBridgeForRun = async ({
       ...(describeServer ? ['--instructions'] : []),
       ...(excludedTools.length > 0 ? ['--exclude-tools', excludedTools.join(',')] : []),
     ];
-    // Only Cursor and Grok load the bridge through a per-run plugin directory.
-    // Other providers take inline/CLI/ACP/HTTP config directly, so avoid
-    // writing 2 directories + 4 JSON files per run (and create tokenRoot
-    // lazily only when a provider such as Muse actually uses it).
+    // Only Cursor loads the bridge through a per-run plugin directory.
+    // Other providers (including Grok 2.0 over ACP HTTP/stdio) take inline,
+    // CLI, ACP, or HTTP config directly, so avoid writing 2 directories +
+    // 4 JSON files per run (and create tokenRoot lazily only when a provider
+    // such as Muse actually uses it).
     let pluginDir = null;
     let tokenRoot = path.join(app.getPath('userData'), 'mcp-runs', token);
     let tokenRootCreated = false;
-    if (providerId === 'cursor' || providerId === 'grok') {
+    if (providerId === 'cursor') {
       const plugin = await writeMcpBridgePlugin({
         token,
         command,

@@ -3202,7 +3202,7 @@ type OrionCodexBrowserIntegrationStatus = {
         /** True when the prompt was entered directly by a human (marks Claude user messages with origin: { kind: 'human' }). */
         humanOrigin?: boolean;
         suppressPromptSuggestions?: boolean;
-        grokReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
+        grokReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
         museReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
         antigravityReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
         openCodeReasoningEffort?: string;

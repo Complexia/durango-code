@@ -1,6 +1,4 @@
-import { protocol } from 'electron';
 import path from 'node:path';
-import fs from 'node:fs/promises';
 import os from 'node:os';
 import { buildAcpPromptBlocks } from './acp-prompt-blocks.js';
 import {
@@ -15,17 +13,41 @@ import { grokSessionModeForAccessMode } from './grok-access-mode.js';
 import { isPreapprovedOrionTool } from './thread-reader-routing.js';
 import { createWorkspaceBoundary } from './workspace-boundary.js';
 
+export const GROK_CANCEL_WAIT_MS = 1500;
+export const GROK_CLOSE_TIMEOUT_MS = 1500;
+
+export const grokRunDrivers = new Map();
+
+export const cancelGrokRun = async (runId) => {
+  const driver = grokRunDrivers.get(runId);
+  if (!driver) return false;
+  try {
+    await driver.cancel?.();
+  } catch {}
+  return true;
+};
+
+export const grokHomeDir = (env = process.env, home = os.homedir()) =>
+  path.resolve(env.GROK_HOME || path.join(home, '.grok'));
+
 // --- grok: <session dir>/updates.jsonl holds raw session/update lines -------
 
-export const grokSubagentUpdatesFile = (projectPath, childSessionId) =>
+export const grokSubagentUpdatesFile = (projectPath, childSessionId, options = {}) =>
   path.join(
-    os.homedir(),
-    '.grok',
+    grokHomeDir(options.env, options.home),
     'sessions',
     encodeURIComponent(String(projectPath)),
     childSessionId,
     'updates.jsonl'
   );
+
+export const grokSubagentUpdatesCandidates = (projectPath, childSessionId, options = {}) => {
+  const home = grokHomeDir(options.env, options.home);
+  return [
+    path.join(home, 'agent-host', 'sessions', childSessionId, 'updates.jsonl'),
+    grokSubagentUpdatesFile(projectPath, childSessionId, options),
+  ];
+};
 
 // Compact sibling of the ACP driver's upsertToolCall — same update shapes,
 // minus streaming-argument previews and permission states, which never
@@ -202,6 +224,9 @@ export const grokToolLabel = (name) => {
   );
 };
 
+const finiteNonNegative = (value) =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+
 export const grokStatsFromPromptMeta = (meta) => {
   if (!meta || typeof meta !== 'object') return null;
   const stats = {};
@@ -212,13 +237,60 @@ export const grokStatsFromPromptMeta = (meta) => {
     'cachedReadTokens',
     'reasoningTokens',
   ]) {
-    if (typeof meta[key] === 'number') stats[key] = meta[key];
+    if (typeof meta[key] === 'number' && Number.isFinite(meta[key])) stats[key] = meta[key];
   }
-  if (typeof meta.modelId === 'string') stats.modelId = meta.modelId;
+  const thoughtTokens = finiteNonNegative(meta.thoughtTokens);
+  if (stats.reasoningTokens === undefined && thoughtTokens !== null) {
+    stats.reasoningTokens = thoughtTokens;
+  }
+  const contextTokens = finiteNonNegative(meta.contextTokens ?? meta.used);
+  if (contextTokens !== null) stats.contextTokens = contextTokens;
+  const contextWindow = finiteNonNegative(meta.contextWindow ?? meta.size);
+  if (contextWindow !== null && contextWindow > 0) stats.contextWindow = contextWindow;
+  if (typeof meta.modelId === 'string' && meta.modelId) stats.modelId = meta.modelId;
   return Object.keys(stats).length ? stats : null;
 };
 
-export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], validatedImages = null, beforePrompt = null, resumeSessionId, accessMode, callbacks }) => {
+export const grokStatsFromPromptResult = (result) => {
+  if (!result || typeof result !== 'object') return null;
+  const fromUsage = grokStatsFromPromptMeta(result.usage);
+  const fromMeta = grokStatsFromPromptMeta(result._meta);
+  if (!fromUsage && !fromMeta) return null;
+  return { ...(fromUsage ?? {}), ...(fromMeta ?? {}) };
+};
+
+export const grokStatsFromUsageUpdate = (update) => {
+  if (!update || typeof update !== 'object') return null;
+  const stats = grokStatsFromPromptMeta(update) ?? {};
+  const used = finiteNonNegative(update.used);
+  if (used !== null) stats.contextTokens = used;
+  const size = finiteNonNegative(update.size);
+  if (size !== null && size > 0) stats.contextWindow = size;
+  return Object.keys(stats).length ? stats : null;
+};
+
+const extractOrionMcpToolName = (rawName) => {
+  if (typeof rawName !== 'string' || !rawName) return null;
+  if (rawName.startsWith('orion__')) return rawName.slice('orion__'.length);
+  if (rawName.startsWith('mcp__orion__')) return rawName.slice('mcp__orion__'.length);
+  return null;
+};
+
+export const createGrokAcpDriver = ({
+  child,
+  cwd,
+  promptText,
+  attachments = [],
+  validatedImages = null,
+  beforePrompt = null,
+  resumeSessionId,
+  accessMode,
+  mcpServers = [],
+  httpMcpServers = [],
+  cancelTimeoutMs = GROK_CANCEL_WAIT_MS,
+  closeTimeoutMs = GROK_CLOSE_TIMEOUT_MS,
+  callbacks,
+}) => {
   let nextRequestId = 1;
   const pendingRequests = new Map();
   const toolCalls = new Map();
@@ -230,6 +302,11 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
   let textSeen = false;
   let pendingTextBreak = false;
   let turnActive = false;
+  let activeSessionId = null;
+  let agentCapabilities = {};
+  let sessionClosed = false;
+  let cancelling = false;
+  let cancelResolve = null;
   let disposed = false;
 
   const write = (message) => {
@@ -544,19 +621,18 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
     // Orion's own MCP tools are safe in every mode: the spawned subthread
     // runs with the driver thread's access mode, never more; stopping one
     // only halts Orion's own child run; read_thread only reads persisted
-    // transcripts. Grok routes MCP calls through use_tool, whose
-    // rawInput.tool_name is the qualified MCP identity. Titles and wrapper
-    // metadata are presentation fields and must not grant an exemption.
+    // transcripts. Grok routes deferred MCP calls through use_tool
+    // (rawInput.tool_name) or directly via MCP tool metadata (_meta['x.ai/tool'].name).
+    // Titles are presentation fields and must not grant an exemption.
     const grokMcpToolName =
-      typeof toolCall.rawInput?.tool_name === 'string'
-        ? toolCall.rawInput.tool_name
-        : known?.rawInputToolName;
+      extractOrionMcpToolName(toolCall.rawInput?.tool_name) ??
+      extractOrionMcpToolName(known?.rawInputToolName) ??
+      extractOrionMcpToolName(meta?.name);
     // The Durango Chat tools follow the same rule (`remember` excluded in
     // Read only — see thread-reader-routing.js).
     const isOrionSpawn =
       typeof grokMcpToolName === 'string' &&
-      grokMcpToolName.startsWith('orion__') &&
-      isPreapprovedOrionTool(grokMcpToolName.slice('orion__'.length), accessMode);
+      isPreapprovedOrionTool(grokMcpToolName, accessMode);
     let allow;
     let denialDetail = "mode doesn't permit this tool.";
     if (isOrionSpawn || accessMode === 'full-access') {
@@ -614,17 +690,77 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
   };
 
   const fail = (error) => {
-    if (disposed) return;
+    if (disposed || cancelling) return;
     flushToolEmits();
     callbacks.onFatal(
       typeof error === 'string' ? error : error?.message ?? 'Grok agent protocol error.'
     );
   };
 
+  const requestBounded = (method, params, timeoutMs) =>
+    new Promise((resolve) => {
+      const id = nextRequestId++;
+      let timer = null;
+      const settle = (value) => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(value);
+      };
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timer = null;
+          if (pendingRequests.delete(id)) resolve({ error: { message: `${method} timed out` } });
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      pendingRequests.set(id, settle);
+      write({ jsonrpc: '2.0', id, method, params });
+    });
+
+  const closeSession = async () => {
+    if (
+      sessionClosed ||
+      disposed ||
+      !activeSessionId ||
+      !agentCapabilities?.sessionCapabilities?.close
+    ) {
+      return;
+    }
+    sessionClosed = true;
+    await requestBounded('session/close', { sessionId: activeSessionId }, closeTimeoutMs);
+  };
+
+  const cancel = async () => {
+    if (disposed) return true;
+    cancelling = true;
+    let settled = true;
+    if (activeSessionId && turnActive) {
+      write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } });
+      settled = await new Promise((resolve) => {
+        cancelResolve = resolve;
+        const timer = setTimeout(() => {
+          if (cancelResolve === resolve) cancelResolve = null;
+          resolve(false);
+        }, cancelTimeoutMs);
+        timer.unref?.();
+      });
+    }
+    await closeSession();
+    dispose();
+    return settled;
+  };
+
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     turnActive = false;
+    if (cancelResolve) {
+      const resolveCancel = cancelResolve;
+      cancelResolve = null;
+      resolveCancel(false);
+    }
     validatedImages?.clear?.();
     clearToolEmitTimers();
     for (const resolve of pendingRequests.values()) {
@@ -633,38 +769,64 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
     pendingRequests.clear();
   };
 
+  const chooseMcpServers = () => {
+    const useHttp =
+      agentCapabilities?.mcpCapabilities?.http === true &&
+      Array.isArray(httpMcpServers) &&
+      httpMcpServers.length > 0;
+    if (useHttp) return httpMcpServers;
+    return Array.isArray(mcpServers) ? mcpServers : [];
+  };
+
   const start = async () => {
     const init = await request('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
     });
-    if (disposed) return;
+    if (disposed || cancelling) return;
     if (init.error) return fail(init.error);
-    const rawPromptCaps = init.result?.agentCapabilities?.promptCapabilities;
+    agentCapabilities =
+      init.result?.agentCapabilities && typeof init.result.agentCapabilities === 'object'
+        ? init.result.agentCapabilities
+        : {};
+    const rawPromptCaps = agentCapabilities.promptCapabilities;
     const promptCapabilities =
       rawPromptCaps && typeof rawPromptCaps === 'object' ? rawPromptCaps : { image: true };
+    const activeMcpServers = chooseMcpServers();
 
     let sessionId = null;
     if (resumeSessionId) {
-      replayingSession = true;
-      const loaded = await request('session/load', {
-        sessionId: resumeSessionId,
-        cwd,
-        mcpServers: [],
-      });
-      replayingSession = false;
-      if (disposed) return;
-      if (loaded.error) callbacks.onResumeFallback?.();
-      else sessionId = resumeSessionId;
+      if (agentCapabilities.sessionCapabilities?.resume) {
+        const resumed = await request('session/resume', {
+          sessionId: resumeSessionId,
+          cwd,
+          mcpServers: activeMcpServers,
+        });
+        if (disposed || cancelling) return;
+        if (!resumed.error) sessionId = resumeSessionId;
+      }
+      if (!sessionId && agentCapabilities.loadSession !== false) {
+        replayingSession = true;
+        const loaded = await request('session/load', {
+          sessionId: resumeSessionId,
+          cwd,
+          mcpServers: activeMcpServers,
+        });
+        replayingSession = false;
+        if (disposed || cancelling) return;
+        if (!loaded.error) sessionId = resumeSessionId;
+      }
+      if (!sessionId) callbacks.onResumeFallback?.();
     }
     if (!sessionId) {
-      const created = await request('session/new', { cwd, mcpServers: [] });
-      if (disposed) return;
+      const created = await request('session/new', { cwd, mcpServers: activeMcpServers });
+      if (disposed || cancelling) return;
       if (created.error || typeof created.result?.sessionId !== 'string') {
         return fail(created.error ?? 'Grok agent did not return a session id.');
       }
       sessionId = created.result.sessionId;
     }
+    activeSessionId = sessionId;
     callbacks.onSessionId(sessionId);
 
     // Grok's plan mode is an interactive implementation-planning workflow:
@@ -678,7 +840,7 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
         sessionId,
         modeId: sessionModeId,
       });
-      if (disposed) return;
+      if (disposed || cancelling) return;
     }
 
     let prompt;
@@ -690,14 +852,19 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
     } finally {
       validatedImages?.clear?.();
     }
-    if (disposed) return;
+    if (disposed || cancelling) return;
     turnActive = true;
     const response = await request('session/prompt', {
       sessionId,
       prompt,
     });
     turnActive = false;
-    if (disposed) return;
+    if (cancelResolve) {
+      const resolveCancel = cancelResolve;
+      cancelResolve = null;
+      resolveCancel(true);
+    }
+    if (disposed || cancelling) return;
     flushToolEmits();
     if (response.error) return fail(response.error);
     callbacks.onTurnEnd(response.result ?? {});
@@ -757,6 +924,11 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
       handlePlanUpdate(update.entries);
       return;
     }
+    if (kind === 'usage_update') {
+      const stats = grokStatsFromUsageUpdate(update);
+      if (stats) callbacks.onStats?.(stats);
+      return;
+    }
     // Subagent lifecycle (_x.ai notifications): handled by the run's
     // subagent tracker, which tails the child session's updates.jsonl.
     if (kind === 'subagent_spawned' || kind === 'subagent_finished') {
@@ -766,5 +938,5 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
     handleXaiUpdate(update);
   };
 
-  return { start, handleMessage, dispose };
+  return { start, handleMessage, cancel, closeSession, dispose };
 };
