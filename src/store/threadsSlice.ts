@@ -286,6 +286,7 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
       claudeReasoningEffort: lastProjectThread?.claudeReasoningEffort,
       claudeContextWindow: lastProjectThread?.claudeContextWindow,
       grokReasoningEffort: lastProjectThread?.grokReasoningEffort,
+      grokServiceTier: lastProjectThread?.grokServiceTier,
       museReasoningEffort: lastProjectThread?.museReasoningEffort,
       antigravityReasoningEffort: lastProjectThread?.antigravityReasoningEffort,
       openCodeReasoningEffort: lastProjectThread?.openCodeReasoningEffort,

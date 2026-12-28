@@ -62,6 +62,7 @@ const branchCopy = (
     claudeReasoningEffort: source.claudeReasoningEffort,
     claudeContextWindow: source.claudeContextWindow,
     grokReasoningEffort: source.grokReasoningEffort,
+    grokServiceTier: source.grokServiceTier,
     museReasoningEffort: source.museReasoningEffort,
     antigravityReasoningEffort: source.antigravityReasoningEffort,
     openCodeReasoningEffort: source.openCodeReasoningEffort,

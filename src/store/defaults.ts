@@ -479,6 +479,7 @@ export const REMOTE_SETTING_KEYS = [
   'claudeReasoningEffort',
   'claudeContextWindow',
   'grokReasoningEffort',
+  'grokServiceTier',
   'museReasoningEffort',
   'antigravityReasoningEffort',
   'openCodeReasoningEffort',

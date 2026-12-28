@@ -1510,6 +1510,14 @@ assert.equal(
               },
             },
           },
+          {
+            id: 'fast',
+            parameterType: {
+              booleanParameter: {
+                values: [{ value: 'false' }, { value: 'true' }],
+              },
+            },
+          },
         ],
         variants: [
           {
@@ -1564,8 +1572,10 @@ assert.equal(
   assert.deepEqual(unifiedModels[1].reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
   assert.equal(unifiedModels[1].defaultReasoningEffort, 'high');
   assert.equal(unifiedModels[1].favorite, true);
+  assert.equal(unifiedModels[1].grokFastSupported, true);
   assert.deepEqual(unifiedModels[2].reasoningEfforts, ['low', 'high', 'max']);
   assert.equal(unifiedModels[2].contextWindow, 300000);
+  assert.equal(unifiedModels[2].grokFastSupported, undefined);
 
   const grokHome = await mkdtemp(path.join(os.tmpdir(), 'orion-grok-cache-'));
   try {

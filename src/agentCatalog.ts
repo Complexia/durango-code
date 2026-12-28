@@ -39,6 +39,7 @@ export type AgentModel = {
   defaultReasoningEffort?: string;
   inputModalities?: Array<'text' | 'image' | 'audio'>;
   codexServiceTiers?: Array<{ id: string; name: string; description: string }>;
+  grokFastSupported?: boolean;
   supportsImageDetailOriginal?: boolean;
   supportsExperimentalContext?: boolean;
   contextWindow?: number;
@@ -74,6 +75,7 @@ export type GrokReasoningEffort =
   | 'xhigh'
   | 'max'
   | 'ultra';
+export type GrokServiceTier = 'default' | 'fast';
 export type MuseReasoningEffort =
   | 'none'
   | 'minimal'
@@ -338,6 +340,27 @@ export const getEffectiveGrokReasoningEffort = (
   model: AgentModel | undefined,
   effort: GrokReasoningEffort | undefined
 ): GrokReasoningEffort => clampEffort(grokReasoningOptionsForModel(model), effort, defaultGrokReasoningEffort);
+
+export const defaultGrokServiceTier: GrokServiceTier = 'default';
+
+export const grokServiceTierOptions: Array<{
+  value: GrokServiceTier;
+  label: string;
+  description?: string;
+  default?: boolean;
+}> = [
+  { value: 'default', label: 'Standard', default: true },
+  { value: 'fast', label: 'Fast', description: 'Significantly faster, consumes more usage' },
+];
+
+export const grokServiceTiersForModel = (model?: AgentModel): typeof grokServiceTierOptions =>
+  model?.grokFastSupported ? grokServiceTierOptions : [grokServiceTierOptions[0]];
+
+export const getEffectiveGrokServiceTier = (
+  model: AgentModel | undefined,
+  tier: GrokServiceTier | undefined
+): GrokServiceTier =>
+  tier === 'fast' && model?.grokFastSupported ? 'fast' : defaultGrokServiceTier;
 
 // Muse Code's reasoning-effort tiers, the wire values `muse exec
 // --reasoning-effort` accepts. The CLI defaults to high; its model catalog

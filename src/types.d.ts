@@ -1267,6 +1267,7 @@ export type HandoverThreadPayload = {
   claudeReasoningEffort?: import('./store').ClaudeReasoningEffort;
   claudeContextWindow?: import('./store').ClaudeContextWindow;
   grokReasoningEffort?: import('./store').GrokReasoningEffort;
+  grokServiceTier?: 'default' | 'fast';
   museReasoningEffort?: import('./store').MuseReasoningEffort;
   antigravityReasoningEffort?: import('./store').AntigravityReasoningEffort;
   openCodeReasoningEffort?: string;
@@ -2864,6 +2865,7 @@ type OrionCodexBrowserIntegrationStatus = {
         defaultReasoningEffort?: string;
         inputModalities?: Array<'text' | 'image' | 'audio'>;
         codexServiceTiers?: Array<{ id: string; name: string; description: string }>;
+        grokFastSupported?: boolean;
         supportsImageDetailOriginal?: boolean;
         supportsExperimentalContext?: boolean;
         contextWindow?: number;
@@ -3203,6 +3205,7 @@ type OrionCodexBrowserIntegrationStatus = {
         humanOrigin?: boolean;
         suppressPromptSuggestions?: boolean;
         grokReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+        grokServiceTier?: 'default' | 'fast';
         museReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
         antigravityReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
         openCodeReasoningEffort?: string;

@@ -7,8 +7,8 @@ import type { SlashCommandInfo } from '../types';
 
 export type SlashCommandCandidate = {
   command: SlashCommandInfo;
-  /** orion: handled by Orion itself; claude/antigravity/codex: expanded CLI-side as prompt text. */
-  source: 'orion' | 'claude' | 'antigravity' | 'codex';
+  /** orion: handled by Orion itself; claude/antigravity/codex/grok: expanded CLI-side as prompt text. */
+  source: 'orion' | 'claude' | 'antigravity' | 'codex' | 'grok';
 };
 
 type OrionSlashCommand = SlashCommandInfo & {
@@ -266,11 +266,25 @@ export const ANTIGRAVITY_BUILTIN_FALLBACK: SlashCommandInfo[] = [
   { name: 'usage', description: 'Show live session context usage, token counts, and account quota', argumentHint: '' },
 ];
 
+// Seed list shown before a Grok ACP session reports its live availableCommands.
+// Replaced once live data lands.
+export const GROK_BUILTIN_FALLBACK: SlashCommandInfo[] = [
+  { name: 'always-approve', description: 'Toggle always-approve mode (skip all permission prompts)', argumentHint: 'on|off' },
+  { name: 'compact', description: 'Compress conversation history to save context window', argumentHint: '' },
+  { name: 'context', description: 'Show context window usage and session stats', argumentHint: '' },
+  { name: 'dream', description: 'Run memory consolidation (merge new notes into organized topics)', argumentHint: '' },
+  { name: 'feedback', description: 'Send feedback about the current session', argumentHint: '<feedback text>' },
+  { name: 'flush', description: 'Flush conversation memory to disk now', argumentHint: '' },
+  { name: 'memory', description: 'Browse, view, and manage your memories', argumentHint: '' },
+  { name: 'session-info', description: 'Show session details (model, turns, context usage)', argumentHint: '' },
+];
+
 // Claude commands hidden on SDK threads because Orion overrides them with its
 // own handler (/clear, /model) or has no equivalent surface yet (/resume,
 // /rewind — session picking is Orion's thread list).
 export const OVERRIDDEN_CLAUDE_COMMANDS = new Set(['clear', 'model', 'resume', 'rewind']);
 export const OVERRIDDEN_ANTIGRAVITY_COMMANDS = new Set(['model', 'logout']);
+export const OVERRIDDEN_GROK_COMMANDS = new Set(['model', 'logout']);
 
 /**
  * The slash menu is active only while the whole draft is a single
@@ -351,6 +365,16 @@ export const buildSlashCommandCandidates = (
       .sort(byName)
       .map((command) => ({ command, source: 'antigravity' as const }));
     return [...orion, ...antigravity];
+  }
+  if (context.providerId === 'grok') {
+    const grok = mergeCommandLists(liveCommands ?? GROK_BUILTIN_FALLBACK)
+      .filter(
+        (command) =>
+          !OVERRIDDEN_GROK_COMMANDS.has(command.name) && !orionNames.has(command.name)
+      )
+      .sort(byName)
+      .map((command) => ({ command, source: 'grok' as const }));
+    return [...orion, ...grok];
   }
   if (context.providerId === 'codex') {
     const codex = mergeCommandLists(liveCommands ?? [])

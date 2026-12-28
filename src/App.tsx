@@ -151,9 +151,11 @@ import {
   getEffectiveClaudeReasoningEffort,
   getEffectiveCodexReasoningEffort,
   getEffectiveGrokReasoningEffort,
+  getEffectiveGrokServiceTier,
   getEffectiveMuseReasoningEffort,
   getEffectiveOpenCodeReasoningEffort,
   grokReasoningOptionsForModel,
+  grokServiceTiersForModel,
   museReasoningOptionsForModel,
   openCodeReasoningOptionsForModel,
   fallbackAgentModels,
@@ -172,6 +174,7 @@ import {
   type CodexReasoningEffort,
   type CodexServiceTier,
   type GrokReasoningEffort,
+  type GrokServiceTier,
   type MuseReasoningEffort,
 } from './agentCatalog';
 import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon } from './providerIcons';
@@ -893,6 +896,9 @@ const App: React.FC = () => {
   const [antigravitySlashCommandsByProject, setAntigravitySlashCommandsByProject] = useState<
     Record<string, SlashCommandInfo[]>
   >({});
+  const [grokSlashCommandsByProject, setGrokSlashCommandsByProject] = useState<
+    Record<string, SlashCommandInfo[]>
+  >({});
   const [codexSlashCommandsByProject, setCodexSlashCommandsByProject] = useState<
     Record<string, SlashCommandInfo[]>
   >({});
@@ -1556,6 +1562,14 @@ const App: React.FC = () => {
   );
   const selectedGrokReasoningLabel =
     selectedGrokReasoningOptions.find((option) => option.value === selectedGrokReasoning)?.label ?? 'High';
+  const selectedGrokServiceTierOptions = grokServiceTiersForModel(selectedAgentModel);
+  const selectedGrokServiceTier = getEffectiveGrokServiceTier(
+    selectedAgentModel,
+    selectedThread?.grokServiceTier
+  );
+  const selectedGrokServiceTierLabel =
+    selectedGrokServiceTierOptions.find((option) => option.value === selectedGrokServiceTier)?.label ??
+    'Standard';
   const selectedMuseReasoningOptions = museReasoningOptionsForModel(selectedAgentModel);
   const selectedMuseReasoning = getEffectiveMuseReasoningEffort(
     selectedAgentModel,
@@ -1867,6 +1881,7 @@ const App: React.FC = () => {
   // Gates the Claude slash-command menu, /btw hint, and /clear dispatch.
   const selectedThreadClaudeBacked = selectedAgentModel?.providerId === 'claude';
   const selectedThreadAntigravity = selectedAgentModel?.providerId === 'antigravity';
+  const selectedThreadGrok = selectedAgentModel?.providerId === 'grok';
   const selectedThreadCodex = selectedAgentModel?.providerId === 'codex';
   const selectedThreadSkillProvider: SkillProviderId | null = selectedThreadClaudeBacked
     ? 'claude'
@@ -1890,9 +1905,11 @@ const App: React.FC = () => {
     ? (codexSlashCommandsByProject[slashCommandsProjectKey] ?? null)
     : selectedThreadAntigravity
       ? (antigravitySlashCommandsByProject[slashCommandsProjectKey] ?? null)
-      : !selectedThreadProjectPath
-        ? null
-        : (slashCommandsByProject[selectedThreadProjectPath] ?? null);
+      : selectedThreadGrok
+        ? (grokSlashCommandsByProject[slashCommandsProjectKey] ?? null)
+        : !selectedThreadProjectPath
+          ? null
+          : (slashCommandsByProject[selectedThreadProjectPath] ?? null);
   // Model options for Settings pickers (e.g. Dispatch, Antigravity): every real
   // non-terminal model grouped by provider.
   const agentModelGroups = useMemo(
@@ -3420,7 +3437,7 @@ const App: React.FC = () => {
     });
   }, [setThreadAgentSession]);
 
-  // Live slash-command lists pushed by Claude, Antigravity, or Codex sessions.
+  // Live slash-command lists pushed by Claude, Antigravity, Grok, or Codex sessions.
   // Full replacement per project (kept separate per provider).
   useEffect(() => {
     if (!window.orion?.onSlashCommands) return undefined;
@@ -3428,6 +3445,8 @@ const App: React.FC = () => {
       const key = projectPath ?? '';
       if (providerId === 'antigravity') {
         setAntigravitySlashCommandsByProject((prev) => ({ ...prev, [key]: commands }));
+      } else if (providerId === 'grok') {
+        setGrokSlashCommandsByProject((prev) => ({ ...prev, [key]: commands }));
       } else if (providerId === 'codex') {
         setCodexSlashCommandsByProject((prev) => ({ ...prev, [key]: commands }));
       } else {
@@ -3436,12 +3455,15 @@ const App: React.FC = () => {
     });
   }, []);
 
-  // Prefetch the project's command list when a Claude-backed, Antigravity, or
-  // Codex thread is selected, so the first "/" keystroke shows real commands
+  // Prefetch the project's command list when a Claude-backed, Antigravity, Grok,
+  // or Codex thread is selected, so the first "/" keystroke shows real commands
   // and discovered skills instead of only the static fallback.
   useEffect(() => {
     if (
-      (!selectedThreadClaudeBacked && !selectedThreadAntigravity && !selectedThreadCodex) ||
+      (!selectedThreadClaudeBacked &&
+        !selectedThreadAntigravity &&
+        !selectedThreadGrok &&
+        !selectedThreadCodex) ||
       !selectedThreadId
     ) {
       return;
@@ -3450,7 +3472,9 @@ const App: React.FC = () => {
       ? 'codex'
       : selectedThreadAntigravity
         ? 'antigravity'
-        : 'claude';
+        : selectedThreadGrok
+          ? 'grok'
+          : 'claude';
     if (providerKey === 'claude' && !selectedThreadProjectPath) {
       return;
     }
@@ -3460,7 +3484,9 @@ const App: React.FC = () => {
         ? codexSlashCommandsByProject[projectKey]
         : providerKey === 'antigravity'
           ? antigravitySlashCommandsByProject[projectKey]
-          : slashCommandsByProject[projectKey];
+          : providerKey === 'grok'
+            ? grokSlashCommandsByProject[projectKey]
+            : slashCommandsByProject[projectKey];
     if (existing) return;
     let cancelled = false;
     void window.orion
@@ -3476,6 +3502,8 @@ const App: React.FC = () => {
           setCodexSlashCommandsByProject((prev) => ({ ...prev, [projectKey]: commands }));
         } else if (providerKey === 'antigravity') {
           setAntigravitySlashCommandsByProject((prev) => ({ ...prev, [projectKey]: commands }));
+        } else if (providerKey === 'grok') {
+          setGrokSlashCommandsByProject((prev) => ({ ...prev, [projectKey]: commands }));
         } else {
           setSlashCommandsByProject((prev) => ({ ...prev, [projectKey]: commands }));
         }
@@ -3487,9 +3515,11 @@ const App: React.FC = () => {
   }, [
     antigravitySlashCommandsByProject,
     codexSlashCommandsByProject,
+    grokSlashCommandsByProject,
     selectedThreadAntigravity,
     selectedThreadClaudeBacked,
     selectedThreadCodex,
+    selectedThreadGrok,
     selectedThreadId,
     selectedThreadProjectPath,
     slashCommandsByProject,
@@ -5684,12 +5714,14 @@ const App: React.FC = () => {
         ? `${promptText}\n\n${turnOptions.codexApprovedPlan}`
         : promptText || (attachments.length > 0 ? 'Attached file' : '');
       let agentPrompt = attachments.length ? buildPromptWithAttachments(promptText, attachments) : promptText;
-      // Claude and Antigravity expand slash commands (/goal, /compact, …) only
-      // at the very start of the prompt, so added context goes after them.
+      // Claude, Antigravity, and Grok expand slash commands (/compact, /context, …)
+      // only at the very start of the prompt, so added context goes after them.
       const isClaudeCompact = turnOptions?.claudeCompact === true;
       const preserveSlashCommandStart =
         (isClaudeCompact || !omitUserMessage) &&
-        (model.providerId === 'claude' || model.providerId === 'antigravity') &&
+        (model.providerId === 'claude' ||
+          model.providerId === 'antigravity' ||
+          model.providerId === 'grok') &&
         promptText.trimStart().startsWith('/');
       const addAgentContext = (context: string | null) => {
         if (context && !isClaudeCompact) {
@@ -6017,6 +6049,7 @@ const App: React.FC = () => {
         ...(model.providerId === 'grok'
           ? {
               grokReasoningEffort: getEffectiveGrokReasoningEffort(model, thread.grokReasoningEffort),
+              grokServiceTier: getEffectiveGrokServiceTier(model, thread.grokServiceTier),
             }
           : {}),
         ...(model.providerId === 'muse'
@@ -8392,6 +8425,7 @@ const App: React.FC = () => {
             claudeReasoningEffort: freshThread.claudeReasoningEffort,
             claudeContextWindow: freshThread.claudeContextWindow,
             grokReasoningEffort: freshThread.grokReasoningEffort,
+            grokServiceTier: freshThread.grokServiceTier,
             museReasoningEffort: freshThread.museReasoningEffort,
             antigravityReasoningEffort: freshThread.antigravityReasoningEffort,
             openCodeReasoningEffort: freshThread.openCodeReasoningEffort,
@@ -10130,6 +10164,7 @@ const App: React.FC = () => {
               | 'claudeReasoningEffort'
               | 'claudeContextWindow'
               | 'grokReasoningEffort'
+        | 'grokServiceTier'
               | 'museReasoningEffort'
               | 'antigravityReasoningEffort'
               | 'openCodeReasoningEffort'
@@ -11129,6 +11164,7 @@ const App: React.FC = () => {
             | 'claudeReasoningEffort'
             | 'claudeContextWindow'
             | 'grokReasoningEffort'
+        | 'grokServiceTier'
             | 'museReasoningEffort'
             | 'antigravityReasoningEffort'
             | 'openCodeReasoningEffort'
@@ -12183,6 +12219,7 @@ const App: React.FC = () => {
         | 'antigravityReasoningEffort'
         | 'antigravityOverrides'
         | 'grokReasoningEffort'
+        | 'grokServiceTier'
         | 'claudeReasoningEffort'
         | 'claudeContextWindow'
         | 'codexReasoningEffort'
@@ -12312,35 +12349,71 @@ const App: React.FC = () => {
         </React.Suspense>
       </>
     ) : selectedAgentModel?.providerId === 'grok' ? (
-      <div className="codex-settings-section">
-        <div className="codex-settings-heading">Reasoning</div>
-        <div className="codex-settings-options">
-          {selectedGrokReasoningOptions.map((option) => {
-            const selected = selectedGrokReasoning === option.value;
-            return (
-              <button
-                key={option.value}
-                className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                disabled={isNativeSubagentThread}
-                onClick={() =>
-                  updateSelectedThreadAgentSetting({
-                    grokReasoningEffort: option.value as GrokReasoningEffort,
-                  })
-                }
-              >
-                <span className="settings-check">{selected && <Check size={17} />}</span>
-                <span>
-                  {option.label}
-                  {option.default ? ' (default)' : ''}
-                  {option.description && (
-                    <span className="codex-settings-row-description">{option.description}</span>
-                  )}
-                </span>
-              </button>
-            );
-          })}
+      <>
+        <div className="codex-settings-section">
+          <div className="codex-settings-heading">Reasoning</div>
+          <div className="codex-settings-options">
+            {selectedGrokReasoningOptions.map((option) => {
+              const selected = selectedGrokReasoning === option.value;
+              return (
+                <button
+                  key={option.value}
+                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                  disabled={isNativeSubagentThread}
+                  onClick={() =>
+                    updateSelectedThreadAgentSetting({
+                      grokReasoningEffort: option.value as GrokReasoningEffort,
+                    })
+                  }
+                >
+                  <span className="settings-check">{selected && <Check size={17} />}</span>
+                  <span>
+                    {option.label}
+                    {option.default ? ' (default)' : ''}
+                    {option.description && (
+                      <span className="codex-settings-row-description">{option.description}</span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+        {selectedGrokServiceTierOptions.length > 1 && (
+          <>
+            <div className="codex-settings-divider" />
+            <div className="codex-settings-section">
+              <div className="codex-settings-heading">Speed</div>
+              <div className="codex-settings-options">
+                {selectedGrokServiceTierOptions.map((option) => {
+                  const selected = selectedGrokServiceTier === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                      disabled={isNativeSubagentThread}
+                      onClick={() =>
+                        updateSelectedThreadAgentSetting({
+                          grokServiceTier: option.value as GrokServiceTier,
+                        })
+                      }
+                    >
+                      <span className="settings-check">{selected && <Check size={17} />}</span>
+                      <span>
+                        {option.label}
+                        {option.description && (
+                          <span className="codex-settings-row-description">{option.description}</span>
+                        )}
+                        {option.default ? ' (default)' : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        )}
+      </>
     ) : selectedAgentModel?.providerId === 'claude' ? (
       <>
         <div className="codex-settings-section">
@@ -12506,7 +12579,9 @@ const App: React.FC = () => {
     selectedAgentModel?.providerId === 'claude'
       ? 'Claude reasoning and context window'
       : selectedAgentModel?.providerId === 'grok'
-        ? 'Grok reasoning effort'
+        ? selectedGrokServiceTierOptions.length > 1
+          ? 'Grok reasoning and speed'
+          : 'Grok reasoning effort'
         : selectedAgentModel?.providerId === 'muse'
           ? 'Muse reasoning effort'
           : selectedAgentModel?.providerId === 'antigravity'
@@ -12553,7 +12628,9 @@ const App: React.FC = () => {
     selectedAgentModel?.providerId === 'opencode'
       ? selectedOpenCodeReasoningLabel
       : selectedAgentModel?.providerId === 'grok'
-      ? selectedGrokReasoningLabel
+      ? selectedGrokServiceTierOptions.length > 1
+        ? `${selectedGrokReasoningLabel} · ${selectedGrokServiceTierLabel}`
+        : selectedGrokReasoningLabel
       : selectedAgentModel?.providerId === 'muse'
         ? selectedMuseReasoningLabel
         : selectedAgentModel?.providerId === 'antigravity'

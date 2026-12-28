@@ -630,6 +630,7 @@ export const agentModels = [
     label: 'Grok 4.7',
     slug: 'grok-4.7',
     command: 'grok',
+    grokFastSupported: true,
     shortcut: '⌘1',
     favorite: true,
   },
@@ -651,6 +652,7 @@ export const agentModels = [
     label: 'Grok 4.6',
     slug: 'grok-4.6',
     command: 'grok',
+    grokFastSupported: true,
     shortcut: '⌘3',
   },
   {
@@ -1387,6 +1389,7 @@ const grokUnifiedModelEntry = (key, value) => {
   const effortParam = params.find((param) => GROK_EFFORT_PARAM_IDS.has(param?.id));
   const rawEffortOptions = effortParam?.parameterType?.enumParameter?.values;
   const reasoningEfforts = effortValues(rawEffortOptions, 'value');
+  const grokFastSupported = params.some((param) => param?.id === 'fast');
 
   const variants = Array.isArray(value.variants) ? value.variants : [];
   const defaultVariant =
@@ -1424,6 +1427,7 @@ const grokUnifiedModelEntry = (key, value) => {
     ...(contextWindow ? { contextWindow } : {}),
     ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    ...(grokFastSupported ? { grokFastSupported: true } : {}),
   };
 };
 
@@ -1476,6 +1480,7 @@ export const grokModelsFromCache = (cache) => {
       ...(parsed.contextWindow ? { contextWindow: parsed.contextWindow } : {}),
       ...(parsed.reasoningEfforts ? { reasoningEfforts: parsed.reasoningEfforts } : {}),
       ...(parsed.defaultReasoningEffort ? { defaultReasoningEffort: parsed.defaultReasoningEffort } : {}),
+      ...(parsed.grokFastSupported ? { grokFastSupported: true } : {}),
       ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
       favorite: grokFavoriteModelSlugs.has(parsed.slug),
     });

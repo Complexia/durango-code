@@ -134,4 +134,35 @@ assert.equal(parseCodexThreadAction('memories', 'clean'), null);
 assert.equal(parseCodexThreadAction('search', ''), null);
 assert.deepEqual(parseCodexThreadAction('search', 'plan review'), { action: 'search', query: 'plan review' });
 
+// Grok slash commands: seeded fallback, Orion `/model` override, and live replacement.
+{
+  const grokFallback = buildSlashCommandCandidates(
+    { providerId: 'grok', claudeBacked: false, isTerminal: false },
+    null
+  );
+  assert.ok(
+    grokFallback.some((c) => c.source === 'orion' && c.command.name === 'model'),
+    'Grok slash menu should include Orion /model'
+  );
+  for (const expected of ['compact', 'context', 'session-info', 'memory', 'flush', 'dream', 'always-approve', 'feedback']) {
+    assert.ok(
+      grokFallback.some((c) => c.source === 'grok' && c.command.name === expected),
+      `Grok fallback slash menu should include /${expected}`
+    );
+  }
+  const grokLive = buildSlashCommandCandidates(
+    { providerId: 'grok', claudeBacked: false, isTerminal: false },
+    [
+      { name: 'compact', description: 'Live compact', argumentHint: '' },
+      { name: 'model', description: 'Grok model (overridden)', argumentHint: '' },
+      { name: 'logout', description: 'Grok logout (hidden)', argumentHint: '' },
+    ]
+  );
+  assert.deepEqual(
+    grokLive.map((c) => `${c.source}:${c.command.name}`),
+    ['orion:model', 'grok:compact'],
+    'live Grok slash commands should replace fallback and filter overridden names'
+  );
+}
+
 console.log('slash command tests passed');

@@ -66,7 +66,8 @@ import { browserModeFor, builtinBrowserTips, hasBuiltinBrowser, isChromeBridgeCo
 import { noteAgentRunOutputMessage, forgetAgentRunOutputMessage, getRemoteControlState } from '../remote-control.js';
 import { readThreadForAgent } from '../thread-reader.js';
 import { codexSubagentTitle, createSubagentTracker, cursorAgentTranscriptFile, handleCodexRolloutLine, handleCursorSubagentLine, watchCodexSubagentSpawns } from '../subagent-trackers.js';
-import { cancelGrokRun, createGrokAcpDriver, grokRunDrivers, grokStatsFromPromptResult, grokSubagentUpdatesCandidates, handleGrokSubagentLine } from '../grok-driver.js';
+import { cancelGrokRun, createGrokAcpDriver, GROK_FALLBACK_SLASH_COMMANDS, grokRunDrivers, grokStatsFromPromptResult, grokSubagentUpdatesCandidates, handleGrokSubagentLine } from '../grok-driver.js';
+import { grokSessionManager } from '../grok-session-manager.js';
 
 const BUILTIN_SLASH_COMMAND_NAMES = new Set([
   'goal',
@@ -170,6 +171,7 @@ export function registerAgentTurnIpc({
 
   const antigravityLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
   const antigravityKnownSlashCommandProjects = new Set(); // projectPaths queried or pushed for Antigravity
+  const grokLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
   const codexKnownSlashCommandProjects = new Set(); // projectPaths queried for Codex
   // Monotonic counter incremented on every skill mutation so retiring `agy acp`
   // turns or overlapping discovery promises cannot overwrite newer slash commands.
@@ -252,11 +254,21 @@ export function registerAgentTurnIpc({
       refreshAntigravityAfterSkillChange(extraProjectPath),
       refreshClaudeAfterSkillChange(extraProjectPath),
       refreshCodexAfterSkillChange(extraProjectPath),
+      grokSessionManager.recycleIdleSessions(),
     ]);
   };
 
   ipcMain.handle('agent:listSlashCommands', async (event, input) => {
     const projectPath = typeof input?.projectPath === 'string' ? input.projectPath : null;
+    if (input?.providerId === 'grok') {
+      const live = projectPath ? grokLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
+      const commands = live.length > 0 ? live : [...GROK_FALLBACK_SLASH_COMMANDS];
+      return {
+        ok: true,
+        commands,
+        source: live.length > 0 ? 'live' : 'cache',
+      };
+    }
     if (input?.providerId === 'antigravity') {
       if (projectPath) antigravityKnownSlashCommandProjects.add(projectPath);
       let generation = antigravitySkillsGeneration;
@@ -683,6 +695,8 @@ export function registerAgentTurnIpc({
       }
       const usePersistentAntigravity =
         model.providerId === 'antigravity' && !input.aside && !input.spawnedSubagent;
+      const usePersistentGrok =
+        model.providerId === 'grok' && !input.aside && !input.spawnedSubagent;
       const createRunOrionMcp = async () =>
         input.aside || input.codexReview || !bridgeProvider || !supportsRunPlugin
           ? null
@@ -773,16 +787,79 @@ export function registerAgentTurnIpc({
       if (antigravityLease && !antigravityLease.reused) {
         antigravityLease.entry.skillsGeneration = turnSkillsGeneration;
       }
+      const acquireGrokLease = async ({ resumeSessionIdOverride } = {}) => {
+        const effectiveResumeId =
+          resumeSessionIdOverride !== undefined
+            ? resumeSessionIdOverride
+            : (initialResumeId || null);
+        const commandArgs = commandForModel(model, {
+          ...runtimeInput,
+          acp: true,
+          resumeSessionId: effectiveResumeId,
+        });
+        // Reasoning effort and Speed (Fast) update in-session over ACP
+        // `session/set_config_option`, so exclude `--reasoning-effort` from
+        // the reuse signature to keep the warm process alive across toggles.
+        const signatureArgs = commandForModel(model, {
+          ...runtimeInput,
+          grokReasoningEffort: undefined,
+          acp: true,
+          resumeSessionId: effectiveResumeId,
+        });
+        return grokSessionManager.acquire({
+          threadId: input.threadId,
+          cwd: input.projectPath,
+          accessMode: input.accessMode || 'full-access',
+          commandArgs,
+          signatureArgs,
+          env: withClaudeEnv({
+            ...process.env,
+            FORCE_COLOR: '0',
+            NO_COLOR: '1',
+            ...runAgentEnv,
+          }),
+          envKey: JSON.stringify([runAgentEnv.DURANGO_MODEL ?? '']),
+          mcpKey: JSON.stringify({
+            servers: [...orionMcps.servers, ...accountMcps],
+            projectId: typeof input.projectId === 'string' ? input.projectId : null,
+            interactive: !input.spawnedSubagent,
+            remoteHopBucket: Number(input.hopDepth) >= 1 ? 1 : 0,
+          }),
+          resumeSessionId: effectiveResumeId,
+          createMcp: createRunOrionMcp,
+          rebindMcp: (mcp) =>
+            mcp.rebindTurn?.({
+              runId,
+              modelId: model.id,
+              accessMode: input.accessMode || 'full-access',
+              hopDepth: input.hopDepth,
+              remoteOriginChain: input.remoteOriginChain,
+              browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access', {
+                chromeConnected: isChromeBridgeConnected(),
+              }),
+              getSender: () => event.sender,
+            }),
+        });
+      };
+      let grokLease = usePersistentGrok ? await acquireGrokLease() : null;
       const releaseRunStartupResources = async () => {
         if (antigravityLease) {
           const lease = antigravityLease;
           antigravityLease = null;
           await lease.release({ keepAlive: false });
+        } else if (grokLease) {
+          const lease = grokLease;
+          grokLease = null;
+          await lease.release({ keepAlive: false });
         } else {
           orionMcp?.release();
         }
       };
-      let orionMcp = antigravityLease ? antigravityLease.orionMcp : await createRunOrionMcp();
+      let orionMcp = antigravityLease
+        ? antigravityLease.orionMcp
+        : grokLease
+          ? grokLease.orionMcp
+          : await createRunOrionMcp();
       const openCodeConfig =
         model.providerId === 'opencode'
           ? openCodeMcpConfigContent(orionMcp, process.env.OPENCODE_CONFIG_CONTENT)
@@ -878,6 +955,9 @@ export function registerAgentTurnIpc({
       const persistentAntigravity = Boolean(
         usePersistentAntigravity && antigravityLease?.child
       );
+      const persistentGrok = Boolean(
+        usePersistentGrok && grokLease?.child
+      );
       const suggestionMode = promptSuggestionMode(model.providerId, input, persistentCodexAppServer);
       const prompt = suggestionMode === 'inline' && !useCodexAppServer
         ? `${input.prompt}\n\n${promptSuggestionInstruction}`
@@ -911,6 +991,8 @@ export function registerAgentTurnIpc({
         ? codexAppServerLease.child
         : persistentAntigravity
         ? antigravityLease.child
+        : persistentGrok
+        ? grokLease.child
         : (useCodexAppServer ? spawnCodexServerProcess : spawn)(spawnSpec.command, spawnSpec.args, {
             ...spawnSpec.options,
             // Shared-server startup/connection failures retry directly. Keep
@@ -1219,7 +1301,10 @@ export function registerAgentTurnIpc({
         // A Codex recovery may have rolled back the failed user turn while its
         // compaction is still active. Let the driver restore that prompt before
         // closing its app-server transport.
-        if ((model.providerId === 'antigravity' && !persistentAntigravity) || model.providerId === 'grok') {
+        if (
+          (model.providerId === 'antigravity' && !persistentAntigravity) ||
+          (model.providerId === 'grok' && !persistentGrok)
+        ) {
           await acpDriver?.closeSession?.().catch(() => {});
         }
         const delivery = !wasStopped && !fatalError && finalExitCode !== 0 && acpDriver?.pendingDelivery?.();
@@ -1229,14 +1314,19 @@ export function registerAgentTurnIpc({
           );
         }
         await acpDriver?.dispose?.();
-        // Persistent Antigravity sessions stay warm across clean turns and own
-        // their MCP bridge lease; error/stop/broken turns tear the process down.
+        // Persistent Antigravity and Grok sessions stay warm across clean turns
+        // and own their MCP bridge lease; error/stop/broken turns tear the process down.
         let pendingAsideCleanup = null;
         if (persistentAntigravity && antigravityLease) {
           const keepWarm = finalExitCode === 0 && !wasStopped && !antigravitySessionBroken;
           if (keepWarm) orionMcp?.abortTurn?.();
           await antigravityLease.release({ keepAlive: keepWarm });
           antigravityLease = null;
+        } else if (persistentGrok && grokLease) {
+          const keepWarm = finalExitCode === 0 && !wasStopped;
+          if (keepWarm) orionMcp?.abortTurn?.();
+          await grokLease.release({ keepAlive: keepWarm });
+          grokLease = null;
         } else {
           // The run owns its CLI process; whatever path finalized the run, the
           // process must not outlive it (ACP servers idle forever on their own).
@@ -1719,23 +1809,26 @@ export function registerAgentTurnIpc({
           }
           // Non-persistent Antigravity and Grok runs send bounded `session/close`
           // inside finalizeRun before killing the child so ACP workers exit cleanly.
-          if (!persistentAntigravity && model.providerId !== 'antigravity' && model.providerId !== 'grok') killAgentChild(child);
+          if (!persistentAntigravity && !persistentGrok && model.providerId !== 'antigravity' && model.providerId !== 'grok') killAgentChild(child);
           finalizeRun(1);
         },
       };
       // The driver's completion signal: its per-run protocol connection idles
       // once the work resolves, so close it shortly after and finalize as done.
-      // Persistent Antigravity runs keep their warm process alive via the lease
-      // released inside `finalizeRun` rather than killing the child here.
+      // Persistent Antigravity and Grok runs keep their warm process alive via
+      // their lease released inside `finalizeRun` rather than killing the child here.
       const finishDriverRun = () => {
         turnCompleted = true;
         if (!terminalEventTimer && !finalized) {
           terminalEventTimer = setTimeout(async () => {
             terminalEventTimer = null;
-            if ((model.providerId === 'antigravity' && !persistentAntigravity) || model.providerId === 'grok') {
+            if (
+              (model.providerId === 'antigravity' && !persistentAntigravity) ||
+              (model.providerId === 'grok' && !persistentGrok)
+            ) {
               await acpDriver?.closeSession?.().catch(() => {});
             }
-            if (!persistentAntigravity) killAgentChild(child);
+            if (!persistentAntigravity && !persistentGrok) killAgentChild(child);
             finalizeRun(0);
           }, 400);
         }
@@ -1958,6 +2051,14 @@ export function registerAgentTurnIpc({
         ? createGrokAcpDriver({
             child,
             cwd: input.projectPath,
+            model,
+            reasoningEffort: runtimeInput.grokReasoningEffort ?? null,
+            fast:
+              runtimeInput.grokServiceTier === 'fast'
+                ? true
+                : runtimeInput.grokServiceTier === 'default'
+                  ? false
+                  : null,
             promptText: prompt,
             attachments: input.attachments,
             validatedImages,
@@ -1966,8 +2067,20 @@ export function registerAgentTurnIpc({
             accessMode: input.accessMode || 'full-access',
             mcpServers: orionAcpMcpServers(orionMcp),
             httpMcpServers: orionAcpHttpMcpServers(orionMcp),
+            sessionState: persistentGrok ? grokLease.entry : null,
+            nextRequestId: persistentGrok ? grokLease.nextRequestId : null,
             callbacks: {
               ...sharedDriverCallbacks,
+              onSlashCommands: (commands) => {
+                if (typeof input.projectPath !== 'string' || !input.projectPath) return;
+                grokLiveSlashCommandsByProject.set(input.projectPath, commands);
+                if (event.sender.isDestroyed()) return;
+                event.sender.send('agent:slashCommands', {
+                  projectPath: input.projectPath,
+                  providerId: 'grok',
+                  commands,
+                });
+              },
               onStats: (stats) => {
                 if (!stats || finalized) return;
                 runStats = { ...(runStats ?? {}), ...stats };
@@ -2119,6 +2232,8 @@ export function registerAgentTurnIpc({
           ? `${model.command} app-server (persistent)`
           : persistentAntigravity
           ? `${model.command} acp (persistent)`
+          : persistentGrok
+          ? `${model.command} agent stdio (persistent)`
           : `${model.command} ${(
               useCodexAppServer ? args.slice(1) : args.slice(1, -1)
             ).join(' ')}`,
@@ -2126,6 +2241,23 @@ export function registerAgentTurnIpc({
 
       if (persistentAntigravity && antigravityLease) {
         antigravityLease.attachHandlers({
+          onMessage: (parsed) => {
+            if (finalized) return;
+            stdoutSeen = true;
+            acpDriver?.handleMessage(parsed);
+          },
+          onStderr: (chunk) => {
+            appendStderr(chunk);
+          },
+          onClose: (exitCode) => {
+            activeAgentRuns.delete(runId);
+            const wasStopped = stoppedAgentRuns.delete(runId);
+            if (finalized) return;
+            void finalizeRun(exitCode ?? 1, { wasStopped });
+          },
+        });
+      } else if (persistentGrok && grokLease) {
+        grokLease.attachHandlers({
           onMessage: (parsed) => {
             if (finalized) return;
             stdoutSeen = true;
@@ -2350,6 +2482,10 @@ export function registerAgentTurnIpc({
         if (antigravityLease) {
           await antigravityLease.release({ keepAlive: antigravityLease.reused });
           antigravityLease = null;
+        }
+        if (grokLease) {
+          await grokLease.release({ keepAlive: grokLease.reused });
+          grokLease = null;
         } else {
           orionMcp?.release();
         }
@@ -2764,11 +2900,12 @@ export function registerAgentTurnIpc({
       activeAgentRuns.delete(runId);
     }
     getComputerManager()?.disposeThread?.(threadId);
-    const [disposedTerminal, disposedClaude, disposedAntigravity, disposedGoals, disposedTitles, disposedAgent] =
+    const [disposedTerminal, disposedClaude, disposedAntigravity, disposedGrok, disposedGoals, disposedTitles, disposedAgent] =
       await Promise.all([
         terminalShutdown,
         disposeClaudeSdkSessionAndWait(threadId),
         antigravitySessionManager.disposeThread(threadId),
+        grokSessionManager.disposeThread(threadId),
         goalShutdown,
         titleShutdown,
         waitForAgentThreadShutdowns(threadId),
@@ -2794,6 +2931,7 @@ export function registerAgentTurnIpc({
       disposedClaude ||
       disposedLateClaude ||
       disposedAntigravity ||
+      disposedGrok ||
       disposedTerminal ||
       disposedGoals ||
       disposedTitles ||

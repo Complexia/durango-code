@@ -65,6 +65,7 @@ import {
 } from './main/browser/ghost-domains.js';
 import { antigravityRunDrivers, cancelAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
+import { grokSessionManager } from './main/grok-session-manager.js';
 import { clearCachedAntigravityAcpInfo, onCachedAntigravityPlanTierChanged, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
 import { readAntigravityOrchestratorConfig, writeAntigravityOrchestratorConfig } from './main/antigravity-settings.js';
 import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
@@ -2213,6 +2214,10 @@ app.whenReady().then(async () => {
           clearDiscoveredProviderModels('antigravity');
           void antigravitySessionManager.disposeAll();
         }
+        if (providerIds.includes('grok')) {
+          clearDiscoveredProviderModels('grok');
+          void grokSessionManager.disposeAll();
+        }
         if (providerIds.includes('codex')) {
           clearDiscoveredProviderModels('codex');
           void codexAppServerManager.recycle();
@@ -2615,6 +2620,7 @@ const disposeForQuit = (reason = 'quit') => {
   void shutdownDevices();
   reapActiveAgentRuns();
   trackAgentShutdown(antigravitySessionManager.shutdown());
+  trackAgentShutdown(grokSessionManager.shutdown());
   void chromeBridge?.close();
   void closeMcpBridge();
   if (!codexAppServerShutdownPromise) {
@@ -4191,6 +4197,10 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
         clearDiscoveredProviderModels('antigravity');
         void antigravitySessionManager.disposeAll();
       }
+      if (providerId === 'grok') {
+        clearDiscoveredProviderModels('grok');
+        void grokSessionManager.disposeAll();
+      }
       if (providerId === 'codex') {
         clearDiscoveredProviderModels('codex');
         void codexAppServerManager.recycle();
@@ -4253,6 +4263,13 @@ ipcMain.handle('providers:logout', async (_event, providerId) => {
     invalidateAgentModelsCache();
     getAgentModels({ fresh: true }).catch(() => {});
     sendToAllWindows('providers:authenticated', { providerId: 'antigravity' });
+  }
+  if (result.ok && providerId === 'grok') {
+    clearDiscoveredProviderModels('grok');
+    void grokSessionManager.disposeAll({ terminateBusy: true });
+    invalidateAgentModelsCache();
+    getAgentModels({ fresh: true }).catch(() => {});
+    sendToAllWindows('providers:authenticated', { providerId: 'grok' });
   }
   return result;
 });

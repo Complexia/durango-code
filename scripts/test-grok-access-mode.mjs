@@ -20,7 +20,10 @@ const {
   grokStatsFromPromptResult,
   grokStatsFromUsageUpdate,
   grokSubagentUpdatesCandidates,
+  normalizeGrokSlashCommands,
 } = await import('../src/main/grok-driver.js');
+const { createGrokSessionManager } = await import('../src/main/grok-session-manager.js');
+const { EventEmitter } = await import('node:events');
 const { commandForModel } = await import('../src/main/command-for-model.js');
 const { forkGrokSessionDir } = await import('../src/main/session-fork.js');
 
@@ -700,5 +703,240 @@ try {
   }
 }
 
-console.log('ok  Grok access modes, ACP HTTP MCP, resume/cancel/close, stats, and agent-host fork verified');
+// 12. Persistent Grok ACP sessions, config_option updates (reasoning_effort + fast),
+// slash command discovery, and idle/recycle/dispose teardown.
+{
+  const spawned = [];
+  const terminated = [];
+  const releasedMcps = [];
+
+  const makeMockGrokChild = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.received = [];
+    const emitLine = (obj) => child.stdout.emit('data', `${JSON.stringify(obj)}\n`);
+    let currentEffort = 'high';
+    let currentFast = 'false';
+    const currentConfigOptions = () => [
+      { id: 'model', category: 'model', type: 'select', currentValue: 'grok-4.7', options: [] },
+      { id: 'reasoning_effort', category: 'thought_level', type: 'select', currentValue: currentEffort, options: [] },
+      { id: 'fast', type: 'select', currentValue: currentFast, options: [] },
+    ];
+    child.stdin = {
+      write(raw) {
+        const msg = JSON.parse(raw);
+        child.received.push(msg);
+        queueMicrotask(() => {
+          if (msg.method === 'initialize') {
+            emitLine({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: {
+                  loadSession: true,
+                  mcpCapabilities: { http: true },
+                  sessionCapabilities: { resume: {}, close: {} },
+                  promptCapabilities: { image: true, embeddedContext: true },
+                },
+                _meta: {
+                  availableCommands: [
+                    { name: 'compact', description: 'Compress history', input: null },
+                    { name: 'always-approve', description: 'Toggle auto-approve', input: { hint: 'on|off' } },
+                  ],
+                },
+              },
+            });
+            return;
+          }
+          if (msg.method === 'session/new') {
+            emitLine({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 'warm-sess-1',
+                configOptions: currentConfigOptions(),
+                models: { currentModelId: 'grok-4.7' },
+              },
+            });
+            return;
+          }
+          if (msg.method === 'session/set_config_option') {
+            if (msg.params?.configId === 'reasoning_effort') currentEffort = msg.params.value;
+            if (msg.params?.configId === 'fast') currentFast = msg.params.value;
+            emitLine({ jsonrpc: '2.0', id: msg.id, result: { configOptions: currentConfigOptions() } });
+            return;
+          }
+          if (msg.method === 'session/prompt') {
+            emitLine({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${currentEffort}:${currentFast}` } } },
+            });
+            emitLine({ jsonrpc: '2.0', id: msg.id, result: {} });
+            return;
+          }
+          if (msg.method === 'session/close') {
+            emitLine({ jsonrpc: '2.0', id: msg.id, result: {} });
+          }
+        });
+      },
+    };
+    return child;
+  };
+
+  const manager = createGrokSessionManager({
+    spawnProcess: () => {
+      const c = makeMockGrokChild();
+      spawned.push(c);
+      return c;
+    },
+    terminateProcess: async (child) => {
+      terminated.push(child);
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('close', 0);
+    },
+    trackShutdown: () => {},
+    idleTimeoutMs: 60_000,
+    maxIdleSessions: 2,
+    sessionCloseTimeoutMs: 500,
+  });
+
+  const rebinds = [];
+  const createMcp = async () => {
+    const token = `tok-${spawned.length + 1}`;
+    return {
+      token,
+      rebindTurn(info) {
+        rebinds.push(info.runId);
+      },
+      release() {
+        releasedMcps.push(token);
+      },
+    };
+  };
+
+  // Turn 1: cold spawn -> initialize + session/new + prompt (high, standard).
+  const lease1 = await manager.acquire({
+    threadId: 'thread-warm',
+    cwd: '/tmp/ws',
+    accessMode: 'full-access',
+    commandArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', '--reasoning-effort', 'high', 'stdio'],
+    signatureArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', 'stdio'],
+    envKey: '["grok:grok-4.7"]',
+    mcpKey: 'mcp-1',
+    createMcp,
+  });
+  assert.equal(lease1.reused, false);
+  assert.equal(spawned.length, 1);
+  let turn1Text = '';
+  const advertisedSlash = [];
+  const driver1 = createGrokAcpDriver({
+    child: lease1.child,
+    cwd: '/tmp/ws',
+    model: { providerId: 'grok', slug: 'grok-4.7' },
+    reasoningEffort: 'high',
+    fast: false,
+    promptText: 'Turn 1',
+    accessMode: 'full-access',
+    sessionState: lease1.entry,
+    nextRequestId: lease1.nextRequestId,
+    callbacks: {
+      onSessionId() {},
+      onReasoning() {},
+      onText(chunk) { turn1Text += chunk; },
+      onActivity() {},
+      onSlashCommands(cmds) { advertisedSlash.push(cmds); },
+      onFatal(err) { throw new Error(err); },
+      onTurnEnd() {},
+    },
+  });
+  lease1.attachHandlers({ onMessage: (m) => driver1.handleMessage(m) });
+  await driver1.start();
+  driver1.dispose();
+  await lease1.release({ keepAlive: true });
+  assert.equal(turn1Text, 'ok:high:false');
+  assert.deepEqual(advertisedSlash[0], [
+    { name: 'compact', description: 'Compress history', argumentHint: '' },
+    { name: 'always-approve', description: 'Toggle auto-approve', argumentHint: 'on|off' },
+  ]);
+
+  // Turn 2: effort changed to xhigh + Fast enabled -> reuses SAME warm process,
+  // skips initialize and session/new, and calls session/set_config_option.
+  const lease2 = await manager.acquire({
+    threadId: 'thread-warm',
+    cwd: '/tmp/ws',
+    accessMode: 'full-access',
+    commandArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', '--reasoning-effort', 'xhigh', 'stdio'],
+    signatureArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', 'stdio'],
+    envKey: '["grok:grok-4.7"]',
+    mcpKey: 'mcp-1',
+    resumeSessionId: 'warm-sess-1',
+    createMcp,
+    rebindMcp: (mcp) => mcp.rebindTurn({ runId: 'run-2' }),
+  });
+  assert.equal(lease2.reused, true, 'follow-up turn with effort/speed toggle should reuse warm Grok process');
+  assert.equal(spawned.length, 1, 'must not spawn a second process');
+  assert.deepEqual(rebinds, ['run-2']);
+  const reqCountBeforeTurn2 = spawned[0].received.length;
+  let turn2Text = '';
+  const driver2 = createGrokAcpDriver({
+    child: lease2.child,
+    cwd: '/tmp/ws',
+    model: { providerId: 'grok', slug: 'grok-4.7' },
+    reasoningEffort: 'xhigh',
+    fast: true,
+    promptText: 'Turn 2',
+    resumeSessionId: 'warm-sess-1',
+    accessMode: 'full-access',
+    sessionState: lease2.entry,
+    nextRequestId: lease2.nextRequestId,
+    callbacks: {
+      onSessionId() {},
+      onReasoning() {},
+      onText(chunk) { turn2Text += chunk; },
+      onActivity() {},
+      onFatal(err) { throw new Error(err); },
+      onTurnEnd() {},
+    },
+  });
+  lease2.attachHandlers({ onMessage: (m) => driver2.handleMessage(m) });
+  await driver2.start();
+  driver2.dispose();
+  await lease2.release({ keepAlive: true });
+  assert.equal(turn2Text, 'ok:xhigh:true');
+  const turn2Methods = spawned[0].received.slice(reqCountBeforeTurn2).map((m) => m.method);
+  assert.deepEqual(
+    turn2Methods,
+    ['session/set_config_option', 'session/set_config_option', 'session/prompt'],
+    'reused warm session should skip initialize/resume and only update changed config options before prompting'
+  );
+
+  // Disposing the thread sends session/close, terminates child, and releases MCP.
+  const disposedThread = await manager.disposeThread('thread-warm');
+  assert.equal(disposedThread, true);
+  assert.ok(spawned[0].received.some((m) => m.method === 'session/close' && m.params?.sessionId === 'warm-sess-1'));
+  assert.equal(terminated.length, 1);
+  assert.equal(releasedMcps.length, 1);
+  assert.equal(manager.snapshot().total, 0);
+
+  assert.deepEqual(
+    normalizeGrokSlashCommands([
+      { name: '/compact', description: 'Compact', input: null },
+      { name: 'compact', description: 'Duplicate ignored' },
+      { name: 'feedback', description: 'Send feedback', input: { hint: 'text' } },
+    ]),
+    [
+      { name: 'compact', description: 'Compact', argumentHint: '' },
+      { name: 'feedback', description: 'Send feedback', argumentHint: 'text' },
+    ]
+  );
+}
+
+console.log('ok  Grok access modes, ACP HTTP MCP, persistent sessions, Speed, slash commands, resume/cancel/close, stats, and agent-host fork verified');
 app.quit();

@@ -16,6 +16,42 @@ import { createWorkspaceBoundary } from './workspace-boundary.js';
 export const GROK_CANCEL_WAIT_MS = 1500;
 export const GROK_CLOSE_TIMEOUT_MS = 1500;
 
+export const GROK_FALLBACK_SLASH_COMMANDS = Object.freeze([
+  { name: 'always-approve', description: 'Toggle always-approve mode (skip all permission prompts)', argumentHint: 'on|off' },
+  { name: 'compact', description: 'Compress conversation history to save context window', argumentHint: '' },
+  { name: 'context', description: 'Show context window usage and session stats', argumentHint: '' },
+  { name: 'dream', description: 'Run memory consolidation (merge new notes into organized topics)', argumentHint: '' },
+  { name: 'feedback', description: 'Send feedback about the current session', argumentHint: '<feedback text>' },
+  { name: 'flush', description: 'Flush conversation memory to disk now', argumentHint: '' },
+  { name: 'memory', description: 'Browse, view, and manage your memories', argumentHint: '' },
+  { name: 'session-info', description: 'Show session details (model, turns, context usage)', argumentHint: '' },
+]);
+
+export const normalizeGrokSlashCommands = (rawList) => {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawName = typeof entry.name === 'string' ? entry.name.trim().replace(/^\/+/, '') : '';
+    if (!rawName || seen.has(rawName)) continue;
+    seen.add(rawName);
+    const description = typeof entry.description === 'string' ? entry.description.trim() : '';
+    const rawHint =
+      typeof entry.argumentHint === 'string'
+        ? entry.argumentHint
+        : typeof entry.input?.hint === 'string'
+          ? entry.input.hint
+          : '';
+    out.push({
+      name: rawName,
+      description,
+      argumentHint: rawHint.trim(),
+    });
+  }
+  return out;
+};
+
 export const grokRunDrivers = new Map();
 
 export const cancelGrokRun = async (runId) => {
@@ -276,9 +312,14 @@ const extractOrionMcpToolName = (rawName) => {
   return null;
 };
 
+const GROK_EFFORT_CONFIG_IDS = ['reasoning_effort', 'effort', 'reasoning'];
+
 export const createGrokAcpDriver = ({
   child,
   cwd,
+  model = null,
+  reasoningEffort = null,
+  fast = null,
   promptText,
   attachments = [],
   validatedImages = null,
@@ -287,11 +328,15 @@ export const createGrokAcpDriver = ({
   accessMode,
   mcpServers = [],
   httpMcpServers = [],
+  sessionState = null,
+  nextRequestId: nextRequestIdFn = null,
   cancelTimeoutMs = GROK_CANCEL_WAIT_MS,
   closeTimeoutMs = GROK_CLOSE_TIMEOUT_MS,
   callbacks,
 }) => {
-  let nextRequestId = 1;
+  let localNextRequestId = 1;
+  const allocateRequestId =
+    typeof nextRequestIdFn === 'function' ? () => nextRequestIdFn() : () => localNextRequestId++;
   const pendingRequests = new Map();
   const toolCalls = new Map();
   const toolIndexToCallId = new Map();
@@ -302,8 +347,9 @@ export const createGrokAcpDriver = ({
   let textSeen = false;
   let pendingTextBreak = false;
   let turnActive = false;
-  let activeSessionId = null;
-  let agentCapabilities = {};
+  let activeSessionId = sessionState?.sessionId ?? null;
+  let agentCapabilities = sessionState?.initialized?.agentCapabilities ?? {};
+  let configOptions = Array.isArray(sessionState?.configOptions) ? sessionState.configOptions : null;
   let sessionClosed = false;
   let cancelling = false;
   let cancelResolve = null;
@@ -317,7 +363,7 @@ export const createGrokAcpDriver = ({
 
   const request = (method, params) =>
     new Promise((resolve) => {
-      const id = nextRequestId++;
+      const id = allocateRequestId();
       pendingRequests.set(id, resolve);
       write({ jsonrpc: '2.0', id, method, params });
     });
@@ -699,7 +745,7 @@ export const createGrokAcpDriver = ({
 
   const requestBounded = (method, params, timeoutMs) =>
     new Promise((resolve) => {
-      const id = nextRequestId++;
+      const id = allocateRequestId();
       let timer = null;
       const settle = (value) => {
         if (timer) {
@@ -778,24 +824,137 @@ export const createGrokAcpDriver = ({
     return Array.isArray(mcpServers) ? mcpServers : [];
   };
 
+  const syncSessionOptionsFromResult = (result) => {
+    if (!result || typeof result !== 'object') return;
+    if (Array.isArray(result.configOptions)) {
+      configOptions = result.configOptions;
+      if (sessionState) sessionState.configOptions = configOptions;
+      const modelOpt = configOptions.find((opt) => opt?.id === 'model');
+      if (sessionState && typeof modelOpt?.currentValue === 'string') {
+        sessionState.modelId = modelOpt.currentValue;
+      }
+      const effortOpt = configOptions.find((opt) => GROK_EFFORT_CONFIG_IDS.includes(opt?.id));
+      if (sessionState && typeof effortOpt?.currentValue === 'string') {
+        sessionState.reasoningEffort = effortOpt.currentValue;
+      }
+      const fastOpt = configOptions.find((opt) => opt?.id === 'fast');
+      if (sessionState && typeof fastOpt?.currentValue === 'string') {
+        sessionState.fast = fastOpt.currentValue === 'true';
+      }
+    }
+    const currentModelId =
+      result.models?.currentModelId ?? result._meta?.modelState?.currentModelId;
+    if (sessionState && typeof currentModelId === 'string' && currentModelId) {
+      sessionState.modelId = currentModelId;
+    }
+  };
+
+  const applySessionSettings = async (sessionId, reusedSession) => {
+    const wantedModelSlug = typeof model?.slug === 'string' && model.slug ? model.slug : null;
+    if (wantedModelSlug && (reusedSession ? sessionState?.modelId !== wantedModelSlug : sessionState?.modelId && sessionState.modelId !== wantedModelSlug)) {
+      const setModelRes = await request('session/set_model', {
+        sessionId,
+        modelId: wantedModelSlug,
+      });
+      if (disposed || cancelling) return;
+      if (!setModelRes.error) {
+        syncSessionOptionsFromResult(setModelRes.result);
+        if (sessionState) sessionState.modelId = wantedModelSlug;
+      }
+    }
+
+    if (typeof reasoningEffort === 'string' && reasoningEffort) {
+      const effortOpt = Array.isArray(configOptions)
+        ? configOptions.find((opt) => GROK_EFFORT_CONFIG_IDS.includes(opt?.id))
+        : null;
+      const currentEffort = effortOpt?.currentValue ?? sessionState?.reasoningEffort ?? null;
+      const shouldSetEffort = effortOpt
+        ? effortOpt.currentValue !== reasoningEffort
+        : reusedSession && currentEffort !== reasoningEffort;
+      if (shouldSetEffort) {
+        const configId = effortOpt?.id ?? 'reasoning_effort';
+        const res = await request('session/set_config_option', {
+          sessionId,
+          configId,
+          value: reasoningEffort,
+        });
+        if (disposed || cancelling) return;
+        if (!res.error) {
+          syncSessionOptionsFromResult(res.result);
+          if (sessionState) sessionState.reasoningEffort = reasoningEffort;
+        }
+      }
+    }
+
+    if (typeof fast === 'boolean') {
+      const wantedFastStr = fast ? 'true' : 'false';
+      const fastOpt = Array.isArray(configOptions)
+        ? configOptions.find((opt) => opt?.id === 'fast')
+        : null;
+      const shouldSetFast = fastOpt
+        ? fastOpt.currentValue !== wantedFastStr
+        : fast === true || (reusedSession && sessionState?.fast !== fast);
+      if (shouldSetFast) {
+        const res = await request('session/set_config_option', {
+          sessionId,
+          configId: 'fast',
+          value: wantedFastStr,
+        });
+        if (disposed || cancelling) return;
+        if (!res.error) {
+          syncSessionOptionsFromResult(res.result);
+          if (sessionState) sessionState.fast = fast;
+        }
+      }
+    }
+  };
+
   const start = async () => {
-    const init = await request('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-    });
-    if (disposed || cancelling) return;
-    if (init.error) return fail(init.error);
-    agentCapabilities =
-      init.result?.agentCapabilities && typeof init.result.agentCapabilities === 'object'
-        ? init.result.agentCapabilities
-        : {};
+    const reusedInit = Boolean(sessionState?.initialized);
+    if (!reusedInit) {
+      const init = await request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+      });
+      if (disposed || cancelling) return;
+      if (init.error) return fail(init.error);
+      agentCapabilities =
+        init.result?.agentCapabilities && typeof init.result.agentCapabilities === 'object'
+          ? init.result.agentCapabilities
+          : {};
+      const advertisedCommands = normalizeGrokSlashCommands(init.result?._meta?.availableCommands);
+      if (sessionState) {
+        sessionState.initialized = {
+          agentCapabilities,
+          availableCommands: advertisedCommands,
+        };
+      }
+      if (advertisedCommands.length > 0) {
+        callbacks.onSlashCommands?.(advertisedCommands);
+      }
+    } else {
+      agentCapabilities = sessionState.initialized.agentCapabilities ?? {};
+      if (Array.isArray(sessionState.initialized.availableCommands) && sessionState.initialized.availableCommands.length > 0) {
+        callbacks.onSlashCommands?.(sessionState.initialized.availableCommands);
+      }
+    }
+
     const rawPromptCaps = agentCapabilities.promptCapabilities;
     const promptCapabilities =
       rawPromptCaps && typeof rawPromptCaps === 'object' ? rawPromptCaps : { image: true };
     const activeMcpServers = chooseMcpServers();
 
     let sessionId = null;
-    if (resumeSessionId) {
+    let reusedSession = false;
+    if (
+      sessionState?.sessionId &&
+      (!resumeSessionId || sessionState.sessionId === resumeSessionId)
+    ) {
+      sessionId = sessionState.sessionId;
+      reusedSession = true;
+    }
+
+    if (!sessionId && resumeSessionId) {
       if (agentCapabilities.sessionCapabilities?.resume) {
         const resumed = await request('session/resume', {
           sessionId: resumeSessionId,
@@ -803,7 +962,10 @@ export const createGrokAcpDriver = ({
           mcpServers: activeMcpServers,
         });
         if (disposed || cancelling) return;
-        if (!resumed.error) sessionId = resumeSessionId;
+        if (!resumed.error) {
+          sessionId = resumeSessionId;
+          syncSessionOptionsFromResult(resumed.result);
+        }
       }
       if (!sessionId && agentCapabilities.loadSession !== false) {
         replayingSession = true;
@@ -814,7 +976,10 @@ export const createGrokAcpDriver = ({
         });
         replayingSession = false;
         if (disposed || cancelling) return;
-        if (!loaded.error) sessionId = resumeSessionId;
+        if (!loaded.error) {
+          sessionId = resumeSessionId;
+          syncSessionOptionsFromResult(loaded.result);
+        }
       }
       if (!sessionId) callbacks.onResumeFallback?.();
     }
@@ -825,8 +990,10 @@ export const createGrokAcpDriver = ({
         return fail(created.error ?? 'Grok agent did not return a session id.');
       }
       sessionId = created.result.sessionId;
+      syncSessionOptionsFromResult(created.result);
     }
     activeSessionId = sessionId;
+    if (sessionState) sessionState.sessionId = sessionId;
     callbacks.onSessionId(sessionId);
 
     // Grok's plan mode is an interactive implementation-planning workflow:
@@ -835,13 +1002,17 @@ export const createGrokAcpDriver = ({
     // above enforce the tool policy instead.
     // Full access is covered by --always-approve at spawn.
     const sessionModeId = grokSessionModeForAccessMode(accessMode);
-    if (sessionModeId) {
+    if (sessionModeId && (!reusedSession || sessionState?.modeId !== sessionModeId)) {
       await request('session/set_mode', {
         sessionId,
         modeId: sessionModeId,
       });
       if (disposed || cancelling) return;
+      if (sessionState) sessionState.modeId = sessionModeId;
     }
+
+    await applySessionSettings(sessionId, reusedSession);
+    if (disposed || cancelling) return;
 
     let prompt;
     try {
@@ -927,6 +1098,18 @@ export const createGrokAcpDriver = ({
     if (kind === 'usage_update') {
       const stats = grokStatsFromUsageUpdate(update);
       if (stats) callbacks.onStats?.(stats);
+      return;
+    }
+    if (kind === 'available_commands_update') {
+      const commands = normalizeGrokSlashCommands(update.availableCommands);
+      if (commands.length > 0) {
+        if (sessionState?.initialized) sessionState.initialized.availableCommands = commands;
+        callbacks.onSlashCommands?.(commands);
+      }
+      return;
+    }
+    if (kind === 'config_option_update') {
+      syncSessionOptionsFromResult(update);
       return;
     }
     // Subagent lifecycle (_x.ai notifications): handled by the run's
