@@ -40,7 +40,7 @@ module.exports = {
     // Unpack native/external runtime modules outside app.asar: node-pty ships
     // both a .node addon and a spawn-helper binary, and the bundled
     // durango-code CLI runs in a separate Electron-as-Node process.
-    asar: { unpack: '**/node_modules/{node-pty,durango-code}/**' },
+    asar: { unpack: '**/node_modules/{node-pty,durango-code,transcribe-cpp,koffi,@koromix,@transcribe-cpp}/**' },
     icon: path.join(__dirname, 'assets', 'icon'),
     tmpdir: packagerTmpdir,
     ...(isLinuxBuild ? { executableName: linuxExecutableName } : {}),
@@ -64,7 +64,7 @@ module.exports = {
       NSAppleEventsUsageDescription:
         'Durango Code uses Apple Events so agents can control Mac apps on your behalf.',
       NSMicrophoneUsageDescription:
-        'Companion can transcribe your voice on this Mac when you include the microphone.',
+        'Durango Code uses your microphone for dictation and Companion when you start recording.',
       NSAudioCaptureUsageDescription:
         'Companion can transcribe meeting audio on this Mac when you start listening.',
       NSSpeechRecognitionUsageDescription:
@@ -111,6 +111,22 @@ module.exports = {
     // it (along with node-pty's build-only files) once rebuild finishes.
     packageAfterCopy: async (_forgeConfig, buildPath, _electronVersion, platform, arch) => {
       const fs = require('node:fs');
+      // Keep the speech worker and its native libraries together outside the
+      // archive. The model itself is downloaded only on explicit selection.
+      const speechPlatform = {
+        'darwin-arm64': 'darwin-arm64-metal', 'darwin-x64': 'darwin-x64-cpu',
+        'linux-arm64': 'linux-arm64-cpu-vulkan', 'linux-x64': 'linux-x64-cpu-vulkan',
+        'win32-x64': 'win32-x64-cpu-vulkan',
+      }[platform + '-' + arch];
+      if (speechPlatform) {
+        const packages = ['transcribe-cpp', 'koffi', '@koromix/koffi-' + platform + '-' + arch, '@transcribe-cpp/' + speechPlatform];
+        for (const pkg of packages) {
+          fs.cpSync(path.join(__dirname, 'node_modules', pkg), path.join(buildPath, 'node_modules', pkg),
+            { recursive: true, dereference: true });
+        }
+        fs.copyFileSync(path.join(__dirname, 'src', 'dictation-worker.cjs'),
+          path.join(buildPath, 'node_modules', 'transcribe-cpp', 'dictation-worker.cjs'));
+      }
       // Vite bundles the Agent SDK's JavaScript. Its Claude Code executable
       // (over 300 MB) stays out: the app downloads it only for people without
       // a recent one of their own (src/main/claude-runtime.js).

@@ -458,6 +458,12 @@ export const IPC_CHANNELS = {
     openDeployLog: 'durango:openDeployLog',
     focusThread: 'durango:focusThread',
   },
+  dictation: {
+    available: 'dictation:available',
+    start: 'dictation:start',
+    end: 'dictation:end',
+    update: 'dictation:update',
+  },
   companion: {
     status: 'companion:status',
     getStatus: 'companion:getStatus',

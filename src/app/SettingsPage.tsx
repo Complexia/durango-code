@@ -1,3 +1,4 @@
+import { DictationSettings } from './VoiceDictation';
 import React from 'react';
 import '../styles/settings.css';
 import { keepThemeStylesLastInHead } from './themes/ThemeLayer';
@@ -214,7 +215,7 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
         label: 'General',
         Icon: Settings,
         keywords: [
-          'notifications', 'queue', 'steer', 'follow-up',
+          'dictation', 'voice', 'microphone', 'speech', 'cohere', 'notifications', 'queue', 'steer', 'follow-up',
           'sound',
           'text generation',
           'titles',
@@ -1295,6 +1296,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 </div>
               </div>
 
+              <DictationSettings />
               <div className="settings-group-label">Follow-ups</div>
               <div className="settings-group">
                 <div className="setting-row">

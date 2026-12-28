@@ -751,6 +751,24 @@ export const createDurangoClient = ({
   };
 
   return {
+    async prepareDictation(signal) {
+      const account = accountKeyOf(await readSession());
+      if (!account) throw notSignedIn();
+      const result = await request('POST', '/audio/transcriptions', {
+        query: { dictation: 'check' }, account, signal, pinAccount: true,
+      });
+      if (!result.ok || !result.account) throw new Error('Dictation unavailable.');
+      return { account, workspace: result.account };
+    },
+    async transcribeDictation({ account, workspace }, pcm, signal) {
+      const result = await request('POST', '/audio/transcriptions', {
+        query: { dictation: 'record' }, account, signal, pinAccount: true, timeout: 130000,
+        headers: { 'x-durango-account': workspace, 'content-type': 'application/octet-stream' },
+        form: new Uint8Array(pcm),
+      });
+      if (!result.ok || typeof result.text !== 'string') throw new Error('Dictation unavailable.');
+      return result.text;
+    },
     /** Durango origin for links (chats, notes); never mints a key. */
     baseUrl,
     // --- Dispatch: agents started from Durango Chat (contracts §7) -----------

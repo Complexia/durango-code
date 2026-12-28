@@ -1411,3 +1411,47 @@
 .send-button:active:not(:disabled) {
   transform: translateY(0) scale(0.96);
 }
+
+.dictation-trigger, .dictation-status button, .dictation-option {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.dictation-cloud { position: absolute; right: 0; top: 3px; color: var(--accent); background: var(--bg-raised); }
+.dictation-trigger {
+  position: relative;
+  flex: none;
+  width: 28px;
+  height: 32px;
+  border-radius: var(--radius-md);
+}
+.dictation-trigger:hover, .dictation-trigger[aria-pressed="true"], .dictation-option:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.dictation-status, .dictation-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 10;
+  max-width: 100%;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.dictation-status { display: flex; align-items: center; gap: 10px; }
+.dictation-status b { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--accent); }
+.dictation-status span { max-height: 5em; overflow: auto; overflow-wrap: anywhere; }
+.dictation-menu { width: 340px; max-height: 50vh; overflow: auto; }
+.dictation-option { width: 100%; text-align: left; gap: 12px; padding: 12px; font-size: 13px; }
+.dictation-option span { flex: 1; }
+.dictation-option[aria-pressed="true"] { color: var(--accent); }
+.dictation-option small { display: block; font-size: 12px; color: var(--text-secondary); margin-top: 3px; }

@@ -157,6 +157,7 @@
     "test:root-file-drop": "bun scripts/test-root-file-drop.tsx",
     "test:heic-attachments": "node scripts/run-electron-test.mjs scripts/test-heic-attachments.mjs",
     "test:snapshot": "node --no-warnings scripts/test-snapshot.mjs",
+    "test:dictation": "bun scripts/test-dictation.ts",
     "test:companion": "bun scripts/test-companion.ts",
     "test:chat-inference": "node --no-warnings scripts/test-chat-inference-worker.mjs",
     "test:computer-use": "node --no-warnings scripts/test-computer-use.mjs",
@@ -248,6 +249,7 @@
     "remark-gfm": "^4.0.1",
     "shiki": "^4.6.1",
     "sonner": "^2.0.8",
+    "transcribe-cpp": "0.6.0",
     "undici": "^7.30.5",
     "zod": "^4.6.7",
     "zustand": "^5.1.0"

@@ -542,6 +542,12 @@ const orionApi: OrionBridgeApi = {
   onDurangoDeployWatcherState: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.deployWatcherState, callback),
   onDurangoFocusThread: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.focusThread, callback),
 
+  dictation: {
+    available: () => ipcRenderer.invoke(IPC_CHANNELS.dictation.available),
+    start: (id, engine) => ipcRenderer.invoke(IPC_CHANNELS.dictation.start, id, engine),
+    end: (id, discard, pcm) => ipcRenderer.invoke(IPC_CHANNELS.dictation.end, id, discard, pcm),
+    onUpdate: callback => subscribe(IPC_CHANNELS.dictation.update, callback),
+  },
   // Only the separate, sandboxed Companion panel gets session access.
   companion: {
     status: () => ipcRenderer.invoke(IPC_CHANNELS.companion.getStatus),

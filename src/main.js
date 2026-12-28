@@ -146,6 +146,7 @@ import { disposeSnapShot, registerSnapShotIpc, resolveSnapShotHelper, startSnapS
 import { createComputerManager, setComputerManager } from './main/computer-tools.js';
 import { createHelperClient } from './main/computer/helper-client.js';
 import { createComputerHud } from './main/computer/hud.js';
+import { registerDictation } from './main/dictation.js';
 import { registerCompanion } from './main/companion/window.js';
 import { createHydrationPreload, createLazyTask, createStartupGate } from './main/startup-gate.js';
 import { normalizeDesktopControlSettings } from './main/computer/policy.js';
@@ -685,7 +686,7 @@ const readAccountSession = async () => {
 };
 
 const writeAccountSession = async (session) => {
-  if (inMemoryAccountSession?.user?.id !== session?.user?.id) companion.reset();
+  if (inMemoryAccountSession?.user?.id !== session?.user?.id) { companion.reset(); cancelDictation(); }
   inMemoryAccountSession = session;
 
   // In packaged builds, never persist account tokens without OS-backed
@@ -923,6 +924,7 @@ const durangoIpcError = (error) => ({
 
 const clearAccountSession = async ({ preserveRepository = false } = {}) => {
   companion.reset();
+  cancelDictation();
   const repositoryClear = preserveRepository ? Promise.resolve() : repositoryCredentials.clear({ revokeRemote: true });
   // The Durango key follows the repository credential: an expired session
   // keeps it (it is unusable while signed out and is revoked with the next
@@ -3793,6 +3795,11 @@ ipcMain.handle('computerUse:openChromeDebugSetup', async () => {
 // SnapShot (Settings → Computer Use → SnapShot): a capture taken while no
 // window is open opens one; never while the app is quitting.
 registerSnapShotIpc({ createWindow: () => (appShutdownRequested ? null : createWindow()) });
+const cancelDictation = registerDictation({
+  isMain: (event) => mainWindowWebContentsIds.has(event.sender.id) && event.senderFrame === event.sender.mainFrame,
+  resolveHelper: resolveSnapShotHelper,
+  client: durangoClient,
+});
 const companion = registerCompanion({
   openPrivacySettings,
   isMain: (event) => mainWindowWebContentsIds.has(event.sender.id) && event.senderFrame === event.sender.mainFrame,

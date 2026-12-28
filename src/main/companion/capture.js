@@ -3,6 +3,7 @@ import readline from 'node:readline';
 
 // No implicit fallback to the entire display if a window goes away.
 export const captureArguments = ({ source, settings, excludeId }) => {
+  if (settings.dictation) return ['companion', '--mic', '--dictation'];
   const match = /^(window|display):(\d+)$/.exec(source.id);
   if (!match || match[1] !== source.kind || !Number(match[2])) throw new Error('Invalid capture source.');
   const id = match[2];
@@ -88,6 +89,9 @@ export const startMacCapture = async (
     if (data?.event) send(data);
   });
   return {
+    finish: () => {
+      if (!closed && settings.dictation) child.stdin.write('{"cmd":"finish"}\n');
+    },
     snapshot: () => {
       if (!settings.screen || closed || signal.aborted || child.exitCode !== null || child.signalCode != null) {
         return Promise.resolve(undefined);

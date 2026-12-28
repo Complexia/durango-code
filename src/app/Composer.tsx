@@ -1,3 +1,4 @@
+import { Dictation } from './VoiceDictation';
 import { useSteerByDefault } from './followUpBehavior';
 import React, {
   useCallback,
@@ -244,7 +245,8 @@ export const Composer = React.memo(function Composer({
   const starting = draft.starting.has(threadId);
   // A thread on another machine: its files start on their way there as soon
   // as they are attached, so sending doesn't wait for a large one.
-  const remoteMachineId = threads.find((thread) => thread.id === threadId)?.remote?.machineId ?? null;
+  const currentThread = threads.find((thread) => thread.id === threadId);
+  const remoteMachineId = currentThread?.remote?.machineId ?? null;
   const preparedUploadsRef = React.useRef(new Map<string, string>()); // `${threadId}\n${path}` -> machine id
   React.useEffect(() => {
     const prepared = preparedUploadsRef.current;
@@ -1609,6 +1611,9 @@ export const Composer = React.memo(function Composer({
       <div className={controlsClassName} ref={controlsRef}>
         {children}
         <ThemeSlot name="composer-toolbar" />
+        {!isNativeSubagentThread && !workspaceUnavailable && !starting && (
+          <Dictation controller={controller} setText={setLocalText} projectName={projects.find(project => project.id === currentThread?.projectId)?.name} />
+        )}
         {isSending ? (
           <>
             {hasDraftContent && (

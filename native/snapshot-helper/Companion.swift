@@ -24,6 +24,7 @@ private final class CompanionStream: NSObject, SCStreamOutput, SCStreamDelegate 
   private let context = CIContext(options: [.cacheIntermediates: false])
   private let videoQueue = DispatchQueue(label: "companion.screen", qos: .utility)
   private var stream: SCStream?
+  var finishDictation: (() async throws -> Void)?
   private var micEngine: AVAudioEngine?
   private var latestImage: CGImage?
   private var lastOcrAt: CFAbsoluteTime = 0
@@ -60,7 +61,7 @@ private final class CompanionStream: NSObject, SCStreamOutput, SCStreamDelegate 
       if mic && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
         companionFailure("Allow microphone access for Durango Code.", permission: "microphone")
       }
-      let locale = try await CompanionSpeech.prepare()
+      let locale = try await CompanionSpeech.prepare(dictation: args.has("dictation"))
       if audio { meeting = try await CompanionSpeech.start("system", locale: locale).receive }
       if mic {
         let speech = try await CompanionSpeech.start("mic", locale: locale)
@@ -74,6 +75,14 @@ private final class CompanionStream: NSObject, SCStreamOutput, SCStreamDelegate 
             companionFailure("No microphone is available.")
           }
           input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in speech.append(buffer) }
+          if args.has("dictation") {
+            finishDictation = {
+              input.removeTap(onBus: 0)
+              engine.stop()
+              try await speech.finish()
+              emit(["event": "finished"])
+            }
+          }
           try engine.start()
           emit(["event": "ready"])
           return
@@ -203,17 +212,25 @@ final class CompanionSpeech {
     self.detectPauses = detectPauses
   }
 
-  static func prepare() async throws -> Locale {
+  private var results: Task<Void, Never>?
+
+  func finish() async throws {
+    inputs.continuation.finish()
+    try await analyzer.finalizeAndFinishThroughEndOfInput()
+    await results?.value
+  }
+
+  static func prepare(dictation: Bool = false) async throws -> Locale {
     guard SpeechTranscriber.isAvailable else {
-      companionFailure("On-device transcription is unavailable on this Mac. Try screen only.")
+      companionFailure("On-device transcription is unavailable on this Mac.")
     }
-    let preferred = Locale.current.language.languageCode?.identifier == "en" ? Locale.current : Locale(identifier: "en-US")
+    let preferred = dictation || Locale.current.language.languageCode?.identifier == "en" ? Locale.current : Locale(identifier: "en-US")
     guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: preferred) else {
-      companionFailure("English transcription is unavailable on this Mac.")
+      companionFailure("Transcription is unavailable for this language on this Mac.")
     }
     let module = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
     if let install = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
-      emit(["event": "preparing", "message": "Downloading Apple’s English speech model…"])
+      emit(["event": "preparing", "message": "Downloading Apple’s speech model…"])
       try await install.downloadAndInstall()
     }
     return locale
@@ -227,7 +244,7 @@ final class CompanionSpeech {
     }
     let input = CompanionSpeech(format: format, analyzer: analyzer, detectPauses: source == "system")
     try await analyzer.prepareToAnalyze(in: format)
-    Task {
+    input.results = Task {
       do {
         for try await result in module.results {
           emit(["event": "speech", "source": source, "text": String(result.text.characters),
@@ -360,7 +377,16 @@ func runCompanion(_ args: Arguments) -> Never {
         let lineData = stdinBuffer.subdata(in: stdinBuffer.startIndex..<newline)
         stdinBuffer.removeSubrange(stdinBuffer.startIndex...newline)
         guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-              (obj["cmd"] as? String) == "snapshot",
+              let cmd = obj["cmd"] as? String else { continue }
+        if cmd == "finish", let finish = capture.finishDictation {
+          capture.finishDictation = nil
+          Task {
+            do { try await finish() }
+            catch { companionFailure("Could not finish dictation.") }
+          }
+          continue
+        }
+        guard cmd == "snapshot",
               let id = intValue(obj["id"]) else { continue }
         capture.requestSnapshot(id: id)
       }

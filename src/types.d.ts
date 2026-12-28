@@ -3821,6 +3821,12 @@ type OrionCodexBrowserIntegrationStatus = {
       ) => Promise<OrionWorkspaceSyncStatus>;
       workspaceSyncNow: () => Promise<OrionWorkspaceSyncStatus>;
       onWorkspaceSyncState: (cb: (state: OrionWorkspaceSyncStatus) => void) => () => void;
+      dictation: {
+        available: () => Promise<{ apple: boolean; nano: boolean; downloaded: boolean }>;
+        start: (id: string, engine: 'apple' | 'nano' | 'cloud') => Promise<boolean>;
+        end: (id: string, discard: boolean, pcm?: ArrayBuffer) => Promise<void>;
+        onUpdate: (callback: (data: { id: string; phase: 'preparing' | 'recording' | 'partial' | 'done' | 'error'; text?: string }) => void) => () => void;
+      };
       companion: {
         status: () => Promise<import('./shared/companion').CompanionStatus>;
         setVisible: (visible: boolean) => Promise<import('./shared/companion').CompanionStatus>;
