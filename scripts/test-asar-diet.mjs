@@ -126,8 +126,8 @@ for (const lang of mappedLanguages) {
   assert.ok(keyPattern.test(monacoSource), `MonacoEditor.tsx missing lazy loader for language "${lang}"`);
 }
 
-// 4. Heavy main-process externals (undici, @modelcontextprotocol/sdk) stay lazy
-//    so they do not inflate the boot-critical main bundle.
+// 4. Heavy main-process externals & non-boot subsystems stay lazy so they do
+//    not inflate the boot-critical main bundle.
 for (const rel of [
   'src/main/orion-mcps.js',
   'src/main/mcp-on-demand.js',
@@ -142,6 +142,23 @@ for (const rel of [
     false,
     `${rel} must lazily import undici / @modelcontextprotocol/sdk / ui-themes-builtin`,
   );
+}
+
+for (const [rel, pattern, label] of [
+  ['src/main/durango-realtime.js', /^\s*import\s+[^;]*from\s+['"]andromedus-sdk['"]/m, 'andromedus-sdk'],
+  ['src/main/remote/host-linked-files.js', /^\s*import\s+[^;]*from\s+['"]mdast-util-from-markdown['"]/m, 'mdast-util-from-markdown'],
+  ['src/main/mcp-bridge.js', /^\s*import\s+[^;]*from\s+['"]\.\.\/mcp-bridge-shim\.cjs(?:\?raw)?['"]/m, 'mcp-bridge-shim.cjs'],
+  ['src/main/theme-tools.js', /^\s*import\s+[^;]*from\s+['"]\.\/theme-(?:community|t3)\.js['"]/m, 'theme-community/theme-t3'],
+  ['src/main/browser/repl.js', /^\s*import\s+[^;]*from\s+['"]\.\/repl-worker\.cjs['"]/m, 'browser/repl-worker.cjs'],
+  ['src/main/computer/repl.js', /^\s*import\s+[^;]*from\s+['"]\.\/repl-worker\.cjs['"]/m, 'computer/repl-worker.cjs'],
+  [
+    'src/main.js',
+    /^\s*import\s+[^;]*from\s+['"]\.\/(?:main\/(?:session-import|chatgpt-session-import|usage-stats|usage-pricing|theme-community|theme-t3|browser\/manager|browser\/chrome-bridge)\.js|(?:chrome-native-host|main\/browser\/repl-worker|main\/computer\/repl-worker)\.cjs\?raw)['"]/m,
+    'non-boot main.js subsystems & raw worker shims',
+  ],
+]) {
+  const src = fs.readFileSync(path.join(codeRoot, rel), 'utf8');
+  assert.equal(pattern.test(src), false, `${rel} must lazily import ${label}`);
 }
 
 console.log(

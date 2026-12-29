@@ -32,7 +32,6 @@ import {
   checkToolPolicy,
   normalizeDesktopControlSettings,
 } from './policy.js';
-import replWorkerModule from './repl-worker.cjs';
 import { hasSecretRef, redactSecrets, resolveSecretRefs } from '../secret-requests.js';
 
 export const DEFAULT_REPL_TIMEOUT_MS = 30_000;
@@ -393,7 +392,9 @@ const buildWorkerEnv = () => {
 };
 
 const resolveWorkerScriptPath = async (explicitWorkerSource = null) => {
-  const sourceStr = typeof explicitWorkerSource === 'string' && explicitWorkerSource ? explicitWorkerSource : null;
+  const resolvedSource =
+    typeof explicitWorkerSource === 'function' ? await explicitWorkerSource() : explicitWorkerSource;
+  const sourceStr = typeof resolvedSource === 'string' && resolvedSource ? resolvedSource : null;
   const cacheKey = sourceStr ? `src:${crypto.createHash('sha256').update(sourceStr).digest('hex').slice(0, 16)}` : 'default';
   if (resolvedWorkerPaths.has(cacheKey)) return resolvedWorkerPaths.get(cacheKey);
   const pending = (async () => {
@@ -423,7 +424,11 @@ const resolveWorkerScriptPath = async (explicitWorkerSource = null) => {
     const baseDir = userDataDir || path.join(os.tmpdir(), 'durango-cua-worker');
     await fs.mkdir(baseDir, { recursive: true });
     const targetPath = path.join(baseDir, 'durango-cua-repl-worker.cjs');
-    const source = sourceStr ?? replWorkerModule.getWorkerSource();
+    let source = sourceStr;
+    if (!source) {
+      const mod = await import('./repl-worker.cjs');
+      source = (mod.default ?? mod).getWorkerSource();
+    }
     let existing = null;
     try {
       existing = await fs.readFile(targetPath, 'utf8');

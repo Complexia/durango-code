@@ -16,8 +16,6 @@ import {
   themeSummary,
 } from '../ui-themes.js';
 import { DurangoError } from './durango-client.js';
-import { browseCommunityThemes, installCommunityTheme, shareTheme, unshareTheme } from './theme-community.js';
-import { exportThemeToT3, importT3Theme, t3FileName } from './theme-t3.js';
 import { backdropVideoNote } from './video-probe.js';
 import {
   canUndoTheme,
@@ -43,6 +41,16 @@ import {
 // Theme tools on Durango Code's built-in `orion` MCP server: an agent restyles
 // Durango Code itself, live, from an ordinary thread ("make it look like a
 // synthwave sunset"). Like T3 Code's theme tools, plus: animated HTML scenes
+let communityThemesLoader = null;
+let t3ThemesLoader = null;
+export const setThemeExternalLoaders = ({ loadCommunityThemes = null, loadT3Themes = null } = {}) => {
+  communityThemesLoader = typeof loadCommunityThemes === 'function' ? loadCommunityThemes : null;
+  t3ThemesLoader = typeof loadT3Themes === 'function' ? loadT3Themes : null;
+};
+const loadCommunityThemesModule = () =>
+  communityThemesLoader ? communityThemesLoader() : import('./theme-community.js');
+const loadT3ThemesModule = () =>
+  t3ThemesLoader ? t3ThemesLoader() : import('./theme-t3.js');
 // behind and above the app that react to agent activity, backdrops generated
 // with Durango inference (generate_theme_media), and screenshots so the agent
 // can check its work instead of asking the user to.
@@ -999,6 +1007,7 @@ const manageAppThemes = async (args, context) => {
     case 'measure':
       return measureCost(args.seconds, context);
     case 'browse': {
+      const { browseCommunityThemes } = await loadCommunityThemesModule();
       const found = await browseCommunityThemes({ q: typeof args.query === 'string' ? args.query : undefined, limit: 20 });
       if (!found.length) return { ok: true, text: args.query ? `No community themes match "${args.query}".` : 'No community themes yet.' };
       return {
@@ -1011,6 +1020,7 @@ const manageAppThemes = async (args, context) => {
     }
     case 'install': {
       if (typeof args.link !== 'string' || !args.link.trim()) return fail('install needs link: a community theme link or slug (see browse).');
+      const { installCommunityTheme } = await loadCommunityThemesModule();
       const { theme, alreadyInstalled } = await installCommunityTheme(args.link);
       await card(theme, alreadyInstalled ? 'Applied' : 'Installed');
       return {
@@ -1026,6 +1036,7 @@ const manageAppThemes = async (args, context) => {
     case 'share': {
       if (context.accessMode === 'read-only') return fail('Sharing publishes the theme on durango.sh, so it is unavailable in Read only access mode.');
       const found = await findTheme(args.theme_id);
+      const { shareTheme } = await loadCommunityThemesModule();
       const { theme, shared } = await shareTheme(found.id, { listed: typeof args.listed === 'boolean' ? args.listed : undefined });
       return {
         ok: true,
@@ -1035,11 +1046,13 @@ const manageAppThemes = async (args, context) => {
     case 'unshare': {
       if (context.accessMode === 'read-only') return fail('Unsharing changes durango.sh, so it is unavailable in Read only access mode.');
       const found = await findTheme(args.theme_id);
+      const { unshareTheme } = await loadCommunityThemesModule();
       await unshareTheme(found.id);
       return { ok: true, text: `"${found.name}" is no longer shared; its link stops working. Copies people installed stay theirs.` };
     }
     case 'import_t3': {
       if (typeof args.link !== 'string' || !args.link.trim()) return fail('import_t3 needs link: a T3 Code theme file\'s absolute path, URL or JSON.');
+      const { importT3Theme } = await loadT3ThemesModule();
       const { theme } = await importT3Theme(args.link, { appearance: args.appearance });
       await card(theme, 'Imported from T3 Code');
       return {
@@ -1050,6 +1063,7 @@ const manageAppThemes = async (args, context) => {
     case 'export_t3': {
       if (context.accessMode === 'read-only') return fail('Exporting writes a file, so it is unavailable in Read only access mode.');
       const found = await findTheme(args.theme_id);
+      const { exportThemeToT3, t3FileName } = await loadT3ThemesModule();
       const target = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : path.join(os.homedir(), 'Downloads', t3FileName(found.name));
       const { filePath, notes } = await exportThemeToT3(found.id, target);
       return {

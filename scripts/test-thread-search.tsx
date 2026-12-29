@@ -43,8 +43,8 @@ globalThis.window = {
   clearTimeout,
 } as unknown as Window & typeof globalThis;
 
+const { SidebarSearchPanel } = await import('../src/app/SidebarSearchPanel');
 const {
-  SidebarSearchPanel,
   compareThreadSearchResults,
   getThreadSearchEntry,
   getThreadSearchExcerpt,

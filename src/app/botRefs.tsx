@@ -131,7 +131,22 @@ export const botRefTiming = {
   minRevalidateDelayMs: 5_000,
 };
 
+const ENTRIES_MAX = 512;
 const entries = new Map<string, Entry>();
+const setEntry = (key: string, entry: Entry) => {
+  if (entries.has(key)) entries.delete(key);
+  entries.set(key, entry);
+  if (entries.size <= ENTRIES_MAX) return;
+  for (const oldest of entries.keys()) {
+    if (entries.size <= ENTRIES_MAX) break;
+    if (!active.has(oldest)) entries.delete(oldest);
+  }
+  while (entries.size > ENTRIES_MAX) {
+    const next = entries.keys().next();
+    if (next.done) break;
+    entries.delete(next.value);
+  }
+};
 const queued = new Set<string>();
 const inFlight = new Set<string>();
 /** Refs asked for outright (requestBotRef), not by a link on screen. */
@@ -221,7 +236,7 @@ const flush = async () => {
       inFlight.delete(key);
       // A failed lookup keeps what was shown; an answer replaces it (a miss turns the chip back into text).
       const value = refs ? botRefFromAnswer(refs, kind, id) : (entries.get(key)?.value ?? null);
-      entries.set(key, { value, expiresAt: now + (refs && value ? botRefTiming.foundTtlMs : botRefTiming.missingTtlMs) });
+      setEntry(key, { value, expiresAt: now + (refs && value ? botRefTiming.foundTtlMs : botRefTiming.missingTtlMs) });
     }
   }
   notify();

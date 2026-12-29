@@ -38,8 +38,6 @@ import { claudeSdkSessions, disposeAllClaudeSdkSessions, disposeClaudeSdkSession
 import { unwatchUserActions } from './main/user-actions.js';
 import { cancelSecretRequests, redactSecrets, startSecretFileSweeps } from './main/secret-requests.js';
 import { devServerUrlForPort, killDevServers, listDevServers } from './main/dev-servers.js';
-import { buildUsageReport, createUsageStore, latestCodexLimits } from './main/usage-stats.js';
-import { loadUsagePrices, refreshUsagePrices, usagePricesInfo } from './main/usage-pricing.js';
 import { claudeRateLimits, configureUsageLimits } from './main/usage-limits.js';
 import { clearProviderUsageLimitsCache, configureCodexLiveLimits, readProviderUsageLimits } from './main/provider-usage-limits.js';
 import { probeCodexBrowserIntegration } from './main/codex-browser-integration.js';
@@ -74,8 +72,6 @@ import { attachTextContextMenu } from './main/text-context-menu.js';
 import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBridge, invalidateMcpBridgeExtraTools, listMcpToolsFromBridgeSession, mcpBridgeSessions, readMcpResourceFromBridgeSession, startLegacyMcpCleanup } from './main/mcp-bridge.js';
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
-import { readChatGptSession } from './main/chatgpt-session-import.js';
-import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
 import { externalizeActivityHtmlBlobs, readThreadBlob, readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
@@ -96,24 +92,9 @@ import { addAgentEventListener, sendToAllWindows, setActivityBlobExternalizer, s
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
 import { canUndoTheme, configureThemeStore, deleteTheme, duplicateTheme, flushThemeStore, getTheme, listThemes, recordSceneError, setVideoPoster, videoForPoster, renameTheme, resetThemeValues, setActiveTheme, setThemeSaved, setThemeValues, adoptLegacyThemesAnimate, setThemesAnimate, themeAssetPath, undoTheme } from './main/ui-themes-store.js';
 import { isThemeAssetName, isVideoAsset } from './ui-themes.js';
-import { setThemeToolsClient, setThemeToolsMetrics } from './main/theme-tools.js';
-import { communityGalleryUrl, configureCommunityThemes, installCommunityTheme, previewCommunityTheme, setSharedThemeListed, shareTheme, themeInstallLinkSlug, unshareTheme } from './main/theme-community.js';
+import { setThemeExternalLoaders, setThemeToolsClient, setThemeToolsMetrics } from './main/theme-tools.js';
 import { createThreadOpenLinks } from './main/thread-links.js';
 import { createBuildOpenLinks } from './main/build-links.js';
-import { configureT3Themes, exportThemeToT3, importT3Theme, t3FileName } from './main/theme-t3.js';
-import { createBrowserManager } from './main/browser/manager.js';
-import {
-  chromeExtensionDirectory,
-  createChromeBridge,
-  ensureChromeBridgeAuthToken,
-  getChromeExtensionStatusAsync,
-  installChromeNativeHost,
-  resolveChromeBridgeSocketPath,
-  resolveChromeBridgeTokenPath,
-  resolveStableChromeExtensionDir,
-  shouldAutoInstallChromeNativeHost,
-} from './main/browser/chrome-bridge.js';
-import chromeNativeHostSource from './chrome-native-host.cjs?raw';
 import { browserScreenshotsDirectory, getBrowserSession } from './main/browser/security.js';
 import {
   disposeBrowserReplAll,
@@ -123,7 +104,6 @@ import {
   setBrowserReplWorkerSource,
   setChromeBridge,
 } from './main/browser-tools.js';
-import browserReplWorkerSource from './main/browser/repl-worker.cjs?raw';
 import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-api.js';
 import { codexThreadUrl } from './shared/codex-thread.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
@@ -151,7 +131,6 @@ import { registerDictation } from './main/dictation.js';
 import { registerCompanion } from './main/companion/window.js';
 import { createHydrationPreload, createLazyTask, createStartupGate } from './main/startup-gate.js';
 import { normalizeDesktopControlSettings } from './main/computer/policy.js';
-import computerReplWorkerSource from './main/computer/repl-worker.cjs?raw';
 
 // The floating HUD and Companion must never receive app broadcasts or
 // count as a working project renderer for Dock reopen or agent dispatch.
@@ -802,24 +781,20 @@ const durangoClient = durangoMock
 setDurangoToolsClient(durangoClient);
 // generate_theme_media makes theme backdrops with Durango inference.
 setThemeToolsClient(durangoClient);
-// Community themes: share to and install from durango.sh/code/themes.
-// T3 Code exports embed the backdrop as a JPEG data: URL that fits in its
-// 50,000 characters of CSS: the largest size and quality that fits `maxChars`.
-configureT3Themes({
-  picture: (bytes, maxChars) => {
-    const image = nativeImage.createFromBuffer(Buffer.from(bytes));
-    if (image.isEmpty()) return null;
-    const { width } = image.getSize();
-    for (const target of [960, 800, 640, 520, 420, 340]) {
-      const sized = width > target ? image.resize({ width: target, quality: 'good' }) : image;
-      for (const quality of [72, 60, 48, 38]) {
-        const url = `data:image/jpeg;base64,${sized.toJPEG(quality).toString('base64')}`;
-        if (url.length <= maxChars) return url;
-      }
-    }
+// Community themes & T3 Code theme import/export stay lazy so they do not
+// inflate cold boot; both main IPC and theme-tools MCP go through these
+// loaders so configuration always runs once before first use.
+const COMMUNITY_THEME_SLUG_RE = /^[a-z0-9]{10}$/;
+const themeInstallLinkSlug = (rawUrl, protocolName) => {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== `${protocolName}:` || url.hostname !== 'theme' || url.pathname !== '/install') return null;
+    const slug = url.searchParams.get('slug');
+    return typeof slug === 'string' && COMMUNITY_THEME_SLUG_RE.test(slug) ? slug : null;
+  } catch {
     return null;
-  },
-});
+  }
+};
 // This device's owner key for community themes shared without an account
 // (theme-community.js): made on first use, kept in userData. Whoever holds it
 // can update or stop sharing those themes; nothing else.
@@ -838,17 +813,62 @@ const themeOwnerKey = () => {
   });
   return themeOwnerKeyPromise;
 };
-configureCommunityThemes({
-  durangoClient,
-  anonymousKey: themeOwnerKey,
-  // A ~960px JPEG of the backdrop for the gallery (the original can be many MB).
-  thumbnail: (bytes) => {
-    const image = nativeImage.createFromBuffer(Buffer.from(bytes));
-    if (image.isEmpty()) return null;
-    const { width } = image.getSize();
-    return (width > 960 ? image.resize({ width: 960, quality: 'good' }) : image).toJPEG(78);
-  },
-});
+let t3ThemesModulePromise = null;
+const loadT3Themes = () => {
+  t3ThemesModulePromise ??= import('./main/theme-t3.js')
+    .then((mod) => {
+      // T3 Code exports embed the backdrop as a JPEG data: URL that fits in its
+      // 50,000 characters of CSS: the largest size and quality that fits `maxChars`.
+      mod.configureT3Themes({
+        picture: (bytes, maxChars) => {
+          const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+          if (image.isEmpty()) return null;
+          const { width } = image.getSize();
+          for (const target of [960, 800, 640, 520, 420, 340]) {
+            const sized = width > target ? image.resize({ width: target, quality: 'good' }) : image;
+            for (const quality of [72, 60, 48, 38]) {
+              const url = `data:image/jpeg;base64,${sized.toJPEG(quality).toString('base64')}`;
+              if (url.length <= maxChars) return url;
+            }
+          }
+          return null;
+        },
+      });
+      return mod;
+    })
+    .catch((error) => {
+      t3ThemesModulePromise = null;
+      throw error;
+    });
+  return t3ThemesModulePromise;
+};
+let communityThemesModulePromise = null;
+const loadCommunityThemes = () => {
+  communityThemesModulePromise ??= Promise.all([
+    import('./main/theme-community.js'),
+    loadT3Themes(),
+  ])
+    .then(([mod]) => {
+      mod.configureCommunityThemes({
+        durangoClient,
+        anonymousKey: themeOwnerKey,
+        // A ~960px JPEG of the backdrop for the gallery (the original can be many MB).
+        thumbnail: (bytes) => {
+          const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+          if (image.isEmpty()) return null;
+          const { width } = image.getSize();
+          return (width > 960 ? image.resize({ width: 960, quality: 'good' }) : image).toJPEG(78);
+        },
+      });
+      return mod;
+    })
+    .catch((error) => {
+      communityThemesModulePromise = null;
+      throw error;
+    });
+  return communityThemesModulePromise;
+};
+setThemeExternalLoaders({ loadCommunityThemes, loadT3Themes });
 // fx's own Vercel AI Gateway key, saved from Settings → Providers → fx. Stored
 // like the Durango key (safeStorage-encrypted in packaged builds) and only
 // handed to fx processes whose route is AI Gateway.
@@ -1521,26 +1541,46 @@ const getCachedAppIcon = () => {
 };
 let browserMainWindow = null;
 let browserManager = null;
-const getBrowserManagerInstance = () => {
-  if (!browserManager) {
-    browserManager = createBrowserManager({
-      getWindow: () =>
-        browserMainWindow && !browserMainWindow.isDestroyed()
-          ? browserMainWindow
-          : getAppWindows()[0] ?? null,
-      emit: (channel, payload) => sendToAllWindows(channel, payload),
+let browserManagerPromise = null;
+const getBrowserManagerInstance = async () => {
+  if (browserManager) return browserManager;
+  browserManagerPromise ??= import('./main/browser/manager.js')
+    .then(({ createBrowserManager }) => {
+      if (!browserManager) {
+        browserManager = createBrowserManager({
+          getWindow: () =>
+            browserMainWindow && !browserMainWindow.isDestroyed()
+              ? browserMainWindow
+              : getAppWindows()[0] ?? null,
+          emit: (channel, payload) => sendToAllWindows(channel, payload),
+        });
+        setBrowserManager(browserManager, { screenshotsDirectory: browserScreenshotsDirectory() });
+      }
+      return browserManager;
+    })
+    .catch((error) => {
+      browserManagerPromise = null;
+      throw error;
     });
-    setBrowserManager(browserManager, { screenshotsDirectory: browserScreenshotsDirectory() });
-  }
-  return browserManager;
+  return browserManagerPromise;
 };
-setBrowserReplWorkerSource(browserReplWorkerSource);
+let browserReplWorkerSourcePromise = null;
+const loadBrowserReplWorkerSource = () => {
+  browserReplWorkerSourcePromise ??= import('./main/browser/repl-worker.cjs?raw')
+    .then((mod) => mod.default)
+    .catch((error) => {
+      browserReplWorkerSourcePromise = null;
+      throw error;
+    });
+  return browserReplWorkerSourcePromise;
+};
+setBrowserReplWorkerSource(loadBrowserReplWorkerSource);
 installDesktopPerfHooks({ ipcMain });
 markMainBoot('main-eval');
 const handleBrowserIpc = (channel, action) => {
   ipcMain.handle(channel, async (_event, input) => {
     try {
-      return await getBrowserManagerInstance().userActions[action](input ?? {});
+      return await (await getBrowserManagerInstance()).userActions[action](input ?? {});
     } catch (error) {
       return { ok: false, error: error?.message ?? String(error) };
     }
@@ -1573,7 +1613,7 @@ ipcMain.handle('browser:closeThreadTabs', async (_event, input) => {
       }
     }
     chromeBridge?.closeThreadTabs?.(input ?? {});
-    return await getBrowserManagerInstance().userActions.closeThreadTabs(input ?? {});
+    return await (await getBrowserManagerInstance()).userActions.closeThreadTabs(input ?? {});
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
   }
@@ -1581,34 +1621,61 @@ ipcMain.handle('browser:closeThreadTabs', async (_event, input) => {
 ipcMain.handle('browser:setThreadParents', async (_event, input) => {
   try {
     chromeBridge?.setThreadParents?.(input ?? {});
-    return await getBrowserManagerInstance().userActions.setThreadParents(input ?? {});
+    return await (await getBrowserManagerInstance()).userActions.setThreadParents(input ?? {});
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
   }
 });
 handleBrowserIpc('browser:clearData', 'clearData');
-ipcMain.handle('browser:setVisible', (_event, visible) => getBrowserManagerInstance().userActions.setVisible(visible === true));
+ipcMain.handle('browser:setVisible', async (_event, visible) => {
+  if (visible !== true && !browserManager) return { ok: true };
+  return (await getBrowserManagerInstance()).userActions.setVisible(visible === true);
+});
 
 // -------------------- Durango Chrome Extension Bridge --------------------
 let chromeBridge = null;
 let chromeBridgeInitPromise = null;
 let chromeNativeHostAutoInstallPromise = null;
 let lastChromeNativeHostError = null;
-const getRawChromeExtensionDir = () =>
-  chromeExtensionDirectory({
-    isPackaged: app.isPackaged,
-    resourcesPath: process.resourcesPath,
-    appPath: app.getAppPath(),
+let chromeBridgeModulePromise = null;
+const loadChromeBridgeModule = () => {
+  chromeBridgeModulePromise ??= import('./main/browser/chrome-bridge.js').catch((error) => {
+    chromeBridgeModulePromise = null;
+    throw error;
   });
-const getStableChromeExtensionDir = async () =>
-  resolveStableChromeExtensionDir({
-    sourceDir: getRawChromeExtensionDir(),
+  return chromeBridgeModulePromise;
+};
+let chromeNativeHostSourcePromise = null;
+const loadChromeNativeHostSource = () => {
+  chromeNativeHostSourcePromise ??= import('./chrome-native-host.cjs?raw')
+    .then((mod) => mod.default)
+    .catch((error) => {
+      chromeNativeHostSourcePromise = null;
+      throw error;
+    });
+  return chromeNativeHostSourcePromise;
+};
+const getStableChromeExtensionDir = async () => {
+  const { chromeExtensionDirectory, resolveStableChromeExtensionDir } = await loadChromeBridgeModule();
+  return resolveStableChromeExtensionDir({
+    sourceDir: chromeExtensionDirectory({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      appPath: app.getAppPath(),
+    }),
     userDataDir: app.getPath('userData'),
   });
+};
 const ensureChromeNativeHostAutoInstalled = (bridge) => {
   if (!chromeNativeHostAutoInstallPromise) {
     chromeNativeHostAutoInstallPromise = (async () => {
       try {
+        const {
+          getChromeExtensionStatusAsync,
+          installChromeNativeHost,
+          resolveChromeBridgeTokenPath,
+          shouldAutoInstallChromeNativeHost,
+        } = await loadChromeBridgeModule();
         const userDataDir = app.getPath('userData');
         const initialHostInstalled = app.isPackaged
           ? false
@@ -1623,12 +1690,13 @@ const ensureChromeNativeHostAutoInstalled = (bridge) => {
           return;
         }
         const tokenPath = resolveChromeBridgeTokenPath({ userDataDir, socketPath: bridge.socketPath });
+        const shimSource = await loadChromeNativeHostSource();
         const installed = await installChromeNativeHost({
           userDataDir,
           socketPath: bridge.socketPath,
           tokenPath,
           authToken: bridge.authToken,
-          shimSource: chromeNativeHostSource,
+          shimSource,
           execPath: process.execPath,
         });
         if (!installed.ok) {
@@ -1651,6 +1719,12 @@ const ensureChromeNativeHostAutoInstalled = (bridge) => {
 const ensureChromeBridge = async () => {
   if (!chromeBridgeInitPromise) {
     chromeBridgeInitPromise = (async () => {
+      const {
+        createChromeBridge,
+        ensureChromeBridgeAuthToken,
+        resolveChromeBridgeSocketPath,
+        resolveChromeBridgeTokenPath,
+      } = await loadChromeBridgeModule();
       const userDataDir = app.getPath('userData');
       const socketPath = resolveChromeBridgeSocketPath({ userDataDir });
       const tokenPath = resolveChromeBridgeTokenPath({ userDataDir, socketPath });
@@ -1677,13 +1751,15 @@ const ensureChromeBridge = async () => {
   });
   return bridge;
 };
-const currentChromeStatus = async () =>
-  getChromeExtensionStatusAsync({
+const currentChromeStatus = async () => {
+  const { getChromeExtensionStatusAsync } = await loadChromeBridgeModule();
+  return getChromeExtensionStatusAsync({
     userDataDir: app.getPath('userData'),
     bridge: chromeBridge,
     extensionDir: await getStableChromeExtensionDir(),
     nativeHostError: lastChromeNativeHostError,
   });
+};
 
 ipcMain.handle('browser:chromeStatus', async () => {
   const bridge = await ensureChromeBridge();
@@ -1692,15 +1768,17 @@ ipcMain.handle('browser:chromeStatus', async () => {
 });
 ipcMain.handle('browser:installChromeHost', async () => {
   try {
+    const { installChromeNativeHost, resolveChromeBridgeTokenPath } = await loadChromeBridgeModule();
     const userDataDir = app.getPath('userData');
     const bridge = await ensureChromeBridge();
     const tokenPath = resolveChromeBridgeTokenPath({ userDataDir, socketPath: bridge.socketPath });
+    const shimSource = await loadChromeNativeHostSource();
     const installed = await installChromeNativeHost({
       userDataDir,
       socketPath: bridge.socketPath,
       tokenPath,
       authToken: bridge.authToken,
-      shimSource: chromeNativeHostSource,
+      shimSource,
       execPath: process.execPath,
     });
     lastChromeNativeHostError = installed.ok
@@ -2827,13 +2905,28 @@ themeIpc('themes:videoForPoster', (id, asset) => videoForPoster(String(id), Stri
 themeIpc('themes:savePoster', (id, asset, data) => setVideoPoster(String(id), String(asset), data));
 ipcMain.on('themes:sceneError', (_event, id, message) => recordSceneError(id, message));
 // Community themes (theme-community.js).
-themeIpc('themes:share', (id, options) => shareTheme(String(id), { listed: typeof options?.listed === 'boolean' ? options.listed : undefined }));
-themeIpc('themes:setShareListed', (id, listed) => setSharedThemeListed(String(id), listed === true));
-themeIpc('themes:unshare', (id) => unshareTheme(String(id)));
-themeIpc('themes:previewCommunity', (slugOrUrl) => previewCommunityTheme(String(slugOrUrl ?? '')));
-themeIpc('themes:installCommunity', (slugOrUrl, options) =>
-  installCommunityTheme(String(slugOrUrl ?? ''), { appearance: options?.appearance === 'light' || options?.appearance === 'dark' ? options.appearance : undefined })
-);
+themeIpc('themes:share', async (id, options) => {
+  const { shareTheme } = await loadCommunityThemes();
+  return shareTheme(String(id), { listed: typeof options?.listed === 'boolean' ? options.listed : undefined });
+});
+themeIpc('themes:setShareListed', async (id, listed) => {
+  const { setSharedThemeListed } = await loadCommunityThemes();
+  return setSharedThemeListed(String(id), listed === true);
+});
+themeIpc('themes:unshare', async (id) => {
+  const { unshareTheme } = await loadCommunityThemes();
+  return unshareTheme(String(id));
+});
+themeIpc('themes:previewCommunity', async (slugOrUrl) => {
+  const { previewCommunityTheme } = await loadCommunityThemes();
+  return previewCommunityTheme(String(slugOrUrl ?? ''));
+});
+themeIpc('themes:installCommunity', async (slugOrUrl, options) => {
+  const { installCommunityTheme } = await loadCommunityThemes();
+  return installCommunityTheme(String(slugOrUrl ?? ''), {
+    appearance: options?.appearance === 'light' || options?.appearance === 'dark' ? options.appearance : undefined,
+  });
+});
 // T3 Code themes (theme-t3.js): import a file, export one.
 themeIpc('themes:importT3File', async () => {
   const [window] = getAppWindows();
@@ -2843,11 +2936,13 @@ themeIpc('themes:importT3File', async () => {
     filters: [{ name: 'T3 Code theme', extensions: ['json'] }],
   });
   if (result.canceled || !result.filePaths[0]) return null;
+  const { importT3Theme } = await loadT3Themes();
   return importT3Theme(result.filePaths[0]);
 });
 themeIpc('themes:exportT3', async (id) => {
   const theme = await getTheme(String(id));
   if (!theme) throw new Error('That theme no longer exists.');
+  const { exportThemeToT3, t3FileName } = await loadT3Themes();
   const [window] = getAppWindows();
   const result = await dialog.showSaveDialog(window, {
     title: 'Export for T3 Code',
@@ -2864,6 +2959,7 @@ themeIpc('themes:takeInstallRequest', () => {
   return slug;
 });
 themeIpc('themes:openGallery', async (slug) => {
+  const { communityGalleryUrl } = await loadCommunityThemes();
   const url = await communityGalleryUrl();
   const target = typeof slug === 'string' && /^[a-z0-9]{10}$/.test(slug) ? `${url}/${slug}` : url;
   await openExternalWebUrl(target, (safeUrl) => shell.openExternal(safeUrl));
@@ -3133,8 +3229,26 @@ ipcMain.handle('storage:readThreadBlob', async (_event, hash) => {
 // Import conversations from Claude Code / Codex session stores. Scan returns
 // lightweight summaries; the renderer then reads transcripts in small batches
 // so no single response carries the whole history.
+let sessionImportModulePromise = null;
+const loadSessionImport = () => {
+  sessionImportModulePromise ??= import('./main/session-import.js').catch((error) => {
+    sessionImportModulePromise = null;
+    throw error;
+  });
+  return sessionImportModulePromise;
+};
+let chatGptSessionImportModulePromise = null;
+const loadChatGptSessionImport = () => {
+  chatGptSessionImportModulePromise ??= import('./main/chatgpt-session-import.js').catch((error) => {
+    chatGptSessionImportModulePromise = null;
+    throw error;
+  });
+  return chatGptSessionImportModulePromise;
+};
+
 ipcMain.handle('sessionImport:scan', async (_event, input) => {
   try {
+    const { scanImportableSessions } = await loadSessionImport();
     return {
       ok: true,
       ...(await scanImportableSessions({
@@ -3152,6 +3266,7 @@ ipcMain.handle('sessionImport:scan', async (_event, input) => {
 ipcMain.handle('sessionImport:readChatGpt', async (_event, sessionId) => {
   try {
     const home = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+    const { readChatGptSession } = await loadChatGptSessionImport();
     const transcript = await readChatGptSession(home, sessionId, chromeBridge);
     return { ok: true, transcript };
   } catch (error) {
@@ -3161,6 +3276,7 @@ ipcMain.handle('sessionImport:readChatGpt', async (_event, sessionId) => {
 
 ipcMain.handle('sessionImport:read', async (_event, input) => {
   try {
+    const { readImportableSessions } = await loadSessionImport();
     return { ok: true, sessions: await readImportableSessions({ sessions: input?.sessions }) };
   } catch (error) {
     console.error('sessionImport:read error', error);
@@ -3847,6 +3963,17 @@ const publishComputerState = (state) => {
   }
 };
 
+let computerReplWorkerSourcePromise = null;
+const loadComputerReplWorkerSource = () => {
+  computerReplWorkerSourcePromise ??= import('./main/computer/repl-worker.cjs?raw')
+    .then((mod) => mod.default)
+    .catch((error) => {
+      computerReplWorkerSourcePromise = null;
+      throw error;
+    });
+  return computerReplWorkerSourcePromise;
+};
+
 const computerManager = createComputerManager({
   driver: createHelperClient({
     resolveHelperPath: () => resolveSnapShotHelper(),
@@ -3856,7 +3983,7 @@ const computerManager = createComputerManager({
     onResume: () => computerManager.resume(),
   }),
   screenshotsDirectory: path.join(getAttachmentDirectoryPath(), 'computer-captures'),
-  workerSource: computerReplWorkerSource,
+  workerSource: loadComputerReplWorkerSource,
   isChromeBridgeConnected,
   onStateChange: () => {
     publishComputerState(computerManager.getState());
@@ -4660,16 +4787,32 @@ ipcMain.handle('devServers:kill', async (_event, input) =>
 // priced at API list prices (src/main/usage-stats.js). The first scan reads
 // every log (seconds for gigabytes); later ones read only what was appended.
 configureUsageLimits(() => app.getPath('userData'));
+let usageModulesPromise = null;
+const loadUsageModules = () => {
+  usageModulesPromise ??= Promise.all([
+    import('./main/usage-stats.js'),
+    import('./main/usage-pricing.js'),
+  ])
+    .then(([stats, pricing]) => ({ ...stats, ...pricing }))
+    .catch((error) => {
+      usageModulesPromise = null;
+      throw error;
+    });
+  return usageModulesPromise;
+};
 let usageStore = null;
-const getUsageStore = () => {
-  usageStore ??= createUsageStore({
-    cacheFile: path.join(app.getPath('userData'), 'usage-cache.json'),
-    onProgress: (progress) => {
-      for (const window of getAppWindows()) {
-        window.webContents.send('usage:progress', progress);
-      }
-    },
-  });
+const getUsageStore = async () => {
+  if (!usageStore) {
+    const { createUsageStore } = await loadUsageModules();
+    usageStore ??= createUsageStore({
+      cacheFile: path.join(app.getPath('userData'), 'usage-cache.json'),
+      onProgress: (progress) => {
+        for (const window of getAppWindows()) {
+          window.webContents.send('usage:progress', progress);
+        }
+      },
+    });
+  }
   return usageStore;
 };
 
@@ -4679,9 +4822,16 @@ const USAGE_SOURCES = new Set(['all', 'durango', 'thread', 'subagent', 'bot', 'o
 ipcMain.handle('usage:report', async (_event, input) => {
   try {
     const userData = app.getPath('userData');
+    const {
+      loadUsagePrices,
+      refreshUsagePrices,
+      buildUsageReport,
+      usagePricesInfo,
+      latestCodexLimits,
+    } = await loadUsageModules();
     await loadUsagePrices(userData);
     void refreshUsagePrices(userData);
-    const store = getUsageStore();
+    const store = await getUsageStore();
     await store.scan({ force: input?.refresh === true });
     const links = new Map();
     for (const link of Array.isArray(input?.links) ? input.links : []) {

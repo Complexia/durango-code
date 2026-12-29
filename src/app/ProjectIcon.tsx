@@ -32,7 +32,9 @@ export const ProjectIcon: React.FC<{
     }
 
     if (projectIconCache.has(projectPath)) {
-      setIconUrl(projectIconCache.get(projectPath) ?? null);
+      const cached = projectIconCache.get(projectPath) ?? null;
+      setProjectIconCache(projectPath, cached);
+      setIconUrl(cached);
       return;
     }
 

@@ -1049,6 +1049,7 @@ export const signInHint = (signedInBrowser) =>
 
 let manager = null;
 let managerFactory = null;
+let managerPromise = null;
 let chromeBridge = null;
 let chromeBridgeFactory = null;
 let screenshotDirectory = null;
@@ -1056,7 +1057,12 @@ let browserReplWorkerSource = null;
 let browserReplManager = null;
 
 export const setBrowserReplWorkerSource = (source) => {
-  browserReplWorkerSource = typeof source === 'string' && source.trim() ? source : null;
+  browserReplWorkerSource =
+    typeof source === 'function'
+      ? source
+      : typeof source === 'string' && source.trim()
+        ? source
+        : null;
   if (browserReplManager) {
     const active = browserReplManager;
     browserReplManager = null;
@@ -1116,9 +1122,11 @@ const forgetLastTab = (tabId) => {
 export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
   if (typeof value === 'function') {
     manager = null;
+    managerPromise = null;
     managerFactory = value;
   } else {
     manager = value;
+    managerPromise = null;
     managerFactory = null;
   }
   screenshotDirectory = screenshotsDirectory ?? null;
@@ -1129,9 +1137,40 @@ export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
 
 export const getBrowserManager = () => {
   if (!manager && managerFactory) {
-    manager = managerFactory();
+    const result = managerFactory();
+    if (result && typeof result.then === 'function') {
+      managerPromise ??= result
+        .then((resolved) => {
+          manager = resolved;
+          return resolved;
+        })
+        .catch((error) => {
+          managerPromise = null;
+          throw error;
+        });
+      return manager;
+    }
+    manager = result;
   }
   return manager;
+};
+
+const ensureBrowserManager = async () => {
+  if (manager) return manager;
+  if (!managerFactory) return null;
+  if (!managerPromise) {
+    managerPromise = Promise.resolve()
+      .then(() => managerFactory())
+      .then((resolved) => {
+        manager = resolved;
+        return resolved;
+      })
+      .catch((error) => {
+        managerPromise = null;
+        throw error;
+      });
+  }
+  return managerPromise;
 };
 
 export const setChromeBridge = (value) => {
@@ -1205,7 +1244,7 @@ const chromePermissionError = (browserMode, accessMode) =>
       : 'Signed-in Chrome access via the Durango Chrome Extension is disabled for this session (current mode is built-in only). Enable "Your Chrome (Durango Extension) + Built-in" in Settings → Computer Use → Browser use.';
 
 const statusText = async (caller, { browserMode, chromeAllowed = false, includeUserTabs = false } = {}) => {
-  const mgr = getBrowserManager();
+  const mgr = await ensureBrowserManager();
   const chrome = getChromeBridge();
   const builtinTabs = mgr ? mgr.tabsVisibleTo(caller) : [];
   let chromeTabs = [];
@@ -1636,7 +1675,7 @@ const runBrowserToolUnscrubbed = async (
   if (browserMode === 'off') {
     return fail('The built-in browser is turned off for this provider in Durango Code settings.');
   }
-  const mgr = getBrowserManager();
+  const mgr = await ensureBrowserManager();
   const chrome = getChromeBridge();
   if (!mgr && !chrome) return fail('The built-in browser is not available in this Durango Code window.');
   if (!threadId) return fail('This agent run has no Durango Code thread, so it cannot use the built-in browser.');

@@ -2,7 +2,6 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fromMarkdown } from 'mdast-util-from-markdown';
 import { isPreviewFilePath } from '../../app/codeFiles.ts';
 import { MAX_REPLY_IMAGE_BYTES, replyImagePathFor } from '../attachment-protocol.js';
 import { linkedFileCandidates } from '../linked-navigation.js';
@@ -39,10 +38,21 @@ const isExplicitLocalImageTarget = (value) => {
   return trimmed.startsWith('/') || trimmed.startsWith('~/') || /^file:\/\//i.test(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed);
 };
 
+let fromMarkdownPromise = null;
+const loadFromMarkdown = () => {
+  fromMarkdownPromise ??= import('mdast-util-from-markdown')
+    .then((mod) => mod.fromMarkdown)
+    .catch((error) => {
+      fromMarkdownPromise = null;
+      throw error;
+    });
+  return fromMarkdownPromise;
+};
+
 // Extract explicit local image targets referenced by a host agent reply
 // (Markdown images, reference images, inline-code/link/prose paths), skipping
 // fenced code blocks so code examples are never treated as live media paths.
-const extractReplyImageTargets = (content) => {
+const extractReplyImageTargets = async (content) => {
   if (typeof content !== 'string' || !/\.(?:apng|avif|gif|jpe?g|png|svg|webp)\b/i.test(content)) {
     return [];
   }
@@ -53,6 +63,7 @@ const extractReplyImageTargets = (content) => {
   };
   let tree;
   try {
+    const fromMarkdown = await loadFromMarkdown();
     tree = fromMarkdown(content);
   } catch {
     return [];
@@ -581,7 +592,7 @@ export const handleLinkedFileRead = async (message) => {
         ? fullThread.messages.find((candidate) => candidate?.role === 'agent' && candidate?.id === cleanMessageId)
         : null;
       if (agentMessage && typeof agentMessage.content === 'string') {
-        const referencedTargets = extractReplyImageTargets(agentMessage.content);
+        const referencedTargets = await extractReplyImageTargets(agentMessage.content);
         const requestedDecoded = decodeHrefPath(href);
         const continuationPaths = new Set(candidates);
         for (const target of referencedTargets) {

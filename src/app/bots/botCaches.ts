@@ -97,11 +97,43 @@ export const botCacheState: { list: BotListCache | null; generation: number } = 
   generation: 0,
 };
 
-export const botThreadCache = new Map<string, DesktopBotThread>();
-export const botThreadEpochs = new Map<string, number>();
-export const botProjectCache = new Map<string, BotProject | null>();
+class BoundedLruMap<K, V> extends Map<K, V> {
+  private readonly maxEntries: number;
+  constructor(maxEntries: number) {
+    super();
+    this.maxEntries = maxEntries;
+  }
+  override get(key: K): V | undefined {
+    if (!super.has(key)) return undefined;
+    const value = super.get(key) as V;
+    if (this.size > 1) {
+      super.delete(key);
+      super.set(key, value);
+    }
+    return value;
+  }
+  override set(key: K, value: V): this {
+    if (super.has(key)) super.delete(key);
+    super.set(key, value);
+    while (this.size > this.maxEntries) {
+      const oldest = this.keys().next();
+      if (oldest.done) break;
+      super.delete(oldest.value);
+    }
+    return this;
+  }
+}
+
+const BOT_THREAD_CACHE_MAX = 30;
+const BOT_THREAD_EPOCHS_MAX = 200;
+const BOT_PROJECT_CACHE_MAX = 50;
+const BOT_REPLY_TARGETS_MAX = 100;
+
+export const botThreadCache: Map<string, DesktopBotThread> = new BoundedLruMap<string, DesktopBotThread>(BOT_THREAD_CACHE_MAX);
+export const botThreadEpochs: Map<string, number> = new BoundedLruMap<string, number>(BOT_THREAD_EPOCHS_MAX);
+export const botProjectCache: Map<string, BotProject | null> = new BoundedLruMap<string, BotProject | null>(BOT_PROJECT_CACHE_MAX);
 /** The message each bot's next message replies to (Reply on a message), while the app runs. */
-export const botReplyTargets = new Map<string, BotReplyTarget>();
+export const botReplyTargets: Map<string, BotReplyTarget> = new BoundedLruMap<string, BotReplyTarget>(BOT_REPLY_TARGETS_MAX);
 
 export const bumpBotThreadEpoch = (botId: string) => {
   const next = (botThreadEpochs.get(botId) ?? 0) + 1;

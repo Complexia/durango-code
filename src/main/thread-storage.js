@@ -676,6 +676,11 @@ const shardKeyOf = (id) => {
 // Each manifest's shards: key → { hash, entries }, for the next write to
 // reuse unchanged shards.
 const manifestShards = new WeakMap();
+// Each manifest's committed root JSON sha256 digest (identifies revision,
+// order, and every shard hash) for validating the startup shell index cache.
+const manifestRootHash = new WeakMap();
+// Pre-serialized shells string (comma-joined JSON objects) per manifest.
+const manifestShellsRaw = new WeakMap();
 // Each manifest's O(1) id → entry lookup index.
 const manifestEntryIndex = new WeakMap();
 const entriesById = (manifest) => {
@@ -842,13 +847,170 @@ const assembleRootRaw = async (raw, directory) => {
   const root = JSON.parse(raw);
   if (root?.version === LEGACY_MANIFEST_VERSION) return parseLegacyManifest(raw);
   if (root?.version !== MANIFEST_VERSION) throw new Error('Invalid Orion threads manifest.');
-  return assembleManifest(root, await readShards(root, directory));
+  const manifest = assembleManifest(root, await readShards(root, directory));
+  manifestRootHash.set(manifest, sha256(raw));
+  return manifest;
 };
 const assembleRootRawSync = (raw, directory) => {
   const root = JSON.parse(raw);
   if (root?.version === LEGACY_MANIFEST_VERSION) return parseLegacyManifest(raw);
   if (root?.version !== MANIFEST_VERSION) throw new Error('Invalid Orion threads manifest.');
-  return assembleManifest(root, readShardsSync(root, directory));
+  const manifest = assembleManifest(root, readShardsSync(root, directory));
+  manifestRootHash.set(manifest, sha256(raw));
+  return manifest;
+};
+
+// Disposable startup shell index cache (`orion-threads.json.shells-index.v3.json`),
+// keyed by the exact sha256 digest of `manifest.json` (which commits revision,
+// thread order, and every shard's content hash). Cold hydration reads this
+// single file instead of opening/parsing all 64 manifest shards and calling
+// JSON.stringify on every thread shell. Stale, missing, or corrupt caches fall
+// back transparently to the 64-shard manifest and refresh asynchronously.
+const SHELLS_INDEX_CACHE_VERSION = 1;
+const SHELLS_INDEX_SAVE_DEBOUNCE_MS = 1500;
+const shellsIndexCachePath = () => `${getThreadsFilePath()}.shells-index.v3.json`;
+let shellsIndexCache = null; // { manifestPath, statKey, rootHash, root, hasInterrupted, shellsRaw }
+let shellsIndexGeneration = 0;
+let shellsIndexDebounceTimer = null;
+let shellsIndexPendingFlush = null;
+let shellsIndexWritePromise = null;
+const shellsIndexStats = { hits: 0, misses: 0, writes: 0 };
+
+const cancelShellsIndexDebounce = () => {
+  if (shellsIndexDebounceTimer) {
+    clearTimeout(shellsIndexDebounceTimer);
+    shellsIndexDebounceTimer = null;
+  }
+  shellsIndexPendingFlush = null;
+};
+
+const serializeManifestShells = (manifest) => {
+  let raw = manifestShellsRaw.get(manifest);
+  if (raw === undefined) {
+    raw = manifest.entries
+      .map((entry) => JSON.stringify({ ...entry.shell, id: entry.id, summary: entry.summary }))
+      .join(',');
+    manifestShellsRaw.set(manifest, raw);
+  }
+  return raw;
+};
+
+const writeShellsIndexCacheNow = async (manifest, rootHash, gen) => {
+  if (gen !== shellsIndexGeneration || !rootHash || manifest?.version !== MANIFEST_VERSION) return;
+  const shellsRaw = serializeManifestShells(manifest);
+  const hasInterrupted = manifest.entries.some((entry) =>
+    threadNeedsRestartRecovery(entry?.shell, entry?.summary)
+  );
+  const header = JSON.stringify({
+    v: SHELLS_INDEX_CACHE_VERSION,
+    rootHash,
+    revision: manifest.revision ?? 0,
+    hasInterrupted,
+    shellsSha256: sha256(shellsRaw),
+  });
+  if (gen !== shellsIndexGeneration) return;
+  const cachePath = shellsIndexCachePath();
+  await fs.mkdir(path.dirname(cachePath), { recursive: true });
+  if (gen !== shellsIndexGeneration) return;
+  await writeAtomic(cachePath, `${header}\n${shellsRaw}`, 'shells-index.tmp');
+  shellsIndexStats.writes += 1;
+};
+
+const scheduleShellsIndexWrite = (manifest, rootHash, { delayMs = 0 } = {}) => {
+  if (!manifest || manifest.version !== MANIFEST_VERSION || !rootHash) return;
+  cancelShellsIndexDebounce();
+  const gen = shellsIndexGeneration;
+  const start = () => {
+    shellsIndexPendingFlush = null;
+    if (gen !== shellsIndexGeneration) return;
+    const prev = shellsIndexWritePromise ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => writeShellsIndexCacheNow(manifest, rootHash, gen))
+      .catch(() => {});
+    shellsIndexWritePromise = next;
+    next.finally(() => {
+      if (shellsIndexWritePromise === next) shellsIndexWritePromise = null;
+    });
+  };
+  if (delayMs > 0) {
+    shellsIndexPendingFlush = start;
+    shellsIndexDebounceTimer = setTimeout(() => {
+      shellsIndexDebounceTimer = null;
+      start();
+    }, delayMs);
+    shellsIndexDebounceTimer.unref?.();
+  } else {
+    start();
+  }
+};
+
+const readVerifiedStartupShellsIndex = async () => {
+  const mPath = manifestPath();
+  let stat;
+  try {
+    stat = await fs.stat(mPath);
+  } catch {
+    return null;
+  }
+  const currentStatKey = statKey(stat);
+  if (
+    shellsIndexCache &&
+    shellsIndexCache.manifestPath === mPath &&
+    shellsIndexCache.statKey === currentStatKey
+  ) {
+    return shellsIndexCache;
+  }
+  let rootRaw;
+  let cacheRaw;
+  try {
+    [rootRaw, cacheRaw] = await Promise.all([
+      fs.readFile(mPath, 'utf8'),
+      fs.readFile(shellsIndexCachePath(), 'utf8'),
+    ]);
+  } catch {
+    return null;
+  }
+  const newline = cacheRaw.indexOf('\n');
+  if (newline === -1) return null;
+  let root;
+  let header;
+  try {
+    root = JSON.parse(rootRaw);
+    header = JSON.parse(cacheRaw.slice(0, newline));
+  } catch {
+    return null;
+  }
+  if (
+    root?.version !== MANIFEST_VERSION ||
+    !Array.isArray(root.order) ||
+    !root.shards ||
+    typeof root.shards !== 'object'
+  ) {
+    return null;
+  }
+  const rootHash = sha256(rootRaw);
+  if (
+    header?.v !== SHELLS_INDEX_CACHE_VERSION ||
+    header.rootHash !== rootHash ||
+    header.revision !== (root.revision ?? 0) ||
+    typeof header.hasInterrupted !== 'boolean' ||
+    typeof header.shellsSha256 !== 'string'
+  ) {
+    return null;
+  }
+  const shellsRaw = cacheRaw.slice(newline + 1);
+  if (sha256(shellsRaw) !== header.shellsSha256) return null;
+  const entry = {
+    manifestPath: mPath,
+    statKey: currentStatKey,
+    rootHash,
+    root,
+    hasInterrupted: header.hasInterrupted,
+    shellsRaw,
+  };
+  shellsIndexCache = entry;
+  return entry;
 };
 
 // The previous root, assembled (the sweep keeps what it names).
@@ -1132,9 +1294,13 @@ const readManifestFileSync = () => {
   return remember(filePath, manifest, stat);
 };
 
-const committed = (filePath, manifest, shards, stat) => {
+const committed = (filePath, manifest, shards, stat, rootRaw = null) => {
   manifestShards.set(manifest, shards);
+  if (typeof rootRaw === 'string') manifestRootHash.set(manifest, sha256(rootRaw));
   shardCache = new Map([...shards.values()].map((shard) => [shard.hash, shard.entries]));
+  shellsIndexCache = null;
+  cancelShellsIndexDebounce();
+  shellsIndexGeneration += 1;
   try {
     remember(filePath, manifest, stat());
   } catch {
@@ -1150,10 +1316,16 @@ const writeManifest = async (manifest, previous, directory = getThreadsDirectory
   await writeAtomic(filePath, root, 'manifest.tmp');
   if (directory === getThreadsDirectoryPath()) {
     const stat = await fs.stat(filePath).catch(() => null);
-    committed(filePath, manifest, shards, () => {
-      if (!stat) throw new Error('Manifest vanished.');
-      return stat;
-    });
+    committed(
+      filePath,
+      manifest,
+      shards,
+      () => {
+        if (!stat) throw new Error('Manifest vanished.');
+        return stat;
+      },
+      root
+    );
   }
 };
 
@@ -1172,7 +1344,7 @@ const writeManifestSync = (
   const filePath = manifestPath(directory);
   write(filePath, root, suffix);
   if (durable) syncDirectory(directory);
-  if (directory === getThreadsDirectoryPath()) committed(filePath, manifest, shards, () => statSync(filePath));
+  if (directory === getThreadsDirectoryPath()) committed(filePath, manifest, shards, () => statSync(filePath), root);
   return { shards, root };
 };
 
@@ -2434,10 +2606,16 @@ const commitManifestAsync = async (updated, previous, touchedIds, pending) => {
         await writeAtomic(filePath, snap.root, 'manifest.tmp');
         const snapStat = await fs.stat(filePath).catch(() => null);
         if (latestSyncCommit === snap) {
-          committed(filePath, snap.manifest, snap.shards, () => {
-            if (!snapStat) throw new Error('Manifest vanished.');
-            return snapStat;
-          });
+          committed(
+            filePath,
+            snap.manifest,
+            snap.shards,
+            () => {
+              if (!snapStat) throw new Error('Manifest vanished.');
+              return snapStat;
+            },
+            snap.root
+          );
         }
         installedSeq = snap.seq;
       }
@@ -2445,9 +2623,18 @@ const commitManifestAsync = async (updated, previous, touchedIds, pending) => {
     }
     const stat = await fs.stat(filePath).catch(() => null);
     if (!pending.syncCommitted) {
-      committed(filePath, updated, shards, () => {
-        if (!stat) throw new Error('Manifest vanished.');
-        return stat;
+      committed(
+        filePath,
+        updated,
+        shards,
+        () => {
+          if (!stat) throw new Error('Manifest vanished.');
+          return stat;
+        },
+        root
+      );
+      scheduleShellsIndexWrite(updated, manifestRootHash.get(updated), {
+        delayMs: SHELLS_INDEX_SAVE_DEBOUNCE_MS,
       });
     }
     initializingStorage = false;
@@ -2625,6 +2812,13 @@ export const readThreadsIndex = async () => (await ensureManifest()) ?? emptyMan
  * scans only the already-loaded manifest and performs no extra disk I/O.
  */
 export const reconcileInterruptedThreadsOnDisk = async (restartedAt = new Date().toISOString()) => {
+  if (!manifestCache) {
+    const cached = await readVerifiedStartupShellsIndex();
+    if (cached && !cached.hasInterrupted) {
+      scheduleUnreferencedSweep({ version: MANIFEST_VERSION });
+      return [];
+    }
+  }
   const manifest = await ensureManifest();
   if (!manifest?.entries?.length) return [];
   const candidates = manifest.entries.filter((entry) =>
@@ -2738,11 +2932,58 @@ export const readAllThreads = async () => {
 // bytes. The renderer loads any other transcript when it needs it
 // (readThreadsBatch).
 export const readThreadShells = async ({ ids = [] } = {}) => {
+  const wanted = new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string'));
+  if (!manifestCache) {
+    const cached = await readVerifiedStartupShellsIndex();
+    if (cached) {
+      try {
+        const orderedWantedIds = wanted.size > 0
+          ? cached.root.order.filter((id) => wanted.has(id))
+          : [];
+        let raws = [];
+        if (orderedWantedIds.length > 0) {
+          const directory = getThreadsDirectoryPath();
+          const neededKeys = [...new Set(orderedWantedIds.map((id) => shardKeyOf(id)))];
+          const entries = new Map();
+          await mapConcurrent(neededKeys, READ_CONCURRENCY, async (key) => {
+            const hash = cached.root.shards[key];
+            if (typeof hash !== 'string' || !hash) {
+              throw corrupt(new Error(`Orion threads manifest missing shard ${key}.`));
+            }
+            const cachedEntries = shardCache.get(hash);
+            const shardEntries = cachedEntries
+              ?? shardFromRaw(key, hash, await readShardFile(inDirectory(shardFileName(key, hash), directory))).entries;
+            for (const entry of shardEntries) entries.set(entry.id, entry);
+          });
+          const wantedEntries = orderedWantedIds.map((id) => {
+            const entry = entries.get(id);
+            if (!entry) throw corrupt(new Error(`Orion threads manifest lists ${id} without its entry.`));
+            return entry;
+          });
+          raws = (
+            await mapConcurrent(wantedEntries, READ_CONCURRENCY, (entry) =>
+              readEntryRaw(entry).catch((error) => {
+                console.warn(`Could not read Orion thread ${entry.id}`, error);
+                return null;
+              })
+            )
+          ).filter((raw) => raw !== null);
+        }
+        shellsIndexStats.hits += 1;
+        scheduleUnreferencedSweep({ version: MANIFEST_VERSION });
+        return `{"version":${PATCH_VERSION},"present":true,"shells":[${cached.shellsRaw}],"threads":[${raws.join(',')}]}`;
+      } catch {
+        // Corrupt or missing shard referenced by root: fall back to full
+        // ensureManifest() so manifest recovery runs cleanly.
+        shellsIndexCache = null;
+      }
+    }
+  }
+  shellsIndexStats.misses += 1;
   const manifest = await ensureManifest();
   if (!manifest) {
     return JSON.stringify({ version: PATCH_VERSION, present: false, shells: [], threads: [] });
   }
-  const wanted = new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string'));
   // A thread that can't be read here stays unloaded; the renderer retries it
   // like any other lazy load.
   const raws = (
@@ -2753,8 +2994,10 @@ export const readThreadShells = async ({ ids = [] } = {}) => {
       })
     )
   ).filter((raw) => raw !== null);
-  const shells = manifest.entries.map((entry) => JSON.stringify({ ...entry.shell, id: entry.id, summary: entry.summary }));
-  return `{"version":${PATCH_VERSION},"present":true,"shells":[${shells.join(',')}],"threads":[${raws.join(',')}]}`;
+  const shellsRaw = serializeManifestShells(manifest);
+  const rootHash = manifestRootHash.get(manifest);
+  if (rootHash) scheduleShellsIndexWrite(manifest, rootHash, { delayMs: 0 });
+  return `{"version":${PATCH_VERSION},"present":true,"shells":[${shellsRaw}],"threads":[${raws.join(',')}]}`;
 };
 
 // Stored threads by id, in responses of about `maxBytes`. `consumed` says
@@ -3054,6 +3297,12 @@ export const readThreadRecovery = async () => {
 };
 
 export const clearThreadsStorage = async () => {
+  cancelShellsIndexDebounce();
+  shellsIndexGeneration += 1;
+  shellsIndexCache = null;
+  if (shellsIndexWritePromise) {
+    await shellsIndexWritePromise.catch(() => {});
+  }
   if (inFlightLiveBlobWrites.size > 0) {
     await Promise.allSettled([...inFlightLiveBlobWrites.values()]);
   }
@@ -3081,12 +3330,19 @@ export const clearThreadsStorage = async () => {
     fs.rm(getThreadsFilePath(), { force: true }),
     fs.rm(backupPath(), { force: true }),
     fs.rm(recoveryPath(), { force: true }),
+    fs.rm(shellsIndexCachePath(), { force: true }),
   ]);
 };
 
 // Tests only: forget what this process learned about the storage (the
 // cached manifest, the one-time sweep), as a fresh launch would.
 export const resetThreadStorageStateForTests = () => {
+  cancelShellsIndexDebounce();
+  shellsIndexGeneration += 1;
+  shellsIndexCache = null;
+  shellsIndexStats.hits = 0;
+  shellsIndexStats.misses = 0;
+  shellsIndexStats.writes = 0;
   migratedThisLaunch = false;
   reportedDamage = false;
   retainedPrevious = null;
@@ -3116,3 +3372,21 @@ export const waitForPendingLiveBlobsForTests = async () => {
     await Promise.allSettled([...inFlightLiveBlobWrites.values()]);
   }
 };
+
+/** Tests only: flushes any debounced startup shell index write and awaits completion. */
+export const waitForPendingShellsIndexForTests = async ({ flushDebounce = false } = {}) => {
+  if (flushDebounce && shellsIndexPendingFlush) {
+    const flush = shellsIndexPendingFlush;
+    cancelShellsIndexDebounce();
+    flush();
+  }
+  while (shellsIndexWritePromise) {
+    await shellsIndexWritePromise.catch(() => {});
+  }
+};
+
+/** Tests only: inspect startup shell index cache hits/misses/writes and file path. */
+export const getShellsIndexCacheStatsForTests = () => ({
+  ...shellsIndexStats,
+  path: shellsIndexCachePath(),
+});

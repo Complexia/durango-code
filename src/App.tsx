@@ -221,7 +221,6 @@ import {
 } from './app/Composer';
 import { useAttentionAlerts } from './app/attentionAlerts';
 import { createComposerDraftController, draftWithRestoredMessage } from './app/composerDraft';
-import { ModelPickerPopover } from './app/ModelPickerPopover';
 import { isInsideModelInfoTooltip } from './app/modelInfoTooltip';
 import { goalStatusLabels, goalSummaryLine, goalUsageSummary } from './app/activity';
 import { ActivityStreamBuffer, MessageChunkBuffer, type ActivityInput } from './app/activityBuffer';
@@ -421,6 +420,9 @@ const ProviderAuthCodePrompt = React.lazy(() =>
 );
 const AntigravityThreadOverrides = React.lazy(() =>
   import('./app/AntigravityThreadOverrides').then((m) => ({ default: m.AntigravityThreadOverrides }))
+);
+const ModelPickerPopover = React.lazy(() =>
+  import('./app/ModelPickerPopover').then((m) => ({ default: m.ModelPickerPopover }))
 );
 // The sidebar's Bots tab: loaded the first time it opens (or when the pointer
 // reaches its tab), so the Threads tab costs nothing extra.
@@ -1388,23 +1390,6 @@ const App: React.FC = () => {
 
   useEffect(() => () => composerControlsObserverRef.current?.disconnect(), []);
 
-  // Selecting a thread no longer forces the transcript to the bottom — the
-  // transcript restores that thread's own position (bottom for never-visited
-  // ones). Positions for threads that are gone are dropped so the map tracks
-  // the live thread set.
-  useEffect(() => {
-    const positions = chatScrollPositionsRef.current;
-    const paneRefs = paneChatRefsRef.current;
-    if (positions.size === 0 && paneRefs.size === 0) return;
-    const liveIds = new Set(threads.map((thread) => thread.id));
-    for (const threadId of positions.keys()) {
-      if (!liveIds.has(threadId)) positions.delete(threadId);
-    }
-    for (const threadId of paneRefs.keys()) {
-      if (!liveIds.has(threadId)) paneRefs.delete(threadId);
-    }
-  }, [threads]);
-
   // Everything the main view needs to render one thread. The split view shows
   // up to MAX_THREAD_PANES threads at once, so this has to resolve per thread
   // rather than only for the focused one.
@@ -1521,8 +1506,22 @@ const App: React.FC = () => {
     },
     [updateTasksCardState]
   );
+  // Selecting a thread no longer forces the transcript to the bottom — the
+  // transcript restores that thread's own position (bottom for never-visited
+  // ones). Per-thread refs, memo caches, and ephemeral UI state for deleted
+  // threads are pruned here so long sessions track only the live thread set.
   useEffect(() => {
     const liveThreadIds = new Set(threads.map((thread) => thread.id));
+    const pruneMap = (map: Map<string, unknown>) => {
+      for (const threadId of map.keys()) {
+        if (!liveThreadIds.has(threadId)) map.delete(threadId);
+      }
+    };
+    pruneMap(chatScrollPositionsRef.current);
+    pruneMap(paneChatRefsRef.current);
+    pruneMap(paneUserActionsCacheRef.current);
+    pruneMap(paneQuestionSubagentsCacheRef.current);
+    pruneMap(mediaBaseDirsCacheRef.current);
     const dropStale = <T,>(states: Record<string, T>) => {
       const staleThreadIds = Object.keys(states).filter((threadId) => !liveThreadIds.has(threadId));
       if (staleThreadIds.length === 0) return states;
@@ -1531,6 +1530,7 @@ const App: React.FC = () => {
       return next;
     };
     setTasksCardStates(dropStale);
+    setPromptSuggestions(dropStale);
   }, [threads]);
   // A deleted thread's devices: end its agent-device sessions and shut down
   // devices Durango Code booted. Main ignores threads that never opened one.
@@ -13266,7 +13266,8 @@ const App: React.FC = () => {
   const modelPickerPopoverNode = useMemo(() => {
     if (!modelPickerPopoverOpen || !selectedThreadIdForComposer) return null;
     return (
-      <ModelPickerPopover
+      <React.Suspense fallback={null}>
+        <ModelPickerPopover
         providers={agentProviders}
         models={visibleAgentModels}
         activeProviderId={activeProviderTab}
@@ -13366,7 +13367,8 @@ const App: React.FC = () => {
             </button>
           ) : undefined
         }
-      />
+        />
+      </React.Suspense>
     );
   }, [
     activeProviderTab,

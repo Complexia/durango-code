@@ -14,7 +14,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ownerKeyFor } from './policy.js';
 import { matchesQueryClauses, parseQueryClauses } from './snapshot.js';
-import replWorkerModule from './repl-worker.cjs';
 import { redactSecrets } from '../secret-requests.js';
 
 export const DEFAULT_BROWSER_REPL_TIMEOUT_MS = 30_000;
@@ -380,8 +379,10 @@ const parseEvaluateResult = (text) => {
 const resolvedWorkerPaths = new Map(); // cacheKey -> Promise<string>
 
 const resolveWorkerPath = async (explicitWorkerSource = null, explicitUserDataDir = null) => {
+  const resolvedSource =
+    typeof explicitWorkerSource === 'function' ? await explicitWorkerSource() : explicitWorkerSource;
   const sourceStr =
-    typeof explicitWorkerSource === 'string' && explicitWorkerSource ? explicitWorkerSource : null;
+    typeof resolvedSource === 'string' && resolvedSource ? resolvedSource : null;
   const dirKey = typeof explicitUserDataDir === 'string' && explicitUserDataDir ? explicitUserDataDir : '';
   const srcHash = sourceStr
     ? crypto.createHash('sha256').update(sourceStr).digest('hex').slice(0, 16)
@@ -419,7 +420,11 @@ const resolveWorkerPath = async (explicitWorkerSource = null, explicitUserDataDi
       path.join(os.tmpdir(), 'durango-browser-worker');
     await fs.mkdir(baseDir, { recursive: true });
     const targetPath = path.join(baseDir, 'durango-browser-repl-worker.cjs');
-    const source = sourceStr ?? replWorkerModule.getWorkerSource();
+    let source = sourceStr;
+    if (!source) {
+      const mod = await import('./repl-worker.cjs');
+      source = (mod.default ?? mod).getWorkerSource();
+    }
     let existing = null;
     try {
       existing = await fs.readFile(targetPath, 'utf8');

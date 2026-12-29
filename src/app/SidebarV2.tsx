@@ -30,7 +30,11 @@ import { agentProviders } from '../agentCatalog';
 import { InlineRenameInput } from './fileTree';
 import { ProjectBadge } from './ProjectBadge';
 import { SidebarFooter, type SidebarFooterProps } from './SidebarFooter';
-import { SidebarSearchPanel, warmSearchIndex } from './threadSearch';
+import { warmSearchIndex } from './threadSearch';
+
+const SidebarSearchPanel = React.lazy(() =>
+  import('./SidebarSearchPanel').then((m) => ({ default: m.SidebarSearchPanel }))
+);
 import { formatShortTime, getThreadActivityTime } from './time';
 import { useSidebarResize } from './useSidebarResize';
 import { startThreadHover } from './threadHover';
@@ -1285,12 +1289,14 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
         </button>
         {threadSearchOpen && (
           <SearchPopover anchorRef={threadSearchRef}>
-            <SidebarSearchPanel
-              projects={searchProjects}
-              onSelectThread={handleSearchSelectThread}
-              onOpenThreadInSplit={handleSearchOpenThreadInSplit}
-              onSelectProject={handleSearchSelectProject}
-            />
+            <React.Suspense fallback={null}>
+              <SidebarSearchPanel
+                projects={searchProjects}
+                onSelectThread={handleSearchSelectThread}
+                onOpenThreadInSplit={handleSearchOpenThreadInSplit}
+                onSelectProject={handleSearchSelectProject}
+              />
+            </React.Suspense>
           </SearchPopover>
         )}
         <HeaderIconButton

@@ -2,7 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExtern
 import { createPortal } from 'react-dom';
 // Loaded lazily with the Bots chunk so the default Threads startup graph doesn't fetch Figtree.
 import '@fontsource-variable/figtree';
+import '../styles/bots-workspace.css';
+import { keepThemeStylesLastInHead } from './themes/ThemeLayer';
 import { toast } from 'sonner';
+
+keepThemeStylesLastInHead();
 import { createFocusCooldown } from './focusCooldown';
 import {
   AlertCircle,

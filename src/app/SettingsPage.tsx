@@ -1,5 +1,6 @@
 import { DictationSettings } from './VoiceDictation';
 import React from 'react';
+import '../styles/settings-extras.css';
 import '../styles/settings.css';
 import { keepThemeStylesLastInHead } from './themes/ThemeLayer';
 import { setSteerByDefault, useSteerByDefault } from './followUpBehavior';

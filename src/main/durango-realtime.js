@@ -1,4 +1,3 @@
-import { createAndromedusClient, WS_SUBPROTOCOL_V1, WS_SUBPROTOCOL_AUTH_PREFIX } from 'andromedus-sdk';
 import { loadUndici } from './lib/mcp-sdk.js';
 
 // Shared main-process realtime wakeup client for Durango Code desktop workers
@@ -9,8 +8,17 @@ import { loadUndici } from './lib/mcp-sdk.js';
 // enabled. Every WebSocket endpoint and project slug comes dynamically from
 // the token grant — no private hostnames or project slugs are hardcoded here.
 
-export const REALTIME_PROTOCOL = WS_SUBPROTOCOL_V1;
-export const REALTIME_AUTH_PREFIX = WS_SUBPROTOCOL_AUTH_PREFIX;
+export const REALTIME_PROTOCOL = 'durango-live.v1';
+export const REALTIME_AUTH_PREFIX = 'durango-live.auth.';
+
+let andromedusSdkPromise = null;
+const loadAndromedusSdk = () => {
+  andromedusSdkPromise ??= import('andromedus-sdk').catch((error) => {
+    andromedusSdkPromise = null;
+    throw error;
+  });
+  return andromedusSdkPromise;
+};
 export const REALTIME_GRANT_TIMEOUT_MS = 15_000;
 export const REALTIME_HANDSHAKE_TIMEOUT_MS = 12_000;
 export const REALTIME_PING_INTERVAL_MS = 30_000;
@@ -421,7 +429,7 @@ export const createDurangoRealtimeClient = ({
     notifyConsumers();
   };
 
-  function startClient(initial, Agent) {
+  function startClient(initial, Agent, createAndromedusClient) {
     const { userId, grant } = initial;
     const releases = new Set();
     const conn = {
@@ -578,8 +586,10 @@ export const createDurangoRealtimeClient = ({
     const started = now();
     setStatus('connecting');
     try {
-      const [initial, transport] = await Promise.all([
-        mintGrant(attempt.signal), createWebSocket ? null : loadUndici(),
+      const [initial, transport, sdk] = await Promise.all([
+        mintGrant(attempt.signal),
+        createWebSocket ? null : loadUndici(),
+        loadAndromedusSdk(),
       ]);
       if (attempt !== inFlightAttempt || !canRun()) return;
       inFlightAttempt = null;
@@ -592,7 +602,7 @@ export const createDurangoRealtimeClient = ({
       }
       const expiresAt = started + initial.grant.expiresIn * 1000;
       if (!Number.isFinite(expiresAt) || expiresAt <= now()) throw new Error('Expired grant');
-      startClient({ ...initial, expiresAt }, transport?.Agent);
+      startClient({ ...initial, expiresAt }, transport?.Agent, sdk.createAndromedusClient);
     } catch {
       if (attempt.signal.aborted || !canRun()) return;
       inFlightAttempt = null;

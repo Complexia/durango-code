@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Check, Palette, RotateCcw, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ThemeSummary } from '../../ui-themes.js';
-import { ThemePreview } from './ThemePreview';
 import { runThemeAction, useThemeById, useThemeState } from './themeState';
+
+// Loaded only when a transcript actually renders a theme card (keeps ui-themes.js out of the eager entry chunk).
+const ThemePreview = lazy(() => import('./ThemePreview'));
 
 /**
  * The card set_app_theme / generate_theme_media leave in the transcript
@@ -66,7 +68,15 @@ export const ThemeCard: React.FC<{ summary: ThemeSummary; note?: string; compact
   return (
     <div className="theme-card my-2 flex max-w-[560px] gap-3 rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-2.5">
       {theme ? (
-        <ThemePreview theme={theme} className="aspect-[16/10] w-[150px] shrink-0 rounded-[var(--radius-md)] border border-[var(--border-subtle)]" />
+        <Suspense
+          fallback={
+            <div className="flex aspect-[16/10] w-[150px] shrink-0 items-center justify-center rounded-[var(--radius-md)] border border-[var(--border-subtle)]" style={{ background: summary.swatches[0] }}>
+              <Palette size={22} style={{ color: summary.swatches[2] }} />
+            </div>
+          }
+        >
+          <ThemePreview theme={theme} className="aspect-[16/10] w-[150px] shrink-0 rounded-[var(--radius-md)] border border-[var(--border-subtle)]" />
+        </Suspense>
       ) : (
         <div className="flex aspect-[16/10] w-[150px] shrink-0 items-center justify-center rounded-[var(--radius-md)] border border-[var(--border-subtle)]" style={{ background: summary.swatches[0] }}>
           <Palette size={22} style={{ color: summary.swatches[2] }} />

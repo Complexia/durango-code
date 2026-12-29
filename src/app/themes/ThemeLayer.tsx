@@ -1,20 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useOrionStore } from '../../store';
-import {
-  DEFAULT_SURFACE_OPACITY,
-  THEME_TOKENS,
-  effectiveBackdrop,
-  isValueName,
-  themeToCss,
-  themeValueSpec,
-  themeValueAttribute,
-  themeValuesCss,
-  type ThemeBackdrop,
-  type ThemeSnapshot,
-  type UiTheme,
-} from '../../ui-themes.js';
-import { ThemeSceneFrame, runningThreadIds } from './ThemeSceneFrame';
+import type { ThemeBackdrop, ThemeSnapshot, UiTheme } from '../../ui-themes.js';
 import {
   broadcastScene,
   startThemeSync,
@@ -36,12 +23,43 @@ import { useVideoPoster } from './videoPoster';
  * properties, so its CSS can follow them, and pick the backdrop variant.
  */
 
+type UiThemesModule = typeof import('../../ui-themes.js');
+
+// Loaded only when a non-stock theme is active (keeps 60 KB+ ui-themes.js and
+// t3-theme-format.js out of the stock-theme startup graph).
+let cachedUiThemes: UiThemesModule | null = null;
+let uiThemesPromise: Promise<UiThemesModule> | null = null;
+
+const loadUiThemes = (): Promise<UiThemesModule> => {
+  if (cachedUiThemes) return Promise.resolve(cachedUiThemes);
+  if (!uiThemesPromise) {
+    uiThemesPromise = import('../../ui-themes.js')
+      .then((mod) => {
+        cachedUiThemes = mod;
+        return mod;
+      })
+      .catch((error) => {
+        uiThemesPromise = null;
+        throw error;
+      });
+  }
+  return uiThemesPromise;
+};
+
 // Loaded only for a theme with controls (it brings the Lucide icon index).
 const ThemeControls = lazy(() => import('./ThemeControls'));
+// Loaded only when a theme renders an HTML backdrop or overlay scene.
+const ThemeSceneFrame = lazy(() => import('./ThemeSceneFrame').then((m) => ({ default: m.ThemeSceneFrame })));
 
 const STYLE_ID = 'durango-theme-style';
 const VALUES_STYLE_ID = 'durango-theme-values';
 const BACKDROP_FADE_MS = 700;
+
+const runningThreadIds = () =>
+  useOrionStore
+    .getState()
+    .threads.filter((thread) => thread.status === 'running')
+    .map((thread) => thread.id);
 
 /** Settings' "Preview celebration" button. */
 export const previewThemeCelebration = () => broadcastScene({ event: 'celebrate', detail: {} });
@@ -64,6 +82,19 @@ export const keepThemeStylesLastInHead = () => {
   if (values && values.parentNode === head && head.lastElementChild !== values) {
     head.appendChild(values);
   }
+};
+
+/** Remove all active-theme DOM styles, attributes and classes (stock theme reset). */
+const clearThemeFromDocument = () => {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  document.getElementById(STYLE_ID)?.remove();
+  document.getElementById(VALUES_STYLE_ID)?.remove();
+  for (const attr of Array.from(root.attributes)) {
+    if (attr.name.startsWith('data-tv-')) root.removeAttribute(attr.name);
+  }
+  root.classList.remove('durango-themed', 'has-theme-backdrop', 'theme-light', 'theme-static-frost', 'theme-panel-blur');
+  delete root.dataset.theme;
 };
 
 /** Turn starts/ends, the pointer, focus and typing → every scene frame. */
@@ -217,7 +248,9 @@ const BackdropLook: React.FC<{
   } else if (backdrop.type === 'html' && backdrop.html) {
     content = (
       <div className="theme-backdrop-fill" style={fillStyle}>
-        <ThemeSceneFrame theme={theme} html={backdrop.html} role="backdrop" animate={animate} paused={paused} />
+        <Suspense fallback={null}>
+          <ThemeSceneFrame theme={theme} html={backdrop.html} role="backdrop" animate={animate} paused={paused} />
+        </Suspense>
       </div>
     );
   }
@@ -233,11 +266,19 @@ const BackdropLook: React.FC<{
 const lookKey = (backdrop: ThemeBackdrop) =>
   `${backdrop.type}:${backdrop.asset ?? ''}:${backdrop.type === 'css' ? backdrop.css : ''}:${backdrop.type === 'html' ? backdrop.html?.length : ''}`;
 
-const Backdrop: React.FC<{ theme: UiTheme; animate: boolean; paused: boolean }> = ({ theme, animate, paused }) => {
+const Backdrop: React.FC<{
+  theme: UiTheme;
+  uiThemes: UiThemesModule;
+  animate: boolean;
+  paused: boolean;
+}> = ({ theme, uiThemes, animate, paused }) => {
   const snapshot = useThemeState((state) => state.snapshot);
   useVideoPoster(theme);
   const values = useThemeValues(theme.id);
-  const backdrop = useMemo(() => effectiveBackdrop(theme.backdrop, values), [theme.backdrop, values]);
+  const backdrop = useMemo(
+    () => uiThemes.effectiveBackdrop(theme.backdrop, values),
+    [uiThemes, theme.backdrop, values]
+  );
   const key = backdrop ? lookKey(backdrop) : '';
   // The look before a switch stays underneath while the new one fades in
   // (derived during render, so the new look's first frame already fades).
@@ -269,18 +310,20 @@ const Backdrop: React.FC<{ theme: UiTheme; animate: boolean; paused: boolean }> 
 };
 
 /** `data-tv-<name>` on <html> and the --tv-<name> stylesheet, for the active theme's values. */
-const useValueHooks = (theme: UiTheme | null) => {
-  const values = useThemeValues(theme?.id);
+const useValueHooks = (theme: UiTheme, uiThemes: UiThemesModule) => {
+  const values = useThemeValues(theme.id);
   const applied = useRef<string[]>([]);
   useEffect(() => {
     const root = document.documentElement;
-    const names = theme?.values ? Object.keys(values).filter((name) => isValueName(name) && themeValueSpec(theme, name)) : [];
+    const names = theme.values
+      ? Object.keys(values).filter((name) => uiThemes.isValueName(name) && uiThemes.themeValueSpec(theme, name))
+      : [];
     // The literal attribute name: dataset would fold "snow-3d" into data-tv-snow3d.
     for (const name of applied.current) if (!names.includes(name)) root.removeAttribute(`data-tv-${name}`);
-    for (const name of names) root.setAttribute(`data-tv-${name}`, themeValueAttribute(values[name]));
+    for (const name of names) root.setAttribute(`data-tv-${name}`, uiThemes.themeValueAttribute(values[name]));
     applied.current = names;
     let style = document.getElementById(VALUES_STYLE_ID) as HTMLStyleElement | null;
-    const css = names.length ? themeValuesCss(Object.fromEntries(names.map((name) => [name, values[name]]))) : '';
+    const css = names.length ? uiThemes.themeValuesCss(Object.fromEntries(names.map((name) => [name, values[name]]))) : '';
     if (!css) style?.remove();
     else {
       if (!style) {
@@ -290,7 +333,7 @@ const useValueHooks = (theme: UiTheme | null) => {
       }
       style.textContent = css;
     }
-  }, [theme, values]);
+  }, [theme, values, uiThemes]);
 };
 
 /**
@@ -332,14 +375,16 @@ const useWindowWidth = (enabled: boolean) => {
   return width;
 };
 
-const useStaticFrost = (theme: UiTheme | null) => {
+const useStaticFrost = (theme: UiTheme, uiThemes: UiThemesModule) => {
   // The picture on screen: a backdrop variant the theme's values pick, if any.
-  const values = useThemeValues(theme?.id);
-  const backdrop = useMemo(() => (theme?.backdrop ? effectiveBackdrop(theme.backdrop, values) : null), [theme?.backdrop, values]);
-  const panelBlur = theme?.panelBlur ?? 0;
+  const values = useThemeValues(theme.id);
+  const backdrop = useMemo(
+    () => (theme.backdrop ? uiThemes.effectiveBackdrop(theme.backdrop, values) : null),
+    [uiThemes, theme.backdrop, values]
+  );
+  const panelBlur = theme.panelBlur ?? 0;
   const wanted = Boolean(
-    theme &&
-      backdrop?.type === 'image' &&
+    backdrop?.type === 'image' &&
       backdrop.asset &&
       // contain leaves bands the copy cannot line up with.
       (backdrop.fit ?? 'cover') === 'cover' &&
@@ -352,10 +397,10 @@ const useStaticFrost = (theme: UiTheme | null) => {
   const width = wanted ? Math.max(16, Math.min(320, Math.round(viewport / (sigma * 1.7) / 8) * 8 || 16)) : 0;
   // The live blur also saturates (index.css saturate(1.15)) on top of the backdrop's own saturate.
   const saturate = Math.round((backdrop?.saturate ?? 1) * 1.15 * 100) / 100;
-  const key = wanted && theme && backdrop?.asset ? `${theme.id}:${backdrop.asset}:${width}:${saturate}` : '';
+  const key = wanted && backdrop?.asset ? `${theme.id}:${backdrop.asset}:${width}:${saturate}` : '';
   const [frost, setFrost] = useState<{ key: string; asset: string } | null>(null);
   useEffect(() => {
-    if (!key || !theme || !backdrop?.asset) return undefined;
+    if (!key || !backdrop?.asset) return undefined;
     let cancelled = false;
     void window.orion?.themes
       ?.frost(theme.id, backdrop.asset, width, saturate)
@@ -394,16 +439,16 @@ const seeThroughToken = (value: string, opacity: number) => {
  * without forcing a synchronous `getComputedStyle(document.documentElement)`
  * style recalculation.
  */
-const resolveFrostPanelTints = (theme: UiTheme) => {
+const resolveFrostPanelTints = (theme: UiTheme, uiThemes: UiThemesModule) => {
   const hasBackdrop = Boolean(theme.backdrop);
-  const opacity = theme.surfaceOpacity ?? (hasBackdrop ? DEFAULT_SURFACE_OPACITY : 1);
-  const bgRaisedRaw = theme.tokens['bg-raised'] ?? THEME_TOKENS['bg-raised'].stock;
-  const settingsRaw = theme.tokens['settings-sidebar-bg'] ?? THEME_TOKENS['settings-sidebar-bg'].stock;
+  const opacity = theme.surfaceOpacity ?? (hasBackdrop ? uiThemes.DEFAULT_SURFACE_OPACITY : 1);
+  const bgRaisedRaw = theme.tokens['bg-raised'] ?? uiThemes.THEME_TOKENS['bg-raised'].stock;
+  const settingsRaw = theme.tokens['settings-sidebar-bg'] ?? uiThemes.THEME_TOKENS['settings-sidebar-bg'].stock;
   const raised = opacity < 1 ? seeThroughToken(bgRaisedRaw, opacity) : bgRaisedRaw;
   const settings = opacity < 1 ? seeThroughToken(settingsRaw, opacity) : settingsRaw;
   const shell =
     theme.tokens['shell-bg'] ??
-    (opacity < 1 ? seeThroughToken(bgRaisedRaw, opacity) : THEME_TOKENS['shell-bg'].stock);
+    (opacity < 1 ? seeThroughToken(bgRaisedRaw, opacity) : uiThemes.THEME_TOKENS['shell-bg'].stock);
   return { raised, shell, settings };
 };
 
@@ -411,8 +456,8 @@ const resolveFrostPanelTints = (theme: UiTheme) => {
  * CSS variables the html.theme-static-frost rules in index.css paint panels
  * with, or null when a panel tint cannot become a layer (keep the live blur).
  */
-const frostCss = (theme: UiTheme, url: string, backdrop: ThemeBackdrop | null) => {
-  const tints = resolveFrostPanelTints(theme);
+const frostCss = (theme: UiTheme, uiThemes: UiThemesModule, url: string, backdrop: ThemeBackdrop | null) => {
+  const tints = resolveFrostPanelTints(theme, uiThemes);
   const raised = tintLayer(tints.raised);
   const shell = tintLayer(tints.shell);
   const settings = tintLayer(tints.settings);
@@ -429,32 +474,27 @@ const frostCss = (theme: UiTheme, url: string, backdrop: ThemeBackdrop | null) =
 }`;
 };
 
-const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
-  const theme = useActiveTheme();
+const ActiveThemeLayer: React.FC<{ theme: UiTheme; uiThemes: UiThemesModule }> = React.memo(function ActiveThemeLayer({
+  theme,
+  uiThemes,
+}) {
   const snapshot = useThemeState((state) => state.snapshot);
   const animateSetting = useThemeState((state) => state.animate);
   // The switch, reduced motion, and whether anyone is looking (motionPolicy.ts).
   const moving = Boolean(
-    theme &&
-      (theme.overlay ||
-        [theme.backdrop, ...(theme.backdrop?.variants ?? [])].some((look) => look?.type === 'video' || look?.type === 'html'))
+    theme.overlay ||
+      [theme.backdrop, ...(theme.backdrop?.variants ?? [])].some((look) => look?.type === 'video' || look?.type === 'html')
   );
   const motion = useThemeMotion(animateSetting, moving);
   const animate = motion.animate;
 
-  useEffect(() => {
-    startThemeSync();
-    // An agent pressed Preview celebration (manage_app_themes).
-    return window.orion?.themes?.onCelebrate?.(() => previewThemeCelebration());
-  }, []);
-
-  const frostLayer = useStaticFrost(theme);
+  const frostLayer = useStaticFrost(theme, uiThemes);
   const frostAsset = frostLayer?.asset ?? null;
   const frostBackdrop = frostLayer?.backdrop ?? null;
 
   const css = useMemo(
-    () => (theme ? themeToCss(theme, { assetUrl: (name) => themeAssetUrl(snapshot, theme, name) }) : ''),
-    [theme, snapshot]
+    () => uiThemes.themeToCss(theme, { assetUrl: (name) => themeAssetUrl(snapshot, theme, name) }),
+    [uiThemes, theme, snapshot]
   );
 
   useEffect(() => {
@@ -470,44 +510,49 @@ const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
         // Last in <head>, so it wins over the app's own rules of equal weight.
         document.head.appendChild(style);
       }
-      frost = theme && frostAsset ? frostCss(theme, themeAssetUrl(snapshot, theme, frostAsset), frostBackdrop) : null;
+      frost = frostAsset ? frostCss(theme, uiThemes, themeAssetUrl(snapshot, theme, frostAsset), frostBackdrop) : null;
       // textContent, never innerHTML: the theme's CSS cannot become markup.
       // Write once with frost variables appended to avoid double style invalidation.
       style.textContent = frost ? `${css}\n\n${frost}` : css;
     }
-    root.classList.toggle('durango-themed', Boolean(theme));
-    root.classList.toggle('has-theme-backdrop', Boolean(theme?.backdrop));
-    root.classList.toggle('theme-light', theme?.appearance === 'light');
+    root.classList.toggle('durango-themed', true);
+    root.classList.toggle('has-theme-backdrop', Boolean(theme.backdrop));
+    root.classList.toggle('theme-light', theme.appearance === 'light');
     const staticFrost = Boolean(frost);
     root.classList.toggle('theme-static-frost', staticFrost);
-    root.classList.toggle('theme-panel-blur', !staticFrost && (theme?.panelBlur ?? 0) > 0);
-    if (theme) root.dataset.theme = theme.id;
-    else delete root.dataset.theme;
-  }, [css, theme, frostAsset, frostBackdrop, snapshot]);
+    root.classList.toggle('theme-panel-blur', !staticFrost && (theme.panelBlur ?? 0) > 0);
+    root.dataset.theme = theme.id;
+  }, [css, theme, uiThemes, frostAsset, frostBackdrop, snapshot]);
 
-  useValueHooks(theme);
+  useValueHooks(theme, uiThemes);
 
   const hasScene = Boolean(
-    theme && (theme.backdrop?.type === 'html' || theme.backdrop?.variants?.some((variant) => variant.type === 'html') || theme.overlay || theme.controls?.some((control) => control.kind === 'html'))
+    theme.backdrop?.type === 'html' ||
+      theme.backdrop?.variants?.some((variant) => variant.type === 'html') ||
+      theme.overlay ||
+      theme.controls?.some((control) => control.kind === 'html')
   );
   useSceneEvents(hasScene);
 
-  if (!theme) return null;
   return (
     <>
       {createPortal(
         <>
-          {theme.backdrop ? <Backdrop key={`${theme.id}-backdrop`} theme={theme} animate={animate} paused={motion.paused} /> : null}
+          {theme.backdrop ? (
+            <Backdrop key={`${theme.id}-backdrop`} theme={theme} uiThemes={uiThemes} animate={animate} paused={motion.paused} />
+          ) : null}
           {theme.overlay?.html && animate ? (
             <div className="theme-overlay" aria-hidden="true">
-              <ThemeSceneFrame
-                key={`${theme.id}-overlay`}
-                theme={theme}
-                html={theme.overlay.html}
-                role="overlay"
-                animate={animate}
-                paused={motion.paused}
-              />
+              <Suspense fallback={null}>
+                <ThemeSceneFrame
+                  key={`${theme.id}-overlay`}
+                  theme={theme}
+                  html={theme.overlay.html}
+                  role="overlay"
+                  animate={animate}
+                  paused={motion.paused}
+                />
+              </Suspense>
             </div>
           ) : null}
         </>,
@@ -520,6 +565,37 @@ const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
       ) : null}
     </>
   );
+});
+
+const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
+  const theme = useActiveTheme();
+  const [uiThemes, setUiThemes] = useState<UiThemesModule | null>(() => cachedUiThemes);
+
+  useEffect(() => {
+    startThemeSync();
+    // An agent pressed Preview celebration (manage_app_themes).
+    return window.orion?.themes?.onCelebrate?.(() => previewThemeCelebration());
+  }, []);
+
+  useEffect(() => {
+    if (!theme) {
+      clearThemeFromDocument();
+      return undefined;
+    }
+    if (uiThemes) return undefined;
+    let cancelled = false;
+    void loadUiThemes()
+      .then((mod) => {
+        if (!cancelled) setUiThemes(mod);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [theme, uiThemes]);
+
+  if (!theme || !uiThemes) return null;
+  return <ActiveThemeLayer theme={theme} uiThemes={uiThemes} />;
 });
 
 export default ThemeLayer;

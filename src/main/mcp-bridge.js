@@ -6,8 +6,6 @@ import os from 'node:os';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import mcpBridgeShimSource from '../mcp-bridge-shim.cjs?raw';
-import mcpBridgeShimModule from '../mcp-bridge-shim.cjs';
 import { runShellCommand, shellPathSyncPromise } from './shell-env.js';
 import { readThreadForAgent } from './thread-reader.js';
 import { DURANGO_TOOL_NAMES, runDurangoTool } from './durango-tools.js';
@@ -412,7 +410,27 @@ export const resolveMcpBridgeSocketPath = ({
 
 export const mcpBridgeSocketPath = () => resolveMcpBridgeSocketPath();
 
-const { createOrionMcpBridgeHandler } = mcpBridgeShimModule;
+let mcpBridgeShimSourcePromise = null;
+const loadMcpBridgeShimSource = () => {
+  mcpBridgeShimSourcePromise ??= import('../mcp-bridge-shim.cjs?raw')
+    .then((mod) => mod.default)
+    .catch((error) => {
+      mcpBridgeShimSourcePromise = null;
+      throw error;
+    });
+  return mcpBridgeShimSourcePromise;
+};
+
+let mcpBridgeShimHandlerPromise = null;
+const loadCreateOrionMcpBridgeHandler = () => {
+  mcpBridgeShimHandlerPromise ??= import('../mcp-bridge-shim.cjs')
+    .then((mod) => (mod.default ?? mod).createOrionMcpBridgeHandler)
+    .catch((error) => {
+      mcpBridgeShimHandlerPromise = null;
+      throw error;
+    });
+  return mcpBridgeShimHandlerPromise;
+};
 
 // Shared tool dispatcher used by both the Unix socket bridge (stdio shim) and
 // the direct loopback HTTP MCP endpoint. Always returns a secret-scrubbed
@@ -1032,38 +1050,41 @@ export const invalidateMcpBridgeExtraTools = () => {
   }
 };
 
-const getHttpMcpHandler = (session) => {
+const getHttpMcpHandler = async (session) => {
   if (!session.httpMcpHandler) {
-    const desktopControl = session.bot ? null : (session.desktopControl ?? computerSettingsForRuntime());
-    const hasOnDemandComputerTools = Boolean(
-      desktopControl?.enabled && desktopControl?.toolLoading === 'on-demand'
-    );
-    session.httpMcpHandler = createOrionMcpBridgeHandler({
-      botTools: Boolean(session.bot),
-      serverName: session.serverName ?? null,
-      excludeTools: session.excludeTools ?? [],
-      devicesEnabled: session.devicesEnabled === true,
-      compactTools:
-        session.compactTools !== undefined
-          ? session.compactTools === true
-          : !providerDefersMcpToolsNatively(session.providerId),
-      describeServer:
-        session.describeServer !== undefined
-          ? session.describeServer === true
-          : session.providerId === 'codex',
-      backgroundSubagents:
-        session.backgroundSubagents !== undefined
-          ? session.backgroundSubagents === true
-          : spawnsSubagentsInBackground(session.providerId),
-      cacheExtraTools: true,
-      listChanged: hasOnDemandComputerTools,
-      callOrion: (tool, args, { signal } = {}) => {
-        if (session.released || session.abortController?.signal?.aborted) {
-          return Promise.resolve({ ok: false, text: 'This agent turn has already ended.' });
-        }
-        return dispatchBridgeToolCall(session, tool, args, { signal });
-      },
-    });
+    const createOrionMcpBridgeHandler = await loadCreateOrionMcpBridgeHandler();
+    if (!session.httpMcpHandler) {
+      const desktopControl = session.bot ? null : (session.desktopControl ?? computerSettingsForRuntime());
+      const hasOnDemandComputerTools = Boolean(
+        desktopControl?.enabled && desktopControl?.toolLoading === 'on-demand'
+      );
+      session.httpMcpHandler = createOrionMcpBridgeHandler({
+        botTools: Boolean(session.bot),
+        serverName: session.serverName ?? null,
+        excludeTools: session.excludeTools ?? [],
+        devicesEnabled: session.devicesEnabled === true,
+        compactTools:
+          session.compactTools !== undefined
+            ? session.compactTools === true
+            : !providerDefersMcpToolsNatively(session.providerId),
+        describeServer:
+          session.describeServer !== undefined
+            ? session.describeServer === true
+            : session.providerId === 'codex',
+        backgroundSubagents:
+          session.backgroundSubagents !== undefined
+            ? session.backgroundSubagents === true
+            : spawnsSubagentsInBackground(session.providerId),
+        cacheExtraTools: true,
+        listChanged: hasOnDemandComputerTools,
+        callOrion: (tool, args, { signal } = {}) => {
+          if (session.released || session.abortController?.signal?.aborted) {
+            return Promise.resolve({ ok: false, text: 'This agent turn has already ended.' });
+          }
+          return dispatchBridgeToolCall(session, tool, args, { signal });
+        },
+      });
+    }
   }
   return session.httpMcpHandler;
 };
@@ -1212,7 +1233,7 @@ const handleMcpHttpRequest = async (req, res, expectedPort) => {
       });
       return;
     }
-    const handler = getHttpMcpHandler(session);
+    const handler = await getHttpMcpHandler(session);
     const emittedNotifications = [];
     const onNotification = (notification) => {
       if (isPlainRecord(notification)) emittedNotifications.push(notification);
@@ -1290,7 +1311,8 @@ export const ensureMcpBridge = () => {
       try {
         existing = await fs.readFile(shimPath, 'utf-8');
       } catch {}
-      if (existing !== mcpBridgeShimSource) await fs.writeFile(shimPath, mcpBridgeShimSource);
+      const shimSource = await loadMcpBridgeShimSource();
+      if (existing !== shimSource) await fs.writeFile(shimPath, shimSource);
       const socketPath = mcpBridgeSocketPath();
       if (process.platform !== 'win32') {
         try {

@@ -1,5 +1,9 @@
 import React from 'react';
+import '../styles/usage.css';
+import { keepThemeStylesLastInHead } from './themes/ThemeLayer';
 import { Check, ChevronDown, Info, RefreshCw } from 'lucide-react';
+
+keepThemeStylesLastInHead();
 import { useShallow } from 'zustand/react/shallow';
 import { useOrionStore } from '../store';
 import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, GrokBrandIcon } from '../providerIcons';

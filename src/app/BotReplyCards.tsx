@@ -17,7 +17,17 @@ import { botActionLabel, botShipRequestText, formatFileSize, parseBotAction, typ
 // --- library files: read links by id, kept while fresh -------------------------------------
 
 const LINK_FRESH_MS = 45 * 60_000; // links last an hour
+const LINKS_MAX = 512;
 const links = new Map<string, { link: BotFileLink; at: number }>();
+const setFileLink = (id: string, entry: { link: BotFileLink; at: number }) => {
+  if (links.has(id)) links.delete(id);
+  links.set(id, entry);
+  while (links.size > LINKS_MAX) {
+    const oldest = links.keys().next();
+    if (oldest.done) break;
+    links.delete(oldest.value);
+  }
+};
 const pending = new Set<string>();
 const listeners = new Set<() => void>();
 let queued: string[] = [];
@@ -29,7 +39,7 @@ const flush = async () => {
   if (queued.length) flushTimer = window.setTimeout(() => void flush(), 0);
   const result = await window.orion?.botFileLinks?.({ ids }).catch(() => null);
   const now = Date.now();
-  for (const link of result?.files ?? []) links.set(link.id, { link, at: now });
+  for (const link of result?.files ?? []) setFileLink(link.id, { link, at: now });
   for (const id of ids) pending.delete(id);
   listeners.forEach((listener) => listener());
 };
@@ -234,7 +244,22 @@ const BUTTON =
 const BUTTON_PLAIN = `${BUTTON} bg-white/[0.05] text-neutral-200 ring-white/[0.1] enabled:hover:bg-white/[0.09]`;
 const BUTTON_PRIMARY = `${BUTTON} bg-sky-500/90 text-white ring-sky-400/40 enabled:hover:bg-sky-500`;
 
+const LANDED_CHANGES_MAX = 256;
 const landedChanges = new Map<string, 'landing' | 'landed' | 'sent'>();
+const setLandedChange = (changeId: string, status: 'landing' | 'landed' | 'sent') => {
+  if (landedChanges.has(changeId)) landedChanges.delete(changeId);
+  landedChanges.set(changeId, status);
+  if (landedChanges.size <= LANDED_CHANGES_MAX) return;
+  for (const [key, value] of landedChanges) {
+    if (landedChanges.size <= LANDED_CHANGES_MAX) break;
+    if (value !== 'landing') landedChanges.delete(key);
+  }
+  while (landedChanges.size > LANDED_CHANGES_MAX) {
+    const oldest = landedChanges.keys().next();
+    if (oldest.done) break;
+    landedChanges.delete(oldest.value);
+  }
+};
 
 /**
  * Ship: asks to confirm in place, then ships the change through the Durango
@@ -249,20 +274,20 @@ const ShipButton: React.FC<{ action: BotAction; handlers: BotActionHandlers; onS
   const [state, setState] = useState<'idle' | 'confirm' | 'landing' | 'landed' | 'sent'>(() => landedChanges.get(changeId) ?? 'idle');
   const viaBot = () => {
     const text = botShipRequestText(action);
-    landedChanges.set(changeId, 'sent');
+    setLandedChange(changeId, 'sent');
     setState('sent');
     onSent(text);
     handlers.onReply(text);
   };
   const ship = async () => {
     setState('landing');
-    landedChanges.set(changeId, 'landing');
+    setLandedChange(changeId, 'landing');
     if (threadId) {
       const sent = await window.orion
         ?.shipBotChange?.({ changeId, threadId })
         .catch((error: unknown) => ({ ok: false as const, error: String(error) }));
       if (sent?.ok) {
-        landedChanges.set(changeId, 'sent');
+        setLandedChange(changeId, 'sent');
         setState('sent');
         toast.success(`Sent ${changeId} to the thread that made it`, {
           description: 'It ships the change its project’s way.',
@@ -283,7 +308,7 @@ const ShipButton: React.FC<{ action: BotAction; handlers: BotActionHandlers; onS
     toast.info(`Landing ${changeId}…`);
     const result = await window.orion?.shipBotChange?.({ changeId }).catch((error: unknown) => ({ ok: false as const, error: String(error) }));
     if (result?.ok) {
-      landedChanges.set(changeId, 'landed');
+      setLandedChange(changeId, 'landed');
       setState('landed');
       const url = result.url ?? action.url;
       toast.success(`${result.changeId ?? changeId} is merged`, {

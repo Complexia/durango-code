@@ -15,6 +15,7 @@ try {
     clearThreadsStorage,
     externalizeActivityHtmlBlobs,
     externalizeActivityHtmlBlobsSync,
+    getShellsIndexCacheStatsForTests,
     readAllThreads,
     readThreadBlob,
     readThreadById,
@@ -33,6 +34,7 @@ try {
     searchThreadExcerpts,
     sweepUnreferencedFilesNow,
     waitForPendingLiveBlobsForTests,
+    waitForPendingShellsIndexForTests,
     writeThreadsPatch,
     writeThreadsPatchSync,
   } = await import('../src/main/thread-storage.js');
@@ -1339,6 +1341,143 @@ try {
     assert.equal(await readThreadBlob(reusedHash), updatedVisualHtml, 'recently live-externalized blob survives cleanup and sweep');
 
     await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+  }
+
+  // Startup thread-shell index cache: cold-boot hit, write invalidation,
+  // interrupted-thread reconciliation, corrupt/stale fallback, and cleanup.
+  {
+    const cacheThreadA = {
+      id: 'cache-thread-a',
+      projectId: 'project-cache',
+      title: 'Cache Thread A',
+      status: 'idle',
+      modelId: 'codex:test',
+      createdAt: '2026-09-01T00:00:00.000Z',
+      messages: [{ role: 'user', content: 'hello cache a', ts: '2026-09-01T00:00:01.000Z' }],
+    };
+    const cacheThreadB = {
+      id: 'cache-thread-b',
+      projectId: 'project-cache',
+      title: 'Cache Thread B',
+      status: 'idle',
+      modelId: 'codex:test',
+      createdAt: '2026-09-01T00:00:02.000Z',
+      messages: [{ role: 'agent', content: 'hello cache b', ts: '2026-09-01T00:00:03.000Z' }],
+    };
+    await writeThreadsPatch({ version: 2, upserts: [cacheThreadA, cacheThreadB], deletes: [] });
+    await waitForPendingShellsIndexForTests({ flushDebounce: true });
+    const cachePath = getShellsIndexCacheStatsForTests().path;
+    await fs.access(cachePath);
+
+    // Cold launch: reconcile + readThreadShells hits the startup index cache
+    // (including loading requested open-pane thread bytes without opening all shards).
+    resetThreadStorageStateForTests();
+    assert.deepEqual(await reconcileInterruptedThreadsOnDisk(), []);
+    const coldHit = JSON.parse(await readThreadShells({ ids: [cacheThreadA.id] }));
+    assert.equal(coldHit.present, true);
+    assert.deepEqual(
+      coldHit.shells.map((shell) => [shell.id, shell.title]),
+      [
+        [cacheThreadA.id, 'Cache Thread A'],
+        [cacheThreadB.id, 'Cache Thread B'],
+      ],
+      'cold-boot cache hit returns exact shells in manifest order'
+    );
+    assert.deepEqual(coldHit.threads, [cacheThreadA], 'cold-boot cache hit loads requested open-pane threads');
+    assert.equal(getShellsIndexCacheStatsForTests().hits, 1, 'cold-boot read should record a startup index cache hit');
+    assert.equal(getShellsIndexCacheStatsForTests().misses, 0);
+
+    // Writing a new patch invalidates the old cache (manifest rootHash changes),
+    // even if the process exits before the debounced cache refresh lands.
+    await writeThreadsPatch({
+      version: 2,
+      upserts: [],
+      shells: [{ ...shellOnly(cacheThreadA), title: 'Cache Thread A (Renamed)' }],
+      deletes: [],
+    });
+    // Simulate quitting before the debounced refresh fires.
+    resetThreadStorageStateForTests();
+    const afterRename = JSON.parse(await readThreadShells({ ids: [] }));
+    assert.equal(
+      afterRename.shells.find((shell) => shell.id === cacheThreadA.id).title,
+      'Cache Thread A (Renamed)',
+      'stale startup index cache is never served after a write'
+    );
+    assert.equal(getShellsIndexCacheStatsForTests().misses, 1, 'stale rootHash triggers a clean miss');
+    await waitForPendingShellsIndexForTests();
+
+    // Next cold launch hits the refreshed cache with the updated title.
+    resetThreadStorageStateForTests();
+    const refreshedHit = JSON.parse(await readThreadShells({ ids: [] }));
+    assert.equal(
+      refreshedHit.shells.find((shell) => shell.id === cacheThreadA.id).title,
+      'Cache Thread A (Renamed)'
+    );
+    assert.equal(getShellsIndexCacheStatsForTests().hits, 1, 'refreshed cache serves the updated title on next boot');
+
+    // Sync write (quit-time flush) also invalidates the cache immediately.
+    writeThreadsPatchSync({
+      version: 2,
+      upserts: [],
+      shells: [{ ...shellOnly(cacheThreadB), title: 'Cache Thread B (Sync)' }],
+      deletes: [],
+    });
+    resetThreadStorageStateForTests();
+    const afterSync = JSON.parse(await readThreadShells({ ids: [] }));
+    assert.equal(
+      afterSync.shells.find((shell) => shell.id === cacheThreadB.id).title,
+      'Cache Thread B (Sync)'
+    );
+    assert.equal(getShellsIndexCacheStatsForTests().misses, 1, 'sync write invalidates previous rootHash');
+    await waitForPendingShellsIndexForTests();
+
+    // Corrupt cache files (garbage bytes, bad checksum, truncated payload) fall
+    // back seamlessly to the 64-shard manifest and refresh the cache cleanly.
+    for (const badPayload of [
+      'not-even-a-header',
+      '{broken-json\n[]',
+      `${JSON.stringify({ v: 1, rootHash: 'deadbeef', revision: 0, hasInterrupted: false, shellsSha256: 'bad' })}\n{}`,
+      `${(await fs.readFile(cachePath, 'utf8')).split('\n')[0]}\n{"corrupted":true}`,
+    ]) {
+      await fs.writeFile(cachePath, badPayload, 'utf8');
+      resetThreadStorageStateForTests();
+      const recovered = JSON.parse(await readThreadShells({ ids: [cacheThreadB.id] }));
+      assert.equal(recovered.present, true);
+      assert.equal(
+        recovered.shells.find((shell) => shell.id === cacheThreadB.id).title,
+        'Cache Thread B (Sync)',
+        'corrupt startup shell index cache falls back safely'
+      );
+      assert.equal(recovered.threads.length, 1);
+      assert.equal(getShellsIndexCacheStatsForTests().misses, 1);
+      await waitForPendingShellsIndexForTests();
+    }
+
+    // Interrupted threads (status: 'running') still trigger reconciliation on cold
+    // boot even when the startup shell index cache is fresh.
+    await writeThreadsPatch({
+      version: 2,
+      upserts: [
+        {
+          ...cacheThreadA,
+          status: 'running',
+          messages: [
+            { role: 'user', content: 'run something', ts: '2026-09-01T00:01:00.000Z' },
+            { role: 'agent', content: 'working...', status: 'streaming', ts: '2026-09-01T00:01:01.000Z' },
+          ],
+        },
+      ],
+      deletes: [],
+    });
+    await waitForPendingShellsIndexForTests({ flushDebounce: true });
+    resetThreadStorageStateForTests();
+    const reconciledIds = await reconcileInterruptedThreadsOnDisk('2026-09-01T00:02:00.000Z');
+    assert.deepEqual(reconciledIds, [cacheThreadA.id], 'cached hasInterrupted=true still reconciles running threads');
+
+    // clearThreadsStorage removes the startup shell index cache file too.
+    await clearThreadsStorage();
+    await assert.rejects(fs.access(cachePath), 'clearThreadsStorage must remove the startup shell index cache');
     resetThreadStorageStateForTests();
   }
 

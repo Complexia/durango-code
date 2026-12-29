@@ -1,5 +1,32 @@
 import { create } from 'zustand';
-import { coerceThemeValue, themeValueSpec, type ThemeSnapshot, type ThemeValue, type UiTheme } from '../../ui-themes.js';
+import type { ThemeSnapshot, ThemeValue, ThemeValueSpec, UiTheme } from '../../ui-themes.js';
+
+// Mirrors ui-themes.js themeValueSpec/coerceThemeValue so themeState stays
+// free of the 60 KB+ theme engine on the stock-theme startup path.
+const valueSpecFor = (theme: UiTheme, name: string): ThemeValueSpec | undefined =>
+  theme?.values && typeof name === 'string' && Object.prototype.hasOwnProperty.call(theme.values, name)
+    ? theme.values[name]
+    : undefined;
+
+const coerceValueFor = (spec: ThemeValueSpec | undefined, value: unknown): ThemeValue | undefined => {
+  if (!spec || typeof spec !== 'object') return undefined;
+  if (spec.type === 'boolean') {
+    if (typeof value === 'boolean') return value;
+    if (value === 'true' || value === 1 || value === '1' || value === 'on') return true;
+    if (value === 'false' || value === 0 || value === '0' || value === 'off') return false;
+    return spec.default;
+  }
+  if (spec.type === 'number') {
+    const number = typeof value === 'string' && value.trim() ? Number(value) : value;
+    if (typeof number !== 'number' || !Number.isFinite(number)) return spec.default;
+    return Math.min(spec.max, Math.max(spec.min, number));
+  }
+  if (spec.type === 'choice' && Array.isArray(spec.options)) {
+    const text = value === undefined || value === null ? '' : String(value);
+    return spec.options.some((option) => option.value === text) ? text : spec.default;
+  }
+  return undefined;
+};
 
 /**
  * The renderer's copy of the theme store (src/main/ui-themes-store.js): the
@@ -126,7 +153,7 @@ const unsaved = new Map<string, Record<string, ThemeValue>>();
 export const setThemeValues = (theme: UiTheme, patch: Record<string, unknown>) => {
   const clean: Record<string, ThemeValue> = {};
   for (const [name, value] of Object.entries(patch)) {
-    const next = coerceThemeValue(themeValueSpec(theme, name), value);
+    const next = coerceValueFor(valueSpecFor(theme, name), value);
     if (next !== undefined) clean[name] = next;
   }
   if (!Object.keys(clean).length) return;

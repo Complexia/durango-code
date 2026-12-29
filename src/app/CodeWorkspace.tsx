@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import '../styles/code-workspace.css';
+import { keepThemeStylesLastInHead } from './themes/ThemeLayer';
 import { ArrowUpRight, FileText, Folder, FolderOpen, Monitor, RefreshCw, Search, X } from 'lucide-react';
+
+keepThemeStylesLastInHead();
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { findProjectById, isNoProjectId, useOrionStore } from '../store';

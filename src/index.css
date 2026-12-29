@@ -1,14 +1,14 @@
 @import "tailwindcss";
 
 /* Ordered feature stylesheets — preserve import order to keep cascade identical.
-   settings.css is loaded lazily with SettingsPage.tsx. */
+   settings.css, settings-extras.css, usage.css, code-workspace.css, and
+   bots-workspace.css are loaded lazily with their feature views. */
 @import './styles/tokens.css';
 @import './styles/shell.css';
 @import './styles/sidebar.css';
 @import './styles/thread.css';
 @import './styles/markdown.css';
 @import './styles/composer.css';
-@import './styles/code-workspace.css';
 @import './styles/modals.css';
 @import './styles/bots.css';
 

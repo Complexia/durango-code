@@ -252,12 +252,27 @@ export function useAppLifecycleAndAuth({
   }, [refreshAgentModels]);
 
   useEffect(() => {
-    const interval = window.setInterval(() => {
+    let overdue = false;
+    const runIfVisible = () => {
+      if (document.hidden) {
+        overdue = true;
+        return;
+      }
+      overdue = false;
       void refreshProviderUpdates({ background: true });
-    }, PROVIDER_UPDATE_CHECK_INTERVAL_MS);
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden && overdue) {
+        overdue = false;
+        void refreshProviderUpdates({ background: true });
+      }
+    };
+    const interval = window.setInterval(runIfVisible, PROVIDER_UPDATE_CHECK_INTERVAL_MS);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [refreshProviderUpdates]);
 

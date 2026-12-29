@@ -8,6 +8,27 @@ import Editor, {
   type OnMount,
 } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor/editor/editor.api';
+import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker';
+import JsonWorker from 'monaco-editor/languages/features/json/json.worker.js?worker';
+
+// Configure Monaco's Web Workers once before the editor initializes so language
+// and diff services run off the main thread. Vite emits these `?worker` imports
+// as separate lazy ES worker chunks outside the main renderer entry bundle.
+let monacoWorkersConfigured = false;
+const ensureMonacoEnvironment = () => {
+  if (monacoWorkersConfigured || typeof self === 'undefined') return;
+  monacoWorkersConfigured = true;
+  if (self.MonacoEnvironment?.getWorker) return;
+  self.MonacoEnvironment = {
+    ...self.MonacoEnvironment,
+    getWorker(_workerId: string, label: string) {
+      if (label === 'json') return new JsonWorker();
+      return new EditorWorker();
+    },
+  };
+};
+
+ensureMonacoEnvironment();
 
 // Use bundled Monaco instead of the CDN. Keeping this configuration beside
 // the editor means neither package enters the renderer's startup graph.
