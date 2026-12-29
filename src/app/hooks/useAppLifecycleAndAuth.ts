@@ -22,6 +22,8 @@ import type {
   WhatsNewState,
   WorkspaceSyncStatus,
 } from '../appTypes';
+import { agentProviders } from '../../agentCatalog';
+import type { ProviderSignInState } from '../ProviderSignInPrompt';
 import { guardDirtyFilesClose } from '../dirtyFileGuard';
 import { saveEditorFile } from '../editorSession';
 import { removeBootSkeleton } from '../bootSkeleton';
@@ -42,6 +44,11 @@ import {
   collectInitialWorkspacePaths,
   planInitialWorkspaceRecovery,
 } from '../workspaceRecovery';
+
+// The model catalog calls Claude Code "Claude"; sign-in names the tool.
+export const providerLabel = (providerId: string) =>
+  providerId === 'claude' ? 'Claude Code' :
+  agentProviders.find((provider) => provider.id === providerId)?.label ?? providerId;
 
 export type ProviderAuthCodePromptState = {
   providerId: string;
@@ -140,6 +147,11 @@ export function useAppLifecycleAndAuth({
   const [authenticatingProviderId, setAuthenticatingProviderId] = useState<string | null>(null);
   // A sign-in that ends on a page showing a code to paste back (Antigravity).
   const [providerAuthCodePrompt, setProviderAuthCodePrompt] = useState<ProviderAuthCodePromptState | null>(null);
+
+  // A provider CLI waiting for its browser sign-in.
+  const [providerSignIn, setProviderSignIn] = useState<ProviderSignInState | null>(null);
+  // Sign-in is updating this provider's outdated CLI first.
+  const [signInUpdatingProviderId, setSignInUpdatingProviderId] = useState<string | null>(null);
 
   const [accountState, setAccountState] = useState<OrionAccountState>({
     authenticated: false,
@@ -806,6 +818,36 @@ export function useAppLifecycleAndAuth({
     }
   }, [accountBusy]);
 
+  // Subscribed here rather than in the prompt, which loads lazily and could
+  // miss a CLI that stops right after sign-in starts. Antigravity's own prompt
+  // follows its events.
+  useEffect(
+    () =>
+      window.orion?.onProviderAuthProgress?.((event) => {
+        if (event.providerId === 'antigravity') return;
+        if (event.status === 'updating') {
+          setSignInUpdatingProviderId(event.providerId);
+          toast.info(`${providerLabel(event.providerId)} can’t sign in yet. Checking for an update…`);
+          return;
+        }
+        if (event.status === 'authenticated') toast.success(`Signed in to ${providerLabel(event.providerId)}`);
+        setProviderSignIn((current) => {
+          if (!current || current.attemptId !== event.attemptId) return current;
+          if (event.status === 'authenticated' || event.status === 'cancelled') return null;
+          if (event.status === 'failed') return { ...current, error: event.error ?? 'The sign-in did not finish.' };
+          return current;
+        });
+      }),
+    []
+  );
+
+  const cancelProviderSignIn = useCallback(() => {
+    if (!providerSignIn) return;
+    const { providerId, attemptId, error } = providerSignIn;
+    if (!error) void window.orion?.cancelProviderAuth?.({ providerId, attemptId }).catch(() => {});
+    setProviderSignIn(null);
+  }, [providerSignIn]);
+
   const handleAuthenticateProvider = useCallback(
     async (providerId: string, methodId?: string, opts?: { headless?: boolean }) => {
       if (!window.orion?.authenticateProvider || authenticatingProviderId) return;
@@ -826,16 +868,23 @@ export function useAppLifecycleAndAuth({
             noDisplay: result.noDisplay,
             ssh: result.ssh,
           });
+        } else if (result.ok && result.waiting) {
+          setProviderSignIn({
+            providerId,
+            attemptId: result.attemptId,
+            url: result.url,
+            codeEntry: result.codeEntry,
+          });
         } else if (result.ok) {
-          if (methodId) toast.success('Signed in');
-          else toast.info('Authentication started');
-        } else {
+          toast.success(`Signed in to ${providerLabel(providerId)}`);
+        } else if (!result.cancelled) {
           toast.error(result.error ?? 'Could not start authentication');
         }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : 'Could not start authentication');
       } finally {
         setAuthenticatingProviderId(null);
+        setSignInUpdatingProviderId(null);
       }
     },
     [authenticatingProviderId]
@@ -924,6 +973,9 @@ export function useAppLifecycleAndAuth({
     authenticatingProviderId,
     providerAuthCodePrompt,
     setProviderAuthCodePrompt,
+    providerSignIn,
+    cancelProviderSignIn,
+    signInUpdatingProviderId,
     accountState,
     accountLoading,
     accountBusy,

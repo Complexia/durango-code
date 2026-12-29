@@ -16,6 +16,8 @@ export type OnboardingModalProps = {
   providers: DetectedProviderItem[] | null;
   checking: boolean;
   authenticatingProviderId: string | null;
+  /** Sign-in is updating this provider's CLI first. */
+  updatingProviderId?: string | null;
   onAuthenticateProvider: (providerId: string) => void;
   onRecheck: () => void;
   onOpenProviderSettings: () => void;
@@ -42,6 +44,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   providers,
   checking,
   authenticatingProviderId,
+  updatingProviderId = null,
   onAuthenticateProvider,
   onRecheck,
   onOpenProviderSettings,
@@ -235,7 +238,11 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           {isAuthenticating && (
                             <Loader2 size={12} className="animate-spin" aria-hidden />
                           )}
-                          {isAuthenticating ? 'Authenticating…' : 'Authenticate'}
+                          {!isAuthenticating
+                            ? 'Authenticate'
+                            : updatingProviderId === provider.id
+                              ? 'Updating…'
+                              : 'Authenticating…'}
                         </button>
                       )}
                     </div>

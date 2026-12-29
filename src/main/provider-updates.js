@@ -17,6 +17,7 @@ import {
   trackActiveProbeChild,
 } from './shell-env.js';
 import { providerCommandSpec, runProviderCommand } from './provider-cli.js';
+import { startProviderLogin } from './provider-login.js';
 import { readFxConnections } from './fx-provider.js';
 import {
   authenticateAntigravityOverAcp,
@@ -39,6 +40,7 @@ export const providerUpdaterConfigs = [
     updateCommands: [['update']],
     verifyAfterUpdate: true,
     authCommands: [['login']],
+    authUrlHosts: ['auth.openai.com'],
     statusCommand: ['login', 'status'],
   },
   {
@@ -55,6 +57,12 @@ export const providerUpdaterConfigs = [
     updateCommands: [['update']],
     verifyAfterUpdate: true,
     authCommands: [['auth', 'login']],
+    // Older releases have no `auth login`. They read it as a chat prompt.
+    authMinVersion: '2.1.40',
+    authUrlHosts: ['claude.ai', 'claude.com', 'platform.claude.com', 'console.anthropic.com'],
+    // The printed link ends on a page with a code to paste back. Only the
+    // browser the CLI opens itself returns to it without one.
+    authCodeEntry: true,
     statusCommand: ['auth', 'status'],
   },
   {
@@ -1361,7 +1369,8 @@ export const resolveProviderUpdateCommand = async (config) => {
 };
 
 export const updateProviderTool = async (config, expectedLatestVersion = null, options = {}) => {
-  const { signal, onOutput, onPhase } = options;
+  // `reinstall`: the CLI does not run, so its own updater can't either.
+  const { signal, onOutput, onPhase, reinstall = false } = options;
   const commandPath = await resolveCommandPath(config.command);
   if (!commandPath) {
     return {
@@ -1382,7 +1391,7 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
   // A package manager's upgrade is checked like a self-updater that is known
   // to exit 0 without updating: the version on PATH has to move.
   const verifyAfterUpdate = Boolean(config.verifyAfterUpdate || managedUpdateCommand);
-  const args = managedUpdateCommand ? [] : await resolveProviderUpdateCommand(config);
+  const args = managedUpdateCommand || reinstall ? [] : await resolveProviderUpdateCommand(config);
   if (!args) {
     return {
       id: config.id,
@@ -1402,6 +1411,7 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
 
   try {
     onPhase?.('updating');
+    if (reinstall && !managedUpdateCommand) throw new Error(`${config.label} does not run.`);
     const { stdout, stderr } = await runUpdateCommand(updateCommand);
     const outputParts = [`${stdout}\n${stderr}`.trim()].filter(Boolean);
     // A self-updater can move the CLI to a new bin dir (e.g. npm -> ~/.local/bin);
@@ -2139,53 +2149,43 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
     };
   }
 
-  const commandPath = await resolveCommandPath(config.command);
-  if (!commandPath) {
+  const resolveCmd = typeof options._resolveCommandPath === 'function' ? options._resolveCommandPath : resolveCommandPath;
+  if (!(await resolveCmd(config.command))) {
     return {
       result: { ok: false, error: `${config.command} is not installed.` },
       completion: null,
     };
   }
 
-  for (const args of config.authCommands ?? []) {
-    try {
-      const spec = await providerCommandSpec([config.command, ...args], {
-        ...process.env,
-        FORCE_COLOR: '0',
-        NO_COLOR: '1',
-      });
-      const child = spawn(spec.command, spec.args, {
-        ...spec.options,
-        detached: process.platform !== 'win32',
-        stdio: 'ignore',
-      });
-      const completion = new Promise((resolve) => {
-        child.once('error', (error) => {
-          resolve({ ok: false, error: getProcessErrorMessage(error) });
-        });
-        child.once('exit', (code, signal) => {
-          resolve({
-            ok: code === 0,
-            code,
-            signal,
-            ...(code === 0 ? {} : { error: `Authentication exited with code ${code ?? signal}.` }),
-          });
-        });
-      });
-      child.unref();
-      return { result: { ok: true }, completion };
-    } catch (error) {
-      return {
-        result: { ok: false, error: getProcessErrorMessage(error) },
+  const startLogin = typeof options._startLogin === 'function' ? options._startLogin : startProviderLogin;
+  const loginOptions = { ownerId: options.ownerId, onProgress: options.onProgress };
+  const readVersion = typeof options._readVersion === 'function' ? options._readVersion : readCliVersion;
+  const version = config.authMinVersion ? await readVersion(config.command) : null;
+  const tooOld = Boolean(version) && compareVersionStrings(version, config.authMinVersion) < 0;
+  const first = tooOld
+    ? {
+        result: {
+          ok: false,
+          stoppedEarly: true,
+          error: `${config.label} ${version} is too old to sign in from Durango Code. Update it, then try again.`,
+        },
         completion: null,
-      };
-    }
-  }
+      }
+    : await startLogin(config, loginOptions);
+  if (first.result.ok || !first.result.stoppedEarly || !options.updateProvider) return first;
 
+  // The CLI quit before offering a sign-in link. Releases that predate the
+  // login command do that, and so do ones macOS refuses to run because their
+  // signing certificate was revoked. Update an outdated CLI and try once more.
+  const update = await options.updateProvider(providerId);
+  if (update.updated) return startLogin(config, loginOptions);
+  if (!update.error) return first;
   return {
     result: {
       ok: false,
-      error: `No authentication command is configured for ${config.command}.`,
+      error: update.cancelled
+        ? `${config.label} needs an update before you can sign in.`
+        : `${config.label} is out of date and could not be updated, so sign-in could not start. Reinstall ${config.label}, then try again.`,
     },
     completion: null,
   };

@@ -4,6 +4,7 @@ import type { ProviderAuthProgressEvent } from './appTypes';
 
 const STATUS_LABELS: Record<ProviderAuthProgressEvent['status'], string> = {
   starting: 'Starting sign-in…',
+  updating: 'Updating before sign-in…',
   waiting_for_browser: 'Open Google sign-in in your browser',
   waiting_for_code: 'Waiting for verification code',
   authenticating: 'Verifying authorization code…',
@@ -14,6 +15,7 @@ const STATUS_LABELS: Record<ProviderAuthProgressEvent['status'], string> = {
 
 const STEP_INDEX: Record<ProviderAuthProgressEvent['status'], number> = {
   starting: 0,
+  updating: 0,
   waiting_for_browser: 1,
   waiting_for_code: 1,
   authenticating: 2,

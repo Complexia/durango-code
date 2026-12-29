@@ -63,6 +63,7 @@ export type ProviderAuthProgressEvent = {
   methodId?: string;
   status:
     | 'starting'
+    | 'updating'
     | 'waiting_for_browser'
     | 'waiting_for_code'
     | 'authenticating'

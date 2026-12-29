@@ -77,6 +77,7 @@ import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
 import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, detectInstalledProviders, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
+import { cancelProviderLogin, disposeProviderLogins, submitProviderLoginCode } from './main/provider-login.js';
 import { activeAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForPendingAgentShutdowns } from './main/run-registry.js';
 import { disposeActiveProbeProcesses, runShellCommand, spawnInShell, startShellPathSync, waitForPendingProbeShutdowns } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
@@ -2746,6 +2747,7 @@ const disposeForQuit = (reason = 'quit') => {
   disposeAllTitleGenerations();
   cancelActiveProviderUpdate();
   disposeAntigravityLogin();
+  disposeProviderLogins();
   void disposeActiveProbeProcesses();
   stopAllDurangoWorkspaceServers();
   stopDurangoWorkspaceWatch();
@@ -2806,6 +2808,7 @@ app.on('will-quit', () => {
   getBrowserCopilotHub().cancelAllHandoffs();
   void disposeBrowserReplAll();
   disposeAntigravityLogin();
+  disposeProviderLogins();
   void disposeActiveProbeProcesses();
   stopDurangoWorkspaceWatch();
   stopSkillsWatcherRef();
@@ -4112,7 +4115,9 @@ ipcMain.handle('providers:cancelUpdate', (_event, operationId) => {
     : { ok: false, error: 'That provider update is no longer running.' };
 });
 
-ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
+// `repairProviderId` names a CLI that just failed to run. One that cannot even
+// report its version never counts as updatable, so reinstall it regardless.
+const runProviderUpdates = async (input = {}, { repairProviderId = null } = {}) => {
   invalidateCodexBrowserIntegrationProbe();
   if (activeProviderUpdate) {
     return {
@@ -4163,9 +4168,12 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
 
     const checkedState = await checkProviderUpdates(input);
     const stateById = new Map(checkedState.providers.map((provider) => [provider.id, provider]));
-    const updateConfigs = providerUpdaterConfigs.filter(
-      (config) => stateById.get(config.id)?.updateAvailable === true
-    );
+    const needsUpdate = (id) => {
+      const state = stateById.get(id);
+      return state?.updateAvailable === true ||
+        (id === repairProviderId && Boolean(state?.latestVersion) && !state.currentVersion);
+    };
+    const updateConfigs = providerUpdaterConfigs.filter((config) => needsUpdate(config.id));
     let completedUpdates = 0;
 
     publishProviderUpdateProgress(operation, {
@@ -4193,7 +4201,7 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
       }
 
       const providerState = stateById.get(config.id);
-      if (!providerState?.updateAvailable) {
+      if (!needsUpdate(config.id)) {
         results.push({
           id: config.id,
           label: config.label,
@@ -4228,6 +4236,7 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
       publishCurrentProvider(`Updating ${config.label}…`);
       const result = await updateProviderTool(config, providerState.latestVersion, {
         signal: operation.controller.signal,
+        reinstall: config.id === repairProviderId && !providerState.currentVersion,
         onPhase: (nextPhase) => {
           phase = nextPhase;
           const message =
@@ -4331,7 +4340,22 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
   } finally {
     if (activeProviderUpdate === operation) activeProviderUpdate = null;
   }
-});
+};
+
+ipcMain.handle('providers:updateAll', (_event, input) => runProviderUpdates(input));
+
+const updateProviderForSignIn = async (providerId) => {
+  // Let an update the user already started finish, then see what is left to do.
+  await waitForProviderUpdateShutdown();
+  const response = await runProviderUpdates(
+    { enabledProviderIds: [providerId] },
+    { repairProviderId: providerId }
+  );
+  const result = response.results.find((entry) => entry.id === providerId);
+  if (response.cancelled) return { updated: false, cancelled: true, error: 'Update cancelled.' };
+  if (result?.ok && !result.skipped) return { updated: true };
+  return { updated: false, error: result?.ok ? undefined : (result?.error ?? response.error) };
+};
 
 ipcMain.handle('providers:authenticate', async (event, input) => {
   const providerId = typeof input === 'string' ? input : input?.providerId;
@@ -4342,26 +4366,27 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
     methodId,
     headless,
     ownerId: sender.id,
-    onProgress:
-      providerId === 'antigravity'
-        ? (payload) => {
-            if (sender.isDestroyed()) return;
-            const safeProgressUrl = payload?.url ? externalWebUrl(payload.url) : undefined;
-            sender.send('providers:authProgress', {
-              providerId: 'antigravity',
-              attemptId: payload?.attemptId,
-              methodId: payload?.methodId,
-              status: payload?.status,
-              message: payload?.message,
-              headless: Boolean(payload?.headless),
-              noDisplay: Boolean(payload?.noDisplay),
-              ssh: Boolean(payload?.ssh),
-              ...(safeProgressUrl ? { url: safeProgressUrl } : {}),
-              ...(typeof payload?.error === 'string' && payload.error ? { error: payload.error } : {}),
-              ...(payload?.superseded ? { superseded: true } : {}),
-            });
-          }
-        : undefined,
+    onProgress: (payload) => {
+      if (sender.isDestroyed()) return;
+      const safeProgressUrl = payload?.url ? externalWebUrl(payload.url) : undefined;
+      sender.send('providers:authProgress', {
+        providerId,
+        attemptId: payload?.attemptId,
+        methodId: payload?.methodId,
+        status: payload?.status,
+        message: payload?.message,
+        headless: Boolean(payload?.headless),
+        noDisplay: Boolean(payload?.noDisplay),
+        ssh: Boolean(payload?.ssh),
+        ...(safeProgressUrl ? { url: safeProgressUrl } : {}),
+        ...(typeof payload?.error === 'string' && payload.error ? { error: payload.error } : {}),
+        ...(payload?.superseded ? { superseded: true } : {}),
+      });
+    },
+    updateProvider: async (id) => {
+      if (!sender.isDestroyed()) sender.send('providers:authProgress', { providerId: id, status: 'updating' });
+      return updateProviderForSignIn(id);
+    },
   });
   // Antigravity's sign-in waits for a code the user pastes from the page
   // this link lands on (submitAuthCode below). Skip auto-launching a browser
@@ -4410,8 +4435,14 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
 });
 
 ipcMain.handle('providers:submitAuthCode', async (event, input) => {
-  if (input?.providerId !== 'antigravity') return { ok: false, error: 'This provider takes no sign-in code.' };
   const attemptId = typeof input?.attemptId === 'string' ? input.attemptId : undefined;
+  if (input?.providerId !== 'antigravity') {
+    // The login process exits once the code is accepted, which completes the
+    // wait started by providers:authenticate.
+    return submitProviderLoginCode({
+      providerId: input?.providerId, attemptId, ownerId: event.sender.id, code: input?.code,
+    });
+  }
   const result = await submitAntigravityLoginCode(input?.code, {
     attemptId,
     ownerId: event.sender.id,
@@ -4440,7 +4471,7 @@ ipcMain.handle('providers:cancelAuth', (event, input) => {
     typeof input === 'object' && input && typeof input.attemptId === 'string' ? input.attemptId : undefined;
   return providerId === 'antigravity'
     ? cancelAntigravityLogin({ attemptId, ownerId: event.sender.id })
-    : { ok: true };
+    : cancelProviderLogin({ providerId, attemptId, ownerId: event.sender.id });
 });
 
 ipcMain.handle('providers:logout', async (_event, providerId) => {

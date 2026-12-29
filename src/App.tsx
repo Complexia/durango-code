@@ -415,6 +415,9 @@ const WorkspaceSyncConsentDialog = React.lazy(() =>
 const TextGenerationModelPrompt = React.lazy(() =>
   import('./app/TextGenerationModelPrompt').then((m) => ({ default: m.TextGenerationModelPrompt }))
 );
+const ProviderSignInPrompt = React.lazy(() =>
+  import('./app/ProviderSignInPrompt').then((m) => ({ default: m.ProviderSignInPrompt }))
+);
 const ProviderAuthCodePrompt = React.lazy(() =>
   import('./app/ProviderAuthCodePrompt').then((m) => ({ default: m.ProviderAuthCodePrompt }))
 );
@@ -494,7 +497,7 @@ import {
   createStampBotThreadTurn,
   createSteerHelpers,
 } from './app/turnController';
-import { useAppLifecycleAndAuth } from './app/hooks/useAppLifecycleAndAuth';
+import { providerLabel, useAppLifecycleAndAuth } from './app/hooks/useAppLifecycleAndAuth';
 import { useRootFileDrop } from './app/hooks/useRootFileDrop';
 import { useSourceAndCloudActions } from './app/hooks/useSourceAndCloudActions';
 const slugifySkillName = (value?: string): string => {
@@ -1883,6 +1886,9 @@ const App: React.FC = () => {
     authenticatingProviderId,
     providerAuthCodePrompt,
     setProviderAuthCodePrompt,
+    providerSignIn,
+    cancelProviderSignIn,
+    signInUpdatingProviderId,
     accountState,
     accountLoading,
     accountBusy,
@@ -14730,6 +14736,7 @@ const App: React.FC = () => {
             providers={detectedProvidersState?.providers ?? null}
             checking={detectingProviders}
             authenticatingProviderId={authenticatingProviderId}
+            updatingProviderId={signInUpdatingProviderId}
             onAuthenticateProvider={(providerId) => void handleAuthenticateProvider(providerId)}
             onRecheck={handleRecheckOnboardingProviders}
             onOpenProviderSettings={handleOnboardingOpenProviderSettings}
@@ -14766,6 +14773,21 @@ const App: React.FC = () => {
             models={utilityCandidateModels}
             onSelect={(model) => setTextGenerationSettings({ modelId: model.id })}
             onDismiss={() => setTextGenerationPromptDismissed(true)}
+          />
+        </React.Suspense>
+      )}
+
+      {providerSignIn && (
+        <React.Suspense fallback={null}>
+          <ProviderSignInPrompt
+            key={providerSignIn.attemptId}
+            signIn={providerSignIn}
+            providerLabel={providerLabel(providerSignIn.providerId)}
+            onCancel={cancelProviderSignIn}
+            onRetry={() => {
+              cancelProviderSignIn();
+              void handleAuthenticateProvider(providerSignIn.providerId);
+            }}
           />
         </React.Suspense>
       )}

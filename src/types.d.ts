@@ -3004,6 +3004,12 @@ type OrionCodexBrowserIntegrationStatus = {
         headless?: boolean;
         noDisplay?: boolean;
         ssh?: boolean;
+        /** The CLI is waiting for its browser sign-in; `authProgress` reports the end. */
+        waiting?: boolean;
+        /** The page at `url` ends on a code to pass to `submitProviderAuthCode`. */
+        codeEntry?: boolean;
+        completed?: boolean;
+        cancelled?: boolean;
       }>;
       submitProviderAuthCode: (input: {
         providerId: string;
@@ -3080,6 +3086,7 @@ type OrionCodexBrowserIntegrationStatus = {
           methodId?: string;
           status:
             | 'starting'
+            | 'updating'
             | 'waiting_for_browser'
             | 'waiting_for_code'
             | 'authenticating'
