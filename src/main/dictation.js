@@ -1,5 +1,10 @@
-import { app, ipcMain, systemPreferences, utilityProcess } from 'electron';
+import { app, BrowserWindow, globalShortcut, ipcMain, powerMonitor, systemPreferences, utilityProcess } from 'electron';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { dictationControls } from './dictation-controls.js';
+import { openDictationKey } from './dictation-key.js';
+import { showDictationPanel } from './dictation-panel.js';
 import { startMacCapture } from './companion/capture.js';
 import { installed, installModel, modelFile, transcribeLocal } from './dictation-local.js';
 
@@ -20,15 +25,28 @@ function failure(engine, error) {
 // Only the owning main frame may finish or cancel its recording. Keep the
 // engine and the paying account fixed from before capture until delivery.
 export function registerDictation({ isMain, resolveHelper, client }) {
-  let active;
+  let active, support;
+  // Share the capability probe across windows. The helper still rechecks
+  // system availability and locale when capture actually starts.
+  const appleSupported = () => support ??= (async () => {
+    if (!apple) return false;
+    try {
+      const helper = await resolveHelper();
+      if (!helper) return false;
+      await promisify(execFile)(helper, ['dictation-support'], { timeout: 5000 });
+      return true;
+    } catch { return false; }
+  })();
   const file = () => modelFile(app.getPath('userData'));
   ipcMain.handle('dictation:available', async event => {
-    if (isMain(event)) return { apple, nano, downloaded: nano && await installed(file()) };
+    if (isMain(event)) return { apple: await appleSupported(), nano, downloaded: nano && await installed(file()) };
   });
-  ipcMain.handle('dictation:start', async (event, id, engine) => {
+  ipcMain.handle('dictation:start', async (event, id, engine, userId, shortcutStart) => {
     if (!isMain(event) || typeof id !== 'string' || !id || active ||
         !(engine === 'cloud' || (engine === 'nano' && nano) || (engine === 'apple' && apple))) return false;
     const owner = event.sender;
+    const win = BrowserWindow.fromWebContents(owner);
+    if (!win) return false;
     const abort = new AbortController();
     const { signal } = abort;
     const send = payload => {
@@ -40,7 +58,6 @@ export function registerDictation({ isMain, resolveHelper, client }) {
       clearTimeout(timer);
       owner.off('destroyed', cancel);
       owner.off('render-process-gone', cancel);
-      owner.off('did-start-loading', cancel);
       active = null;
       abort.abort();
     };
@@ -79,10 +96,28 @@ export function registerDictation({ isMain, resolveHelper, client }) {
     active = { id, owner, cancel, finish, fail };
     owner.once('destroyed', cancel);
     owner.once('render-process-gone', cancel);
-    owner.once('did-start-loading', cancel);
     deadline(600000);
     try {
+      const controls = dictationControls({
+        owner, win, powerMonitor, globalShortcut, signal, shortcutStart: shortcutStart === true,
+        openKey: () => openDictationKey(app.isPackaged
+          ? path.join(process.resourcesPath, 'app.asar.unpacked') : app.getAppPath()),
+        showPanel: (started, stop, discard) => showDictationPanel(started, stop, discard, engine),
+        finish() {
+          if (finishing) return;
+          deadline(10000);
+          send({ phase: 'finish' });
+        },
+        discard(reason) {
+          if (reason) return fail(reason);
+          send({ phase: 'cancelled' });
+          cancel();
+        },
+      });
+      if (signal.aborted) return true;
+      active.control = controls;
       if (engine === 'apple') {
+        if (!await appleSupported()) return fail(failure(engine));
         let committed = '';
         capture = await startMacCapture({
           settings: { dictation: true, mic: true }, signal,
@@ -102,7 +137,7 @@ export function registerDictation({ isMain, resolveHelper, client }) {
         if (engine === 'nano') {
           await installModel(file(), signal, percent => send({ phase: 'preparing', text: 'Downloading Cohere Nano · ' + percent + '%' }));
         } else {
-          account = await client.prepareDictation(signal);
+          account = await client.prepareDictation(signal, userId);
         }
         if (!signal.aborted) ready();
       }
@@ -110,6 +145,9 @@ export function registerDictation({ isMain, resolveHelper, client }) {
       fail(failure(engine, error));
     }
     return true;
+  });
+  ipcMain.on('dictation:control', (event, id, action) => {
+    if (isMain(event) && active && active.id === id && active.owner === event.sender) active.control?.(action);
   });
   ipcMain.handle('dictation:end', (event, id, discard, pcm) => {
     if (!isMain(event) || !active || active.id !== id || active.owner !== event.sender) return;

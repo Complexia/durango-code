@@ -544,7 +544,8 @@ const orionApi: OrionBridgeApi = {
 
   dictation: {
     available: () => ipcRenderer.invoke(IPC_CHANNELS.dictation.available),
-    start: (id, engine) => ipcRenderer.invoke(IPC_CHANNELS.dictation.start, id, engine),
+    start: (id, engine, userId, shortcutStart) => ipcRenderer.invoke(IPC_CHANNELS.dictation.start, id, engine, userId, shortcutStart),
+    control: (id, action) => ipcRenderer.send(IPC_CHANNELS.dictation.control, id, action),
     end: (id, discard, pcm) => ipcRenderer.invoke(IPC_CHANNELS.dictation.end, id, discard, pcm),
     onUpdate: callback => subscribe(IPC_CHANNELS.dictation.update, callback),
   },

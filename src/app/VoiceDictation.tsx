@@ -1,20 +1,19 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, Cloud, HardDriveDownload, Mic, Square, X } from 'lucide-react';
 import type { ComposerDraftController } from './composerDraft';
 import { formatShortcut, isMacPlatform } from './keyboardShortcuts';
-import { formatTerms, insertTranscript, recordMic, selectedEngine, type Engine, type Engines } from './dictationAudio';
+import { enginePreference, preferenceKey, sameDictationDraft, formatTerms, insertTranscript, recordMic, selectedEngine, type Engine, type Engines } from './dictationAudio';
 
-const key = 'durango.dictation.engine';
 const changed = 'durango-dictation-change';
 const label = { apple: 'Apple Speech', nano: 'Cohere Nano', cloud: 'Durango' };
 const shortcut = () => formatShortcut('D', { shift: true });
 
-function useEngine() {
+function useEngine(userId?: string) {
   const [available, setAvailable] = useState<Engines>();
-  const [preference, setPreference] = useState<string | null>(null);
+  const [revision, refreshPreference] = useState(0);
+  const preference = useMemo(() => enginePreference(localStorage, userId), [userId, revision]);
   useEffect(() => {
-    const refresh = () => setPreference(localStorage.getItem(key));
-    refresh();
+    const refresh = () => refreshPreference(n => n + 1);
     void window.orion?.dictation?.available().then(setAvailable);
     window.addEventListener(changed, refresh);
     window.addEventListener('storage', refresh);
@@ -26,11 +25,11 @@ function useEngine() {
   return { available, engine: available ? selectedEngine(preference, available) : null };
 }
 
-export function DictationSettings({ close }: { close?: () => void }) {
-  const { available, engine } = useEngine();
+export function DictationSettings({ close, userId }: { close?: () => void; userId?: string }) {
+  const { available, engine } = useEngine(userId);
   const option = (id: Engine | 'off', description: string) => (
-    <button type="button" className="dictation-option" aria-pressed={engine === id} onClick={() => {
-      localStorage.setItem(key, id);
+    <button type="button" className="dictation-option" disabled={id === 'cloud' && !userId} aria-pressed={engine === id} onClick={() => {
+      localStorage.setItem(preferenceKey(userId), id);
       window.dispatchEvent(new Event(changed));
       close?.();
     }}>
@@ -45,7 +44,7 @@ export function DictationSettings({ close }: { close?: () => void }) {
     <div className="settings-group">
       {available.apple && option('apple', 'On this Mac · Free · Uses the system language')}
       {available.nano && option('nano', available.downloaded ? 'On this device · Free' : 'Free · Downloads 528 MB on first use, then works offline')}
-      {option('cloud', 'Pro or Ultra · Sends audio to Microsoft via Durango · About 0.21 credits/min')}
+      {option('cloud', !userId ? 'Sign in to choose paid dictation' : 'Pro or Ultra · Sends audio to Microsoft via Durango · About 0.21 credits/min')}
       {option('off', 'Hide the microphone and disable the shortcut')}
     </div>
   </>;
@@ -58,8 +57,8 @@ type Session = {
   start: number; end: number;
 };
 
-export function Dictation({ controller, setText, projectName }: { projectName?: string; controller: ComposerDraftController; setText: (text: string) => void }) {
-  const { available, engine } = useEngine();
+export function Dictation({ controller, setText, projectName, userId }: { userId?: string; projectName?: string; controller: ComposerDraftController; setText: (text: string) => void }) {
+  const { available, engine } = useEngine(userId);
   const current = useRef<Session | null>(null);
   const [message, setMessage] = useState('');
   const [seconds, setSeconds] = useState(0);
@@ -84,6 +83,7 @@ export function Dictation({ controller, setText, projectName }: { projectName?: 
     const session = current.current;
     if (!session?.started || session.stopping) return;
     session.stopping = true;
+    window.orion.dictation.control(session.id, 'stopping');
     window.clearInterval(session.timer);
     setRecording(false);
     setMessage('Transcribing…');
@@ -95,7 +95,7 @@ export function Dictation({ controller, setText, projectName }: { projectName?: 
     }
   }
 
-  function toggle() {
+  function toggle(shortcutStart = false) {
     if (current.current) return void stop();
     setMenu(false);
     if (!engine || engine === 'off') return setMenu(true);
@@ -107,7 +107,7 @@ export function Dictation({ controller, setText, projectName }: { projectName?: 
     };
     current.current = session;
     setMessage(engine === 'cloud' ? 'Checking plan…' : 'Preparing microphone…');
-    void window.orion.dictation.start(session.id, engine).then(ok => {
+    void window.orion.dictation.start(session.id, engine, userId, shortcutStart).then(ok => {
       if (!ok && current.current === session) clear('Another recording is active.');
     }).catch(() => {
       if (current.current === session) clear('Could not start dictation.');
@@ -117,21 +117,23 @@ export function Dictation({ controller, setText, projectName }: { projectName?: 
   useLayoutEffect(() => {
     const unsubscribe = controller.subscribe(() => {
       const session = current.current;
-      if (session && session.snapshot !== controller.getSnapshot()) clear();
+      if (session && !sameDictationDraft(session.snapshot, controller.getSnapshot())) clear();
     });
     return () => { unsubscribe(); clear(); };
-  }, [controller, engine]);
+  }, [controller, engine, userId]);
 
   useEffect(() => {
     if (!engine || engine === 'off') return;
     const off = window.orion.dictation.onUpdate(async data => {
       const session = current.current;
       if (!session || session.id !== data.id) return;
+      if (data.phase === 'cancelled') return clear();
+      if (data.phase === 'finish') return session.started ? stop() : clear();
       if (data.phase === 'error') return clear(data.text || 'Dictation failed.');
       if (data.phase === 'done') {
         const { snapshot, start, end } = session;
         clear();
-        if (controller.getSnapshot() !== snapshot || !data.text) return;
+        if (!sameDictationDraft(snapshot, controller.getSnapshot()) || !data.text) return;
         const next = insertTranscript(snapshot.text, start, end, formatTerms(data.text, projectName));
         setText(next.text);
         requestAnimationFrame(() => { if (controller.getSnapshot().key === snapshot.key) controller.focus(next.caret); });
@@ -148,47 +150,38 @@ export function Dictation({ controller, setText, projectName }: { projectName?: 
         }
         if (session !== current.current) return;
         session.started = Date.now();
+        window.orion.dictation.control(session.id, 'listening');
         session.timer = window.setInterval(() => {
           const elapsed = Math.floor((Date.now() - session.started!) / 1000);
           setSeconds(elapsed);
-          if (elapsed >= 180) void stop();
         }, 250);
         setRecording(true);
         setMessage('Listening…');
       } else if (data.text) setMessage(data.text);
     });
-    let held = 0;
     const down = (e: KeyboardEvent) => {
       if (current.current && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         clear();
-      } else if (e.target === controller.getInput() && e.shiftKey && !e.altKey &&
+      } else if ((current.current || e.target === controller.getInput()) && e.shiftKey && !e.altKey &&
           (isMacPlatform() ? e.metaKey : e.ctrlKey) && e.code === 'KeyD') {
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) {
-          held = current.current ? 0 : Date.now();
-          toggle();
-        }
+        if (!e.repeat) toggle(true);
       }
     };
     const up = (e: KeyboardEvent) => {
-      if (e.code !== 'KeyD' || !held) return;
-      if (Date.now() - held >= 450) {
-        if (current.current?.started) void stop();
-        else clear();
-      }
-      held = 0;
+      if (e.code === 'KeyD' && current.current) window.orion.dictation.control(current.current.id, 'released');
     };
     window.addEventListener('keydown', down, true);
-    window.addEventListener('keyup', up);
+    window.addEventListener('keyup', up, true);
     return () => {
       off();
       window.removeEventListener('keydown', down, true);
-      window.removeEventListener('keyup', up);
+      window.removeEventListener('keyup', up, true);
     };
-  }, [controller, engine, setText, projectName]);
+  }, [controller, engine, setText, projectName, userId]);
 
   useEffect(() => {
     if (!menu) return;
@@ -208,11 +201,11 @@ export function Dictation({ controller, setText, projectName }: { projectName?: 
     <button type="button" title={title} aria-label={title} aria-pressed={recording}
       className="dictation-trigger" onMouseDown={e => e.preventDefault()}
       onContextMenu={e => { e.preventDefault(); if (!current.current) setMenu(true); }}
-      onClick={toggle} disabled={!!current.current && !recording}>
+      onClick={() => toggle()} disabled={!!current.current && !recording}>
       {recording ? <Square size={13} fill="currentColor" /> : <Mic size={17} />}
       {!recording && engine === 'cloud' && <Cloud className="dictation-cloud" size={11} />}
     </button>
-    {menu && <div className="dictation-menu" ref={panel}><DictationSettings close={() => setMenu(false)} /></div>}
+    {menu && <div className="dictation-menu" ref={panel}><DictationSettings userId={userId} close={() => setMenu(false)} /></div>}
     {message && <div className="dictation-status" role="status">
       {recording && <b>{engine && label[engine]} · {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</b>}
       <span>{message}</span>

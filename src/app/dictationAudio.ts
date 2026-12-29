@@ -1,6 +1,22 @@
 export type Engine = 'apple' | 'nano' | 'cloud';
 export type Engines = { apple: boolean; nano: boolean; downloaded: boolean };
 
+// Older installs stored one device-wide preference. Never migrate a paid opt-in.
+const engineKey = 'durango.dictation.engine';
+export const preferenceKey = (userId?: string) => userId ? engineKey + ':' + userId : engineKey;
+export function enginePreference(storage: Pick<Storage, 'getItem'>, userId?: string) {
+  const own = userId && storage.getItem(preferenceKey(userId));
+  if (own) return own;
+  const legacy = storage.getItem(engineKey);
+  return legacy === 'cloud' ? null : legacy;
+}
+
+type Draft = Pick<import('./composerDraft').ComposerDraftSnapshot, 'key' | 'text' | 'starting'>;
+export function sameDictationDraft(before: Draft, after: Draft) {
+  return before.key === after.key && before.text === after.text &&
+    (before.key === null || before.starting.has(before.key) === after.starting.has(before.key));
+}
+
 export function selectedEngine(preference: string | null, supported: Engines): Engine | 'off' | null {
   if (preference === 'off' || preference === 'cloud') return preference;
   if (preference === 'nano' && supported.nano) return 'nano';

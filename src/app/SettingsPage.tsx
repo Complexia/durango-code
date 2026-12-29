@@ -1296,7 +1296,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 </div>
               </div>
 
-              <DictationSettings />
+              <DictationSettings userId={accountState.authenticated ? accountState.user?.id : undefined} />
               <div className="settings-group-label">Follow-ups</div>
               <div className="settings-group">
                 <div className="setting-row">

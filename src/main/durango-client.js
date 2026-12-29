@@ -751,9 +751,9 @@ export const createDurangoClient = ({
   };
 
   return {
-    async prepareDictation(signal) {
+    async prepareDictation(signal, userId) {
       const account = accountKeyOf(await readSession());
-      if (!account) throw notSignedIn();
+      if (!userId || account !== 'user:' + userId) throw notSignedIn();
       const result = await request('POST', '/audio/transcriptions', {
         query: { dictation: 'check' }, account, signal, pinAccount: true,
       });

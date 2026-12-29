@@ -362,6 +362,20 @@ final class CompanionSpeech {
 }
 #endif
 
+// Check only capability. Never request permission, install assets or open a device.
+func checkDictationSupport() -> Never {
+  #if compiler(>=6.2) && canImport(Speech)
+  if #available(macOS 26, *), SpeechTranscriber.isAvailable {
+    Task {
+      let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
+      exit(locale == nil ? 1 : 0)
+    }
+    dispatchMain()
+  }
+  #endif
+  exit(1)
+}
+
 func runCompanion(_ args: Arguments) -> Never {
   #if canImport(ScreenCaptureKit)
   if #available(macOS 13, *) {

@@ -5439,6 +5439,8 @@ case "clipboard-set":
   runCLI { try handleClipboardSet(payload: readStdinJson()) }
 case "watch-modifiers":
   watchModifiers(args)
+case "dictation-support":
+  checkDictationSupport()
 case "companion":
   runCompanion(args)
 case "watch-takeover":

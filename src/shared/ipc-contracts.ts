@@ -461,6 +461,7 @@ export const IPC_CHANNELS = {
   dictation: {
     available: 'dictation:available',
     start: 'dictation:start',
+    control: 'dictation:control',
     end: 'dictation:end',
     update: 'dictation:update',
   },

@@ -12989,6 +12989,7 @@ const App: React.FC = () => {
         </div>
       )}
       <Composer
+        dictationUserId={accountState.authenticated ? accountState.user?.id : undefined}
         controller={composerDraft}
         threadId={selectedThread.id}
         agentModels={agentModels}

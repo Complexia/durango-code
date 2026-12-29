@@ -151,6 +151,7 @@ export const useComposerDraft = (controller: ComposerDraftController) =>
 export type ComposerReviewRequest = { mode: 'uncommitted' } | { mode: 'base'; base: string };
 
 export type ComposerProps = {
+  dictationUserId?: string;
   controller: ComposerDraftController;
   threadId: string;
   // What the mention and slash dropdowns offer.
@@ -201,6 +202,7 @@ export type ComposerProps = {
 };
 
 export const Composer = React.memo(function Composer({
+  dictationUserId,
   controller,
   threadId,
   agentModels,
@@ -1612,7 +1614,7 @@ export const Composer = React.memo(function Composer({
         {children}
         <ThemeSlot name="composer-toolbar" />
         {!isNativeSubagentThread && !workspaceUnavailable && !starting && (
-          <Dictation controller={controller} setText={setLocalText} projectName={projects.find(project => project.id === currentThread?.projectId)?.name} />
+          <Dictation userId={dictationUserId} controller={controller} setText={setLocalText} projectName={projects.find(project => project.id === currentThread?.projectId)?.name} />
         )}
         {isSending ? (
           <>
