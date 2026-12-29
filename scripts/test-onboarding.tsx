@@ -292,6 +292,43 @@ assert.match(detectedHtml, /data-testid="onboarding-provider-status-claude"[^>]*
 assert.match(detectedHtml, /data-testid="onboarding-provider-auth-codex"[^>]*>Authenticate</);
 assert.match(detectedHtml, /data-testid="onboarding-provider-auth-antigravity"[^>]*>Authenticate</);
 
+// Outdated CLIs offer an update; one that can't sign in as installed offers only that.
+const versionItem = (id: string, versions: object) =>
+  ({ id, label: id, command: id, enabled: true, installed: true, status: 'available', ...versions }) as never;
+const outdatedHtml = renderToStaticMarkup(
+  <OnboardingModal
+    providers={[
+      makeProvider('claude', 'Claude Code', { installed: true, authenticated: false }),
+      makeProvider('codex', 'Codex', { installed: true, authenticated: false }),
+      makeProvider('kimi', 'Kimi Code', { installed: true, authenticated: false }),
+      makeProvider('grok', 'Grok', { installed: true, authenticated: false }),
+    ]}
+    providerVersions={[
+      versionItem('claude', { currentVersion: '2.1.20', latestVersion: '2.1.358', updateAvailable: true, updateRequired: true }),
+      versionItem('codex', { currentVersion: null, latestVersion: '0.180.0', updateAvailable: false, updateRequired: true }),
+      versionItem('kimi', { currentVersion: '1.0.0', latestVersion: '1.0.1', updateAvailable: true, updateRequired: false }),
+      versionItem('grok', { currentVersion: '1.0.0', latestVersion: '1.0.0', updateAvailable: false, updateRequired: false }),
+    ]}
+    checking={false}
+    authenticatingProviderId={null}
+    onAuthenticateProvider={noop}
+    onUpdateProvider={noop}
+    onRecheck={noop}
+    onOpenProviderSettings={noop}
+    onContinue={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(outdatedHtml, /onboarding-provider-version-claude"[^>]*>2\.1\.20 · Outdated</);
+assert.match(outdatedHtml, /onboarding-provider-update-claude"[^>]*>Update</);
+assert.doesNotMatch(outdatedHtml, /onboarding-provider-auth-claude"/);
+assert.match(outdatedHtml, /onboarding-provider-version-codex"[^>]*>Needs an update</);
+assert.match(outdatedHtml, /onboarding-provider-update-codex"/);
+assert.match(outdatedHtml, /onboarding-provider-version-kimi"[^>]*>1\.0\.0 · Update available</);
+assert.match(outdatedHtml, /onboarding-provider-update-kimi"/);
+assert.match(outdatedHtml, /onboarding-provider-auth-kimi"[^>]*>Authenticate</);
+assert.doesNotMatch(outdatedHtml, /onboarding-provider-(?:update|version)-grok"/);
+
 const emptyHtml = renderToStaticMarkup(
   <OnboardingModal
     providers={[makeProvider('grok', 'Grok', { installed: false })]}

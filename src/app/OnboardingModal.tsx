@@ -2,7 +2,7 @@ import React, { useEffect, useId, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { agentProviders, type AgentModel } from '../agentCatalog';
-import type { DetectedProviderItem } from './appTypes';
+import type { DetectedProviderItem, ProviderUpdateItem } from './appTypes';
 import { DurangoCreditsOnRampCard } from './DurangoCreditsBanner';
 import {
   durangoCreditsUrl,
@@ -11,13 +11,18 @@ import {
 import { getDetectedProviders } from './onboarding';
 
 const orionIconUrl = './icon.png';
+const rowButtonClass =
+  'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[rgb(255_255_255_/_0.04)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[rgb(255_255_255_/_0.2)] hover:bg-[rgb(255_255_255_/_0.08)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]';
 
 export type OnboardingModalProps = {
   providers: DetectedProviderItem[] | null;
   checking: boolean;
   authenticatingProviderId: string | null;
-  /** Sign-in is updating this provider's CLI first. */
+  /** Installed and latest versions, once checked. */
+  providerVersions?: readonly ProviderUpdateItem[] | null;
   updatingProviderId?: string | null;
+  updatesRunning?: boolean;
+  onUpdateProvider?: (providerId: string) => void;
   onAuthenticateProvider: (providerId: string) => void;
   onRecheck: () => void;
   onOpenProviderSettings: () => void;
@@ -44,7 +49,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   providers,
   checking,
   authenticatingProviderId,
+  providerVersions = null,
   updatingProviderId = null,
+  updatesRunning = false,
+  onUpdateProvider,
   onAuthenticateProvider,
   onRecheck,
   onOpenProviderSettings,
@@ -193,6 +201,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 const Icon = providerIconById.get(provider.id as (typeof agentProviders)[number]['id']);
                 const authenticated = provider.auth?.authenticated === true;
                 const isAuthenticating = authenticatingProviderId === provider.id;
+                const versions = providerVersions?.find((item) => item.id === provider.id);
+                const updateRequired = versions?.updateRequired === true;
+                const canUpdate = Boolean(onUpdateProvider) && (updateRequired || versions?.updateAvailable === true);
+                const isUpdating = updatingProviderId === provider.id;
 
                 return (
                   <div
@@ -204,13 +216,38 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       <span className="flex h-5 w-5 shrink-0 items-center justify-center text-[var(--text-primary)]">
                         {Icon ? <Icon size={17} /> : <Sparkles size={15} />}
                       </span>
-                      <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                        {provider.label}
+                      <span className="flex min-w-0 flex-col">
+                        <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                          {provider.label}
+                        </span>
+                        {canUpdate && (
+                          <span
+                            data-testid={`onboarding-provider-version-${provider.id}`}
+                            className={`truncate text-[11px] ${updateRequired ? 'text-[var(--warning)]' : 'text-[var(--text-muted)]'}`}
+                          >
+                            {versions?.currentVersion ? `${versions.currentVersion} · ` : ''}
+                            {!updateRequired ? 'Update available' : versions?.currentVersion ? 'Outdated' : 'Needs an update'}
+                          </span>
+                        )}
                       </span>
                     </div>
 
-                    <div className="shrink-0">
-                      {authenticated ? (
+                    <div className="flex shrink-0 items-center gap-2">
+                      {canUpdate && (
+                        <button
+                          type="button"
+                          data-testid={`onboarding-provider-update-${provider.id}`}
+                          disabled={updatesRunning || authenticatingProviderId !== null}
+                          title={versions?.latestVersion ? `Update to ${versions.latestVersion}` : undefined}
+                          className={rowButtonClass}
+                          onClick={() => onUpdateProvider?.(provider.id)}
+                        >
+                          {isUpdating && <Loader2 size={12} className="animate-spin" aria-hidden />}
+                          {isUpdating ? 'Updating…' : 'Update'}
+                        </button>
+                      )}
+                      {/* An outdated CLI can't sign in, so Update stands in for it. */}
+                      {canUpdate && updateRequired && !authenticated ? null : authenticated ? (
                         <span
                           data-testid={`onboarding-provider-status-${provider.id}`}
                           className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--success)]"
@@ -231,18 +268,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         <button
                           type="button"
                           data-testid={`onboarding-provider-auth-${provider.id}`}
-                          disabled={authenticatingProviderId !== null}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[rgb(255_255_255_/_0.04)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[rgb(255_255_255_/_0.2)] hover:bg-[rgb(255_255_255_/_0.08)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                          disabled={authenticatingProviderId !== null || isUpdating}
+                          className={rowButtonClass}
                           onClick={() => onAuthenticateProvider(provider.id)}
                         >
                           {isAuthenticating && (
                             <Loader2 size={12} className="animate-spin" aria-hidden />
                           )}
-                          {!isAuthenticating
-                            ? 'Authenticate'
-                            : updatingProviderId === provider.id
-                              ? 'Updating…'
-                              : 'Authenticating…'}
+                          {isAuthenticating ? 'Authenticating…' : 'Authenticate'}
                         </button>
                       )}
                     </div>

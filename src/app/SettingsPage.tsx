@@ -503,6 +503,8 @@ export type SettingsPageProps = {
   handleStartAccountAuth: () => Promise<void>;
   handleSignOutAccount: () => Promise<void>;
   handleOpenDurangoCredits: () => void;
+  handleUpdateProvider: (providerId: string) => Promise<void>;
+  updatingProviderId: string | null;
   handleAuthenticateProvider: (providerId: string, methodId?: string, opts?: { headless?: boolean }) => Promise<void>;
   formatCheckedTime: (iso: string) => string;
   formatBytes: (bytes: number | null | undefined) => string;
@@ -600,6 +602,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     handleStartAccountAuth,
     handleSignOutAccount,
     handleOpenDurangoCredits,
+    handleUpdateProvider,
+    updatingProviderId,
     handleAuthenticateProvider,
     formatCheckedTime,
     formatBytes,
@@ -1682,6 +1686,10 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   let subtitle = '';
                   if (!providerEnabled) {
                     subtitle = `Disabled – ${provider.label} is disabled in settings.`;
+                  } else if (status?.updateRequired && !authenticated) {
+                    subtitle = version
+                      ? `Outdated – ${version} is too old to sign in. Update it to continue.`
+                      : 'Needs an update – The installed version doesn’t run on this computer.';
                   } else if (status?.installed === false) {
                     const cmd = status?.command || provider.id;
                     subtitle = `Not found – ${provider.label} CLI (${cmd}) is not installed or not on PATH.`;
@@ -1815,6 +1823,18 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                               }}
                             >
                               Install
+                            </button>
+                          )}
+
+                          {providerEnabled && (hasUpdate || status?.updateRequired) && (
+                            <button
+                              type="button"
+                              className="provider-auth-button compact"
+                              title={status?.latestVersion ? `Update to ${status.latestVersion}` : undefined}
+                              onClick={() => void handleUpdateProvider(provider.id)}
+                              disabled={providerUpdatesRunning}
+                            >
+                              {updatingProviderId === provider.id ? 'Updating…' : 'Update'}
                             </button>
                           )}
 

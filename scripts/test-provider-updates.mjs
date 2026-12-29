@@ -48,6 +48,8 @@ import {
   readClaudeUpdateChannel,
   readCliVersion,
   readCodexLatestVersion,
+  readRegistryManifest,
+  probeCliVersion,
   resolveAntigravityTerminalAuthArgs,
   resolveMiseTool,
   startAntigravityLogin,
@@ -128,6 +130,50 @@ assert.equal(
     '0.177.4',
     'Codex update check should report the latest version once the platform binary is published'
   );
+  // When npm is missing or fails, the registry answers the same question over HTTPS.
+  const readManifest = (published) => async (spec) => {
+    if (spec === '@openai/codex@latest') return JSON.parse(incompleteMeta);
+    assert.equal(spec, '@openai/codex@0.177.4-darwin-arm64');
+    return published ? { version: '0.177.4-darwin-arm64' } : null;
+  };
+  const withoutNpm = {
+    platform: 'darwin',
+    arch: 'arm64',
+    run: async () => {
+      throw new Error('command not found: npm');
+    },
+  };
+  assert.equal(await readCodexLatestVersion({ ...withoutNpm, readManifest: readManifest(true) }), '0.177.4');
+  assert.equal(await readCodexLatestVersion({ ...withoutNpm, readManifest: readManifest(false) }), null);
+  assert.equal(await readCodexLatestVersion({ ...withoutNpm, readManifest: async () => null }), null);
+  const requested = [];
+  const fetchImpl = async (url) => {
+    requested.push(url);
+    return { ok: true, json: async () => ({ version: '1.2.3' }) };
+  };
+  await readRegistryManifest('@openai/codex@0.177.4-darwin-arm64', { fetchImpl });
+  await readRegistryManifest('opencode-ai', { fetchImpl });
+  assert.deepEqual(requested, [
+    'https://registry.npmjs.org/@openai/codex/0.177.4-darwin-arm64',
+    'https://registry.npmjs.org/opencode-ai/latest',
+  ]);
+}
+
+// Only a CLI the system refuses to run counts as blocked, not a slow or missing one.
+for (const [error, blocked] of [
+  [{ code: null, signal: 'SIGKILL', killed: true }, true],
+  [{ code: 137, signal: null }, true],
+  [{ code: 126, signal: null }, true],
+  [{ code: null, signal: 'SIGTERM', killed: true }, false],
+  [{ code: 127, signal: null }, false],
+  [{ code: 1, signal: null }, false],
+]) {
+  const probed = await probeCliVersion('codex', undefined, undefined, {
+    run: async () => {
+      throw Object.assign(new Error('failed'), error);
+    },
+  });
+  assert.deepEqual(probed, { version: null, blocked }, JSON.stringify(error));
 }
 
 const claudeConfig = providerUpdaterConfigs.find((config) => config.id === 'claude');
@@ -413,8 +459,8 @@ exit 1
   const fgInvocations = (await readFile(agyFixtureLog, 'utf8')).trim().split(/\r?\n/).slice(bgInvocations.length);
   assert.deepEqual(
     fgInvocations,
-    ['models', '--version'],
-    'interactive Antigravity update checks run `models` and `--version` without spawning a second `acp` probe'
+    ['--version', 'models'],
+    'interactive Antigravity update checks run `--version` and `models` without spawning a second `acp` probe'
   );
   // Subsequent background check reuses the cached interactive auth without re-spawning `models`.
   const bgAgyAfterFg = await checkProviderUpdate(agyFixtureConfig, null, { background: true });

@@ -328,21 +328,28 @@ export const runStreamingShellCommand = async (command, options = {}) => {
 export const extractVersion = (text, versionPattern) =>
   (versionPattern ? String(text || '').match(versionPattern)?.[0] : null) ?? parseVersion(text);
 
-export const readCliVersion = async (command, versionPattern, env) => {
+// `blocked`: the system won't run this CLI. macOS holds one whose signing
+// certificate was revoked, and it only ever ends in SIGKILL (137 through a
+// shell); 126 is a binary for another platform. A CLI that is merely slow
+// stops on SIGTERM, and one missing from the shell's PATH exits 127.
+export const probeCliVersion = async (command, versionPattern, env, { run = runProviderCommand } = {}) => {
   try {
-    const { stdout, stderr } = await runProviderCommand(
+    const { stdout, stderr } = await run(
       [command, '--version'],
       8000,
       env
     );
-    return extractVersion(`${stdout}\n${stderr}`, versionPattern);
-  } catch {
+    return { version: extractVersion(`${stdout}\n${stderr}`, versionPattern), blocked: false };
+  } catch (error) {
     // A crashed CLI often prints a runtime version in its stack trace
     // (e.g. `Node.js v22.23.2` when an optional platform binary is missing);
     // never mistake a non-zero exit for an installed CLI version.
-    return null;
+    return { version: null, blocked: error?.signal === 'SIGKILL' || error?.code === 137 || error?.code === 126 };
   }
 };
+
+export const readCliVersion = async (command, versionPattern, env) =>
+  (await probeCliVersion(command, versionPattern, env)).version;
 
 export const codexPlatformOptionalDep = (platform = process.platform, arch = process.arch) => {
   if (!['darwin', 'linux', 'win32'].includes(platform) || !['x64', 'arm64'].includes(arch)) {
@@ -364,16 +371,42 @@ export const codexPlatformPackageSpec = (
   return trimmed.startsWith('npm:') ? trimmed.slice('npm:'.length) : `${depName}@${trimmed}`;
 };
 
+// The same lookup as `npm view`, for when npm is missing or fails: a CLI from
+// Homebrew or a native installer still needs to know what is latest.
+const NPM_REGISTRY_URL = 'https://registry.npmjs.org';
+export const readRegistryManifest = async (spec, { fetchImpl = fetch } = {}) => {
+  const [, name, tag = 'latest'] = /^(@?[^@]+)(?:@(.+))?$/.exec(spec) ?? [];
+  if (!name) return null;
+  try {
+    const response = await fetchImpl(`${NPM_REGISTRY_URL}/${name}/${encodeURIComponent(tag)}`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    return response.ok ? await response.json() : null;
+  } catch {
+    return null;
+  }
+};
+
 export const readCodexLatestVersion = async ({
   run = runProviderCommand,
+  readManifest = readRegistryManifest,
   platform = process.platform,
   arch = process.arch,
 } = {}) => {
+  let stdout;
   try {
-    const { stdout } = await run(
+    ({ stdout } = await run(
       ['npm', 'view', '@openai/codex@latest', 'version', 'optionalDependencies', '--json'],
       20000
-    );
+    ));
+  } catch {
+    const latest = await readManifest('@openai/codex@latest');
+    const version = parseVersion(latest?.version);
+    if (!version) return null;
+    const spec = codexPlatformPackageSpec(latest.optionalDependencies, platform, arch);
+    return !spec || (await readManifest(spec)) ? version : null;
+  }
+  try {
     const parsed = parseJsonFromOutput(stdout);
     const version = parseVersion(parsed?.version);
     if (!version) return null;
@@ -394,7 +427,7 @@ export const readNpmLatestVersion = async (packageName) => {
     const { stdout } = await runProviderCommand(['npm', 'view', packageName, 'version'], 20000);
     return parseVersion(stdout);
   } catch {
-    return null;
+    return parseVersion((await readRegistryManifest(packageName))?.version);
   }
 };
 
@@ -1079,7 +1112,14 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
   };
 };
 
-export const checkProviderUpdate = async (config, enabledProviderIds = null, { background = false } = {}) => {
+const readLatestVersion = async (config, commandPath) => {
+  if (config.readLatestVersion) return config.readLatestVersion(commandPath);
+  if (config.packageName) return readNpmLatestVersion(config.packageName);
+  if (config.latestVersionUrl) return readRemoteLatestVersion(config.latestVersionUrl, config.versionPattern);
+  return null;
+};
+
+const readProviderUpdateState = async (config, enabledProviderIds = null, { background = false } = {}) => {
   const commandPath = await resolveCommandPath(config.command);
   const enabled = !enabledProviderIds || enabledProviderIds.has(config.id);
   if (!enabled) {
@@ -1102,6 +1142,31 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null, { b
         status: commandPath ? 'unknown' : 'missing',
         label: 'Disabled',
         detail: `${config.label} is disabled.`,
+      },
+    };
+  }
+  // Read first: every other command would hang on a CLI that can't run.
+  const { version: currentVersion, blocked } = commandPath
+    ? await probeCliVersion(config.command, config.versionPattern, config.versionEnv)
+    : { version: null, blocked: false };
+  if (blocked) {
+    return {
+      id: config.id,
+      label: config.label,
+      command: config.command,
+      enabled,
+      installed: true,
+      path: commandPath,
+      currentVersion: null,
+      latestVersion: await readLatestVersion(config, commandPath),
+      updateAvailable: false,
+      updateRequired: true,
+      status: 'error',
+      auth: {
+        authenticated: false,
+        status: 'error',
+        label: 'Does not run',
+        detail: `The installed ${config.label} does not run on this computer.`,
       },
     };
   }
@@ -1148,11 +1213,6 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null, { b
 
   if (!commandPath) return base;
 
-  const currentVersion = await readCliVersion(
-    config.command,
-    config.versionPattern,
-    config.versionEnv
-  );
   const withCurrentVersion = { ...base, currentVersion };
 
   // A mise-owned CLI updates through mise, so mise says what is latest.
@@ -1209,11 +1269,7 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null, { b
   }
 
   if (config.readLatestVersion || config.packageName || config.latestVersionUrl) {
-    const latestVersion = config.readLatestVersion
-      ? await config.readLatestVersion(commandPath)
-      : config.packageName
-        ? await readNpmLatestVersion(config.packageName)
-        : await readRemoteLatestVersion(config.latestVersionUrl, config.versionPattern);
+    const latestVersion = await readLatestVersion(config, commandPath);
     const updateAvailable =
       enabled && currentVersion && latestVersion
         ? compareVersionStrings(currentVersion, latestVersion) < 0
@@ -1228,6 +1284,18 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null, { b
   }
 
   return withCurrentVersion;
+};
+
+const isTooOldToSignIn = (config, version) =>
+  Boolean(config.authMinVersion && version) && compareVersionStrings(version, config.authMinVersion) < 0;
+
+export const checkProviderUpdate = async (config, enabledProviderIds = null, options = {}) => {
+  const state = await readProviderUpdateState(config, enabledProviderIds, options);
+  return {
+    ...state,
+    // The CLI can't be used as installed: it predates sign-in or doesn't run.
+    updateRequired: state.updateRequired === true || (state.enabled && isTooOldToSignIn(config, state.currentVersion)),
+  };
 };
 
 export const runProviderUpdateCheck = async (input = {}) => {
@@ -1580,12 +1648,17 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
             output: `${fallbackError?.stdout || ''}\n${fallbackError?.stderr || ''}`.trim(),
           };
         }
+        const npmMissing =
+          fallbackCommand[0] === 'npm' &&
+          /command not found: npm|npm: (?:command )?not found|npm is not installed/i.test(getProcessErrorMessage(fallbackError));
         return {
           id: config.id,
           label: config.label,
           command: config.command,
           ok: false,
-          error: getProviderUpdateError(fallbackError),
+          error: npmMissing
+            ? `Could not update ${config.label} because npm is not installed. Reinstall ${config.label} the way you first installed it, then try again.`
+            : getProviderUpdateError(fallbackError),
           output: `${fallbackError?.stdout || ''}\n${fallbackError?.stderr || ''}`.trim(),
         };
       }
@@ -2150,7 +2223,8 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
   }
 
   const resolveCmd = typeof options._resolveCommandPath === 'function' ? options._resolveCommandPath : resolveCommandPath;
-  if (!(await resolveCmd(config.command))) {
+  const commandPath = await resolveCmd(config.command);
+  if (!commandPath) {
     return {
       result: { ok: false, error: `${config.command} is not installed.` },
       completion: null,
@@ -2158,37 +2232,33 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
   }
 
   const startLogin = typeof options._startLogin === 'function' ? options._startLogin : startProviderLogin;
+  const checkUpdate = typeof options._checkUpdate === 'function' ? options._checkUpdate : checkProviderUpdate;
   const loginOptions = { ownerId: options.ownerId, onProgress: options.onProgress };
-  const readVersion = typeof options._readVersion === 'function' ? options._readVersion : readCliVersion;
-  const version = config.authMinVersion ? await readVersion(config.command) : null;
-  const tooOld = Boolean(version) && compareVersionStrings(version, config.authMinVersion) < 0;
-  const first = tooOld
-    ? {
-        result: {
-          ok: false,
-          stoppedEarly: true,
-          error: `${config.label} ${version} is too old to sign in from Durango Code. Update it, then try again.`,
-        },
-        completion: null,
-      }
-    : await startLogin(config, loginOptions);
-  if (first.result.ok || !first.result.stoppedEarly || !options.updateProvider) return first;
-
-  // The CLI quit before offering a sign-in link. Releases that predate the
-  // login command do that, and so do ones macOS refuses to run because their
-  // signing certificate was revoked. Update an outdated CLI and try once more.
-  const update = await options.updateProvider(providerId);
-  if (update.updated) return startLogin(config, loginOptions);
-  if (!update.error) return first;
-  return {
+  // The app asks before it updates anything.
+  const updateRequired = ({ currentVersion, latestVersion }) => ({
     result: {
       ok: false,
-      error: update.cancelled
-        ? `${config.label} needs an update before you can sign in.`
-        : `${config.label} is out of date and could not be updated, so sign-in could not start. Reinstall ${config.label}, then try again.`,
+      updateRequired: true,
+      currentVersion: currentVersion ?? null,
+      latestVersion: latestVersion ?? null,
+      error: `Update ${config.label} to sign in.`,
     },
     completion: null,
-  };
+  });
+  // Never start a login that can't work: a blocked CLI would hang on it, and
+  // an old one could take it for something else.
+  const probeVersion = typeof options._probeVersion === 'function' ? options._probeVersion : probeCliVersion;
+  const readLatest = typeof options._readLatestVersion === 'function' ? options._readLatestVersion : readLatestVersion;
+  const { version, blocked } = await probeVersion(config.command, config.versionPattern, config.versionEnv);
+  if (blocked || isTooOldToSignIn(config, version)) {
+    return updateRequired({ currentVersion: version, latestVersion: await readLatest(config, commandPath) });
+  }
+  const login = await startLogin(config, loginOptions);
+  if (login.result.ok || !login.result.stoppedEarly) return login;
+  // The CLI quit before offering a sign-in link. Unless it is outdated, an
+  // update won't help.
+  const state = await checkUpdate(config);
+  return state.updateAvailable || state.updateRequired ? updateRequired(state) : login;
 };
 
 export const PROVIDER_AUTH_POLL_MS = 5000;

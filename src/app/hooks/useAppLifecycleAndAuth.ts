@@ -24,6 +24,7 @@ import type {
 } from '../appTypes';
 import { agentProviders } from '../../agentCatalog';
 import type { ProviderSignInState } from '../ProviderSignInPrompt';
+import type { ProviderUpdatePromptState } from '../ProviderUpdatePrompt';
 import { guardDirtyFilesClose } from '../dirtyFileGuard';
 import { saveEditorFile } from '../editorSession';
 import { removeBootSkeleton } from '../bootSkeleton';
@@ -150,8 +151,10 @@ export function useAppLifecycleAndAuth({
 
   // A provider CLI waiting for its browser sign-in.
   const [providerSignIn, setProviderSignIn] = useState<ProviderSignInState | null>(null);
-  // Sign-in is updating this provider's outdated CLI first.
-  const [signInUpdatingProviderId, setSignInUpdatingProviderId] = useState<string | null>(null);
+  // A provider CLI that must be updated before it can sign in.
+  const [providerUpdatePrompt, setProviderUpdatePrompt] = useState<ProviderUpdatePromptState | null>(null);
+  // The one provider CLI being updated on its own.
+  const [updatingProviderId, setUpdatingProviderId] = useState<string | null>(null);
 
   const [accountState, setAccountState] = useState<OrionAccountState>({
     authenticated: false,
@@ -489,6 +492,11 @@ export function useAppLifecycleAndAuth({
     };
   }, [storeHydrated, onboardingCompleted, refreshDetectedProviders]);
 
+  // Onboarding marks outdated CLIs, so don't leave that to the delayed check.
+  useEffect(() => {
+    if (storeHydrated && !onboardingCompleted) void refreshProviderUpdates({ background: true });
+  }, [storeHydrated, onboardingCompleted, refreshProviderUpdates]);
+
   // Re-check models and provider updates after sign-in completes, gated on
   // `storeHydrated` so `refreshProviderUpdates` always captures post-hydration
   // `enabledProviderIds`.
@@ -709,6 +717,48 @@ export function useAppLifecycleAndAuth({
     }
   }, [enabledProviderIds, providerUpdatesRunning, refreshAgentModels, refreshProviderUpdates]);
 
+  const runSingleProviderUpdate = useCallback(
+    async (providerId: string): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> => {
+      if (!window.orion?.updateProviders) return { ok: false, error: 'Updates are not available here.' };
+      if (providerUpdatesRunning) return { ok: false, error: 'Another update is running. Try again when it finishes.' };
+      providerUpdateInvocationRef.current = true;
+      setProviderUpdateProgress(null);
+      setProviderUpdatesRunning(true);
+      setUpdatingProviderId(providerId);
+      try {
+        const result = await window.orion.updateProviders({
+          enabledProviderIds: [providerId],
+          repairProviderId: providerId,
+        });
+        if (result.cancelled) return { ok: false, cancelled: true };
+        if (result.ok) return { ok: true };
+        return { ok: false, error: result.error ?? `Could not update ${providerLabel(providerId)}.` };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : `Could not update ${providerLabel(providerId)}.` };
+      } finally {
+        providerUpdateInvocationRef.current = false;
+        setProviderUpdatesRunning(false);
+        setProviderUpdateProgress(null);
+        setUpdatingProviderId(null);
+        // `result.state` covers only this provider, so read them all again.
+        void refreshProviderUpdates({ background: true });
+        void refreshAgentModels(true);
+        if (!onboardingCompletedRef.current) void refreshDetectedProviders();
+      }
+    },
+    [providerUpdatesRunning, refreshAgentModels, refreshDetectedProviders, refreshProviderUpdates]
+  );
+
+  const handleUpdateProvider = useCallback(
+    async (providerId: string) => {
+      const outcome = await runSingleProviderUpdate(providerId);
+      if (outcome.ok) toast.success(`${providerLabel(providerId)} updated`);
+      else if (outcome.cancelled) toast.info(`${providerLabel(providerId)} update cancelled`);
+      else toast.error(outcome.error ?? `Could not update ${providerLabel(providerId)}.`);
+    },
+    [runSingleProviderUpdate]
+  );
+
   const handleDismissProviderUpdateProgress = useCallback(() => {
     setProviderUpdateProgress(null);
   }, []);
@@ -825,11 +875,6 @@ export function useAppLifecycleAndAuth({
     () =>
       window.orion?.onProviderAuthProgress?.((event) => {
         if (event.providerId === 'antigravity') return;
-        if (event.status === 'updating') {
-          setSignInUpdatingProviderId(event.providerId);
-          toast.info(`${providerLabel(event.providerId)} can’t sign in yet. Checking for an update…`);
-          return;
-        }
         if (event.status === 'authenticated') toast.success(`Signed in to ${providerLabel(event.providerId)}`);
         setProviderSignIn((current) => {
           if (!current || current.attemptId !== event.attemptId) return current;
@@ -877,6 +922,12 @@ export function useAppLifecycleAndAuth({
           });
         } else if (result.ok) {
           toast.success(`Signed in to ${providerLabel(providerId)}`);
+        } else if (result.updateRequired) {
+          setProviderUpdatePrompt({
+            providerId,
+            currentVersion: result.currentVersion,
+            latestVersion: result.latestVersion,
+          });
         } else if (!result.cancelled) {
           toast.error(result.error ?? 'Could not start authentication');
         }
@@ -884,11 +935,29 @@ export function useAppLifecycleAndAuth({
         toast.error(error instanceof Error ? error.message : 'Could not start authentication');
       } finally {
         setAuthenticatingProviderId(null);
-        setSignInUpdatingProviderId(null);
       }
     },
     [authenticatingProviderId]
   );
+
+  const cancelProviderUpdatePrompt = useCallback(() => {
+    // The prompt closes once the stopped update reports back.
+    if (providerUpdatePrompt?.updating) void handleCancelProviderUpdate();
+    else setProviderUpdatePrompt(null);
+  }, [handleCancelProviderUpdate, providerUpdatePrompt?.updating]);
+
+  const confirmProviderUpdatePrompt = useCallback(async () => {
+    if (!providerUpdatePrompt || providerUpdatePrompt.updating) return;
+    const { providerId } = providerUpdatePrompt;
+    setProviderUpdatePrompt({ ...providerUpdatePrompt, updating: true, error: undefined });
+    const outcome = await runSingleProviderUpdate(providerId);
+    if (outcome.error) {
+      setProviderUpdatePrompt({ ...providerUpdatePrompt, updating: false, error: outcome.error });
+      return;
+    }
+    setProviderUpdatePrompt(null);
+    if (outcome.ok) void handleAuthenticateProvider(providerId);
+  }, [handleAuthenticateProvider, providerUpdatePrompt, runSingleProviderUpdate]);
 
   // Resolve (and create) the scratch directory No project agents run in.
   useEffect(() => bindNoProjectDirectoryAfterHydration(useOrionStore, setNoProjectPath), [setNoProjectPath]);
@@ -975,7 +1044,11 @@ export function useAppLifecycleAndAuth({
     setProviderAuthCodePrompt,
     providerSignIn,
     cancelProviderSignIn,
-    signInUpdatingProviderId,
+    providerUpdatePrompt,
+    cancelProviderUpdatePrompt,
+    confirmProviderUpdatePrompt,
+    updatingProviderId,
+    handleUpdateProvider,
     accountState,
     accountLoading,
     accountBusy,

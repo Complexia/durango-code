@@ -63,7 +63,6 @@ export type ProviderAuthProgressEvent = {
   methodId?: string;
   status:
     | 'starting'
-    | 'updating'
     | 'waiting_for_browser'
     | 'waiting_for_code'
     | 'authenticating'
@@ -109,6 +108,8 @@ export type ProviderUpdateItem = {
   currentVersion?: string | null;
   latestVersion?: string | null;
   updateAvailable: boolean;
+  /** Can't be used as installed: too old to sign in, or it doesn't run. */
+  updateRequired?: boolean;
   status: 'available' | 'current' | 'unknown' | 'missing' | 'error';
   auth: {
     authenticated: boolean | null;

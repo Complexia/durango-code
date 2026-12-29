@@ -2909,6 +2909,7 @@ type OrionCodexBrowserIntegrationStatus = {
           currentVersion?: string | null;
           latestVersion?: string | null;
           updateAvailable: boolean;
+          updateRequired?: boolean;
           status: 'available' | 'current' | 'unknown' | 'missing' | 'error';
           auth: {
             authenticated: boolean | null;
@@ -2930,7 +2931,7 @@ type OrionCodexBrowserIntegrationStatus = {
           error?: string;
         }>;
       }>;
-      updateProviders: (input?: { enabledProviderIds?: string[] }) => Promise<{
+      updateProviders: (input?: { enabledProviderIds?: string[]; repairProviderId?: string }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
         busy?: boolean;
@@ -2960,6 +2961,7 @@ type OrionCodexBrowserIntegrationStatus = {
             currentVersion?: string | null;
             latestVersion?: string | null;
             updateAvailable: boolean;
+            updateRequired?: boolean;
             status: 'available' | 'current' | 'unknown' | 'missing' | 'error';
             auth: {
               authenticated: boolean | null;
@@ -3010,6 +3012,10 @@ type OrionCodexBrowserIntegrationStatus = {
         codeEntry?: boolean;
         completed?: boolean;
         cancelled?: boolean;
+        /** The CLI must be updated before it can sign in. */
+        updateRequired?: boolean;
+        currentVersion?: string | null;
+        latestVersion?: string | null;
       }>;
       submitProviderAuthCode: (input: {
         providerId: string;
@@ -3086,7 +3092,6 @@ type OrionCodexBrowserIntegrationStatus = {
           methodId?: string;
           status:
             | 'starting'
-            | 'updating'
             | 'waiting_for_browser'
             | 'waiting_for_code'
             | 'authenticating'

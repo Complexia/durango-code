@@ -125,41 +125,51 @@ if (process.platform !== 'win32') {
   assert.equal((await start(kimi, 'process.exit(1)')).result.ok, false);
 }
 
-// Outdated CLIs update once, then sign in.
-const authenticate = async (results, update, version = '2.1.358') => {
-  let updates = 0;
-  const queue = [...results];
+// An outdated CLI asks for an update. Nothing updates without the user.
+const authenticate = async ({ login, state = {}, version = '2.1.358', blocked = false, latest = '2.1.358' }) => {
+  let logins = 0;
+  let checks = 0;
   const { result } = await authenticateProviderTool('claude', {
     _resolveCommandPath: async () => '/bin/claude',
-    _readVersion: async () => version,
-    _startLogin: async () => ({ result: queue.shift(), completion: null }),
-    updateProvider: async (id) => {
-      assert.equal(id, 'claude');
-      updates += 1;
-      return update;
+    _probeVersion: async () => ({ version, blocked }),
+    _readLatestVersion: async () => latest,
+    _startLogin: async () => {
+      logins += 1;
+      return { result: login, completion: null };
+    },
+    _checkUpdate: async () => {
+      checks += 1;
+      return state;
     },
   });
-  return { result, updates, left: queue.length };
+  return { result, logins, checks };
 };
 const early = { ok: false, stoppedEarly: true, error: 'stopped' };
 const waiting = { ok: true, waiting: true };
-assert.deepEqual(await authenticate([early, waiting], { updated: true }), { result: waiting, updates: 1, left: 0 });
-assert.deepEqual(await authenticate([early, early], { updated: true }), { result: early, updates: 1, left: 0 });
-assert.deepEqual(await authenticate([early], { updated: false }), { result: early, updates: 1, left: 0 });
-assert.match((await authenticate([early], { updated: false, error: 'npm: secret' })).result.error, /out of date and could not be updated/);
-assert.doesNotMatch((await authenticate([early], { updated: false, error: 'npm: secret' })).result.error, /secret/);
-assert.match((await authenticate([early], { updated: false, cancelled: true, error: 'x' })).result.error, /needs an update/);
-assert.equal((await authenticate([{ ok: false, error: 'x' }], { updated: true })).updates, 0);
-assert.equal((await authenticate([waiting], { updated: true })).updates, 0);
+const required = { ok: false, updateRequired: true, latestVersion: '2.1.358', error: 'Update Claude Code to sign in.' };
+
 // Claude Code releases without `auth login` would run it as a chat prompt, so
-// they update without ever being started.
-assert.deepEqual(await authenticate([waiting], { updated: true }, '2.1.38'), { result: waiting, updates: 1, left: 0 });
-{
-  const { result, left } = await authenticate([waiting], { updated: false }, '2.1.38');
-  assert.match(result.error, /2\.1\.38 is too old/);
-  assert.equal(left, 1);
-}
-// One that can't report its version still gets its chance.
-assert.equal((await authenticate([waiting], { updated: true }, null)).updates, 0);
+// they are never started.
+assert.deepEqual(await authenticate({ login: waiting, version: '2.1.38' }), {
+  result: { ...required, currentVersion: '2.1.38' }, logins: 0, checks: 0,
+});
+// Still true when the latest version can't be looked up.
+assert.equal((await authenticate({ login: waiting, version: '2.1.38', latest: null })).result.updateRequired, true);
+// A CLI the system blocks would hang on its login, so that never starts either.
+assert.deepEqual(await authenticate({ login: waiting, version: null, blocked: true }), {
+  result: { ...required, currentVersion: null }, logins: 0, checks: 0,
+});
+// An unreadable version alone is no reason to refuse.
+assert.deepEqual(await authenticate({ login: waiting, version: null }), { result: waiting, logins: 1, checks: 0 });
+// A CLI that quits early and is behind may only need the update.
+assert.deepEqual(
+  (await authenticate({ login: early, state: { currentVersion: '2.1.50', latestVersion: '2.1.358', updateAvailable: true } })).result,
+  { ...required, currentVersion: '2.1.50' }
+);
+// Up to date but failing: an update won't help, so report the failure.
+assert.deepEqual(await authenticate({ login: early, state: { updateAvailable: false } }), { result: early, logins: 1, checks: 1 });
+assert.deepEqual(await authenticate({ login: { ok: false, error: 'x' } }), { result: { ok: false, error: 'x' }, logins: 1, checks: 0 });
+// Merely being behind doesn't get in the way.
+assert.deepEqual(await authenticate({ login: waiting, state: { updateAvailable: true } }), { result: waiting, logins: 1, checks: 0 });
 
 console.log('Provider login tests passed.');

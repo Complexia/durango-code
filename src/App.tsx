@@ -415,6 +415,9 @@ const WorkspaceSyncConsentDialog = React.lazy(() =>
 const TextGenerationModelPrompt = React.lazy(() =>
   import('./app/TextGenerationModelPrompt').then((m) => ({ default: m.TextGenerationModelPrompt }))
 );
+const ProviderUpdatePrompt = React.lazy(() =>
+  import('./app/ProviderUpdatePrompt').then((m) => ({ default: m.ProviderUpdatePrompt }))
+);
 const ProviderSignInPrompt = React.lazy(() =>
   import('./app/ProviderSignInPrompt').then((m) => ({ default: m.ProviderSignInPrompt }))
 );
@@ -1888,7 +1891,11 @@ const App: React.FC = () => {
     setProviderAuthCodePrompt,
     providerSignIn,
     cancelProviderSignIn,
-    signInUpdatingProviderId,
+    providerUpdatePrompt,
+    cancelProviderUpdatePrompt,
+    confirmProviderUpdatePrompt,
+    updatingProviderId,
+    handleUpdateProvider,
     accountState,
     accountLoading,
     accountBusy,
@@ -12035,6 +12042,8 @@ const App: React.FC = () => {
     handleStartAccountAuth,
     handleSignOutAccount,
     handleOpenDurangoCredits,
+    handleUpdateProvider,
+    updatingProviderId,
     handleAuthenticateProvider,
     formatCheckedTime,
     formatBytes,
@@ -14736,7 +14745,10 @@ const App: React.FC = () => {
             providers={detectedProvidersState?.providers ?? null}
             checking={detectingProviders}
             authenticatingProviderId={authenticatingProviderId}
-            updatingProviderId={signInUpdatingProviderId}
+            providerVersions={providerUpdateState?.providers}
+            updatingProviderId={updatingProviderId}
+            updatesRunning={providerUpdatesRunning}
+            onUpdateProvider={(providerId) => void handleUpdateProvider(providerId)}
             onAuthenticateProvider={(providerId) => void handleAuthenticateProvider(providerId)}
             onRecheck={handleRecheckOnboardingProviders}
             onOpenProviderSettings={handleOnboardingOpenProviderSettings}
@@ -14773,6 +14785,18 @@ const App: React.FC = () => {
             models={utilityCandidateModels}
             onSelect={(model) => setTextGenerationSettings({ modelId: model.id })}
             onDismiss={() => setTextGenerationPromptDismissed(true)}
+          />
+        </React.Suspense>
+      )}
+
+      {providerUpdatePrompt && (
+        <React.Suspense fallback={null}>
+          <ProviderUpdatePrompt
+            prompt={providerUpdatePrompt}
+            providerLabel={providerLabel(providerUpdatePrompt.providerId)}
+            progressMessage={providerUpdateProgress?.message}
+            onUpdate={() => void confirmProviderUpdatePrompt()}
+            onCancel={cancelProviderUpdatePrompt}
           />
         </React.Suspense>
       )}

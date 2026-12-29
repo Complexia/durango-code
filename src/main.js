@@ -4115,8 +4115,9 @@ ipcMain.handle('providers:cancelUpdate', (_event, operationId) => {
     : { ok: false, error: 'That provider update is no longer running.' };
 });
 
-// `repairProviderId` names a CLI that just failed to run. One that cannot even
-// report its version never counts as updatable, so reinstall it regardless.
+// `repairProviderId` names a CLI the user chose to update because it can't be
+// used as installed. One that can't report its version never counts as
+// updatable, so it needs saying.
 const runProviderUpdates = async (input = {}, { repairProviderId = null } = {}) => {
   invalidateCodexBrowserIntegrationProbe();
   if (activeProviderUpdate) {
@@ -4171,7 +4172,7 @@ const runProviderUpdates = async (input = {}, { repairProviderId = null } = {}) 
     const needsUpdate = (id) => {
       const state = stateById.get(id);
       return state?.updateAvailable === true ||
-        (id === repairProviderId && Boolean(state?.latestVersion) && !state.currentVersion);
+        (id === repairProviderId && state?.updateRequired === true);
     };
     const updateConfigs = providerUpdaterConfigs.filter((config) => needsUpdate(config.id));
     let completedUpdates = 0;
@@ -4342,20 +4343,11 @@ const runProviderUpdates = async (input = {}, { repairProviderId = null } = {}) 
   }
 };
 
-ipcMain.handle('providers:updateAll', (_event, input) => runProviderUpdates(input));
-
-const updateProviderForSignIn = async (providerId) => {
-  // Let an update the user already started finish, then see what is left to do.
-  await waitForProviderUpdateShutdown();
-  const response = await runProviderUpdates(
-    { enabledProviderIds: [providerId] },
-    { repairProviderId: providerId }
-  );
-  const result = response.results.find((entry) => entry.id === providerId);
-  if (response.cancelled) return { updated: false, cancelled: true, error: 'Update cancelled.' };
-  if (result?.ok && !result.skipped) return { updated: true };
-  return { updated: false, error: result?.ok ? undefined : (result?.error ?? response.error) };
-};
+ipcMain.handle('providers:updateAll', (_event, input) =>
+  runProviderUpdates(input, {
+    repairProviderId: typeof input?.repairProviderId === 'string' ? input.repairProviderId : null,
+  })
+);
 
 ipcMain.handle('providers:authenticate', async (event, input) => {
   const providerId = typeof input === 'string' ? input : input?.providerId;
@@ -4382,10 +4374,6 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
         ...(typeof payload?.error === 'string' && payload.error ? { error: payload.error } : {}),
         ...(payload?.superseded ? { superseded: true } : {}),
       });
-    },
-    updateProvider: async (id) => {
-      if (!sender.isDestroyed()) sender.send('providers:authProgress', { providerId: id, status: 'updating' });
-      return updateProviderForSignIn(id);
     },
   });
   // Antigravity's sign-in waits for a code the user pastes from the page
