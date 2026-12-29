@@ -1324,7 +1324,7 @@ export const createBrowserManager = ({
     }
   };
 
-  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs, postBody = null, referrer = null, caller = null, turbo, allowImages = false, signal } = {}) => {
+  const loadUrl = async (tab, rawUrl, { waitUntil = 'auto', timeoutMs, postBody = null, referrer = null, caller = null, turbo, allowImages = false, signal } = {}) => {
     const url = normalizeBrowserUrl(rawUrl);
     const fullAccess =
       caller?.accessMode !== undefined ? caller.accessMode === 'full-access' : Boolean(tab.fullAccess);

@@ -50,6 +50,12 @@ const BEARER_VALUE_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const ANALYTICS_OR_BEACON_RE =
   /(?:google-analytics\.com|googletagmanager\.com|analytics\.google\.com|doubleclick\.net|segment\.(?:io|com)|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|facebook\.com\/tr\b|plausible\.io\/api\/event|posthog\.com\/(?:e|capture|batch)\b|sentry\.io\/api\/[^/]+\/envelope|\/(?:beacon|telemetry|metrics|ping|collect|analytics)(?:\/|\?|$))/i;
 
+// Hosts and schemes that never carry page data, whatever their content type.
+// The broader patterns above also match ordinary REST paths (/events,
+// /analytics/summary), so a JSON content type overrides those.
+const TRACKER_HOST_RE =
+  /^https?:\/\/(?:[^/?#]*\.)?(?:google-analytics\.com|googletagmanager\.com|analytics\.google\.com|doubleclick\.net|segment\.(?:io|com)|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|posthog\.com\/(?:e|capture|batch)\b|plausible\.io\/api\/event|sentry\.io\/api\/[^/]+\/envelope|facebook\.com\/tr\b)/i;
+const NON_HTTP_STREAM_RE = /^(?:wss?|data|blob|chrome-extension):/i;
 const STREAMING_URL_RE =
   /(?:^(?:wss?|data|blob|chrome-extension):|\/(?:events?|sse|stream|subscribe|socket\.io|sockjs|signalr|graphql-ws|live|updates|long-?poll)(?:\/|\?|$))/i;
 
@@ -198,19 +204,20 @@ export const classifyBodyCaptureEligibility = ({ mimeType, contentType, url, typ
   }
 
   const urlStr = String(url ?? '');
+  const mime = normalizeMime(mimeType, contentType);
   if (urlStr) {
-    if (ANALYTICS_OR_BEACON_RE.test(urlStr)) {
+    const isJson = isJsonMime(mime);
+    if (isJson ? TRACKER_HOST_RE.test(urlStr) : ANALYTICS_OR_BEACON_RE.test(urlStr)) {
       return { capturable: false, kind: null, reason: 'analytics_or_beacon' };
     }
     if (NON_JSON_EXT_RE.test(urlStr)) {
       return { capturable: false, kind: null, reason: 'binary_or_non_text' };
     }
-    if (STREAMING_URL_RE.test(urlStr)) {
+    if (isJson ? NON_HTTP_STREAM_RE.test(urlStr) : STREAMING_URL_RE.test(urlStr)) {
       return { capturable: false, kind: null, reason: 'streaming' };
     }
   }
 
-  const mime = normalizeMime(mimeType, contentType);
   if (mime === 'text/event-stream') {
     return { capturable: false, kind: null, reason: 'streaming' };
   }

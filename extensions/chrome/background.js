@@ -56,6 +56,12 @@ const DSR_REF_RE = /dsr_[a-zA-Z0-9_-]+/g;
 const BEARER_VALUE_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const ANALYTICS_OR_BEACON_RE =
   /(?:google-analytics\.com|googletagmanager\.com|analytics\.google\.com|doubleclick\.net|segment\.(?:io|com)|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|facebook\.com\/tr\b|plausible\.io\/api\/event|posthog\.com\/(?:e|capture|batch)\b|sentry\.io\/api\/[^/]+\/envelope|\/(?:beacon|telemetry|metrics|ping|collect|analytics)(?:\/|\?|$))/i;
+// Hosts and schemes that never carry page data, whatever their content type.
+// The broader patterns above also match ordinary REST paths (/events,
+// /analytics/summary), so a JSON content type overrides those.
+const TRACKER_HOST_RE =
+  /^https?:\/\/(?:[^/?#]*\.)?(?:google-analytics\.com|googletagmanager\.com|analytics\.google\.com|doubleclick\.net|segment\.(?:io|com)|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|posthog\.com\/(?:e|capture|batch)\b|plausible\.io\/api\/event|sentry\.io\/api\/[^/]+\/envelope|facebook\.com\/tr\b)/i;
+const NON_HTTP_STREAM_RE = /^(?:wss?|data|blob|chrome-extension):/i;
 const STREAMING_URL_RE =
   /(?:^(?:wss?|data|blob|chrome-extension):|\/(?:events?|sse|stream|subscribe|socket\.io|sockjs|signalr|graphql-ws|live|updates|long-?poll)(?:\/|\?|$))/i;
 const NON_JSON_EXT_RE =
@@ -95,31 +101,37 @@ const FORWARDED_CDP_EVENTS = new Set([
   'Target.detachedFromTarget',
 ]);
 
-// Mutating CDP methods guarded directly inside the extension by the current
-// in-memory Take Over / Revoke state immediately prior to execution.
-const MUTATING_CDP_METHODS = new Set([
-  'Page.navigate',
-  'Page.navigateToHistoryEntry',
-  'Page.reload',
-  'Page.handleJavaScriptDialog',
-  'Page.startScreencast',
-  'Page.addScriptToEvaluateOnNewDocument',
-  'Page.removeScriptToEvaluateOnNewDocument',
-  'Network.setBlockedURLs',
-  'Runtime.evaluate',
-  'Runtime.callFunctionOn',
-  'Runtime.addBinding',
-  'Runtime.removeBinding',
-  'DOM.setFileInputFiles',
+// CDP methods that only observe a page (or stop something we started). Every
+// other method needs the agent's grant, checked in the extension against the
+// in-memory Take Over / Revoke state right before it runs, so a method nobody
+// thought about is refused on the user's own tabs instead of allowed.
+const READ_ONLY_CDP_METHODS = new Set([
+  'Accessibility.enable',
+  'Accessibility.getFullAXTree',
+  'DOM.describeNode',
+  'DOM.enable',
+  'DOM.getContentQuads',
+  'DOM.getDocument',
+  'DOM.getFrameOwner',
+  'DOM.getNodeForLocation',
+  'DOM.querySelectorAll',
+  'DOM.resolveNode',
+  'Network.enable',
+  'Network.getResponseBody',
+  'Page.captureScreenshot',
+  'Page.enable',
+  'Page.getFrameTree',
+  'Page.getLayoutMetrics',
+  'Page.getNavigationHistory',
+  'Page.screencastFrameAck',
+  'Page.stopScreencast',
+  'Runtime.enable',
+  'Runtime.releaseObject',
+  'Target.setAutoAttach',
 ]);
 
 function isMutatingCdpMethod(method) {
-  const m = String(method || '');
-  return (
-    m.startsWith('Input.') ||
-    m.startsWith('Emulation.') ||
-    MUTATING_CDP_METHODS.has(m)
-  );
+  return !READ_ONLY_CDP_METHODS.has(String(method || ''));
 }
 
 // State persisted in chrome.storage.session so MV3 service worker restarts
@@ -298,18 +310,20 @@ function classifyBodyCaptureEligibility({ mimeType, contentType, url, type, stat
     return { capturable: false, kind: null, reason: 'binary_or_non_text' };
   }
   const urlStr = String(url ?? '');
+  const mime = normalizeMime(mimeType, contentType);
   if (urlStr) {
-    if (ANALYTICS_OR_BEACON_RE.test(urlStr)) {
+    const isJson = isJsonMime(mime);
+    if (isJson ? TRACKER_HOST_RE.test(urlStr) : ANALYTICS_OR_BEACON_RE.test(urlStr)) {
       return { capturable: false, kind: null, reason: 'analytics_or_beacon' };
     }
     if (NON_JSON_EXT_RE.test(urlStr)) {
       return { capturable: false, kind: null, reason: 'binary_or_non_text' };
     }
-    if (STREAMING_URL_RE.test(urlStr)) {
+    if (isJson ? NON_HTTP_STREAM_RE.test(urlStr) : STREAMING_URL_RE.test(urlStr)) {
       return { capturable: false, kind: null, reason: 'streaming' };
     }
   }
-  const mime = normalizeMime(mimeType, contentType);
+
   if (mime === 'text/event-stream') {
     return { capturable: false, kind: null, reason: 'streaming' };
   }

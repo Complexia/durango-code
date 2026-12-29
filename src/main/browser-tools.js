@@ -155,16 +155,16 @@ const semanticTargetProperties = {
   query: {
     type: 'string',
     description:
-      'Optional semantic lookup instead of `ref` (matches accessible name, placeholder, or role; supports `|` OR clauses), e.g. "Start" or "Submit order". Saves a prior snapshot round-trip, especially inside `browser_batch`.',
+      'Semantic lookup instead of `ref`, no prior snapshot needed. Matches accessible name, placeholder or role; `|` means OR, e.g. "Submit order".',
   },
   role: {
     type: 'string',
     description:
-      'Optional ARIA role filter for semantic lookup (e.g. "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio"). Can be used alone or with `query`/`name`.',
+      'ARIA role filter (e.g. "button", "textbox"), alone or with `query`/`name`.',
   },
   name: {
     type: 'string',
-    description: 'Optional accessible name or label for semantic lookup instead of `ref`.',
+    description: 'Accessible name or label to look up instead of `ref`.',
   },
   within: {
     type: 'object',
@@ -191,15 +191,21 @@ const semanticTargetProperties = {
 const dragEndpointSchema = {
   type: 'object',
   properties: {
-    ref: { type: 'string', description: 'Element ref from the latest snapshot, e.g. "e12".' },
-    query: { type: 'string', description: 'Semantic query matching accessible name, placeholder, or role.' },
-    role: { type: 'string', description: 'Optional ARIA role filter for semantic lookup.' },
-    name: { type: 'string', description: 'Optional accessible name or label for semantic lookup.' },
-    nth: semanticTargetProperties.nth,
-    within: semanticTargetProperties.within,
-    strict: semanticTargetProperties.strict,
-    x: { type: 'number', description: 'Viewport x coordinate in CSS pixels.' },
-    y: { type: 'number', description: 'Viewport y coordinate in CSS pixels.' },
+    ref: { type: 'string' },
+    query: { type: 'string' },
+    role: { type: 'string' },
+    name: { type: 'string' },
+    within: {
+      type: 'object',
+      description: 'Nearest ancestor of this role, as in browser_click.',
+      properties: { role: { type: 'string' }, text: { type: 'string' }, name: { type: 'string' } },
+      required: ['role'],
+      additionalProperties: false,
+    },
+    strict: { type: 'boolean' },
+    nth: { type: 'integer', minimum: 0 },
+    x: { type: 'number' },
+    y: { type: 'number' },
   },
   additionalProperties: false,
 };
@@ -263,7 +269,7 @@ export const BROWSER_TOOLS = [
         wait_until: {
           type: 'string',
           enum: ['load', 'domcontentloaded', 'none'],
-          description: 'When to return: after the load event (default), after DOMContentLoaded, or right away.',
+          description: 'When to return. By default once the page is usable: at the load event, or 2 s after DOMContentLoaded if slow images or ads hold it back. `load` always waits for the load event.',
         },
         timeout_ms: { type: 'integer', minimum: 100, maximum: 30000, description: 'How long to wait for the page (default 15000, at most 30000).' },
         turbo: {
@@ -418,31 +424,15 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_drag',
     description:
-      'Drag with the primary mouse button from a start target (`from_ref`, semantic `from_query`/`from_role`/`from_name`, `from_x`/`from_y`, or `from` object) to a destination target (`to_ref`, semantic `to_query`/`to_role`/`to_name`, `to_x`/`to_y`, or `to` object) along interpolated steps. Returns an updated page outline by default.',
+      'Drag with the primary mouse button from one target to another along interpolated steps. Each target is a snapshot `ref`, a semantic target (`query`/`role`/`name`) or an `x`/`y` point. Returns an updated page outline by default.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
-        from_ref: { type: 'string', description: 'Start element ref from the latest snapshot, e.g. "e12".' },
-        from_query: { type: 'string', description: 'Semantic query for the start element.' },
-        from_role: { type: 'string', description: 'Optional ARIA role filter for the start element.' },
-        from_name: { type: 'string', description: 'Optional accessible name for the start element.' },
-        from_nth: semanticTargetProperties.nth,
-        from_within: semanticTargetProperties.within,
-        from_strict: semanticTargetProperties.strict,
-        from_x: { type: 'number', description: 'Start viewport x coordinate in CSS pixels.' },
-        from_y: { type: 'number', description: 'Start viewport y coordinate in CSS pixels.' },
-        to_ref: { type: 'string', description: 'Destination element ref from the latest snapshot, e.g. "e18".' },
-        to_query: { type: 'string', description: 'Semantic query for the destination element.' },
-        to_role: { type: 'string', description: 'Optional ARIA role filter for the destination element.' },
-        to_name: { type: 'string', description: 'Optional accessible name for the destination element.' },
-        to_nth: semanticTargetProperties.nth,
-        to_within: semanticTargetProperties.within,
-        to_strict: semanticTargetProperties.strict,
-        to_x: { type: 'number', description: 'Destination viewport x coordinate in CSS pixels.' },
-        to_y: { type: 'number', description: 'Destination viewport y coordinate in CSS pixels.' },
-        from: { ...dragEndpointSchema, description: 'Shorthand start target ({ ref?, query?, role?, name?, within?, strict?, nth?, x?, y? }).' },
-        to: { ...dragEndpointSchema, description: 'Shorthand destination target ({ ref?, query?, role?, name?, within?, strict?, nth?, x?, y? }).' },
+        // The flat `from_ref` / `to_x` spellings still work (batches, playbooks and
+        // the REPL use them); listing both forms doubled this schema.
+        from: { ...dragEndpointSchema, description: 'Where the drag starts.' },
+        to: { ...dragEndpointSchema, description: 'Where to drop.' },
         steps: {
           type: 'integer',
           minimum: 2,
@@ -1830,7 +1820,7 @@ const runBrowserToolUnscrubbed = async (
             if (args.action) {
               if (!hasWebContents(tab)) {
                 nav = await backend.navigateHistory(tab, args.action, {
-                  waitUntil: args.wait_until ?? 'load',
+                  waitUntil: args.wait_until ?? 'auto',
                   timeoutMs: args.timeout_ms,
                   turbo: args.turbo,
                   allowImages: args.allow_images === true,
@@ -1854,7 +1844,7 @@ const runBrowserToolUnscrubbed = async (
                     await disableTurboMode(tab).catch(() => {});
                   }
                 }
-                const waiter = waitForNavigation(wc, { waitUntil: args.wait_until ?? 'load', timeoutMs: timeout });
+                const waiter = waitForNavigation(wc, { waitUntil: args.wait_until ?? 'auto', timeoutMs: timeout });
                 if (args.action === 'back') history.goBack();
                 else if (args.action === 'forward') history.goForward();
                 else if (args.action === 'reload') wc.reload();

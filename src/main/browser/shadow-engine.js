@@ -20,13 +20,13 @@ export const isShadowContextError = (err) =>
 
 // Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
 export const SHADOW_RUNTIME_SOURCE = `(() => {
-  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 7) {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 8) {
     if (typeof globalThis.__durangoShadow.onReuse === 'function') {
       globalThis.__durangoShadow.onReuse();
     }
     return {
       ok: true,
-      version: 7,
+      version: 8,
       reused: true,
       pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
     };
@@ -626,9 +626,28 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     try {
       const st = window.getComputedStyle(el);
       if (st && (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')) return false;
-      if (st && (st.width === '0px' || st.height === '0px')) return false;
+      // 0px and 1px frames are tracking / messaging helpers nobody can see.
+      if (st && (parseFloat(st.width) <= 1 || parseFloat(st.height) <= 1)) return false;
     } catch {}
     return true;
+  };
+
+  // Frames a person could see, through open shadow roots. Lets the caller skip
+  // the frame-aware accessibility path when every embedded frame is hidden.
+  const countVisibleIframes = () => {
+    let count = 0;
+    const visit = (root) => {
+      const all = root.querySelectorAll('*');
+      for (let i = 0; i < all.length; i += 1) {
+        const el = all[i];
+        if (el.shadowRoot) visit(el.shadowRoot);
+        const tag = el.tagName;
+        if (tag !== 'IFRAME' && tag !== 'FRAME') continue;
+        if (isVisibleIframe(el) && el.getClientRects().length > 0) count += 1;
+      }
+    };
+    visit(document);
+    return count;
   };
 
   const readControlFingerprint = (el, tag) => {
@@ -1110,7 +1129,11 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       title: document.title || '',
     });
     if (pageHidden) { resolve(resultObj('navigating')); return; }
-    if (document.readyState && document.readyState !== 'complete') {
+    // The page was already loading (a slow image, say) before this action, so
+    // that is not a sign the action navigated.
+    const stillLoading = () =>
+      opts.allowLoading !== true && Boolean(document.readyState) && document.readyState !== 'complete';
+    if (stillLoading()) {
       resolve(resultObj('loading'));
       return;
     }
@@ -1148,7 +1171,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       // mutation wakes its assertion loop, which still checks the complete
       // expected state before the next step. Keep loading/busy safeguards.
       if (opts.expectDomChange === true && beforeSeq !== null && mutationSeq > beforeSeq &&
-          !pageHidden && document.readyState === 'complete' && !isBusy()) {
+          !pageHidden && !stillLoading() && !isBusy()) {
         done('mutated');
         return;
       }
@@ -1163,13 +1186,13 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         const checkDone = () => {
           if (settled) return;
           if (pageHidden) { done('navigating'); return; }
-          if (document.readyState && document.readyState !== 'complete') { done('loading'); return; }
+          if (stillLoading()) { done('loading'); return; }
           if (!isBusy()) {
             done('mutated');
           } else {
             busyPoll = setInterval(() => {
               if (pageHidden) { done('navigating'); return; }
-              if (document.readyState && document.readyState !== 'complete') { done('loading'); return; }
+              if (stillLoading()) { done('loading'); return; }
               if (!isBusy()) {
                 clearInterval(busyPoll);
                 busyPoll = null;
@@ -1203,7 +1226,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     } else {
       initialTimer = setTimeout(() => {
         if (pageHidden) { done('navigating'); return; }
-        if (document.readyState && document.readyState !== 'complete') { done('loading'); return; }
+        if (stillLoading()) { done('loading'); return; }
         if (!mutated && !isBusy() && (!beforeHref || location.href === beforeHref)) {
           done('none');
         } else {
@@ -2176,11 +2199,12 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   };
 
   globalThis.__durangoShadow = {
-    version: 7,
+    version: 8,
     getElement,
     snapshot,
     extractText,
     settle,
+    countVisibleIframes,
     prepareClick,
     scrollIntoView,
     prepareTextInput,
@@ -2204,7 +2228,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
 
   return {
     ok: true,
-    version: 7,
+    version: 8,
     reused: false,
     pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
   };
@@ -2611,14 +2635,26 @@ export const shadowExtractText = async (
   return res.value;
 };
 
+/** How many frames a person could see on the page, or null when unknown. */
+export const shadowCountVisibleIframes = async (tab, { timeoutMs = 1_000 } = {}) => {
+  const res = await evalInShadowWorld(tab, 'globalThis.__durangoShadow.countVisibleIframes()', {
+    returnByValue: true,
+    timeoutMs,
+    retryOnce: true,
+    autoAttach: true,
+  });
+  return res.ok && Number.isInteger(res.value) ? res.value : null;
+};
+
 export const shadowSettle = async (
   tab,
-  { beforeMutationSeq = null, beforeHref = '', initialWaitMs = 20, quietMs = 15, maxWaitMs = 500, expectDomChange = false } = {}
+  { beforeMutationSeq = null, beforeHref = '', initialWaitMs = 20, quietMs = 15, maxWaitMs = 500, expectDomChange = false, allowLoading = false } = {}
 ) => {
   if (!isShadowEngineAttached(tab)) return null;
   const payload = JSON.stringify({
     beforeMutationSeq: typeof beforeMutationSeq === 'number' ? beforeMutationSeq : null,
     expectDomChange,
+    allowLoading,
     beforeHref: String(beforeHref || ''),
     initialWaitMs: Math.round(initialWaitMs),
     quietMs: Math.round(quietMs),

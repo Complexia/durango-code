@@ -20,6 +20,10 @@ export const AGENT_TAB_IDLE_CLOSE_MS = 15 * 60_000;
 // Minimum continuous idle + unviewed period before an agent tab may auto-close
 // (both after its thread finishes and after the user stops viewing an idle tab).
 export const AGENT_TAB_UNVIEWED_CLOSE_MS = 2 * 60_000;
+// How long Chrome's debugger stays on a tab the user has not shared after an
+// agent read it. Long enough for a few reads in a row, short enough that the
+// debugging banner and request recording do not linger on a personal tab.
+export const UNSHARED_TAB_DETACH_MS = 30_000;
 
 const isInside = (child, parent) => {
   const relative = path.relative(parent, child);
@@ -188,16 +192,41 @@ export const checkTabCloseAccess = (tab, caller, { parents = new Map(), now = Da
 };
 
 /** Whether a new tab may be opened for `ownerKey` given the open tabs. */
-export const checkTabLimits = (tabs, ownerKey) => {
+export const checkTabLimits = (tabs, ownerKey, { place = 'The built-in browser' } = {}) => {
   const list = [...tabs];
   if (list.length >= MAX_TABS_TOTAL) {
-    return { ok: false, reason: `The built-in browser already has ${MAX_TABS_TOTAL} tabs open. Close one with browser_close first.` };
+    return {
+      ok: false,
+      full: true,
+      reason: `${place} already has ${MAX_TABS_TOTAL} agent tabs open. Close one with browser_close first.`,
+    };
   }
   if (ownerKey !== USER_OWNER && list.filter((tab) => tab.ownerKey === ownerKey).length >= MAX_TABS_PER_OWNER) {
     return { ok: false, reason: `You already have ${MAX_TABS_PER_OWNER} tabs open. Reuse one or close one with browser_close.` };
   }
   return { ok: true };
 };
+
+/**
+ * The signed-in Chrome tab to close when the tab limit is reached, or null.
+ * These tabs outlive their thread's turns on purpose (the user may be finishing
+ * a login or a payment there), so only one that its finished thread left unused
+ * for `idleMs` qualifies: background tabs first, then the longest unused.
+ */
+export const pickEvictableChromeTab = (tabs, { now = Date.now(), idleMs = AGENT_TAB_IDLE_CLOSE_MS } = {}) =>
+  [...tabs]
+    .filter(
+      (tab) =>
+        tab.openedBy === 'agent' &&
+        tab.controller === 'agent' &&
+        tab.finishedAt > 0 &&
+        now - Math.max(tab.finishedAt, tab.lastUsedAt) >= idleMs &&
+        !tab.agentBusy &&
+        !tab.queuedMutatingCount &&
+        !tab.dialog &&
+        !tab.pendingDownload
+    )
+    .sort((a, b) => Number(Boolean(a.active)) - Number(Boolean(b.active)) || a.lastUsedAt - b.lastUsedAt)[0] ?? null;
 
 /**
  * Decides whether an agent-opened built-in browser tab may auto-close right now

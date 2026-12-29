@@ -2449,14 +2449,14 @@ try {
       });
       assert.doesNotMatch(interactiveSnap.text, /TAIL_MARKER/, 'normal interactive pages keep 400-char text cap');
 
-      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.2.5')
+      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.2.6')
       const extStatus = getChromeExtensionStatus({
         userDataDir: path.join(testRoot, 'userData'),
         bridge,
         extensionDir: path.resolve('extensions', 'chrome'),
       });
       assert.equal(extStatus.extensionVersion, '1.0.0');
-      assert.equal(extStatus.expectedExtensionVersion, '1.2.5');
+      assert.equal(extStatus.expectedExtensionVersion, '1.2.6');
       assert.equal(extStatus.extensionOutdated, true);
       assert.match(extStatus.detail, /reload extension/i);
 

@@ -78,9 +78,18 @@ any `cN` tab ID from `browser_status`):
   Chrome Web Store packaging and publishing.
 - **Tab isolation & safety:** Agent-opened Chrome tabs (`cN`) live in a blue
   `"Durango"` tab group, respect Take over / Hand back from the extension popup,
-  and auto-close after idle or thread finish. Existing user Chrome tabs are
-  read-only and never auto-closed; mutating them is refused until the user
+  and stay open when their thread finishes a turn, since the user may be
+  completing a login or payment there. When 20 agent tabs are open, the
+  longest-unused tab of a finished thread (idle 15 minutes or more) closes to
+  make room. Existing user Chrome tabs are read-only and never auto-closed; mutating them is refused until the user
   clicks **"Let agent use this tab"** in the extension popup.
+- **Debugger lifetime:** `chrome.debugger` detaches from an agent or shared tab
+  after 15 minutes without agent use, and from an unshared user tab 30 seconds
+  after the last read (`UNSHARED_TAB_DETACH_MS`). Only agent use restarts the
+  countdown; page updates such as a changing title do not.
+- **Read-only allowlist:** the extension refuses any CDP method outside
+  `READ_ONLY_CDP_METHODS` on a tab the agent has no grant for. A new read
+  method has to be added there.
 - **Upgraded `browser_*` tools:** `browser_scroll`, `browser_hover`,
   `browser_upload`, `browser_console` (last 100 entries), `browser_network`
   (last 100 entries), OOPIF (out-of-process iframe) accessibility snapshots via
@@ -213,7 +222,20 @@ The user's logins live in their Chrome, never in the built-in browser
   and are checked again a period later. A later call naming the closed tab
   says why. `browser_open` reminds the agent to close the new tab.
 
+## Snapshots and embedded frames
+
+The Shadow Engine reads the page in one call. The frame-aware accessibility
+path is many times slower on large pages, so it runs only when a frame is
+visible. Workers and hidden helper frames (payments, chat, captcha) stay on the
+fast path. A frame inside a closed shadow root is out of the engine's reach and
+always uses the accessibility path (`attachedFramesAreHidden` in `actions.js`).
+
 ## Waiting and navigating long pages
+
+Navigation returns at the load event, or 2 seconds after DOMContentLoaded
+(`NAV_LOAD_GRACE_MS`) when a slow image or ad delays it. `wait_until: "load"`
+waits for the load event itself. Actions on a page that was already loading do
+not wait for it to finish.
 
 `browser_wait_for` and `page.waitFor()` check the current text immediately, then
 wake on document changes. The isolated observer can notify a pending text
@@ -247,6 +269,10 @@ table rows and recovery after failed assertions. Each task has seven trials.
 Incorrect or stale results fail the suite. Output tokens are estimated at
 four characters per token from tool response text and exclude model input
 and reasoning. The report records the exact character counts too.
+
+`bun run test:browser-frames` (Electron) covers hidden, visible and closed-root
+frames, workers and slow images. `bun run test:chrome-bridge-tabs` covers
+debugger lifetime, the tab limit, navigation waits and the extension's own rules.
 
 `bun run test:builtin-browser` (Electron): policy, ownership, refs, snapshot
 format, settings migration, the Claude/shim tool sync, and an end-to-end run

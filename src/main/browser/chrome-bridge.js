@@ -22,6 +22,7 @@ import {
 } from '../../shared/chrome-extension-config.js';
 import {
   AGENT_TAB_IDLE_CLOSE_MS,
+  UNSHARED_TAB_DETACH_MS,
   USER_OWNER,
   checkBrowserUrl,
   checkTabAccess,
@@ -30,10 +31,12 @@ import {
   invalidateRefs,
   normalizeBrowserUrl,
   ownerKeyFor,
+  pickEvictableChromeTab,
   sameThreadFamily,
 } from './policy.js';
 import { CLIPBOARD_BINDING_NAME, parseClipboardBindingPayload } from './clipboard-capture.js';
 import {
+  NAV_LOAD_GRACE_MS,
   createTabTelemetry,
   describeNavigation,
   navigationTimeout,
@@ -1439,6 +1442,7 @@ export const createChromeBridge = ({
   emit = () => {},
   idleDetachMs,
   idleCloseMs = AGENT_TAB_IDLE_CLOSE_MS,
+  unsharedDetachMs = UNSHARED_TAB_DETACH_MS,
   rpcTimeoutMs = RPC_DEFAULT_TIMEOUT_MS,
   reconnectGraceMs = RECONNECT_GRACE_MS,
   allowedExtensionIds = null,
@@ -1492,6 +1496,7 @@ export const createChromeBridge = ({
         controller: tab.controller,
         fullAccess: tab.fullAccess,
         lastUsedAt: tab.lastUsedAt,
+        finishedAt: tab.finishedAt,
         expiresAt,
       });
     }
@@ -1647,6 +1652,7 @@ export const createChromeBridge = ({
         if (!tabs.has(tab.id)) throw new Error(`Tab ${tab.id} is closed.`);
         await rpc('cdp_attach', { tabId: tab.chromeTabId }, 5_000);
         attached = true;
+        if (!tab.idleDetachTimer) scheduleIdleDetach(tab);
         const enableTasks = CDP_DOMAINS.map((domain) =>
           rpc('cdp_send', { tabId: tab.chromeTabId, method: domain, params: {} }, CDP_ENABLE_TIMEOUT_MS).catch(() => {})
         );
@@ -1779,7 +1785,7 @@ export const createChromeBridge = ({
   };
 
   const idleDetachBusy = (tab) =>
-    tab.agentBusy > 0 || (tab.queuedMutatingCount || 0) > 0 || Boolean(tab.dialog);
+    tab.agentBusy > 0 || tab.activeRuns > 0 || (tab.queuedMutatingCount || 0) > 0 || Boolean(tab.dialog);
 
   // Detach chrome.debugger when a Chrome tab sits unused so Chrome drops the
   // debugging banner/overhead without closing the tab or wiping page state.
@@ -1788,7 +1794,9 @@ export const createChromeBridge = ({
       clearTimeout(tab.idleDetachTimer);
       tab.idleDetachTimer = null;
     }
-    if (!Number.isFinite(effectiveIdleDetachMs) || effectiveIdleDetachMs <= 0) return;
+    const unshared = tab.openedBy === 'user' && !tab.sharedByUser;
+    const delayMs = unshared ? Math.min(unsharedDetachMs, effectiveIdleDetachMs) : effectiveIdleDetachMs;
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
     tab.idleDetachTimer = setTimeout(() => {
       tab.idleDetachTimer = null;
       if (!tabs.has(tab.id)) return;
@@ -1799,7 +1807,7 @@ export const createChromeBridge = ({
       if (tab.cdp?.isAttached?.()) {
         tab.cdp.detach();
       }
-    }, effectiveIdleDetachMs);
+    }, delayMs);
     tab.idleDetachTimer.unref?.();
   };
 
@@ -1913,7 +1921,9 @@ export const createChromeBridge = ({
         } else if (raw.controller === 'agent') {
           tab.controller = 'agent';
         }
-        scheduleIdleDetach(tab);
+        // Only agent use restarts the countdown: a page that keeps changing its
+        // title reports an update every time.
+        if (!tab.idleDetachTimer) scheduleIdleDetach(tab);
       } else if (typeof raw.sharedByUser === 'boolean') {
         tab.sharedByUser = raw.sharedByUser;
         if (!raw.sharedByUser) tab.controller = 'user';
@@ -2002,12 +2012,15 @@ export const createChromeBridge = ({
       pendingPress: null,
       crashed: false,
       agentBusy: 0,
+      activeRuns: 0,
       viewport: null,
       lastBlocked: null,
       pendingDownload: null,
       lastDownload: null,
       lastAgentActionAt: 0,
       lastUsedAt: merged.lastUsedAt ?? Date.now(),
+      // When the owning thread last finished without using the tab again.
+      finishedAt: merged.finishedAt ?? 0,
       createdAt: Date.now(),
       idleDetachTimer: null,
       navWaiters: new Set(),
@@ -2220,7 +2233,11 @@ export const createChromeBridge = ({
           controller: restoredController,
           fullAccess: saved.fullAccess,
           lastUsedAt: saved.lastUsedAt,
+          finishedAt: saved.finishedAt,
         };
+      } else if (raw.agentOwned && !chromeToDurangoId.has(raw.tabId)) {
+        // Left over from before the app restarted: no thread is using it.
+        overrides = { ...inheritedAgentOverrides(raw), finishedAt: now };
       }
       const tab = ensureTabWrapper(raw, overrides);
       if (tab.openedBy === 'agent' && tab.ownerKey && tab.ownerKey !== USER_OWNER) {
@@ -2244,12 +2261,14 @@ export const createChromeBridge = ({
     const waiter = {
       waitUntil,
       resolve: null,
+      graceTimer: null,
     };
     const promise = new Promise((resolve) => {
       waiter.resolve = (result) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(waiter.graceTimer);
         tab.navWaiters.delete(waiter);
         resolve(result);
       };
@@ -2262,6 +2281,7 @@ export const createChromeBridge = ({
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          clearTimeout(waiter.graceTimer);
           tab.navWaiters.delete(waiter);
         }
       },
@@ -2270,7 +2290,13 @@ export const createChromeBridge = ({
 
   const notifyNavigationEvent = (tab, kind) => {
     for (const waiter of [...tab.navWaiters]) {
-      if (waiter.waitUntil === 'domcontentloaded' && (kind === 'domcontentloaded' || kind === 'load')) {
+      if (waiter.waitUntil === 'auto' && kind !== 'load') {
+        // `committed` drops what the outgoing page reported.
+        clearTimeout(waiter.graceTimer);
+        if (kind === 'domcontentloaded') {
+          waiter.graceTimer = setTimeout(() => waiter.resolve({ status: 'interactive' }), NAV_LOAD_GRACE_MS);
+        }
+      } else if (waiter.waitUntil === 'domcontentloaded' && (kind === 'domcontentloaded' || kind === 'load')) {
         waiter.resolve({ status: 'loaded' });
       } else if (waiter.waitUntil !== 'domcontentloaded' && kind === 'load') {
         waiter.resolve({ status: 'loaded' });
@@ -2281,7 +2307,7 @@ export const createChromeBridge = ({
   const loadUrl = async (
     tab,
     rawUrl,
-    { waitUntil = 'load', timeoutMs, caller = null, turbo, allowImages = false, signal } = {}
+    { waitUntil = 'auto', timeoutMs, caller = null, turbo, allowImages = false, signal } = {}
   ) => {
     const url = normalizeBrowserUrl(rawUrl);
     const fullAccess =
@@ -2324,11 +2350,11 @@ export const createChromeBridge = ({
     if (useTurboSettle && (result.status === 'loaded' || result.status === 'ok')) {
       await waitForTurboLandmark(tab, { timeoutMs: Math.min(timeout, 4_000), signal }).catch(() => {});
     }
-    tab.loading = false;
+    tab.loading = result.status === 'interactive';
     return describeNavigation(tab, result, timeout);
   };
 
-  const navigateHistory = async (tab, action, { waitUntil = 'load', timeoutMs } = {}) => {
+  const navigateHistory = async (tab, action, { waitUntil = 'auto', timeoutMs } = {}) => {
     const timeout = navigationTimeout(timeoutMs);
     await tab.cdp.attach().catch(() => {});
     if (action === 'back' || action === 'forward') {
@@ -2352,7 +2378,7 @@ export const createChromeBridge = ({
         tab.title = entries[targetIdx].title;
       }
       const result = await waiter.promise;
-      tab.loading = false;
+      tab.loading = result.status === 'interactive';
       return describeNavigation(tab, result, timeout);
     }
     if (action === 'reload') {
@@ -2360,7 +2386,7 @@ export const createChromeBridge = ({
       tab.loading = true;
       await tab.cdp.send('Page.reload', {});
       const result = await waiter.promise;
-      tab.loading = false;
+      tab.loading = result.status === 'interactive';
       return describeNavigation(tab, result, timeout);
     }
     return { ok: false, text: '`action` must be back, forward or reload.' };
@@ -2689,6 +2715,7 @@ export const createChromeBridge = ({
       } else if (method === 'Page.frameNavigated' && !sessionId && !params.frame?.parentId) {
         if (typeof params.frame?.id === 'string' && params.frame.id) tab.mainFrameId = params.frame.id;
         if (typeof params.frame?.url === 'string') tab.url = params.frame.url;
+        notifyNavigationEvent(tab, 'committed');
         tab.navEpoch = (tab.navEpoch ?? 0) + 1;
         tab.telemetry.markNavigation({
           frameId: params.frame?.id ?? null,
@@ -3053,6 +3080,7 @@ export const createChromeBridge = ({
 
   const touch = (tab, caller) => {
     tab.lastUsedAt = Date.now();
+    if (tab.threadId === caller?.threadId) tab.finishedAt = 0;
     const key = ownerKeyFor(caller);
     if (key && (tab.ownerKey === key || (tab.openedBy === 'user' && tab.sharedByUser))) {
       lastTabByOwner.set(key, tab.id);
@@ -3116,6 +3144,7 @@ export const createChromeBridge = ({
       if (!access.ok) throw new Error(access.reason);
     };
     const job = async () => {
+      tab.activeRuns += 1;
       try {
         checkAccess();
         if (mutating) {
@@ -3143,11 +3172,10 @@ export const createChromeBridge = ({
           }
           return await fn(tab);
         } finally {
-          if (tabs.has(tab.id) && (tab.openedBy === 'agent' || tab.sharedByUser)) {
-            scheduleIdleDetach(tab);
-          }
+          if (tabs.has(tab.id)) scheduleIdleDetach(tab);
         }
       } finally {
+        tab.activeRuns -= 1;
         if (mutating) {
           tab.queuedMutatingCount = Math.max(0, (tab.queuedMutatingCount || 1) - 1);
         }
@@ -3160,7 +3188,7 @@ export const createChromeBridge = ({
 
   const openTabForAgent = async (
     caller,
-    { url, waitUntil = 'load', timeoutMs, turbo, allowImages = false, signal } = {}
+    { url, waitUntil = 'auto', timeoutMs, turbo, allowImages = false, signal } = {}
   ) => {
     if (!isConnected()) {
       throw new Error(
@@ -3168,10 +3196,6 @@ export const createChromeBridge = ({
       );
     }
     const ownerKey = ownerKeyFor(caller);
-    const agentTabs = [...tabs.values()].filter((t) => t.openedBy === 'agent');
-    const limits = checkTabLimits(agentTabs, ownerKey);
-    if (!limits.ok) throw new Error(limits.reason);
-
     const targetUrl = url ? normalizeBrowserUrl(url) : 'about:blank';
     const fullAccess = (caller.accessMode ?? 'full-access') === 'full-access';
     const verdict = checkBrowserUrl(targetUrl, {
@@ -3180,6 +3204,18 @@ export const createChromeBridge = ({
       fullAccess,
     });
     if (!verdict.ok) throw new Error(verdict.reason);
+
+    const checkLimits = () =>
+      checkTabLimits([...tabs.values()].filter((t) => t.openedBy === 'agent'), ownerKey, { place: 'Chrome' });
+    let limits = checkLimits();
+    if (limits.full) {
+      const leftover = pickEvictableChromeTab(tabs.values(), { idleMs: idleCloseMs });
+      if (leftover) {
+        await closeTab(leftover).catch(() => {});
+        limits = checkLimits();
+      }
+    }
+    if (!limits.ok) throw new Error(limits.reason);
 
     const res = await rpc('open_tab', {
       url: 'about:blank',
@@ -3241,8 +3277,14 @@ export const createChromeBridge = ({
     // signed-in Chrome flows routinely pause for CAPTCHAs, logins, confirmations,
     // or payments, and closing the last agent tab would close the Chrome window
     // and lose unsaved progress. Only close agent-opened Chrome tabs when the
-    // thread itself is deleted (`finished: false`).
-    if (finished) return { ok: true };
+    // thread itself is deleted (`finished: false`). A finished thread's tabs only
+    // make room for new ones at the tab limit (`pickEvictableChromeTab`).
+    if (finished) {
+      for (const tab of tabs.values()) {
+        if (tab.openedBy === 'agent' && tab.threadId === threadId) tab.finishedAt ||= Date.now();
+      }
+      return { ok: true };
+    }
     for (const tab of [...tabs.values()]) {
       // Never auto-close user Chrome tabs.
       if (tab.openedBy === 'user') continue;

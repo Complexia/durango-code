@@ -41,6 +41,7 @@ import {
   shadowRenderOverlays,
   shadowScrollIntoView,
   shadowSelectOption,
+  shadowCountVisibleIframes,
   shadowSettle,
   shadowSnapshot,
   shadowExtractText,
@@ -474,6 +475,62 @@ const recordOutline = (tab, snapshot, internal) => {
   if (!internal) tab.lastSnapshot = snapshot.baselineSnapshot ?? snapshot;
 };
 
+// Runs on an iframe element: whether the Shadow Engine can reach it, i.e. no
+// closed shadow root (Cloudflare Turnstile uses one) or cross-origin document
+// sits between it and the top page.
+const FRAME_OWNER_REACHABLE_FN = `function () {
+  let node = this;
+  for (let depth = 0; depth < 64; depth += 1) {
+    const root = node.getRootNode();
+    if (root.nodeType === 11) {
+      if (root.mode !== 'open' || !root.host) return false;
+      node = root.host;
+      continue;
+    }
+    const view = root.nodeType === 9 ? root.defaultView : null;
+    if (!view) return false;
+    if (view === view.top) return true;
+    node = view.frameElement;
+    if (!node) return false;
+  }
+  return false;
+}`;
+
+const isFrameOwnerReachable = async (tab, info) => {
+  if (typeof info.ownerReachable === 'boolean') return info.ownerReachable;
+  let objectId = null;
+  try {
+    const { backendNodeId } = await tab.cdp.send('DOM.getFrameOwner', { frameId: info.targetId }, 1_000);
+    ({ objectId } = (await tab.cdp.send('DOM.resolveNode', { backendNodeId }, 1_000)).object);
+    const { result } = await tab.cdp.send(
+      'Runtime.callFunctionOn',
+      { objectId, functionDeclaration: FRAME_OWNER_REACHABLE_FN, returnByValue: true },
+      1_000
+    );
+    if (typeof result?.value === 'boolean') info.ownerReachable = result.value;
+    return info.ownerReachable === true;
+  } catch {
+    return false;
+  } finally {
+    if (objectId) void tab.cdp.send('Runtime.releaseObject', { objectId }, 1_000).catch(() => {});
+  }
+};
+
+// Reading cross-process frames takes full accessibility trees, many times
+// slower on a large page. Most attached targets need none of that: workers have
+// no content, and payment, chat and captcha scripts keep hidden helper frames.
+const attachedFramesAreHidden = async (tab) => {
+  if (!tab.oopifSessions?.size) return true;
+  // A nested frame is only visible inside its parent, which is checked itself.
+  const frames = [...tab.oopifSessions.values()].filter(
+    (info) => (!info.type || info.type === 'iframe') && !info.parentSessionId
+  );
+  if (frames.length === 0) return true;
+  const reachable = await Promise.all(frames.map((info) => isFrameOwnerReachable(tab, info)));
+  if (reachable.includes(false)) return false;
+  return (await shadowCountVisibleIframes(tab)) === 0;
+};
+
 export const snapshotTab = async (
   tab,
   { cursor, maxChars, maxLines, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline', internal = false, semanticContext } = {}
@@ -506,14 +563,14 @@ export const snapshotTab = async (
   }
 
   // Fast path: persistent isolated-world Shadow Engine (~1-3ms, <1ms when unchanged).
-  // Falls back cleanly to CDP Accessibility.getFullAXTree when iframes/OOPIFs exist,
+  // Falls back cleanly to CDP Accessibility.getFullAXTree when visible iframes exist,
   // a JS dialog is open, a Chrome tab is read-only/user-controlled (where the extension
   // guards Runtime.evaluate), or Shadow Engine is unavailable (e.g. unit-test mocks).
   const canUseShadowEngine =
     !tab.dialog &&
-    (!tab.oopifSessions || tab.oopifSessions.size === 0) &&
     !(tab.backend === 'chrome' && (tab.controller === 'user' || (tab.openedBy === 'user' && !tab.sharedByUser))) &&
-    !hasStaleNonPasswordShadowTaint(tab);
+    !hasStaleNonPasswordShadowTaint(tab) &&
+    (await attachedFramesAreHidden(tab));
   if (canUseShadowEngine && textMode) {
     const extracted = await shadowExtractText(tab, {
       // Only walk beyond the requested budget when paging or filtering.
@@ -1889,8 +1946,9 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
 // active, strictly capped at `maxWaitMs` so ticking clocks/animations never stall.
 // Returns 'navigating' on pagehide, 'loading' if document.readyState !== 'complete',
 // 'mutated' if DOM changed, or 'none' if nothing happened.
-const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref = '' } = {}) => `new Promise((resolve) => {
-  if (document.readyState && document.readyState !== 'complete') {
+const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref = '', allowLoading = false } = {}) => `new Promise((resolve) => {
+  const stillLoading = () => ${allowLoading ? 'false' : "Boolean(document.readyState) && document.readyState !== 'complete'"};
+  if (stillLoading()) {
     resolve('loading');
     return;
   }
@@ -1950,7 +2008,7 @@ const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref 
       busyPoll = null;
     }
     quietTimer = setTimeout(() => {
-      if (document.readyState && document.readyState !== 'complete') {
+      if (stillLoading()) {
         done('loading');
         return;
       }
@@ -1958,7 +2016,7 @@ const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref 
         done('mutated');
       } else {
         busyPoll = setInterval(() => {
-          if (document.readyState && document.readyState !== 'complete') {
+          if (stillLoading()) {
             done('loading');
             return;
           }
@@ -1996,7 +2054,7 @@ const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref 
     scheduleQuiet();
   } else {
     initialTimer = setTimeout(() => {
-      if (document.readyState && document.readyState !== 'complete') {
+      if (stillLoading()) {
         done('loading');
       } else if (!mutated && !isBusy() && location.href === startHref) {
         done('none');
@@ -2011,6 +2069,8 @@ const NAV_INTERRUPTED_RE =
   /execution context was destroyed|cannot find context|inspected target navigated|frame was detached|no frame for given id/i;
 
 const captureNavState = (tab, { beforeMutationSeq = null } = {}) => ({
+  // A page may still be fetching slow images when an action starts.
+  beforeLoading: isTabLoading(tab),
   beforeUrl: getTabUrl(tab),
   beforeRoute: tab.sameDocumentNav,
   beforeGen: tab?.refs?.generation ?? 0,
@@ -2023,7 +2083,7 @@ const changedRoute = (tab, before) =>
   tab.sameDocumentNav && tab.sameDocumentNav !== before.beforeRoute && tab.sameDocumentNav.navEpoch === (tab.navEpoch ?? 0);
 
 const didNavigationStart = (tab, before) =>
-  isTabLoading(tab) ||
+  (isTabLoading(tab) && !before.beforeLoading) ||
   (before.beforeGen !== null && (tab?.refs?.generation ?? 0) !== before.beforeGen) ||
   (!changedRoute(tab, before) &&
     ((before.beforeNavEpoch !== null && (tab?.navEpoch ?? 0) !== before.beforeNavEpoch) ||
@@ -2151,6 +2211,7 @@ const settleAfterAction = async (
   {
     waitForSpa = true,
     expectNavigation = false,
+    beforeLoading = false,
     beforeUrl = null,
     beforeRoute = null,
     beforeGen = null,
@@ -2161,7 +2222,7 @@ const settleAfterAction = async (
   } = {}
 ) => {
   const deadline = Date.now() + maxMs;
-  const before = { beforeUrl, beforeGen, beforeNavEpoch, beforeRoute };
+  const before = { beforeLoading, beforeUrl, beforeGen, beforeNavEpoch, beforeRoute };
   if (tab.dialog) return;
   if (didNavigationStart(tab, before)) {
     await waitForNavComplete(tab, before, deadline);
@@ -2180,6 +2241,7 @@ const settleAfterAction = async (
       const shadowRes = await shadowSettle(tab, {
         beforeMutationSeq,
         expectDomChange,
+        allowLoading: beforeLoading,
         beforeHref: beforeUrl || '',
         initialWaitMs,
         quietMs: 15,
@@ -2203,6 +2265,7 @@ const settleAfterAction = async (
               initialWaitMs: expectNavigation ? 120 : 25,
               maxWaitMs,
               beforeHref: beforeUrl || '',
+              allowLoading: beforeLoading,
             }),
             awaitPromise: true,
             returnByValue: true,
@@ -2249,6 +2312,7 @@ const settleAfterAction = async (
           if (isShadowEngineAttached(tab) && deadline - Date.now() > 20) {
             const postNet = await shadowSettle(tab, {
               beforeMutationSeq: null,
+              allowLoading: beforeLoading,
               beforeHref: getTabUrl(tab),
               initialWaitMs: 16,
               quietMs: 15,
@@ -5444,6 +5508,10 @@ export const captureScreenshot = async (tab, { directory, annotate = false, regi
 
 // ---- Navigation ------------------------------------------------------------------
 
+// `auto` (the tools' default) returns at the load event, or this long after
+// DOMContentLoaded if a slow image, ad or tracker is holding that event back.
+export const NAV_LOAD_GRACE_MS = 2_000;
+
 export const waitForNavigation = (wc, { waitUntil = 'load', timeoutMs = NAVIGATION_DEFAULT_TIMEOUT_MS } = {}) => {
   if (waitUntil === 'none') return { promise: Promise.resolve({ status: 'started' }), cancel: () => {} };
   let cleanup = () => {};
@@ -5455,16 +5523,32 @@ export const waitForNavigation = (wc, { waitUntil = 'load', timeoutMs = NAVIGATI
       if (isMainFrame && errorCode !== -3) finish({ status: 'failed', errorCode, errorDescription, url: validatedURL });
     };
     const timer = setTimeout(() => finish({ status: 'timeout' }), timeoutMs);
+    let graceTimer = null;
+    const onDomReady = () => {
+      clearTimeout(graceTimer);
+      graceTimer = setTimeout(() => finish({ status: 'interactive' }), NAV_LOAD_GRACE_MS);
+    };
+    // Whatever the outgoing page reported does not count for the new one.
+    const onCommit = () => clearTimeout(graceTimer);
     function finish(value) {
       cleanup();
       resolve(value);
     }
     cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(graceTimer);
+      if (waitUntil === 'auto') {
+        wc.removeListener('dom-ready', onDomReady);
+        wc.removeListener('did-navigate', onCommit);
+      }
       wc.removeListener(doneEvent, onDone);
       wc.removeListener('did-fail-load', onFail);
     };
     wc.on(doneEvent, onDone);
+    if (waitUntil === 'auto') {
+      wc.on('dom-ready', onDomReady);
+      wc.on('did-navigate', onCommit);
+    }
     wc.on('did-fail-load', onFail);
   });
   return { promise, cancel: () => cleanup() };
@@ -5478,6 +5562,9 @@ export const describeNavigation = (tab, result, timeoutMs) => {
     return { ok: true, text: `Tab ${tab.id} is still loading after ${Math.round(timeoutMs / 1000)} s: ${pageLine(tab)}. Take a browser_snapshot or browser_wait_for to continue.` };
   }
   if (result.status === 'started') return { ok: true, text: `Tab ${tab.id} started loading: ${pageLine(tab)}.` };
+  if (result.status === 'interactive') {
+    return { ok: true, text: `Tab ${tab.id} loaded ${pageLine(tab)} (some images or scripts are still loading).` };
+  }
   return { ok: true, text: `Tab ${tab.id} loaded ${pageLine(tab)}.` };
 };
 

@@ -20,7 +20,7 @@ This creates a deterministic, bit-for-bit reproducible store zip at:
 code/dist/durango-chrome-extension-v<version>.zip
 ```
 
-(For the current manifest version `1.2.4`, that is `code/dist/durango-chrome-extension-v1.2.4.zip`.)
+(For the current manifest version `1.2.6`, that is `code/dist/durango-chrome-extension-v1.2.6.zip`.)
 
 What the packager does automatically:
 - Includes only runtime extension files (`manifest.json`, `background.js`, `popup.html`, `popup.js`, `popup.css`, `icon-16.png`, `icon-48.png`, `icon-128.png`).
@@ -216,9 +216,9 @@ Durango Code Browser Bridge is an open-source (MIT) local companion extension fo
    ```bash
    cd code && bun run package:chrome-extension
    ```
-   Upload file: `code/dist/durango-chrome-extension-v1.2.4.zip` (note: `"key"` is already stripped).
+   Upload file: `code/dist/durango-chrome-extension-v1.2.6.zip` (note: `"key"` is already stripped).
 2. **Register/sign in** to the [Chrome Web Store Developer Dashboard](https://chrome.google.com/webstore/devconsole/) (one-time $5 Google developer registration fee if not already registered).
-3. Click **+ New item** and upload `code/dist/durango-chrome-extension-v1.2.4.zip`.
+3. Click **+ New item** and upload `code/dist/durango-chrome-extension-v1.2.6.zip`.
 4. **Copy the new Extension ID** shown in the dashboard URL / Package tab (32 lowercase letters `a`–`p`).
 5. Fill out **Store Listing** (Section 3 above), upload `code/extensions/chrome/icon-128.png` and 1–2 screenshots (1280×800), and fill out **Privacy practices** (Sections 4–6 above) plus reviewer notes (Section 7).
 6. In **Distribution**, set **Visibility → Unlisted** (anyone with the direct link from Durango Code can install in 1 click; not shown in public store search) and click **Submit for review**. *(Expect a few days for manual review because of the `debugger` permission.)*
