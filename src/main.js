@@ -76,7 +76,7 @@ import { DurangoError, createDurangoClient, createDurangoCredentials, createMock
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
 import { readChatGptSession } from './main/chatgpt-session-import.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
-import { externalizeActivityHtmlBlobsSync, readThreadBlob, readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
+import { externalizeActivityHtmlBlobs, readThreadBlob, readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
@@ -94,7 +94,7 @@ import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp } from
 import { callMcpAppTool, createMcpAppFrame, handleMcpAppFrameRequest, MCP_APP_FRAME_PROTOCOL, readMcpAppResource, revokeMcpAppFrame, revokeMcpAppToolApproval } from './main/mcp-apps.js';
 import { addAgentEventListener, sendToAllWindows, setActivityBlobExternalizer, setEventWindowProvider } from './main/events.js';
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
-import { canUndoTheme, configureThemeStore, deleteTheme, duplicateTheme, getTheme, listThemes, recordSceneError, setVideoPoster, videoForPoster, renameTheme, resetThemeValues, setActiveTheme, setThemeSaved, setThemeValues, adoptLegacyThemesAnimate, setThemesAnimate, themeAssetPath, undoTheme } from './main/ui-themes-store.js';
+import { canUndoTheme, configureThemeStore, deleteTheme, duplicateTheme, flushThemeStore, getTheme, listThemes, recordSceneError, setVideoPoster, videoForPoster, renameTheme, resetThemeValues, setActiveTheme, setThemeSaved, setThemeValues, adoptLegacyThemesAnimate, setThemesAnimate, themeAssetPath, undoTheme } from './main/ui-themes-store.js';
 import { isThemeAssetName, isVideoAsset } from './ui-themes.js';
 import { setThemeToolsClient, setThemeToolsMetrics } from './main/theme-tools.js';
 import { communityGalleryUrl, configureCommunityThemes, installCommunityTheme, previewCommunityTheme, setSharedThemeListed, shareTheme, themeInstallLinkSlug, unshareTheme } from './main/theme-community.js';
@@ -158,7 +158,7 @@ import computerReplWorkerSource from './main/computer/repl-worker.cjs?raw';
 const getAppWindows = () =>
   BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && mainWindowWebContentsIds.has(win.webContents.id));
 setEventWindowProvider(() => getAppWindows());
-setActivityBlobExternalizer(externalizeActivityHtmlBlobsSync);
+setActivityBlobExternalizer(externalizeActivityHtmlBlobs);
 setTurnDiffsDirectory(() => path.join(app.getPath('userData'), 'turn-diffs'));
 import { startDurangoWorkspaceWatch, stopAllDurangoWorkspaceServers, stopDurangoWorkspaceWatch } from './main/durango-workspaces.js';
 import { registerTerminalManager } from './main/terminal-manager.js';
@@ -2648,7 +2648,13 @@ const waitForPendingQuitWork = () =>
     // agent-device sessions and daemon (bounded; never rejects).
     shutdownDevices(),
   ])
-    .then(() => Promise.all([storageSaveQueue.catch(() => {}), threadsSaveQueue.catch(() => {})]));
+    .then(() =>
+      Promise.all([
+        storageSaveQueue.catch(() => {}),
+        threadsSaveQueue.catch(() => {}),
+        flushThemeStore().catch(() => {}),
+      ])
+    );
 
 const appShutdownError = () =>
   appShutdownReason === 'update'
@@ -2864,8 +2870,8 @@ themeIpc('themes:openGallery', async (slug) => {
   return url;
 });
 
-const writeStoreSnapshotAtomically = async (storagePath, data, seq) => {
-  await writeFileAtomic(storagePath, data, { encoding: 'utf-8', durable: true });
+const writeStoreSnapshotAtomically = async (storagePath, data, seq, { durable = false } = {}) => {
+  await writeFileAtomic(storagePath, data, { encoding: 'utf-8', durable });
   if (seq >= storageCommittedSeq) {
     storageCommittedSeq = seq;
     if (storageSyncSnapshot && storageSyncSnapshot.seq <= storageCommittedSeq && storageCommittedSeq === storageWriteSeq) {
@@ -2909,7 +2915,7 @@ const readAndSanitizeStore = async () => {
       const seq = ++storageWriteSeq;
       const rewrite = storageSaveQueue.catch(() => {}).then(async () => {
         if (storageWriteSeq !== seq || seq <= storageCommittedSeq) return;
-        await writeStoreSnapshotAtomically(storagePath, sanitized, seq);
+        await writeStoreSnapshotAtomically(storagePath, sanitized, seq, { durable: true });
       });
       storageSaveQueue = rewrite;
       try {
@@ -2998,7 +3004,7 @@ ipcMain.handle('storage:load', async () => {
   return result.value;
 });
 
-ipcMain.handle('storage:save', async (_event, value) => {
+ipcMain.handle('storage:save', async (_event, value, options) => {
   // Chain on the settled queue (.catch first): a failed write must not leave
   // the queue permanently rejected, or every later save would skip its write
   // callback and fail with the stale error even after storage recovers.
@@ -3006,6 +3012,7 @@ ipcMain.handle('storage:save', async (_event, value) => {
   persistedStoreStateCache = null;
   storageExternalWriteSeq += 1;
   const seq = ++storageWriteSeq;
+  const durable = options?.durable === true;
   const save = storageSaveQueue.catch(() => {}).then(async () => {
     if (seq <= storageCommittedSeq || seq < storageWriteSeq) {
       if (storageSyncSnapshot && storageSyncSnapshot.seq <= storageCommittedSeq && storageCommittedSeq === storageWriteSeq) {
@@ -3016,7 +3023,7 @@ ipcMain.handle('storage:save', async (_event, value) => {
     const storagePath = getStorageFilePath();
     const result = sanitizeStoreValue(value);
     const sanitized = result?.raw ?? value;
-    await writeStoreSnapshotAtomically(storagePath, sanitized, seq);
+    await writeStoreSnapshotAtomically(storagePath, sanitized, seq, { durable });
     if (seq === storageWriteSeq) {
       persistedStoreStateCache = result ? { path: storagePath, state: result.parsed?.state ?? null } : null;
     }

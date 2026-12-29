@@ -33,10 +33,12 @@ const HISTORY_FILE = 'history.json';
 const HISTORY_LIMIT = 12;
 const UNSAVED_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const SCENE_ERROR_LIMIT = 8;
+const DEFAULT_VALUES_PERSIST_DEBOUNCE_MS = 250;
 
 let themesDir = null;
 let broadcast = () => {};
 let loaded = null;
+let isLoaded = false;
 const themes = new Map();
 const sceneErrors = new Map();
 let activeId = null;
@@ -47,17 +49,56 @@ let animate = true;
 // Whether state.json holds the setting (the pre-1.0.206 localStorage value only fills a gap).
 let animateStored = false;
 let writeChain = Promise.resolve();
+let valuesPersistDebounceMs = DEFAULT_VALUES_PERSIST_DEBOUNCE_MS;
+let persistStateTimer = null;
+let persistStateDirty = false;
+let pendingSetValuesCount = 0;
+let notifyPending = false;
+let notifyScheduled = false;
+let quitHookRegistered = false;
+
+const clearPersistStateTimer = () => {
+  if (persistStateTimer !== null) {
+    clearTimeout(persistStateTimer);
+    persistStateTimer = null;
+  }
+};
+
+const registerElectronQuitFlush = () => {
+  if (quitHookRegistered || !process.versions?.electron) return;
+  quitHookRegistered = true;
+  void import('electron')
+    .then(({ app }) => {
+      app?.on?.('before-quit', () => {
+        void flushThemeStore().catch(() => {});
+      });
+    })
+    .catch(() => {
+      quitHookRegistered = false;
+    });
+};
 
 /** Wire the store (main.js): where themes live and how to tell the renderer. */
-export const configureThemeStore = ({ dir, send }) => {
+export const configureThemeStore = ({ dir, send, valuesPersistDebounceMs: debounceMs }) => {
+  clearPersistStateTimer();
+  persistStateDirty = false;
+  pendingSetValuesCount = 0;
+  notifyPending = false;
+  notifyScheduled = false;
+  valuesPersistDebounceMs =
+    typeof debounceMs === 'number' && Number.isFinite(debounceMs) && debounceMs >= 0
+      ? debounceMs
+      : DEFAULT_VALUES_PERSIST_DEBOUNCE_MS;
   themesDir = dir;
   broadcast = typeof send === 'function' ? send : () => {};
   loaded = null;
+  isLoaded = false;
   themes.clear();
   activeId = null;
   storedValues = {};
   animate = true;
   animateStored = false;
+  registerElectronQuitFlush();
 };
 
 let builtInById = new Map();
@@ -141,8 +182,10 @@ const ensureLoaded = () => {
         await fs.rm(themeDir(theme.id), { recursive: true, force: true }).catch(() => {});
       }
     }
+    isLoaded = true;
   })().catch((error) => {
     loaded = null;
+    isLoaded = false;
     throw error;
   });
   return loaded;
@@ -166,9 +209,26 @@ const snapshot = () => ({
 });
 
 const notify = () => {
+  notifyPending = false;
+  notifyScheduled = false;
   try {
     broadcast(snapshot());
   } catch {}
+};
+
+const flushNotify = () => {
+  if (!notifyPending) return;
+  notify();
+};
+
+const scheduleNotify = () => {
+  notifyPending = true;
+  if (notifyScheduled || pendingSetValuesCount > 0) return;
+  notifyScheduled = true;
+  queueMicrotask(() => {
+    notifyScheduled = false;
+    if (pendingSetValuesCount === 0) flushNotify();
+  });
 };
 
 /** Everything the renderer needs: themes (built-ins first), the active id, the folder. */
@@ -200,7 +260,47 @@ const persistState = () => {
   for (const [id, entry] of Object.entries(storedValues)) {
     if ((themes.has(id) || builtInById.has(id)) && Object.keys(entry).length) values[id] = entry;
   }
-  return queueWrite(() => writeJson(path.join(themesDir, STATE_FILE), { activeId, animate, ...(Object.keys(values).length ? { values } : {}) }));
+  const targetDir = themesDir;
+  if (!targetDir) return Promise.resolve();
+  return queueWrite(() => writeJson(path.join(targetDir, STATE_FILE), { activeId, animate, ...(Object.keys(values).length ? { values } : {}) }));
+};
+
+const persistStateNow = () => {
+  clearPersistStateTimer();
+  persistStateDirty = false;
+  return persistState();
+};
+
+const flushPendingState = async () => {
+  if (!persistStateDirty || !themesDir) return;
+  clearPersistStateTimer();
+  persistStateDirty = false;
+  await persistState();
+};
+
+const schedulePersistState = () => {
+  persistStateDirty = true;
+  if (valuesPersistDebounceMs <= 0) {
+    return persistStateNow();
+  }
+  clearPersistStateTimer();
+  persistStateTimer = setTimeout(() => {
+    persistStateTimer = null;
+    if (!persistStateDirty || !themesDir) return;
+    persistStateDirty = false;
+    void persistState().catch(() => {});
+  }, valuesPersistDebounceMs);
+  persistStateTimer.unref?.();
+  return Promise.resolve();
+};
+
+/** Flush any debounced state writes and coalesced notifications immediately. */
+export const flushThemeStore = async () => {
+  await exclusive(async () => {
+    flushNotify();
+    await flushPendingState();
+  });
+  await writeChain;
 };
 
 /**
@@ -208,32 +308,49 @@ const persistState = () => {
  * or the agent). `patch` is `{ name: value }`; null returns one to its
  * default. Returns `{ values, ignored }`: the theme's values now.
  */
-export const setThemeValues = (id, patch) => exclusive(async () => {
-  await ensureLoaded();
-  const theme = builtInById.get(id) ?? themes.get(id);
-  if (!theme) throw new Error('That theme no longer exists.');
-  const { values, ignored } = checkThemeValuePatch(theme, patch);
-  const current = resolveThemeValues(theme, storedValues[id]);
-  const changed = Object.entries(values).some(([name, value]) => current[name] !== value);
-  if (changed) {
-    const next = { ...(storedValues[id] ?? {}) };
-    for (const [name, value] of Object.entries(values)) {
-      if (value === theme.values[name].default) delete next[name];
-      else next[name] = value;
+export const setThemeValues = (id, patch) => {
+  pendingSetValuesCount += 1;
+  return exclusive(async () => {
+    try {
+      if (!isLoaded) await ensureLoaded();
+      const theme = builtInById.get(id) ?? themes.get(id);
+      if (!theme) throw new Error('That theme no longer exists.');
+      const { values, ignored } = checkThemeValuePatch(theme, patch);
+      const current = resolveThemeValues(theme, storedValues[id]);
+      const changed = Object.entries(values).some(([name, value]) => current[name] !== value);
+      if (changed) {
+        const next = { ...(storedValues[id] ?? {}) };
+        for (const [name, value] of Object.entries(values)) {
+          if (value === theme.values[name].default) delete next[name];
+          else next[name] = value;
+        }
+        storedValues[id] = next;
+        if (valuesPersistDebounceMs <= 0) {
+          await persistStateNow();
+        } else {
+          schedulePersistState();
+        }
+        notifyPending = true;
+      }
+      return { values: resolveThemeValues(theme, storedValues[id]), ignored };
+    } finally {
+      pendingSetValuesCount = Math.max(0, pendingSetValuesCount - 1);
+      if (notifyPending && pendingSetValuesCount === 0) {
+        scheduleNotify();
+      }
     }
-    storedValues[id] = next;
-    await persistState();
-    notify();
-  }
-  return { values: resolveThemeValues(theme, storedValues[id]), ignored };
-});
+  });
+};
 
 /** Every value of a theme back to its default. */
 export const resetThemeValues = (id) => exclusive(async () => {
   await ensureLoaded();
-  if (!storedValues[id]) return snapshot();
+  if (!storedValues[id]) {
+    await flushPendingState();
+    return snapshot();
+  }
   delete storedValues[id];
-  await persistState();
+  await persistStateNow();
   notify();
   return snapshot();
 });
@@ -249,9 +366,12 @@ export const setActiveTheme = (id) => exclusive(async () => {
   await ensureLoaded();
   const next = !id || id === STOCK_THEME_ID ? null : id;
   if (next && !builtInById.has(next) && !themes.has(next)) throw new Error('That theme no longer exists.');
-  if (next === activeId) return snapshot();
+  if (next === activeId) {
+    await flushPendingState();
+    return snapshot();
+  }
   activeId = next;
-  await persistState();
+  await persistStateNow();
   notify();
   return snapshot();
 });
@@ -260,10 +380,13 @@ export const setActiveTheme = (id) => exclusive(async () => {
 export const setThemesAnimate = (value) => exclusive(async () => {
   await ensureLoaded();
   const next = value !== false;
-  if (next === animate && animateStored) return snapshot();
+  if (next === animate && animateStored) {
+    await flushPendingState();
+    return snapshot();
+  }
   animate = next;
   animateStored = true;
-  await persistState();
+  await persistStateNow();
   notify();
   return snapshot();
 });
@@ -271,10 +394,13 @@ export const setThemesAnimate = (value) => exclusive(async () => {
 /** The old per-window setting, kept only when state.json has none yet (it never overrides a newer choice). */
 export const adoptLegacyThemesAnimate = (value) => exclusive(async () => {
   await ensureLoaded();
-  if (animateStored) return snapshot();
+  if (animateStored) {
+    await flushPendingState();
+    return snapshot();
+  }
   animate = value !== false;
   animateStored = true;
-  await persistState();
+  await persistStateNow();
   notify();
   return snapshot();
 });
@@ -336,7 +462,9 @@ export const updateTheme = ({ id, patch, threadId, base, activate = true, saved,
   await storeTheme(theme, { previous: current ?? undefined });
   if (activate && activeId !== theme.id) {
     activeId = theme.id;
-    await persistState();
+    await persistStateNow();
+  } else {
+    await flushPendingState();
   }
   sceneErrors.delete(theme.id);
   notify();
@@ -348,6 +476,7 @@ export const setThemeSaved = (id, saved) => exclusive(async () => {
   await ensureLoaded();
   const theme = themes.get(id);
   if (!theme) throw new Error('That theme no longer exists.');
+  await flushPendingState();
   const next = { ...theme, saved: Boolean(saved) };
   await storeTheme(next);
   notify();
@@ -358,6 +487,7 @@ export const renameTheme = (id, name) => exclusive(async () => {
   await ensureLoaded();
   const theme = themes.get(id);
   if (!theme) throw new Error('That theme no longer exists.');
+  await flushPendingState();
   const next = sanitizeTheme({ ...theme, name });
   await storeTheme(next);
   notify();
@@ -377,6 +507,7 @@ export const duplicateTheme = (id, { name } = {}) => exclusive(async () => {
   await ensureLoaded();
   const source = builtInById.get(id) ?? themes.get(id);
   if (!source) throw new Error('That theme no longer exists.');
+  await flushPendingState();
   const copyId = newThemeId();
   const now = new Date().toISOString();
   const copy = sanitizeTheme({
@@ -407,7 +538,9 @@ export const deleteTheme = (id) => exclusive(async () => {
   delete storedValues[id];
   if (activeId === id || hadValues) {
     if (activeId === id) activeId = null;
-    await persistState();
+    await persistStateNow();
+  } else {
+    await flushPendingState();
   }
   await queueWrite(() => fs.rm(themeDir(id), { recursive: true, force: true }));
   notify();
@@ -442,7 +575,9 @@ export const undoTheme = (id) => exclusive(async () => {
   });
   if (activeId !== id) {
     activeId = id;
-    await persistState();
+    await persistStateNow();
+  } else {
+    await flushPendingState();
   }
   sceneErrors.delete(id);
   notify();
@@ -460,6 +595,7 @@ export const setThemePublished = (id, published) => exclusive(async () => {
   await ensureLoaded();
   const theme = themes.get(id);
   if (!theme) throw new Error('That theme no longer exists.');
+  await flushPendingState();
   const next = sanitizeTheme({ ...theme, published: published ?? undefined });
   await storeTheme(next);
   notify();
@@ -502,7 +638,9 @@ export const installTheme = ({ theme: manifest, files, origin, activate = true }
   }
   if (activate) {
     activeId = id;
-    await persistState();
+    await persistStateNow();
+  } else {
+    await flushPendingState();
   }
   notify();
   return theme;

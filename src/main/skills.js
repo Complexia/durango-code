@@ -426,13 +426,15 @@ const readBundledSkillReceipts = async () => {
       installed: new Set(Array.isArray(parsed?.installed) ? parsed.installed.filter(isSafeSkillId) : []),
       mirrored: new Set(Array.isArray(parsed?.mirrored) ? parsed.mirrored.filter(isSafeSkillId) : []),
       hashes,
+      stamp: typeof parsed?.stamp === 'string' && parsed.stamp.length > 0 ? parsed.stamp : null,
+      hasFile: true,
     };
   } catch {
-    return { installed: new Set(), mirrored: new Set(), hashes: {} };
+    return { installed: new Set(), mirrored: new Set(), hashes: {}, stamp: null, hasFile: false };
   }
 };
 
-const writeBundledSkillReceipts = async ({ installed, mirrored, hashes = {} }) => {
+const writeBundledSkillReceipts = async ({ installed, mirrored, hashes = {}, stamp = null }) => {
   const receipt = bundledSkillsReceiptPath();
   const temporary = `${receipt}.${process.pid}.tmp`;
   await fs.mkdir(path.dirname(receipt), { recursive: true });
@@ -442,18 +444,13 @@ const writeBundledSkillReceipts = async ({ installed, mirrored, hashes = {} }) =
       sortedHashes[key] = hashes[key];
     }
   }
-  await fs.writeFile(
-    temporary,
-    JSON.stringify(
-      {
-        installed: [...installed].sort(),
-        mirrored: [...mirrored].sort(),
-        hashes: sortedHashes,
-      },
-      null,
-      2
-    )
-  );
+  const payload = {
+    installed: [...installed].sort(),
+    mirrored: [...mirrored].sort(),
+    hashes: sortedHashes,
+    ...(typeof stamp === 'string' && stamp.length > 0 ? { stamp } : {}),
+  };
+  await fs.writeFile(temporary, JSON.stringify(payload, null, 2));
   await fs.rename(temporary, receipt);
 };
 
@@ -805,6 +802,75 @@ const findExistingCanonicalForId = (id, userGroups) => {
 // root, even briefly, or extend an existing user install to another provider.
 const optInBundles = new Set(['andromedus']);
 
+const computeBundledSkillsStamp = async (sourceRoot) => {
+  const entries = await fs.readdir(sourceRoot, { withFileTypes: true });
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const skillEntries = [];
+  const hash = crypto.createHash('sha256');
+  const appVersion = typeof app?.getVersion === 'function' ? String(app.getVersion() || '') : '';
+  hash.update(`v1\0${appVersion}\0${path.resolve(sourceRoot)}\0`);
+
+  const statTree = async (rootDir) => {
+    const records = [];
+    let count = 0;
+    const walk = async (currentDir, relPrefix, depth) => {
+      if (depth > 8 || count >= maxTreeEntries) return;
+      let dirEntries;
+      try {
+        dirEntries = await fs.readdir(currentDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      dirEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of dirEntries) {
+        if (count >= maxTreeEntries) return;
+        if (shouldSkipHashEntry(entry.name)) continue;
+        const fullPath = path.join(currentDir, entry.name);
+        const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          await walk(fullPath, relPath, depth + 1);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        count += 1;
+        try {
+          const st = await fs.stat(fullPath, { bigint: true });
+          records.push(`${relPath}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`);
+        } catch {
+          records.push(`${relPath}:missing`);
+        }
+      }
+    };
+    await walk(rootDir, '', 0);
+    return records;
+  };
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !isSafeSkillId(entry.name)) continue;
+    const source = path.join(sourceRoot, entry.name);
+    if (!(await hasSkillFile(source))) continue;
+    skillEntries.push({ name: entry.name, source });
+    hash.update(`skill:${entry.name}\0`);
+    const records = await statTree(source);
+    for (const record of records) {
+      hash.update(record);
+      hash.update('\0');
+    }
+  }
+
+  return { stamp: hash.digest('hex'), skillEntries };
+};
+
+const hasAnyManagedSkillTarget = async (id, roots) => {
+  // Fast check primary Claude active/disabled slots first; fall back to other roots.
+  for (const root of roots) {
+    if ((await lstatExists(path.join(root.activeDir, id))) || (await lstatExists(path.join(root.disabledDir, id)))) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /**
  * Install first-party skills exactly once. Existing active or inactive skills
  * win, so the Settings toggle is authoritative and deleting a bundled skill
@@ -816,55 +882,98 @@ const optInBundles = new Set(['andromedus']);
 export const installBundledSkillsFrom = async (sourceRoot) =>
   enqueueSkillMutation(async () => {
     if (!(await isDirectory(sourceRoot))) return { installed: [], skipped: [] };
+    const { stamp: sourceStamp, skillEntries } = await computeBundledSkillsStamp(sourceRoot);
+    if (skillEntries.length === 0) return { installed: [], skipped: [] };
+
     const receipts = await readBundledSkillReceipts();
-    const userGroups = await scanSkillGroups(managedSkillRoots());
+    const roots = managedSkillRoots();
+
+    // Fast path: when the bundled source stamp matches and every bundled skill
+    // is already recorded as installed + mirrored (or opt-in) with an existing
+    // target directory on disk, skip full root scanning, tree hashing, and
+    // redundant receipt rewrites.
+    if (
+      receipts.hasFile &&
+      receipts.stamp === sourceStamp &&
+      skillEntries.every(
+        ({ name }) => receipts.installed.has(name) && (optInBundles.has(name) || receipts.mirrored.has(name))
+      )
+    ) {
+      const targetsExist = await Promise.all(
+        skillEntries.map(({ name }) => hasAnyManagedSkillTarget(name, roots))
+      );
+      if (targetsExist.every(Boolean)) {
+        return { installed: [], skipped: skillEntries.map(({ name }) => name) };
+      }
+    }
+
+    const userGroups = await scanSkillGroups(roots);
     const installed = [];
     const skipped = [];
     const updated = [];
     let mirroredAny = false;
-    const entries = await fs.readdir(sourceRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !isSafeSkillId(entry.name)) continue;
-      const source = path.join(sourceRoot, entry.name);
-      if (!(await hasSkillFile(source))) continue;
+    let receiptsDirty = !receipts.hasFile;
+    let hadMirrorError = false;
 
-      const optIn = optInBundles.has(entry.name);
+    const markInstalled = (id) => {
+      if (!receipts.installed.has(id)) {
+        receipts.installed.add(id);
+        receiptsDirty = true;
+      }
+    };
+    const markMirrored = (id) => {
+      if (!receipts.mirrored.has(id)) {
+        receipts.mirrored.add(id);
+        receiptsDirty = true;
+      }
+    };
+    const setRecordedHash = (id, hash) => {
+      if (hash && receipts.hashes[id] !== hash) {
+        receipts.hashes[id] = hash;
+        receiptsDirty = true;
+      }
+    };
+
+    for (const { name: skillId, source } of skillEntries) {
+      const optIn = optInBundles.has(skillId);
       const sourceHash = await hashSkillTree(source);
-      const active = path.join(skillsDirectory(), entry.name);
-      const inactive = path.join(disabledSkillsDirectory(), entry.name);
+      const active = path.join(skillsDirectory(), skillId);
+      const inactive = path.join(disabledSkillsDirectory(), skillId);
       const hasActiveEntry = await lstatExists(active);
       const hasInactiveEntry = await lstatExists(inactive);
       const hasActiveDir = hasActiveEntry && (await isDirectory(active));
-      const existingCanonical = findExistingCanonicalForId(entry.name, userGroups);
+      const existingCanonical = findExistingCanonicalForId(skillId, userGroups);
 
-      if (receipts.installed.has(entry.name) || hasActiveEntry || hasInactiveEntry || existingCanonical) {
-        if (optIn && !receipts.hashes[entry.name]) {
+      if (receipts.installed.has(skillId) || hasActiveEntry || hasInactiveEntry || existingCanonical) {
+        if (optIn && !receipts.hashes[skillId]) {
           // A pre-existing copy is user-owned, even if it matches this release.
-          skipped.push(entry.name);
+          skipped.push(skillId);
           continue;
         }
-        receipts.installed.add(entry.name);
+        markInstalled(skillId);
         // Existing active bundled installs that predate Antigravity/Codex linking
         // get a one-time managed `~/.agents/skills/<id>` link when both the active
         // and disabled slots in `~/.agents` are free. Parked or deliberately
         // deleted bundles stay untouched.
-        if (!optIn && !receipts.mirrored.has(entry.name)) {
+        if (!optIn && !receipts.mirrored.has(skillId)) {
           if (
             hasActiveDir &&
-            !(await lstatExists(path.join(agentsSkillsDirectory(), entry.name))) &&
-            !(await lstatExists(path.join(agentsDisabledSkillsDirectory(), entry.name)))
+            !(await lstatExists(path.join(agentsSkillsDirectory(), skillId))) &&
+            !(await lstatExists(path.join(agentsDisabledSkillsDirectory(), skillId)))
           ) {
-            const outcome = await ensureAgentsSymlink(entry.name, active);
+            const outcome = await ensureAgentsSymlink(skillId, active);
             if (outcome.status === 'created') {
               mirroredAny = true;
-              receipts.mirrored.add(entry.name);
+              markMirrored(skillId);
             } else if (outcome.status !== 'error') {
               // Exists, collision, or redirected: don't retry forever.
               // Transient I/O errors stay unrecorded so a later launch can retry.
-              receipts.mirrored.add(entry.name);
+              markMirrored(skillId);
+            } else {
+              hadMirrorError = true;
             }
           } else {
-            receipts.mirrored.add(entry.name);
+            markMirrored(skillId);
           }
         }
 
@@ -877,55 +986,63 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
           !(await isRootRedirected(path.dirname(existingCanonical.path), existingCanonical.root.baseDir))
         ) {
           const diskHash = await hashSkillTree(existingCanonical.path);
-          const recordedHash = receipts.hashes[entry.name];
+          const recordedHash = receipts.hashes[skillId];
           if (!recordedHash) {
             if (diskHash && diskHash === sourceHash) {
-              receipts.hashes[entry.name] = sourceHash;
+              setRecordedHash(skillId, sourceHash);
             }
           } else if (recordedHash !== sourceHash) {
             if (diskHash && diskHash === recordedHash) {
               await replaceSkillDirectoryAtomically(source, existingCanonical.path);
-              receipts.hashes[entry.name] = sourceHash;
-              updated.push(entry.name);
+              setRecordedHash(skillId, sourceHash);
+              updated.push(skillId);
               didUpdate = true;
             } else if (diskHash && diskHash === sourceHash) {
-              receipts.hashes[entry.name] = sourceHash;
+              setRecordedHash(skillId, sourceHash);
             }
           }
         }
 
-        if (!didUpdate) skipped.push(entry.name);
+        if (!didUpdate) skipped.push(skillId);
         continue;
       }
 
       const installDir = optIn ? disabledSkillsDirectory() : skillsDirectory();
       if (await isRootRedirected(installDir)) {
-        skipped.push(entry.name);
+        skipped.push(skillId);
         continue;
       }
 
       await fs.mkdir(installDir, { recursive: true });
       const staging = await fs.mkdtemp(path.join(installDir, '.orion-bundled-skill-'));
       try {
-        const staged = path.join(staging, entry.name);
+        const staged = path.join(staging, skillId);
         await fs.cp(source, staged, { recursive: true, dereference: true });
         const destination = optIn ? inactive : active;
         await fs.rename(staged, destination);
-        const mirrorOutcome = await ensureAgentsSymlink(entry.name, destination, undefined, optIn);
+        const mirrorOutcome = await ensureAgentsSymlink(skillId, destination, undefined, optIn);
         if (mirrorOutcome.status === 'created') mirroredAny = true;
-        receipts.installed.add(entry.name);
+        markInstalled(skillId);
         if (mirrorOutcome.status !== 'error') {
-          receipts.mirrored.add(entry.name);
+          markMirrored(skillId);
+        } else {
+          hadMirrorError = true;
         }
         if (sourceHash) {
-          receipts.hashes[entry.name] = sourceHash;
+          setRecordedHash(skillId, sourceHash);
         }
-        installed.push(entry.name);
+        installed.push(skillId);
       } finally {
         await fs.rm(staging, { recursive: true, force: true }).catch(() => {});
       }
     }
-    await writeBundledSkillReceipts(receipts);
+    if (!hadMirrorError && receipts.stamp !== sourceStamp) {
+      receipts.stamp = sourceStamp;
+      receiptsDirty = true;
+    }
+    if (receiptsDirty) {
+      await writeBundledSkillReceipts(receipts);
+    }
     return {
       installed,
       skipped,

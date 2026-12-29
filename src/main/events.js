@@ -11,9 +11,10 @@ export const setEventWindowProvider = (provider) => {
 };
 
 /**
- * Registers a synchronous transform applied only to the local renderer copy
+ * Registers a non-blocking transform applied only to the local renderer copy
  * of redacted `agent:turnEvent` payloads (e.g. externalizing large HTML blobs
- * while keeping remote-control listener events self-contained).
+ * with an in-memory read-through cache and async disk persistence while
+ * keeping remote-control listener events self-contained).
  */
 export const setActivityBlobExternalizer = (fn) => {
   activityBlobExternalizer = typeof fn === 'function' ? fn : null;

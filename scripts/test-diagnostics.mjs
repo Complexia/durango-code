@@ -72,6 +72,27 @@ try {
   small.write('ERROR', 'y'.repeat(100_000));
   assert.match(await small.read(), /… \(100000 characters\)/);
 
+  // Periodic timer flushes asynchronously and coalesces overlapping writes.
+  const asyncDir = path.join(root, 'async-timer');
+  const asyncLog = createDiagnosticsLog({ directory: asyncDir, flushMs: 25 });
+  asyncLog.write('WARN', 'first async entry');
+  asyncLog.write('ERROR', 'second async entry');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const timerWritten = await fs.readFile(path.join(asyncDir, 'durango-code.log'), 'utf8');
+  assert.match(timerWritten, /WARN first async entry/);
+  assert.match(timerWritten, /ERROR second async entry/);
+
+  // Overlapping flushAsync + concurrent writes drain cleanly without losing entries.
+  asyncLog.write('WARN', 'burst-1');
+  const firstFlush = asyncLog.flushAsync();
+  asyncLog.write('WARN', 'burst-2');
+  const secondFlush = asyncLog.flushAsync();
+  assert.strictEqual(secondFlush, firstFlush, 'overlapping flushAsync calls coalesce onto in-flight flush');
+  await firstFlush;
+  const afterBurst = await fs.readFile(path.join(asyncDir, 'durango-code.log'), 'utf8');
+  assert.match(afterBurst, /WARN burst-1/);
+  assert.match(afterBurst, /WARN burst-2/);
+
   // An unwritable folder is not an error.
   await fs.writeFile(path.join(root, 'blocked'), '');
   const blocked = createDiagnosticsLog({ directory: path.join(root, 'blocked', 'logs') });

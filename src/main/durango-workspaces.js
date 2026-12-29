@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync, watch as fsWatch } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -77,6 +77,46 @@ const readCachedJsonFile = (filePath) => {
   return cached ? cached.data : null;
 };
 
+const readCachedJsonFileAsync = async (filePath) => {
+  const cached = jsonFileCache.get(filePath);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const stats = await fs.stat(filePath, { bigint: true });
+      if (
+        cached &&
+        cached.mtimeNs === stats.mtimeNs &&
+        cached.ctimeNs === stats.ctimeNs &&
+        cached.size === stats.size &&
+        cached.ino === stats.ino
+      ) {
+        return cached.data;
+      }
+      const parsed = JSON.parse(await fs.readFile(filePath, 'utf8'));
+      jsonFileCache.set(filePath, {
+        mtimeNs: stats.mtimeNs,
+        ctimeNs: stats.ctimeNs,
+        size: stats.size,
+        ino: stats.ino,
+        data: parsed,
+      });
+      return parsed;
+    } catch (error) {
+      const code = error?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        jsonFileCache.delete(filePath);
+        return null;
+      }
+      if (TRANSIENT_READ_CODES.has(code)) {
+        if (attempt === 0) continue;
+        return cached ? cached.data : null;
+      }
+      jsonFileCache.delete(filePath);
+      return null;
+    }
+  }
+  return cached ? cached.data : null;
+};
+
 const pidAlive = (pid) => {
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -101,6 +141,11 @@ const groupAlive = (pgid) => {
 /** Read-only view of `~/.durango/workspaces.json` (written atomically by the CLI). */
 export const readWorkspaceRegistry = () => {
   const parsed = readCachedJsonFile(registryPath());
+  return Array.isArray(parsed?.workspaces) ? parsed.workspaces.slice() : [];
+};
+
+const readWorkspaceRegistryAsync = async () => {
+  const parsed = await readCachedJsonFileAsync(registryPath());
   return Array.isArray(parsed?.workspaces) ? parsed.workspaces.slice() : [];
 };
 
@@ -136,6 +181,39 @@ export const readWorkspaceServerSlots = () => {
         queued.add(waiter.workspace);
       }
     }
+  }
+  return { running, runningPaths, queued, queuedPaths };
+};
+
+const readWorkspaceServerSlotsAsync = async (memo) => {
+  const parsed = await readCachedJsonFileAsync(slotsPath());
+  const running = new Set();
+  const runningPaths = new Set();
+  const queued = new Set();
+  const queuedPaths = new Set();
+  if (Array.isArray(parsed?.running)) {
+    const runningPathPromises = [];
+    for (const server of parsed.running) {
+      if (!(pidAlive(server?.pid) || groupAlive(server?.childPid))) continue;
+      if (typeof server?.path === 'string' && server.path.trim()) {
+        runningPathPromises.push(realpathAsync(server.path, memo));
+      } else if (typeof server?.workspace === 'string' && server.workspace) {
+        running.add(server.workspace);
+      }
+    }
+    for (const resolved of await Promise.all(runningPathPromises)) runningPaths.add(resolved);
+  }
+  if (Array.isArray(parsed?.queue)) {
+    const queuedPathPromises = [];
+    for (const waiter of parsed.queue) {
+      if (!pidAlive(waiter?.pid)) continue;
+      if (typeof waiter?.path === 'string' && waiter.path.trim()) {
+        queuedPathPromises.push(realpathAsync(waiter.path, memo));
+      } else if (typeof waiter?.workspace === 'string' && waiter.workspace) {
+        queued.add(waiter.workspace);
+      }
+    }
+    for (const resolved of await Promise.all(queuedPathPromises)) queuedPaths.add(resolved);
   }
   return { running, runningPaths, queued, queuedPaths };
 };
@@ -197,6 +275,33 @@ const realpath = (value) => {
   }
 };
 
+const createRealpathMemo = () => new Map();
+
+const realpathAsync = (value, memo) => {
+  if (memo?.has(value)) return memo.get(value);
+  const promise = fs.realpath(value).catch(() => path.resolve(value));
+  if (memo) memo.set(value, promise);
+  return promise;
+};
+
+const pathExistsAsync = async (targetPath) => {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const isRealDirectoryAsync = async (targetPath) => {
+  try {
+    const stat = await fs.lstat(targetPath);
+    return !stat.isSymbolicLink() && stat.isDirectory();
+  } catch {
+    return false;
+  }
+};
+
 const git = async (cwd, args) => (await execFileAsync('git', ['-C', cwd, ...args], { timeout: 15_000 })).stdout.trim();
 
 /**
@@ -206,12 +311,13 @@ const git = async (cwd, args) => (await execFileAsync('git', ['-C', cwd, ...args
  * workspaces are always cut from the base checkout.
  */
 export const inspectDurangoWorkspaceProject = async (projectPath) => {
-  if (typeof projectPath !== 'string' || !projectPath || !existsSync(projectPath)) {
+  if (typeof projectPath !== 'string' || !projectPath || !(await pathExistsAsync(projectPath))) {
     return { ok: true, eligible: false, reason: 'missing' };
   }
+  const memo = createRealpathMemo();
   let gitRoot;
   try {
-    gitRoot = realpath(await git(projectPath, ['rev-parse', '--show-toplevel']));
+    gitRoot = await realpathAsync(await git(projectPath, ['rev-parse', '--show-toplevel']), memo);
   } catch {
     return { ok: true, eligible: false, reason: 'not-git' };
   }
@@ -219,13 +325,13 @@ export const inspectDurangoWorkspaceProject = async (projectPath) => {
   try {
     const listing = await git(gitRoot, ['worktree', 'list', '--porcelain']);
     const first = /^worktree (.+)$/m.exec(listing)?.[1];
-    if (first) baseRoot = realpath(first);
+    if (first) baseRoot = await realpathAsync(first, memo);
   } catch {}
   if (baseRoot !== gitRoot) return { ok: true, eligible: false, reason: 'worktree', gitRoot, baseRoot };
-  if (!existsSync(path.join(baseRoot, 'durango.toml'))) {
+  if (!(await pathExistsAsync(path.join(baseRoot, 'durango.toml')))) {
     return { ok: true, eligible: false, reason: 'no-config', gitRoot, baseRoot };
   }
-  const relativeDir = path.relative(gitRoot, realpath(projectPath));
+  const relativeDir = path.relative(gitRoot, await realpathAsync(projectPath, memo));
   return { ok: true, eligible: true, gitRoot, baseRoot, relativeDir: relativeDir.startsWith('..') ? '' : relativeDir };
 };
 
@@ -294,21 +400,7 @@ const parseTomlStringArray = (raw) => {
   return items;
 };
 
-/**
- * Inspects `<baseRoot>/durango.toml` for `[target.<name>]` sections whose
- * `roots` match `relativeDir` (e.g., when a sub-package of a monorepo like
- * `apps/web` is opened as a project). Returns matching target
- * names in declaration order.
- */
-export const inferDurangoTargetsForDir = (baseRoot, relativeDir) => {
-  const rel = normalizeRelDir(relativeDir);
-  if (!rel || typeof baseRoot !== 'string' || !baseRoot) return [];
-  let text;
-  try {
-    text = readFileSync(path.join(baseRoot, 'durango.toml'), 'utf8');
-  } catch {
-    return [];
-  }
+const parseDurangoTargetsToml = (text, rel) => {
   const matched = [];
   const seen = new Set();
   let currentTarget = null;
@@ -356,6 +448,36 @@ export const inferDurangoTargetsForDir = (baseRoot, relativeDir) => {
   }
   flushRoots();
   return matched;
+};
+
+/**
+ * Inspects `<baseRoot>/durango.toml` for `[target.<name>]` sections whose
+ * `roots` match `relativeDir` (e.g., when a sub-package of a monorepo like
+ * `apps/web` is opened as a project). Returns matching target
+ * names in declaration order.
+ */
+export const inferDurangoTargetsForDir = (baseRoot, relativeDir) => {
+  const rel = normalizeRelDir(relativeDir);
+  if (!rel || typeof baseRoot !== 'string' || !baseRoot) return [];
+  let text;
+  try {
+    text = readFileSync(path.join(baseRoot, 'durango.toml'), 'utf8');
+  } catch {
+    return [];
+  }
+  return parseDurangoTargetsToml(text, rel);
+};
+
+const inferDurangoTargetsForDirAsync = async (baseRoot, relativeDir) => {
+  const rel = normalizeRelDir(relativeDir);
+  if (!rel || typeof baseRoot !== 'string' || !baseRoot) return [];
+  let text;
+  try {
+    text = await fs.readFile(path.join(baseRoot, 'durango.toml'), 'utf8');
+  } catch {
+    return [];
+  }
+  return parseDurangoTargetsToml(text, rel);
 };
 
 const parseSemver = (version) => {
@@ -506,17 +628,12 @@ export const materializeDurangoWorkspaceDeps = async ({
   cliRunner = runBundledCli,
 } = {}) => {
   if (typeof name !== 'string' || !name) return { ok: false, error: 'Missing workspace name.' };
-  const key = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : name;
+  const key = typeof workspacePath === 'string' && workspacePath ? await realpathAsync(workspacePath) : name;
   const existing = depsRuns.get(key);
   if (existing) return existing;
   const normalizedTargets = Array.isArray(targets)
     ? [...new Set(targets.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()))]
     : [];
-  const cwd = typeof workspacePath === 'string' && workspacePath && existsSync(workspacePath)
-    ? workspacePath
-    : typeof repo === 'string' && repo && existsSync(repo)
-      ? repo
-      : undefined;
   const args = [
     'ws',
     'deps',
@@ -527,6 +644,11 @@ export const materializeDurangoWorkspaceDeps = async ({
   ];
   const promise = (async () => {
     try {
+      const cwd = typeof workspacePath === 'string' && workspacePath && (await pathExistsAsync(workspacePath))
+        ? workspacePath
+        : typeof repo === 'string' && repo && (await pathExistsAsync(repo))
+          ? repo
+          : undefined;
       const result = await cliRunner(args, { cwd, env, timeout: WS_NEW_TIMEOUT_MS });
       if (result.json?.ok) return { ok: true, clones: result.json.clones ?? [] };
       return { ok: false, error: bundledCliError(result, 'durango-code ws deps failed.') };
@@ -596,7 +718,7 @@ export const createDurangoWorkspace = async ({
   const targets =
     normalizedExplicitTargets.length > 0
       ? normalizedExplicitTargets
-      : inferDurangoTargetsForDir(project.baseRoot, project.relativeDir);
+      : await inferDurangoTargetsForDirAsync(project.baseRoot, project.relativeDir);
   const resolvedVersion = cliVersion !== undefined ? cliVersion : cliRunner !== runBundledCli ? undefined : bundledCliVersion();
   const supportsTargets =
     cliVersion !== undefined
@@ -703,14 +825,17 @@ export const createDurangoWorkspace = async ({
 export const findDurangoWorkspace = async ({ projectPath, name }) => {
   const project = await inspectDurangoWorkspaceProject(projectPath);
   if (!project.eligible) return { ok: true, workspace: null };
-  const entry = readWorkspaceRegistry().find(
-    (workspace) =>
-      workspace?.spare !== true &&
-      workspace?.name === name &&
-      typeof workspace.path === 'string' &&
-      existsSync(workspace.path) &&
-      realpath(workspace.repo ?? '') === project.baseRoot
-  );
+  const memo = createRealpathMemo();
+  const registry = await readWorkspaceRegistryAsync();
+  let entry = null;
+  for (const workspace of registry) {
+    if (workspace?.spare === true || workspace?.name !== name || typeof workspace.path !== 'string') continue;
+    if (!(await pathExistsAsync(workspace.path))) continue;
+    if ((await realpathAsync(workspace.repo ?? '', memo)) === project.baseRoot) {
+      entry = workspace;
+      break;
+    }
+  }
   return { ok: true, workspace: entry ? workspaceFromCli(entry, project.relativeDir) : null };
 };
 
@@ -772,21 +897,27 @@ export const syncDurangoWorkspace = async ({
 } = {}) => {
   if (typeof name !== 'string' || !name) return { ok: false, error: 'Missing workspace name.' };
 
+  const memo = createRealpathMemo();
   let canonicalPath = null;
   if (typeof workspacePath === 'string' && workspacePath) {
     canonicalPath = realpath(workspacePath);
+    memo.set(workspacePath, Promise.resolve(canonicalPath));
   } else {
-    const canonicalRepo = typeof repo === 'string' && repo ? realpath(repo) : null;
-    const entry = readWorkspaceRegistry().find(
-      (candidate) =>
-        candidate?.name === name &&
-        (!canonicalRepo || (typeof candidate.repo === 'string' && realpath(candidate.repo) === canonicalRepo))
-    );
+    const canonicalRepo = typeof repo === 'string' && repo ? await realpathAsync(repo, memo) : null;
+    const registry = await readWorkspaceRegistryAsync();
+    let entry = null;
+    for (const candidate of registry) {
+      if (candidate?.name !== name) continue;
+      if (!canonicalRepo || (typeof candidate.repo === 'string' && (await realpathAsync(candidate.repo, memo)) === canonicalRepo)) {
+        entry = candidate;
+        break;
+      }
+    }
     if (typeof entry?.path === 'string' && entry.path) {
-      canonicalPath = realpath(entry.path);
+      canonicalPath = await realpathAsync(entry.path, memo);
     }
   }
-  const runKey = canonicalPath ?? `${name}\0${typeof repo === 'string' && repo ? realpath(repo) : ''}`;
+  const runKey = canonicalPath ?? `${name}\0${typeof repo === 'string' && repo ? await realpathAsync(repo, memo) : ''}`;
 
   if ((canonicalPath && landRuns.has(canonicalPath)) || (workspacePath && landRuns.has(workspacePath))) {
     return {
@@ -816,16 +947,16 @@ export const syncDurangoWorkspace = async ({
     };
   }
 
-  const cwd =
-    typeof workspacePath === 'string' && workspacePath && existsSync(workspacePath)
-      ? workspacePath
-      : typeof repo === 'string' && repo && existsSync(repo)
-        ? repo
-        : os.homedir();
   const args = ['ws', 'sync', name, ...(typeof repo === 'string' && repo ? ['--repo', repo] : []), '--json'];
   const promise = Promise.resolve()
     .then(async () => {
-      const destination = lookupWorkspaceDestination(canonicalPath);
+      const cwd =
+        typeof workspacePath === 'string' && workspacePath && (await pathExistsAsync(workspacePath))
+          ? workspacePath
+          : typeof repo === 'string' && repo && (await pathExistsAsync(repo))
+            ? repo
+            : os.homedir();
+      const destination = await lookupWorkspaceDestinationAsync(canonicalPath, memo);
       const branch = checkedTarget(targetBranch, destination.targetBranch);
       if (!destination.targetBranch && destination.local?.changeId) {
         const change = await showSourceChange({ cwd, changeId: destination.local.changeId, env, fetchImpl, cliRunner });
@@ -833,7 +964,7 @@ export const syncDurangoWorkspace = async ({
         await verifyDefaultBranch({ cwd, branch: change?.branch, repoId: change?.repoId, env, fetchImpl });
       } else if (branch) {
         if (branch !== destination.targetBranch || destination.entry?.name !== name ||
-            (repo && realpath(destination.entry.repo) !== realpath(repo))) {
+            (repo && (await realpathAsync(destination.entry.repo, memo)) !== (await realpathAsync(repo, memo)))) {
           throw new Error('The workspace target changed. Refresh before syncing.');
         }
         const caps = await sourceCapabilities(cliRunner, { cwd, env });
@@ -889,23 +1020,29 @@ export const removeDurangoWorkspace = async ({
   stopServer = false,
   cliRunner = runBundledCli,
 }) => {
+  const memo = createRealpathMemo();
+  const findRegistryEntryByNameRepo = async (registry) => {
+    const canonicalRepo = repo ? await realpathAsync(repo, memo) : null;
+    for (const candidate of registry) {
+      if (candidate?.name !== name) continue;
+      if (!canonicalRepo || (typeof candidate.repo === 'string' && (await realpathAsync(candidate.repo, memo)) === canonicalRepo)) {
+        return candidate;
+      }
+    }
+    return undefined;
+  };
   let verifiedPath = workspacePath;
   if (expectedPath || expectedCreatedAt || expectedFingerprint) {
-    const registry = readWorkspaceRegistry();
-    const canonicalRepo = repo ? realpath(repo) : null;
-    const entry = registry.find(
-      (candidate) =>
-        candidate?.name === name &&
-        (!canonicalRepo || (typeof candidate.repo === 'string' && realpath(candidate.repo) === canonicalRepo))
-    );
+    const registry = await readWorkspaceRegistryAsync();
+    const entry = await findRegistryEntryByNameRepo(registry);
     if (!entry) return { ok: true, alreadyRemoved: true };
-    if (expectedPath && realpath(entry.path ?? '') !== realpath(expectedPath)) {
+    if (expectedPath && (await realpathAsync(entry.path ?? '', memo)) !== (await realpathAsync(expectedPath, memo))) {
       return { ok: false, error: 'Workspace registration changed since the last scan; rescan before removing.' };
     }
     if (expectedCreatedAt && entry.createdAt !== expectedCreatedAt) {
       return { ok: false, error: 'Workspace was recreated since the last scan; rescan before removing.' };
     }
-    if (expectedFingerprint && existsSync(entry.path)) {
+    if (expectedFingerprint && (await pathExistsAsync(entry.path))) {
       const current = await workspaceStateFingerprint(entry.path, entry.baseOid);
       if (!current || current !== expectedFingerprint) {
         return { ok: false, changed: true, error: 'Workspace contents changed since you reviewed the diff; inspect the updated diff first.' };
@@ -916,7 +1053,7 @@ export const removeDurangoWorkspace = async ({
   if (stopServer && typeof verifiedPath === 'string' && verifiedPath) {
     await stopDurangoWorkspaceServer({ path: verifiedPath, name, repo });
   }
-  const cwd = repo && existsSync(repo) ? repo : os.homedir();
+  const cwd = repo && (await pathExistsAsync(repo)) ? repo : os.homedir();
   const buildArgs = (includeExpected) => [
     'ws',
     'rm',
@@ -931,14 +1068,12 @@ export const removeDurangoWorkspace = async ({
     const errText = bundledCliError(result, '');
     if (/Unknown option '--expected-created-at'/i.test(errText)) {
       // Re-verify registration identity right before retrying on an older bundled CLI.
-      const canonicalRepo = repo ? realpath(repo) : null;
-      const latest = readWorkspaceRegistry().find(
-        (candidate) =>
-          candidate?.name === name &&
-          (!canonicalRepo || (typeof candidate.repo === 'string' && realpath(candidate.repo) === canonicalRepo))
-      );
+      const latest = await findRegistryEntryByNameRepo(await readWorkspaceRegistryAsync());
       if (!latest) return { ok: true, alreadyRemoved: true };
-      if (latest.createdAt !== expectedCreatedAt || (expectedPath && realpath(latest.path ?? '') !== realpath(expectedPath))) {
+      if (
+        latest.createdAt !== expectedCreatedAt ||
+        (expectedPath && (await realpathAsync(latest.path ?? '', memo)) !== (await realpathAsync(expectedPath, memo)))
+      ) {
         return { ok: false, error: 'Workspace registration changed since the last scan; rescan before removing.' };
       }
       result = await cliRunner(buildArgs(false), { cwd, timeout: 120_000 });
@@ -984,9 +1119,14 @@ export const pruneDurangoWorkspaces = ({
       // Older CLIs compare against the default branch even for backports.
       // Re-read inside the queue, and retain exclusions on every retry.
       const cwd = os.homedir();
-      const candidates = readWorkspaceRegistry().filter((ws) => ws?.path && (
-        ws.targetBranch != null || readLocalChange(ws.path).targetBranch != null
-      ));
+      const registry = await readWorkspaceRegistryAsync();
+      const candidates = [];
+      for (const ws of registry) {
+        if (!ws?.path) continue;
+        if (ws.targetBranch != null || (await readLocalChangeAsync(ws.path)).targetBranch != null) {
+          candidates.push(ws);
+        }
+      }
       if (candidates.length && (await sourceCapabilities(cliRunner, { cwd })).targetBranch !== true) {
         for (const ws of candidates) protectedPaths.add(ws.path);
       }
@@ -1001,22 +1141,33 @@ export const pruneDurangoWorkspaces = ({
       }
       if (result.json && Array.isArray(result.json.removed)) {
         // Attach registration `createdAt` from workspaces.json when an older bundled CLI omits it.
+        const memo = createRealpathMemo();
+        const latestRegistry = await readWorkspaceRegistryAsync();
         const createdByPath = new Map(
-          readWorkspaceRegistry()
-            .filter((entry) => typeof entry?.path === 'string' && typeof entry?.createdAt === 'string')
-            .map((entry) => [realpath(entry.path), entry.createdAt])
+          await Promise.all(
+            latestRegistry
+              .filter((entry) => typeof entry?.path === 'string' && typeof entry?.createdAt === 'string')
+              .map(async (entry) => [await realpathAsync(entry.path, memo), entry.createdAt])
+          )
         );
-        const enrich = (items) =>
-          (Array.isArray(items) ? items : []).map((item) =>
-            item?.createdAt || typeof item?.path !== 'string'
-              ? item
-              : { ...item, createdAt: createdByPath.get(realpath(item.path)) ?? null }
+        const enrich = async (items) =>
+          Promise.all(
+            (Array.isArray(items) ? items : []).map(async (item) =>
+              item?.createdAt || typeof item?.path !== 'string'
+                ? item
+                : { ...item, createdAt: createdByPath.get(await realpathAsync(item.path, memo)) ?? null }
+            )
           );
+        const [removed, kept, failed] = await Promise.all([
+          enrich(result.json.removed),
+          enrich(result.json.kept),
+          enrich(result.json.failed),
+        ]);
         return {
           ok: result.json.ok !== false,
-          removed: enrich(result.json.removed),
-          kept: enrich(result.json.kept),
-          failed: enrich(result.json.failed),
+          removed,
+          kept,
+          failed,
           legacyDebris: Array.isArray(result.json.legacyDebris) ? result.json.legacyDebris : [],
           ...(checkMainUnsupported ? { checkMainUnsupported: true } : {}),
         };
@@ -1059,35 +1210,34 @@ export const missingDurangoWorkspacesAsync = async (paths) => {
   return missing.map((item) => item.workspacePath);
 };
 
-const mtimeMs = (filePath) => {
+const mtimeMsAsync = async (filePath) => {
   try {
-    return statSync(filePath).mtimeMs;
+    return (await fs.stat(filePath)).mtimeMs;
   } catch {
     return 0;
   }
 };
 
-const workspaceLastUsedMs = (workspacePath, createdAt) => {
+const workspaceLastUsedMsAsync = async (workspacePath, createdAt) => {
   let gitDir = null;
   const dotGit = path.join(workspacePath, '.git');
   try {
-    const content = readFileSync(dotGit, 'utf8');
+    const content = await fs.readFile(dotGit, 'utf8');
     const match = /^gitdir:\s*(.+)$/m.exec(content);
     if (match) gitDir = path.resolve(workspacePath, match[1].trim());
   } catch {
-    if (existsSync(dotGit)) gitDir = dotGit;
+    if (await pathExistsAsync(dotGit)) gitDir = dotGit;
   }
-  return Math.max(
-    Date.parse(createdAt ?? '') || 0,
-    mtimeMs(path.join(workspacePath, '.durango', 'change.json')),
-    ...(gitDir
-      ? [
-          mtimeMs(path.join(gitDir, 'index')),
-          mtimeMs(path.join(gitDir, 'HEAD')),
-          mtimeMs(path.join(gitDir, 'logs', 'HEAD')),
-        ]
-      : [])
-  );
+  const statPaths = [path.join(workspacePath, '.durango', 'change.json')];
+  if (gitDir) {
+    statPaths.push(
+      path.join(gitDir, 'index'),
+      path.join(gitDir, 'HEAD'),
+      path.join(gitDir, 'logs', 'HEAD')
+    );
+  }
+  const times = await Promise.all(statPaths.map(mtimeMsAsync));
+  return Math.max(Date.parse(createdAt ?? '') || 0, ...times);
 };
 
 const readLocalChange = (workspacePath) => {
@@ -1114,8 +1264,30 @@ export const lookupWorkspaceDestination = (workspacePath) => {
   };
 };
 
+const lookupWorkspaceDestinationAsync = async (workspacePath, memo = createRealpathMemo()) => {
+  if (!workspacePath) return {};
+  const [canonical, registry] = await Promise.all([
+    realpathAsync(workspacePath, memo),
+    readWorkspaceRegistryAsync(),
+  ]);
+  let entry;
+  for (const item of registry) {
+    if (item?.path && (await realpathAsync(item.path, memo)) === canonical) {
+      entry = item;
+      break;
+    }
+  }
+  const local = await readLocalChangeAsync(canonical);
+  return {
+    entry,
+    local,
+    targetBranch: checkedTarget(entry?.targetBranch, local.targetBranch),
+    baseOid: local.baseOid ?? entry?.baseOid,
+  };
+};
+
 export const workspaceHandoverDestination = async (ws) => {
-  const { entry, local, baseOid, targetBranch } = lookupWorkspaceDestination(ws.path);
+  const { entry, local, baseOid, targetBranch } = await lookupWorkspaceDestinationAsync(ws.path);
   const branch = checkedTarget(targetBranch, ws.targetBranch);
   if (!branch) return { baseOid };
   const repoId = await resolveCloudRepoId({ workspacePath: ws.path, bypassCache: true });
@@ -1191,30 +1363,34 @@ const readLocalChangeAsync = async (workspacePath) => {
   }
 };
 
-const realpathAsync = async (value) => {
-  try {
-    return await fs.realpath(value);
-  } catch {
-    return path.resolve(value);
-  }
-};
-
-const indexWorkspaceRegistry = (registry) => {
+const indexWorkspaceRegistryAsync = async (registry, memo = createRealpathMemo()) => {
   const byRawPath = new Map();
   const byCanonicalPath = new Map();
   const byNameRepo = new Map();
   const byNameCanonicalRepo = new Map();
+  const validEntries = [];
+  const uniquePathsToResolve = new Set();
   for (const entry of registry) {
     if (!entry || typeof entry !== 'object') continue;
+    validEntries.push(entry);
+    if (typeof entry.path === 'string' && entry.path) uniquePathsToResolve.add(entry.path);
+    if (typeof entry.name === 'string' && entry.name && typeof entry.repo === 'string' && entry.repo) {
+      uniquePathsToResolve.add(entry.repo);
+    }
+  }
+  await runBounded([...uniquePathsToResolve], BATCH_CONCURRENCY, async (rawPath) => {
+    await realpathAsync(rawPath, memo);
+  });
+  for (const entry of validEntries) {
     if (typeof entry.path === 'string' && entry.path) {
       if (!byRawPath.has(entry.path)) byRawPath.set(entry.path, entry);
-      const canon = realpath(entry.path);
+      const canon = await realpathAsync(entry.path, memo);
       if (!byCanonicalPath.has(canon)) byCanonicalPath.set(canon, entry);
     }
     if (typeof entry.name === 'string' && entry.name && typeof entry.repo === 'string' && entry.repo) {
       const rawKey = `${entry.name}\0${entry.repo}`;
       if (!byNameRepo.has(rawKey)) byNameRepo.set(rawKey, entry);
-      const canonKey = `${entry.name}\0${realpath(entry.repo)}`;
+      const canonKey = `${entry.name}\0${await realpathAsync(entry.repo, memo)}`;
       if (!byNameCanonicalRepo.has(canonKey)) byNameCanonicalRepo.set(canonKey, entry);
     }
   }
@@ -1326,10 +1502,47 @@ export const readDirectCliCredentials = (env) => {
   return null;
 };
 
-const invalidateCloudRepoIdCache = ({ workspacePath, repoPath } = {}) => {
+const readDirectCliCredentialsAsync = async (env) => {
+  const originRaw =
+    env?.DURANGO_CODE_ORIGIN ||
+    env?.ORION_ORIGIN ||
+    process.env.DURANGO_CODE_ORIGIN ||
+    process.env.ORION_ORIGIN ||
+    CLI_DEFAULT_ORIGIN;
+  const origin = String(originRaw).replace(/\/+$/, '');
+  const envToken =
+    env?.DURANGO_CODE_TOKEN || env?.ORION_TOKEN || process.env.DURANGO_CODE_TOKEN || process.env.ORION_TOKEN;
+  if (typeof envToken === 'string' && envToken.trim()) {
+    return { origin, token: envToken.trim() };
+  }
+  const customConfigDir =
+    env?.DURANGO_CODE_CONFIG_DIR ||
+    env?.ORION_CONFIG_DIR ||
+    process.env.DURANGO_CODE_CONFIG_DIR ||
+    process.env.ORION_CONFIG_DIR;
+  const configDir = customConfigDir || path.join(os.homedir(), '.config', 'durango-code');
+  const primary = await readCachedJsonFileAsync(path.join(configDir, 'credentials.json'));
+  const legacy =
+    primary || customConfigDir
+      ? null
+      : await readCachedJsonFileAsync(path.join(os.homedir(), '.config', 'orion', 'credentials.json'));
+  const all = primary ?? legacy ?? {};
+  const candidates = CLI_EQUIVALENT_ORIGINS.includes(origin)
+    ? [origin, ...CLI_EQUIVALENT_ORIGINS.filter((item) => item !== origin)]
+    : [origin];
+  for (const candidate of candidates) {
+    const token = all?.[candidate]?.token;
+    if (typeof token === 'string' && token.trim()) {
+      return { origin, token: token.trim() };
+    }
+  }
+  return null;
+};
+
+const invalidateCloudRepoIdCacheAsync = async ({ workspacePath, repoPath } = {}) => {
   for (const dir of [workspacePath, repoPath]) {
     if (typeof dir === 'string' && dir) {
-      repoIdCache.delete(realpath(dir));
+      repoIdCache.delete(await realpathAsync(dir));
     }
   }
 };
@@ -1340,10 +1553,11 @@ const invalidateCloudRepoIdCache = ({ workspacePath, repoPath } = {}) => {
  * cached per canonical path with a 60s TTL.
  */
 export const resolveCloudRepoId = async ({ workspacePath, repoPath, bypassCache = false } = {}) => {
-  const candidates = [workspacePath, repoPath].filter((value) => typeof value === 'string' && value && existsSync(value));
+  const rawCandidates = [workspacePath, repoPath].filter((value) => typeof value === 'string' && value);
   const now = Date.now();
-  for (const dir of candidates) {
-    const cacheKey = realpath(dir);
+  for (const dir of rawCandidates) {
+    if (!(await pathExistsAsync(dir))) continue;
+    const cacheKey = await realpathAsync(dir);
     if (!bypassCache) {
       const cached = repoIdCache.get(cacheKey);
       if (cached && now - cached.at < REPO_ID_TTL_MS) {
@@ -1404,7 +1618,7 @@ export const fetchDurangoChangeDirect = async ({
   if (typeof fetchImpl !== 'function') return { ok: false, fallback: true, reason: 'no-fetch' };
   const validId = validChangeId(changeId);
   if (!validId) return { ok: false, fallback: true, reason: 'invalid-change-id' };
-  const creds = readDirectCliCredentials(env);
+  const creds = await readDirectCliCredentialsAsync(env);
   if (!creds) return { ok: false, fallback: true, reason: 'no-credentials' };
   let repoId = await resolveCloudRepoId({ workspacePath, repoPath });
   if (!repoId) return { ok: false, fallback: true, reason: 'no-repo-id' };
@@ -1429,7 +1643,7 @@ export const fetchDurangoChangeDirect = async ({
   }
 
   if (response.status === 404) {
-    invalidateCloudRepoIdCache({ workspacePath, repoPath });
+    await invalidateCloudRepoIdCacheAsync({ workspacePath, repoPath });
     const refreshedRepoId = await resolveCloudRepoId({ workspacePath, repoPath, bypassCache: true });
     if (refreshedRepoId && refreshedRepoId !== repoId) {
       repoId = refreshedRepoId;
@@ -1476,21 +1690,24 @@ export const fetchDurangoChangeDirect = async ({
   };
 };
 
-const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, registry, slots) => {
-  const exists = typeof workspacePath === 'string' && existsSync(workspacePath);
-  const local = exists ? readLocalChange(workspacePath) : {};
-  const index = indexWorkspaceRegistry(registry);
-  const canonicalPath = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : null;
-  const canonicalRepo = typeof repo === 'string' && repo ? realpath(repo) : null;
+const resolveWorkspaceStatusLocalAsync = async ({ path: workspacePath, name, repo }, registry, slots, memo = createRealpathMemo()) => {
+  const exists = typeof workspacePath === 'string' && workspacePath ? await pathExistsAsync(workspacePath) : false;
+  const [local, index, canonicalPath, canonicalRepo] = await Promise.all([
+    exists ? readLocalChangeAsync(workspacePath) : Promise.resolve({}),
+    indexWorkspaceRegistryAsync(registry, memo),
+    typeof workspacePath === 'string' && workspacePath ? realpathAsync(workspacePath, memo) : Promise.resolve(null),
+    typeof repo === 'string' && repo ? realpathAsync(repo, memo) : Promise.resolve(null),
+  ]);
   const entry = findIndexedWorkspace(index, { path: workspacePath, canonicalPath, name, repo, canonicalRepo });
-  const entryCanonicalPath = typeof entry?.path === 'string' && entry.path ? realpath(entry.path) : canonicalPath;
+  const entryCanonicalPath =
+    typeof entry?.path === 'string' && entry.path ? await realpathAsync(entry.path, memo) : canonicalPath;
   let server = entry
     ? workspaceServerSlotState(slots, { canonicalPath: entryCanonicalPath, name: entry.name })
     : null;
   const served = serveRuns.get(workspacePath) ?? (canonicalPath ? serveRuns.get(canonicalPath) : undefined);
   if (!server && served) server = served.queued ? 'queued' : 'starting';
   const change = localChangeSummary(local);
-  const lastUsed = exists ? workspaceLastUsedMs(workspacePath, entry?.createdAt) : 0;
+  const lastUsed = exists ? await workspaceLastUsedMsAsync(workspacePath, entry?.createdAt) : 0;
   const staleDays = lastUsed > 0 ? Math.floor((Date.now() - lastUsed) / (24 * 60 * 60 * 1000)) : 0;
   return {
     ok: true,
@@ -1524,9 +1741,17 @@ export const durangoWorkspaceStatus = async ({
   fetchImpl,
   cliRunner = runBundledCli,
 }) => {
-  const registry = readWorkspaceRegistry();
-  const slots = readWorkspaceServerSlots();
-  const { _entryRepo, ...base } = resolveWorkspaceStatusLocal({ path: workspacePath, name, repo }, registry, slots);
+  const memo = createRealpathMemo();
+  const [registry, slots] = await Promise.all([
+    readWorkspaceRegistryAsync(),
+    readWorkspaceServerSlotsAsync(memo),
+  ]);
+  const { _entryRepo, ...base } = await resolveWorkspaceStatusLocalAsync(
+    { path: workspacePath, name, repo },
+    registry,
+    slots,
+    memo
+  );
   let change = base.change;
   if (remote && change && base.exists) {
     const direct = await fetchDurangoChangeDirect({
@@ -1583,47 +1808,42 @@ export const durangoWorkspaceStatuses = async (items) => {
     : [];
   if (list.length === 0) return { ok: true, statuses: {} };
 
-  const registry = readWorkspaceRegistry();
-  const slots = readWorkspaceServerSlots();
-  const index = indexWorkspaceRegistry(registry);
+  const memo = createRealpathMemo();
+  const [registry, slots] = await Promise.all([
+    readWorkspaceRegistryAsync(),
+    readWorkspaceServerSlotsAsync(memo),
+  ]);
+  const index = await indexWorkspaceRegistryAsync(registry, memo);
 
   // Deduplicate disk probes by canonical path so shared/branched workspaces read once.
   const uniquePaths = [...new Set(list.map((item) => item.path))];
+  const uniqueRepos = [...new Set(list.map((item) => item.repo).filter((repo) => typeof repo === 'string' && repo))];
   const diskByRawPath = new Map();
 
   const probeByCanonical = new Map();
-  await runBounded(uniquePaths, BATCH_CONCURRENCY, async (rawPath) => {
-    let exists = false;
-    try {
-      await fs.access(rawPath);
-      exists = true;
-    } catch {
-      exists = false;
-    }
-    const canonicalPath = exists ? await realpathAsync(rawPath) : path.resolve(rawPath);
-    let probe = probeByCanonical.get(canonicalPath);
-    if (!probe) {
-      const local = exists ? await readLocalChangeAsync(canonicalPath) : {};
-      probe = { exists, canonicalPath, change: localChangeSummary(local), targetBranch: local.targetBranch };
-      probeByCanonical.set(canonicalPath, probe);
-    }
-    diskByRawPath.set(rawPath, probe);
-  });
+  await Promise.all([
+    runBounded(uniquePaths, BATCH_CONCURRENCY, async (rawPath) => {
+      const exists = await pathExistsAsync(rawPath);
+      const canonicalPath = exists ? await realpathAsync(rawPath, memo) : path.resolve(rawPath);
+      let probe = probeByCanonical.get(canonicalPath);
+      if (!probe) {
+        const local = exists ? await readLocalChangeAsync(canonicalPath) : {};
+        probe = { exists, canonicalPath, change: localChangeSummary(local), targetBranch: local.targetBranch };
+        probeByCanonical.set(canonicalPath, probe);
+      }
+      diskByRawPath.set(rawPath, probe);
+    }),
+    runBounded(uniqueRepos, BATCH_CONCURRENCY, async (repo) => {
+      await realpathAsync(repo, memo);
+    }),
+  ]);
 
-  const canonicalRepoCache = new Map();
   const statuses = {};
   for (const item of list) {
     const probe = diskByRawPath.get(item.path) ?? { exists: false, canonicalPath: path.resolve(item.path), change: null };
     const name = typeof item.name === 'string' ? item.name : undefined;
     const repo = typeof item.repo === 'string' ? item.repo : undefined;
-    let canonicalRepo = null;
-    if (repo) {
-      if (canonicalRepoCache.has(repo)) canonicalRepo = canonicalRepoCache.get(repo);
-      else {
-        canonicalRepo = realpath(repo);
-        canonicalRepoCache.set(repo, canonicalRepo);
-      }
-    }
+    const canonicalRepo = repo ? await realpathAsync(repo, memo) : null;
     const entry = findIndexedWorkspace(index, {
       path: item.path,
       canonicalPath: probe.canonicalPath,
@@ -1631,7 +1851,8 @@ export const durangoWorkspaceStatuses = async (items) => {
       repo,
       canonicalRepo,
     });
-    const entryCanonicalPath = typeof entry?.path === 'string' && entry.path ? realpath(entry.path) : probe.canonicalPath;
+    const entryCanonicalPath =
+      typeof entry?.path === 'string' && entry.path ? await realpathAsync(entry.path, memo) : probe.canonicalPath;
     let server = entry
       ? workspaceServerSlotState(slots, { canonicalPath: entryCanonicalPath, name: entry.name })
       : null;
@@ -1652,7 +1873,7 @@ export const durangoWorkspaceStatuses = async (items) => {
 
 const cachedDirSizeBytes = async (dirPath, { sizeRunner = dirSizeBytes } = {}) => {
   const canonical = await realpathAsync(dirPath);
-  const currentMtime = mtimeMs(canonical);
+  const currentMtime = await mtimeMsAsync(canonical);
   const cached = dirSizeCache.get(canonical);
   if (cached && cached.mtimeMs === currentMtime && Date.now() - cached.at < DIR_SIZE_TTL_MS) {
     return cached.bytes;
@@ -1660,7 +1881,7 @@ const cachedDirSizeBytes = async (dirPath, { sizeRunner = dirSizeBytes } = {}) =
   const existing = inFlightDirSizes.get(canonical);
   if (existing) return existing;
   const promise = runWithDirSizeSlot(async () => {
-    const latestMtime = mtimeMs(canonical);
+    const latestMtime = await mtimeMsAsync(canonical);
     const rechecked = dirSizeCache.get(canonical);
     if (rechecked && rechecked.mtimeMs === latestMtime && Date.now() - rechecked.at < DIR_SIZE_TTL_MS) {
       return rechecked.bytes;
@@ -1677,10 +1898,10 @@ const cachedDirSizeBytes = async (dirPath, { sizeRunner = dirSizeBytes } = {}) =
   return promise;
 };
 
-const readFreshCachedDirSize = (canonicalPath) => {
+const readFreshCachedDirSizeAsync = async (canonicalPath) => {
   const cached = dirSizeCache.get(canonicalPath);
   if (!cached || Date.now() - cached.at >= DIR_SIZE_TTL_MS) return null;
-  const currentMtime = mtimeMs(canonicalPath);
+  const currentMtime = await mtimeMsAsync(canonicalPath);
   return cached.mtimeMs === currentMtime ? cached.bytes : null;
 };
 
@@ -1692,8 +1913,11 @@ const readFreshCachedDirSize = (canonicalPath) => {
  * disk usage with bounded concurrency and a 30s mtime cache.
  */
 export const listDurangoWorkspaces = async ({ includeSizes = false, sizeRunner } = {}) => {
-  const registry = readWorkspaceRegistry();
-  const slots = readWorkspaceServerSlots();
+  const memo = createRealpathMemo();
+  const [registry, slots] = await Promise.all([
+    readWorkspaceRegistryAsync(),
+    readWorkspaceServerSlotsAsync(memo),
+  ]);
   const validEntries = registry.filter(
     (entry) =>
       entry &&
@@ -1710,17 +1934,16 @@ export const listDurangoWorkspaces = async ({ includeSizes = false, sizeRunner }
     validEntries.map((entry, idx) => ({ entry, idx })),
     BATCH_CONCURRENCY,
     async ({ entry, idx }) => {
-      let exists = false;
-      try {
-        await fs.access(entry.path);
-        exists = true;
-      } catch {
-        exists = false;
-      }
-      const canonicalPath = exists ? await realpathAsync(entry.path) : path.resolve(entry.path);
-      const local = exists ? await readLocalChangeAsync(canonicalPath) : {};
+      const exists = await pathExistsAsync(entry.path);
+      const canonicalPath = exists ? await realpathAsync(entry.path, memo) : path.resolve(entry.path);
+      const [local, lastUsed, sizeBytes] = exists
+        ? await Promise.all([
+            readLocalChangeAsync(canonicalPath),
+            workspaceLastUsedMsAsync(canonicalPath, entry.createdAt),
+            readFreshCachedDirSizeAsync(canonicalPath),
+          ])
+        : [{}, Date.parse(entry.createdAt ?? '') || 0, null];
       const change = localChangeSummary(local);
-      const lastUsed = exists ? workspaceLastUsedMs(canonicalPath, entry.createdAt) : Date.parse(entry.createdAt ?? '') || 0;
       const staleDays = lastUsed > 0 ? Math.max(0, Math.floor((Date.now() - lastUsed) / (24 * 60 * 60 * 1000))) : 0;
       const portBase = typeof entry.portBase === 'number' && Number.isFinite(entry.portBase) ? entry.portBase : null;
       const portBlock = typeof entry.portBlock === 'number' && Number.isFinite(entry.portBlock) ? entry.portBlock : 10;
@@ -1762,7 +1985,7 @@ export const listDurangoWorkspaces = async ({ includeSizes = false, sizeRunner }
         server,
         landing: landRuns.has(entry.path) || landRuns.has(canonicalPath),
         change,
-        sizeBytes: exists ? readFreshCachedDirSize(canonicalPath) : null,
+        sizeBytes,
         _canonicalPath: canonicalPath,
         _lastUsedMs: lastUsed,
       };
@@ -1804,7 +2027,7 @@ const showSourceChange = async ({ cwd, repoPath, changeId, env, fetchImpl, cliRu
 };
 
 export const sourceDefaultBranch = async (repoId, { env, fetchImpl = globalThis.fetch } = {}) => {
-  const creds = readDirectCliCredentials(env);
+  const creds = await readDirectCliCredentialsAsync(env);
   if (!creds) throw new Error('Sign in to Durango Code to use Source branches.');
   const response = await fetchImpl(`${creds.origin}/api/git/repos/${encodeURIComponent(repoId)}`, {
     headers: { authorization: `Bearer ${creds.token}`, accept: 'application/json' },
@@ -1821,7 +2044,7 @@ export const sourceDefaultBranch = async (repoId, { env, fetchImpl = globalThis.
 };
 
 const verifyDefaultBranch = async ({ cwd, branch, repoId, env, fetchImpl = globalThis.fetch }) => {
-  const creds = readDirectCliCredentials(env);
+  const creds = await readDirectCliCredentialsAsync(env);
   if (!creds || !repoId || !isSourceBranch(branch) ||
       repoId !== await resolveCloudRepoId({ workspacePath: cwd, bypassCache: true })) {
     throw new Error('Could not verify the default Source branch. Sign in and refresh before continuing.');
@@ -1858,7 +2081,7 @@ export const landDurangoWorkspace = ({ path: workspacePath, targetBranch, change
   const existing = landRuns.get(canonicalPath);
   if (existing) return existing.promise;
   const promise = Promise.resolve().then(async () => {
-      const destination = lookupWorkspaceDestination(workspacePath);
+      const destination = await lookupWorkspaceDestinationAsync(workspacePath);
       if (changeId !== undefined && (!validChangeId(changeId) || destination.local?.changeId !== changeId)) {
         throw new Error('The workspace change has changed. Refresh before landing.');
       }
@@ -1896,10 +2119,22 @@ export const landDurangoWorkspace = ({ path: workspacePath, targetBranch, change
  */
 export const locateDurangoChange = async (changeId, { env, fetchImpl, cliRunner = runBundledCli } = {}) => {
   if (!CHANGE_ID.test(String(changeId ?? ''))) return null;
-  const workspaces = readWorkspaceRegistry().filter(
-    (entry) => typeof entry?.path === 'string' && existsSync(entry.path)
+  const registry = await readWorkspaceRegistryAsync();
+  const workspaces = [];
+  await runBounded(
+    registry.filter((entry) => typeof entry?.path === 'string' && entry.path),
+    BATCH_CONCURRENCY,
+    async (entry) => {
+      if (await pathExistsAsync(entry.path)) workspaces.push(entry);
+    }
   );
-  const holder = workspaces.find((entry) => readLocalChange(entry.path).changeId === changeId);
+  let holder = null;
+  for (const entry of workspaces) {
+    if ((await readLocalChangeAsync(entry.path)).changeId === changeId) {
+      holder = entry;
+      break;
+    }
+  }
   const show = (cwd, repoPath) => showSourceChange({ cwd, repoPath, changeId, env, fetchImpl, cliRunner });
   if (holder) {
     return {
@@ -1908,8 +2143,9 @@ export const locateDurangoChange = async (changeId, { env, fetchImpl, cliRunner 
       ...((await show(holder.path, holder.repo ?? null)) ?? { url: null, status: null }),
     };
   }
-  const repos = [...new Set(workspaces.map((entry) => entry.repo).filter((repo) => typeof repo === 'string' && existsSync(repo)))];
-  for (const repo of repos) {
+  const uniqueRepos = [...new Set(workspaces.map((entry) => entry.repo).filter((repo) => typeof repo === 'string' && repo))];
+  for (const repo of uniqueRepos) {
+    if (!(await pathExistsAsync(repo))) continue;
     const shown = await show(repo, repo);
     if (shown) return { repo, ...shown };
   }
@@ -1989,10 +2225,11 @@ export const serveDurangoWorkspace = ({ path: workspacePath, name, repo, onExit 
 };
 
 export const stopDurangoWorkspaceServer = async ({ path: workspacePath, name, repo }) => {
-  const key = serveRunKey(workspacePath);
+  const key = workspacePath ? await realpathAsync(workspacePath) : '';
   const run = serveRuns.get(key) ?? serveRuns.get(workspacePath);
+  const cwd = repo && (await pathExistsAsync(repo)) ? repo : os.homedir();
   const result = await runBundledCli(['ws', 'stop', name, '--json'], {
-    cwd: repo && existsSync(repo) ? repo : os.homedir(),
+    cwd,
     timeout: 30_000,
   }).catch(() => null);
   // A server still waiting for a slot holds none, so `ws stop` cannot see it.
@@ -2010,9 +2247,9 @@ export const stopAllDurangoWorkspaceServers = () => {
 
 let activeWorkspaceWatch = null;
 
-const dirIdentity = (dir) => {
+const dirIdentityAsync = async (dir) => {
   try {
-    const stat = statSync(dir, { bigint: true });
+    const stat = await fs.stat(dir, { bigint: true });
     return { dev: stat.dev, ino: stat.ino };
   } catch {
     return null;
@@ -2039,6 +2276,8 @@ export const startDurangoWorkspaceWatch = (
   let debounceTimer = null;
   let retryTimer = null;
   let revalidateTimer = null;
+  let attaching = false;
+  let revalidating = false;
   const pendingReasons = new Set();
 
   const clearTimers = () => {
@@ -2088,42 +2327,50 @@ export const startDurangoWorkspaceWatch = (
     if (stopped || retryTimer) return;
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      attach({ emitOnAttach: true });
+      void attach({ emitOnAttach: true });
     }, retryMs);
     retryTimer.unref?.();
   };
 
-  const revalidate = () => {
-    if (stopped) return;
-    const current = dirIdentity(durangoHome());
-    if (!current) {
-      if (watcher) {
-        closeWatcher();
-        scheduleEmit('changed');
+  const revalidate = async () => {
+    if (stopped || revalidating) return;
+    revalidating = true;
+    try {
+      const current = await dirIdentityAsync(durangoHome());
+      if (stopped) return;
+      if (!current) {
+        if (watcher) {
+          closeWatcher();
+          scheduleEmit('changed');
+        }
+        scheduleRetry();
+        return;
       }
-      scheduleRetry();
-      return;
-    }
-    if (
-      !watcher ||
-      !watchedIdentity ||
-      current.dev !== watchedIdentity.dev ||
-      current.ino !== watchedIdentity.ino
-    ) {
-      closeWatcher();
-      attach({ emitOnAttach: true });
+      if (
+        !watcher ||
+        !watchedIdentity ||
+        current.dev !== watchedIdentity.dev ||
+        current.ino !== watchedIdentity.ino
+      ) {
+        closeWatcher();
+        await attach({ emitOnAttach: true });
+      }
+    } finally {
+      revalidating = false;
     }
   };
 
-  const attach = ({ emitOnAttach = false } = {}) => {
-    if (stopped || watcher) return;
-    const dir = durangoHome();
-    const identity = dirIdentity(dir);
-    if (!identity) {
-      scheduleRetry();
-      return;
-    }
+  const attach = async ({ emitOnAttach = false } = {}) => {
+    if (stopped || watcher || attaching) return;
+    attaching = true;
     try {
+      const dir = durangoHome();
+      const identity = await dirIdentityAsync(dir);
+      if (stopped || watcher) return;
+      if (!identity) {
+        scheduleRetry();
+        return;
+      }
       watcher = fsWatch(dir, { persistent: false }, (_eventType, filename) => {
         const name = typeof filename === 'string' ? filename : filename ? String(filename) : '';
         if (!name) {
@@ -2139,12 +2386,14 @@ export const startDurangoWorkspaceWatch = (
       watchedIdentity = identity;
       watcher.on('error', () => {
         closeWatcher();
-        revalidate();
+        void revalidate();
       });
       if (emitOnAttach) scheduleEmit('changed');
     } catch {
       closeWatcher();
       scheduleRetry();
+    } finally {
+      attaching = false;
     }
   };
 
@@ -2158,9 +2407,11 @@ export const startDurangoWorkspaceWatch = (
   };
 
   activeWorkspaceWatch = stop;
-  attach();
+  void attach();
   if (revalidateMs > 0) {
-    revalidateTimer = setInterval(revalidate, revalidateMs);
+    revalidateTimer = setInterval(() => {
+      void revalidate();
+    }, revalidateMs);
     revalidateTimer.unref?.();
   }
   return stop;
@@ -2183,29 +2434,23 @@ const dirSizeBytes = async (dirPath, timeoutMs = 3_000) => {
   }
 };
 
-const isRealDirectory = (targetPath) => {
-  try {
-    const stat = lstatSync(targetPath);
-    return !stat.isSymbolicLink() && stat.isDirectory();
-  } catch {
-    return false;
-  }
-};
-
-const knownDebrisRepos = (trustedProjectPaths = []) => {
+const knownDebrisReposAsync = async (trustedProjectPaths = [], memo = createRealpathMemo()) => {
   const repos = new Set();
-  const addRepo = (candidate) => {
-    if (typeof candidate !== 'string' || !candidate || !existsSync(candidate)) return;
-    const canonical = realpath(candidate);
-    if (existsSync(path.join(canonical, '.git'))) repos.add(canonical);
-  };
-  for (const entry of readWorkspaceRegistry()) addRepo(entry?.repo);
-  for (const candidate of trustedProjectPaths) addRepo(candidate);
+  const registry = await readWorkspaceRegistryAsync();
+  const candidates = [
+    ...registry.map((entry) => entry?.repo),
+    ...(Array.isArray(trustedProjectPaths) ? trustedProjectPaths : []),
+  ].filter((candidate) => typeof candidate === 'string' && candidate);
+  await runBounded([...new Set(candidates)], BATCH_CONCURRENCY, async (candidate) => {
+    if (!(await pathExistsAsync(candidate))) return;
+    const canonical = await realpathAsync(candidate, memo);
+    if (await pathExistsAsync(path.join(canonical, '.git'))) repos.add(canonical);
+  });
   return [...repos];
 };
 
 const isUntrackedRiftsDir = async (repoRoot, riftsPath) => {
-  if (!isRealDirectory(riftsPath)) return false;
+  if (!(await isRealDirectoryAsync(riftsPath))) return false;
   try {
     // Never treat a git-tracked `.rifts` folder as legacy debris.
     const tracked = await execFileAsync('git', ['-C', repoRoot, 'ls-files', '--', '.rifts'], { timeout: 10_000 });
@@ -2218,57 +2463,64 @@ const isUntrackedRiftsDir = async (repoRoot, riftsPath) => {
 const STALE_TMP_PATTERN = /^.+\.(\d+)\.\d+\.tmp$/;
 const STALE_TMP_GRACE_MS = 5 * 60_000;
 
-const listStaleTmpFiles = (canonicalHome, now = Date.now()) => {
+const listStaleTmpFilesAsync = async (canonicalHome, now = Date.now()) => {
   const results = [];
   let names;
   try {
-    names = readdirSync(canonicalHome);
+    names = await fs.readdir(canonicalHome);
   } catch {
     return results;
   }
+  const candidates = [];
   for (const name of names) {
     const match = STALE_TMP_PATTERN.exec(name);
     if (!match) continue;
     const pid = Number(match[1]);
     if (Number.isFinite(pid) && pid > 0 && pidAlive(pid)) continue;
-    const filePath = path.join(canonicalHome, name);
+    candidates.push(path.join(canonicalHome, name));
+  }
+  await runBounded(candidates, BATCH_CONCURRENCY, async (filePath) => {
     try {
-      const st = lstatSync(filePath);
-      if (st.isSymbolicLink() || !st.isFile()) continue;
-      if (now - st.mtimeMs < STALE_TMP_GRACE_MS) continue;
+      const st = await fs.lstat(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      if (now - st.mtimeMs < STALE_TMP_GRACE_MS) return;
       results.push({ path: filePath, bytes: st.size });
     } catch {
       // Ignore vanished/unreadable files.
     }
-  }
+  });
   return results;
 };
 
-const listEmptyWorkspaceRepoDirs = (canonicalHome) => {
+const listEmptyWorkspaceRepoDirsAsync = async (canonicalHome) => {
   const wsDir = path.join(canonicalHome, 'ws');
-  if (!isRealDirectory(wsDir)) return [];
+  if (!(await isRealDirectoryAsync(wsDir))) return [];
   let names;
   try {
-    names = readdirSync(wsDir);
+    names = await fs.readdir(wsDir);
   } catch {
     return [];
   }
+  const registry = await readWorkspaceRegistryAsync();
   const activeRepoDirs = new Set(
-    readWorkspaceRegistry()
+    registry
       .map((entry) => entry?.repoName)
       .filter((name) => typeof name === 'string' && name.length > 0)
   );
-  const results = [];
+  const candidates = [];
   for (const name of names) {
     if (name === '.durango-trash' || name.startsWith('.') || activeRepoDirs.has(name)) continue;
-    const candidate = path.join(wsDir, name);
-    if (!isRealDirectory(candidate)) continue;
+    candidates.push(path.join(wsDir, name));
+  }
+  const results = [];
+  await runBounded(candidates, BATCH_CONCURRENCY, async (candidate) => {
+    if (!(await isRealDirectoryAsync(candidate))) return;
     try {
-      if (readdirSync(candidate).length === 0) results.push(candidate);
+      if ((await fs.readdir(candidate)).length === 0) results.push(candidate);
     } catch {
       // Ignore unreadable entries.
     }
-  }
+  });
   return results;
 };
 
@@ -2280,26 +2532,27 @@ const binaryCacheRoot = () => process.env.DURANGO_BINARY_CACHE_ROOT || path.join
  * the shared postinstall binary cache (`~/.durango/cache/binaries/`).
  */
 export const inspectDurangoWorkspaceCaches = async ({ includeSizes = true } = {}) => {
+  const memo = createRealpathMemo();
   const seeds = [];
   const rawSeedsRoot = seedsRoot();
-  if (isRealDirectory(rawSeedsRoot)) {
-    const canonicalSeedsRoot = realpath(rawSeedsRoot);
+  if (await isRealDirectoryAsync(rawSeedsRoot)) {
+    const canonicalSeedsRoot = await realpathAsync(rawSeedsRoot, memo);
     let names = [];
     try {
-      names = readdirSync(canonicalSeedsRoot);
+      names = await fs.readdir(canonicalSeedsRoot);
     } catch {
       names = [];
     }
-    for (const name of names) {
-      if (name.startsWith('.')) continue;
+    const visibleNames = names.filter((name) => !name.startsWith('.'));
+    await runBounded(visibleNames, BATCH_CONCURRENCY, async (name) => {
       const seedDir = path.join(canonicalSeedsRoot, name);
-      if (!isRealDirectory(seedDir)) continue;
+      if (!(await isRealDirectoryAsync(seedDir))) return;
       const manifestPath = path.join(seedDir, '.durango-seed.json');
       let manifest = null;
       try {
-        const st = lstatSync(manifestPath);
+        const st = await fs.lstat(manifestPath);
         if (!st.isSymbolicLink() && st.isFile()) {
-          manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+          manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
         }
       } catch {
         manifest = null;
@@ -2309,29 +2562,33 @@ export const inspectDurangoWorkspaceCaches = async ({ includeSizes = true } = {}
           ? Object.keys(manifest.entries).sort()
           : [];
       const repoPath = typeof manifest?.repo === 'string' ? manifest.repo : null;
+      const repoExists = Boolean(repoPath && (await isRealDirectoryAsync(repoPath)));
       seeds.push({
         key: name,
         repoName: typeof manifest?.repoName === 'string' ? manifest.repoName : name,
         repo: repoPath,
-        repoExists: Boolean(repoPath && isRealDirectory(repoPath)),
+        repoExists,
         seedDir,
         updatedAt: typeof manifest?.updatedAt === 'string' ? manifest.updatedAt : null,
         entries: entryNames,
         entryCount: entryNames.length,
         bytes: null,
       });
-    }
+    });
   }
 
   const rawBinaryRoot = binaryCacheRoot();
-  const binaryCacheExists = isRealDirectory(rawBinaryRoot);
-  const canonicalBinaryRoot = binaryCacheExists ? realpath(rawBinaryRoot) : rawBinaryRoot;
+  const binaryCacheExists = await isRealDirectoryAsync(rawBinaryRoot);
+  const canonicalBinaryRoot = binaryCacheExists ? await realpathAsync(rawBinaryRoot, memo) : rawBinaryRoot;
   let binaryEntries = [];
   if (binaryCacheExists) {
     try {
-      binaryEntries = readdirSync(canonicalBinaryRoot)
-        .filter((name) => !name.startsWith('.') && isRealDirectory(path.join(canonicalBinaryRoot, name)))
-        .sort();
+      const names = (await fs.readdir(canonicalBinaryRoot)).filter((name) => !name.startsWith('.'));
+      const dirs = [];
+      await runBounded(names, BATCH_CONCURRENCY, async (name) => {
+        if (await isRealDirectoryAsync(path.join(canonicalBinaryRoot, name))) dirs.push(name);
+      });
+      binaryEntries = dirs.sort();
     } catch {
       binaryEntries = [];
     }
@@ -2378,10 +2635,16 @@ export const refreshDurangoWorkspaceSeed = async ({
   if (typeof repoPath !== 'string' || !repoPath.trim()) {
     return { ok: false, error: 'Missing repository path.' };
   }
-  const canonicalRepo = realpath(repoPath);
-  const known = knownDebrisRepos(trustedProjectPaths);
-  const isKnownRepo = known.includes(canonicalRepo) || existsSync(path.join(canonicalRepo, 'durango.toml'));
-  if (!isRealDirectory(canonicalRepo) || !existsSync(path.join(canonicalRepo, '.git')) || !isKnownRepo) {
+  const memo = createRealpathMemo();
+  const canonicalRepo = await realpathAsync(repoPath, memo);
+  const [known, hasDurangoToml, isDir, hasGit] = await Promise.all([
+    knownDebrisReposAsync(trustedProjectPaths, memo),
+    pathExistsAsync(path.join(canonicalRepo, 'durango.toml')),
+    isRealDirectoryAsync(canonicalRepo),
+    pathExistsAsync(path.join(canonicalRepo, '.git')),
+  ]);
+  const isKnownRepo = known.includes(canonicalRepo) || hasDurangoToml;
+  if (!isDir || !hasGit || !isKnownRepo) {
     return { ok: false, error: 'Path is not a recognized Durango repository.' };
   }
   const supportsSeeds =
@@ -2436,8 +2699,13 @@ export const cleanDurangoWorkspaceSeed = async ({
   cliRunner = runBundledCli,
   cliVersion,
 } = {}) => {
-  if (typeof repoPath === 'string' && repoPath.trim() && isRealDirectory(repoPath) && existsSync(path.join(repoPath, '.git'))) {
-    const canonicalRepo = realpath(repoPath);
+  if (
+    typeof repoPath === 'string' &&
+    repoPath.trim() &&
+    (await isRealDirectoryAsync(repoPath)) &&
+    (await pathExistsAsync(path.join(repoPath, '.git')))
+  ) {
+    const canonicalRepo = await realpathAsync(repoPath);
     const supportsSeeds =
       cliVersion !== undefined
         ? cliSupportsWorkspaceSeeds(cliVersion)
@@ -2472,10 +2740,10 @@ export const cleanDurangoWorkspaceSeed = async ({
   // Fallback for orphaned seeds whose repository directory was deleted on disk.
   if (typeof seedDir === 'string' && seedDir.trim()) {
     const rawRoot = seedsRoot();
-    if (!isRealDirectory(rawRoot)) return { ok: false, error: 'Seeds directory does not exist.' };
-    const canonicalRoot = realpath(rawRoot);
+    if (!(await isRealDirectoryAsync(rawRoot))) return { ok: false, error: 'Seeds directory does not exist.' };
+    const canonicalRoot = await realpathAsync(rawRoot);
     const resolved = path.resolve(seedDir);
-    if (path.dirname(resolved) !== canonicalRoot || !isRealDirectory(resolved)) {
+    if (path.dirname(resolved) !== canonicalRoot || !(await isRealDirectoryAsync(resolved))) {
       return { ok: false, error: 'Seed directory is not inside the managed seeds folder.' };
     }
     try {
@@ -2491,15 +2759,15 @@ export const cleanDurangoWorkspaceSeed = async ({
 /** Removes the verified shared postinstall binary cache (`~/.durango/cache/binaries`). */
 export const cleanDurangoBinaryCache = async () => {
   const rawRoot = binaryCacheRoot();
-  if (!existsSync(rawRoot)) return { ok: true, removed: false };
-  if (!isRealDirectory(rawRoot)) {
+  if (!(await pathExistsAsync(rawRoot))) return { ok: true, removed: false };
+  if (!(await isRealDirectoryAsync(rawRoot))) {
     return { ok: false, error: 'Refusing to remove symlinked or non-directory binary cache.' };
   }
-  const canonicalCache = realpath(rawRoot);
+  const canonicalCache = await realpathAsync(rawRoot);
   if (!process.env.DURANGO_BINARY_CACHE_ROOT) {
     const home = durangoHome();
-    if (!isRealDirectory(home)) return { ok: false, error: 'Durango home directory is invalid.' };
-    const expected = path.join(realpath(home), 'cache', 'binaries');
+    if (!(await isRealDirectoryAsync(home))) return { ok: false, error: 'Durango home directory is invalid.' };
+    const expected = path.join(await realpathAsync(home), 'cache', 'binaries');
     if (canonicalCache !== expected) {
       return { ok: false, error: 'Binary cache path did not match expected Durango cache location.' };
     }
@@ -2514,26 +2782,32 @@ export const cleanDurangoBinaryCache = async () => {
 
 /** Legacy leftovers & local workspace debris surfaced in Settings → Workspaces. */
 export const inspectDurangoWorkspaceDebris = async ({ trustedProjectPaths = [] } = {}) => {
+  const memo = createRealpathMemo();
   const candidates = [];
   const home = durangoHome();
-  const homeValid = isRealDirectory(home);
-  const canonicalHome = homeValid ? realpath(home) : null;
+  const homeValid = await isRealDirectoryAsync(home);
+  const canonicalHome = homeValid ? await realpathAsync(home, memo) : null;
   if (canonicalHome) {
     const legacyBackup = path.join(canonicalHome, 'legacy-backup');
-    if (isRealDirectory(legacyBackup)) {
+    const releaseDir = path.join(canonicalHome, 'release');
+    const [hasLegacyBackup, hasReleaseDir, staleTmps, emptyWsDirs] = await Promise.all([
+      isRealDirectoryAsync(legacyBackup),
+      isRealDirectoryAsync(releaseDir),
+      listStaleTmpFilesAsync(canonicalHome),
+      listEmptyWorkspaceRepoDirsAsync(canonicalHome),
+    ]);
+    if (hasLegacyBackup) {
       candidates.push({ path: legacyBackup, kind: 'legacy-backup' });
     }
-    const releaseDir = path.join(canonicalHome, 'release');
-    if (isRealDirectory(releaseDir)) {
+    if (hasReleaseDir) {
       try {
-        if (readdirSync(releaseDir).length > 0) {
+        if ((await fs.readdir(releaseDir)).length > 0) {
           candidates.push({ path: releaseDir, kind: 'release-cache' });
         }
       } catch {
         // Ignore unreadable release directory.
       }
     }
-    const staleTmps = listStaleTmpFiles(canonicalHome);
     if (staleTmps.length > 0) {
       const totalBytes = staleTmps.reduce((sum, item) => sum + item.bytes, 0);
       candidates.push({
@@ -2543,7 +2817,6 @@ export const inspectDurangoWorkspaceDebris = async ({ trustedProjectPaths = [] }
         bytes: totalBytes,
       });
     }
-    const emptyWsDirs = listEmptyWorkspaceRepoDirs(canonicalHome);
     if (emptyWsDirs.length > 0) {
       candidates.push({
         path: path.join(canonicalHome, 'ws', '.empty-dirs'),
@@ -2553,7 +2826,7 @@ export const inspectDurangoWorkspaceDebris = async ({ trustedProjectPaths = [] }
       });
     }
   }
-  for (const repo of knownDebrisRepos(trustedProjectPaths)) {
+  for (const repo of await knownDebrisReposAsync(trustedProjectPaths, memo)) {
     const rifts = path.join(repo, '.rifts');
     if (await isUntrackedRiftsDir(repo, rifts)) {
       candidates.push({ path: rifts, kind: 'rifts' });
@@ -2578,21 +2851,22 @@ export const cleanDurangoWorkspaceDebris = async ({ targetPath, trustedProjectPa
   if (typeof targetPath !== 'string' || !targetPath) {
     return { ok: false, error: 'Missing debris path.' };
   }
+  const memo = createRealpathMemo();
   const home = durangoHome();
-  if (isRealDirectory(home)) {
-    const canonicalHome = realpath(home);
+  if (await isRealDirectoryAsync(home)) {
+    const canonicalHome = await realpathAsync(home, memo);
     const resolvedTarget = path.resolve(targetPath);
 
     // Dead-PID atomic-write temp files directly under ~/.durango/
     if (resolvedTarget === path.join(canonicalHome, '.stale-tmp') || resolvedTarget === path.resolve(path.join(home, '.stale-tmp'))) {
-      const stale = listStaleTmpFiles(canonicalHome);
+      const stale = await listStaleTmpFilesAsync(canonicalHome);
       await Promise.all(stale.map((item) => fs.rm(item.path, { force: true }).catch(() => {})));
       return { ok: true };
     }
 
     // Empty repo folders under ~/.durango/ws/
     if (resolvedTarget === path.join(canonicalHome, 'ws', '.empty-dirs') || resolvedTarget === path.resolve(path.join(home, 'ws', '.empty-dirs'))) {
-      const emptyDirs = listEmptyWorkspaceRepoDirs(canonicalHome);
+      const emptyDirs = await listEmptyWorkspaceRepoDirsAsync(canonicalHome);
       await Promise.all(emptyDirs.map((dir) => fs.rmdir(dir).catch(() => {})));
       return { ok: true };
     }
@@ -2601,7 +2875,7 @@ export const cleanDurangoWorkspaceDebris = async ({ targetPath, trustedProjectPa
     for (const allowedName of ['legacy-backup', 'release']) {
       const canonicalAllowed = path.join(canonicalHome, allowedName);
       if (resolvedTarget === path.resolve(path.join(home, allowedName)) || resolvedTarget === canonicalAllowed) {
-        if (!isRealDirectory(canonicalAllowed)) {
+        if (!(await isRealDirectoryAsync(canonicalAllowed))) {
           return { ok: false, error: 'Path is not a recognized legacy debris directory.' };
         }
         try {
@@ -2616,14 +2890,15 @@ export const cleanDurangoWorkspaceDebris = async ({ targetPath, trustedProjectPa
 
   let validatedCanonical = null;
   const resolved = path.resolve(targetPath);
-  if (path.basename(resolved) === '.rifts' && isRealDirectory(resolved)) {
-    const canonicalParent = realpath(path.dirname(resolved));
+  if (path.basename(resolved) === '.rifts' && (await isRealDirectoryAsync(resolved))) {
+    const canonicalParent = await realpathAsync(path.dirname(resolved), memo);
     const candidatePath = path.join(canonicalParent, '.rifts');
-    if (knownDebrisRepos(trustedProjectPaths).includes(canonicalParent) && (await isUntrackedRiftsDir(canonicalParent, candidatePath))) {
+    const known = await knownDebrisReposAsync(trustedProjectPaths, memo);
+    if (known.includes(canonicalParent) && (await isUntrackedRiftsDir(canonicalParent, candidatePath))) {
       validatedCanonical = candidatePath;
     }
   }
-  if (!validatedCanonical || !isRealDirectory(validatedCanonical)) {
+  if (!validatedCanonical || !(await isRealDirectoryAsync(validatedCanonical))) {
     return { ok: false, error: 'Path is not a recognized legacy debris directory.' };
   }
   try {
@@ -2691,7 +2966,7 @@ const runGitBounded = (cwd, args, maxChars = MAX_DIFF_CHARS) =>
 const workspaceStateFingerprint = async (workspacePath, fallbackBase) => {
   let scratch = null;
   try {
-    const local = readLocalChange(workspacePath);
+    const local = await readLocalChangeAsync(workspacePath);
     const candidateBase = local.baseOid ?? fallbackBase ?? null;
     const baseRef = typeof candidateBase === 'string' && OID_PATTERN.test(candidateBase) ? candidateBase : 'HEAD';
     scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-ws-fp-'));
@@ -2729,7 +3004,7 @@ const workspaceStateFingerprint = async (workspacePath, fallbackBase) => {
       hash.update(`\0ignored:${rel}\0`);
       const full = path.join(workspacePath, rel);
       try {
-        const stat = lstatSync(full);
+        const stat = await fs.lstat(full);
         if (stat.isSymbolicLink()) hash.update(`link:${await fs.readlink(full)}`);
         else if (stat.isFile()) hash.update(await fs.readFile(full));
         else hash.update(`mode:${stat.mode}`);
@@ -2754,20 +3029,26 @@ export const diffDurangoWorkspace = async ({ path: workspacePath } = {}) => {
   if (typeof workspacePath !== 'string' || !workspacePath) {
     return { ok: false, error: 'Missing workspace path.' };
   }
-  const canonical = realpath(workspacePath);
-  const entry = readWorkspaceRegistry().find(
-    (candidate) =>
-      typeof candidate?.path === 'string' &&
-      candidate.path &&
-      (candidate.path === workspacePath || realpath(candidate.path) === canonical)
-  );
+  const memo = createRealpathMemo();
+  const [canonical, registry] = await Promise.all([
+    realpathAsync(workspacePath, memo),
+    readWorkspaceRegistryAsync(),
+  ]);
+  let entry = null;
+  for (const candidate of registry) {
+    if (typeof candidate?.path !== 'string' || !candidate.path) continue;
+    if (candidate.path === workspacePath || (await realpathAsync(candidate.path, memo)) === canonical) {
+      entry = candidate;
+      break;
+    }
+  }
   if (!entry) {
     return { ok: false, error: 'Workspace is not in the Durango workspace registry.' };
   }
-  if (!existsSync(entry.path)) {
+  if (!(await pathExistsAsync(entry.path))) {
     return { ok: false, error: 'Workspace directory is missing.' };
   }
-  const local = readLocalChange(entry.path);
+  const local = await readLocalChangeAsync(entry.path);
   const candidateBase = local.baseOid ?? entry.baseOid ?? null;
   const baseRef = typeof candidateBase === 'string' && OID_PATTERN.test(candidateBase) ? candidateBase : 'HEAD';
   try {

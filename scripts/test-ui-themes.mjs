@@ -722,15 +722,61 @@ await test('store: the user\'s choice is kept per theme, outside the theme, and 
   assert.equal(result.ignored.length, 1);
   assert.equal((await store.getTheme(theme.id)).revision, before, 'a value change is not a theme revision');
   assert.deepEqual(broadcasts.at(-1).values[theme.id].time, 'night');
+  await store.flushThemeStore();
   const state = JSON.parse(await fs.readFile(path.join(dir, 'state.json'), 'utf8'));
   assert.deepEqual(state.values[theme.id], { time: 'night', glow: 0.2 });
   store.configureThemeStore({ dir, send: (snapshot) => broadcasts.push(snapshot) });
   assert.equal((await store.themeValuesFor(theme.id)).time, 'night');
   await store.setThemeValues(theme.id, { time: 'day' });
+  await store.flushThemeStore();
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, 'state.json'), 'utf8')).values[theme.id], { glow: 0.2 }, 'defaults are not stored');
   await store.resetThemeValues(theme.id);
   assert.equal((await store.themeValuesFor(theme.id)).glow, 0.6);
   await store.deleteTheme(theme.id);
+});
+
+await test('store: setThemeValues debounces disk writes, coalesces burst broadcasts, and flushes on demand or structural mutation', async () => {
+  const debounceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-themes-debounce-'));
+  try {
+    const burstBroadcasts = [];
+    store.configureThemeStore({ dir: debounceDir, send: (snapshot) => burstBroadcasts.push(snapshot), valuesPersistDebounceMs: 120 });
+    const { theme } = await store.updateTheme({ patch: { name: 'Debounce Test', ...SNOW }, threadId: 'thread-debounce' });
+    const stateFile = path.join(debounceDir, 'state.json');
+    const stateBeforeBurst = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    assert.equal(stateBeforeBurst.values, undefined);
+
+    const broadcastsBefore = burstBroadcasts.length;
+    await Promise.all([
+      store.setThemeValues(theme.id, { glow: 0.1 }),
+      store.setThemeValues(theme.id, { glow: 0.2 }),
+      store.setThemeValues(theme.id, { glow: 0.3 }),
+      store.setThemeValues(theme.id, { time: 'night', glow: 0.4 }),
+    ]);
+
+    // Broadcasts across the rapid burst coalesce into a single notification with the final merged values.
+    assert.equal(burstBroadcasts.length - broadcastsBefore, 1, 'rapid setThemeValues burst coalesces into one notify');
+    assert.deepEqual(burstBroadcasts.at(-1).values[theme.id], { snow: true, time: 'night', glow: 0.4 });
+
+    // Disk write is still debounced immediately after the burst.
+    const stateImmediatelyAfter = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    assert.equal(stateImmediatelyAfter.values, undefined, 'state.json write is debounced during burst');
+
+    // Waiting past debounceMs persists the final merged values cleanly.
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await store.flushThemeStore();
+    const stateAfterDebounce = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    assert.deepEqual(stateAfterDebounce.values[theme.id], { time: 'night', glow: 0.4 });
+
+    // A structural mutation automatically flushes any pending debounced values before returning.
+    await store.setThemeValues(theme.id, { glow: 0.85 });
+    await store.renameTheme(theme.id, 'Debounce Renamed');
+    const stateAfterRename = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    assert.deepEqual(stateAfterRename.values[theme.id], { time: 'night', glow: 0.85 });
+  } finally {
+    await store.flushThemeStore();
+    await fs.rm(debounceDir, { recursive: true, force: true });
+    store.configureThemeStore({ dir, send: (snapshot) => broadcasts.push(snapshot) });
+  }
 });
 
 await test('set_app_theme: values, controls, set_values and a variant from a file', async () => {

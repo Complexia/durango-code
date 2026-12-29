@@ -84,6 +84,49 @@ const blobFilePath = (hash, directory = getThreadsDirectoryPath()) => path.join(
 const blobRelativeName = (hash) => `${BLOBS_DIR}/${hash}.html`;
 const knownBlobs = new Set();
 const damagedBlobs = new Set();
+// Bounded in-memory read-through cache for live HTML blobs whose async disk
+// persistence is still in flight. `readThreadBlob` checks this map first so
+// the renderer can immediately load an externalized visual without blocking
+// live `agent:turnEvent` delivery on synchronous disk I/O. Entries are
+// evicted once their async disk write succeeds.
+const MAX_PENDING_LIVE_BLOBS = 64;
+const MAX_PENDING_LIVE_BLOB_BYTES = 32 * 1024 * 1024;
+const pendingLiveBlobs = new Map(); // dirKey -> { directory, hash, html, bytes }
+let pendingLiveBlobBytes = 0;
+const inFlightLiveBlobWrites = new Map(); // dirKey -> Promise<void>
+const evictPendingLiveBlob = (dirKey) => {
+  const existing = pendingLiveBlobs.get(dirKey);
+  if (!existing) return;
+  pendingLiveBlobs.delete(dirKey);
+  pendingLiveBlobBytes -= existing.bytes;
+};
+const putPendingLiveBlob = (dirKey, directory, hash, html) => {
+  if (pendingLiveBlobs.has(dirKey)) {
+    // Refresh insertion order for FIFO/LRU eviction.
+    const existing = pendingLiveBlobs.get(dirKey);
+    pendingLiveBlobs.delete(dirKey);
+    pendingLiveBlobs.set(dirKey, existing);
+    return;
+  }
+  const bytes = Buffer.byteLength(html, 'utf8');
+  if (bytes > MAX_PENDING_LIVE_BLOB_BYTES) return;
+  while (
+    pendingLiveBlobs.size > 0 &&
+    (pendingLiveBlobs.size >= MAX_PENDING_LIVE_BLOBS || pendingLiveBlobBytes + bytes > MAX_PENDING_LIVE_BLOB_BYTES)
+  ) {
+    const oldestKey = pendingLiveBlobs.keys().next().value;
+    evictPendingLiveBlob(oldestKey);
+  }
+  pendingLiveBlobs.set(dirKey, { directory, hash, html, bytes });
+  pendingLiveBlobBytes += bytes;
+};
+const flushPendingLiveBlobsSync = (directory = getThreadsDirectoryPath()) => {
+  for (const [dirKey, entry] of [...pendingLiveBlobs]) {
+    if (entry.directory !== directory) continue;
+    writeBlobFileSync(entry.hash, entry.html, directory, { live: true });
+    evictPendingLiveBlob(dirKey);
+  }
+};
 // Blobs recently handed out via live events or direct blob writes before the
 // referencing thread's debounced autosave commits: kept off version cleanup
 // and background sweep for SWEEP_MIN_AGE_MS so a concurrent delete/save can
@@ -316,6 +359,38 @@ const writeBlobFileSync = (hash, html, directory = getThreadsDirectoryPath(), { 
   knownBlobs.add(dirKey);
 };
 
+/**
+ * Stages a live HTML blob in the bounded in-memory read-through cache, kicks
+ * off non-blocking async disk persistence, and returns its SHA-256 hash
+ * immediately without blocking the main thread on disk I/O.
+ */
+export const writeThreadBlobAsync = (html) => {
+  if (typeof html !== 'string' || !html) throw new Error('Invalid thread blob payload.');
+  const directory = getThreadsDirectoryPath();
+  const hash = sha256(html);
+  const dirKey = `${directory}\u0000${hash}`;
+  touchRecentLiveBlob(dirKey);
+  putPendingLiveBlob(dirKey, directory, hash, html);
+  if (!inFlightLiveBlobWrites.has(dirKey)) {
+    const writePromise = writeBlobFile(hash, html, directory, { live: true })
+      .then(() => {
+        if (inFlightLiveBlobWrites.get(dirKey) === writePromise) {
+          evictPendingLiveBlob(dirKey);
+        }
+      })
+      .catch((error) => {
+        console.warn('Could not persist live activity HTML blob to disk', error);
+      })
+      .finally(() => {
+        if (inFlightLiveBlobWrites.get(dirKey) === writePromise) {
+          inFlightLiveBlobWrites.delete(dirKey);
+        }
+      });
+    inFlightLiveBlobWrites.set(dirKey, writePromise);
+  }
+  return hash;
+};
+
 /** Writes an HTML blob to `<threadsDir>/blobs/<sha256>.html` asynchronously and returns its hash. */
 export const writeThreadBlob = async (html) => {
   if (typeof html !== 'string' || !html) throw new Error('Invalid thread blob payload.');
@@ -337,6 +412,14 @@ export const readThreadBlob = async (hash) => {
   if (!isValidBlobHash(hash)) return null;
   const directory = getThreadsDirectoryPath();
   const dirKey = `${directory}\u0000${hash}`;
+  const pending = pendingLiveBlobs.get(dirKey);
+  if (pending !== undefined) return pending.html;
+  const inFlight = inFlightLiveBlobWrites.get(dirKey);
+  if (inFlight) {
+    await inFlight;
+    const stillPending = pendingLiveBlobs.get(dirKey);
+    if (stillPending !== undefined) return stillPending.html;
+  }
   try {
     const raw = await fs.readFile(blobFilePath(hash, directory), 'utf8');
     if (sha256(raw) !== hash) {
@@ -357,8 +440,10 @@ export const readThreadBlob = async (hash) => {
  * Externalizes large `visual.html` / `mcpApp.inlineHtml` on a single redacted
  * live `agent:turnEvent` payload for the local renderer (never mutates `event`,
  * so remote control listeners still receive self-contained inline HTML).
+ * Returns immediately using the in-memory read-through cache and persists to
+ * disk asynchronously so live event delivery never stalls the main thread.
  */
-export const externalizeActivityHtmlBlobsSync = (event) => {
+export const externalizeActivityHtmlBlobs = (event) => {
   if (event?.type !== 'activity' || !event.activity || typeof event.activity !== 'object') return event;
   const activity = event.activity;
   const hasLargeVisual =
@@ -369,12 +454,12 @@ export const externalizeActivityHtmlBlobsSync = (event) => {
   try {
     let nextActivity = activity;
     if (hasLargeVisual) {
-      const hash = writeThreadBlobSync(activity.visual.html);
+      const hash = writeThreadBlobAsync(activity.visual.html);
       const { html: _droppedHtml, ...visualRest } = activity.visual;
       nextActivity = { ...nextActivity, visual: { ...visualRest, htmlBlob: hash } };
     }
     if (hasLargeMcpApp) {
-      const hash = writeThreadBlobSync(activity.mcpApp.inlineHtml);
+      const hash = writeThreadBlobAsync(activity.mcpApp.inlineHtml);
       const { inlineHtml: _droppedInlineHtml, ...mcpAppRest } = activity.mcpApp;
       nextActivity = { ...nextActivity, mcpApp: { ...mcpAppRest, inlineHtmlBlob: hash } };
     }
@@ -384,6 +469,9 @@ export const externalizeActivityHtmlBlobsSync = (event) => {
     return event;
   }
 };
+
+/** Backwards-compatible alias delegating to the non-blocking read-through path. */
+export const externalizeActivityHtmlBlobsSync = externalizeActivityHtmlBlobs;
 
 // Re-hydrates externalized `htmlBlob` / `inlineHtmlBlob` back into inline strings
 // for self-contained external consumers (remote control, workspace sync, read_thread).
@@ -1085,6 +1173,7 @@ const writeManifestSync = (
   write(filePath, root, suffix);
   if (durable) syncDirectory(directory);
   if (directory === getThreadsDirectoryPath()) committed(filePath, manifest, shards, () => statSync(filePath));
+  return { shards, root };
 };
 
 // ---------------------------------------------------------------------------
@@ -2264,10 +2353,17 @@ const touchedIdsOf = (normalized) => {
 };
 const commitManifestSync = (updated, previous, touchedIds) => {
   if (manifestShards.get(previous) && previous.version === MANIFEST_VERSION) keepRootAsPrevious();
-  writeManifestSync(updated, previous);
+  const result = writeManifestSync(updated, previous);
   initializingStorage = false;
   scheduleVersionCleanup(previous, updated, touchedIds);
+  return result;
 };
+
+// Tracks the latest synchronous manifest commit while any async write is
+// outstanding so `commitManifestAsync` can reinstall it if an async `fs.rename`
+// overlapped a quit-time `writeThreadsPatchSync`.
+let latestSyncCommit = null; // { seq, directory, manifest, shards, root }
+let syncCommitSeq = 0;
 
 // Whether `manifest` is still the committed one (a synchronous save — quit,
 // window reload — may have committed since it was read).
@@ -2282,10 +2378,9 @@ const isCommittedManifestAsync = async (manifest) => {
 
 // Stages all changed manifest shards, the new root temp file, and the
 // previous-root hardlink asynchronously via fs.promises so normal 5s saves
-// do not write files synchronously on the main event loop. The final atomic
-// pointer swap runs only if `pending.syncCommitted` is still false right
-// after the last await, making it impossible for an in-flight async rename
-// to overwrite a concurrent synchronous quit-time commit.
+// do not run synchronous filesystem calls on the main event loop. If a
+// concurrent synchronous quit-time commit overlaps the final async rename,
+// `latestSyncCommit` is atomically reinstalled before rebasing.
 const commitManifestAsync = async (updated, previous, touchedIds, pending) => {
   const directory = getThreadsDirectoryPath();
   const filePath = manifestPath(directory);
@@ -2318,16 +2413,43 @@ const commitManifestAsync = async (updated, previous, touchedIds, pending) => {
     }
     if (prevPrepared && tempPrevPath) {
       try {
-        renameSync(tempPrevPath, previousManifestPath(directory));
+        await fs.rename(tempPrevPath, previousManifestPath(directory));
       } catch (error) {
         if (error?.code !== 'ENOENT') console.warn('Could not keep the previous Orion threads manifest', error);
-        try {
-          rmSync(tempPrevPath, { force: true });
-        } catch {}
+        await fs.rm(tempPrevPath, { force: true }).catch(() => {});
+      }
+      if (pending.syncCommitted) {
+        await fs.rm(tempRootPath, { force: true }).catch(() => {});
+        return false;
       }
     }
-    renameSync(tempRootPath, filePath);
-    committed(filePath, updated, shards, () => statSync(filePath));
+    await fs.rename(tempRootPath, filePath);
+    if (pending.syncCommitted) {
+      // A synchronous save committed while our async rename was in flight and
+      // may have been overwritten by it. Reinstall the latest sync root so the
+      // caller rebases onto the newer sync state.
+      let installedSeq = 0;
+      while (latestSyncCommit && latestSyncCommit.directory === directory && latestSyncCommit.seq > installedSeq) {
+        const snap = latestSyncCommit;
+        await writeAtomic(filePath, snap.root, 'manifest.tmp');
+        const snapStat = await fs.stat(filePath).catch(() => null);
+        if (latestSyncCommit === snap) {
+          committed(filePath, snap.manifest, snap.shards, () => {
+            if (!snapStat) throw new Error('Manifest vanished.');
+            return snapStat;
+          });
+        }
+        installedSeq = snap.seq;
+      }
+      return false;
+    }
+    const stat = await fs.stat(filePath).catch(() => null);
+    if (!pending.syncCommitted) {
+      committed(filePath, updated, shards, () => {
+        if (!stat) throw new Error('Manifest vanished.');
+        return stat;
+      });
+    }
     initializingStorage = false;
     scheduleVersionCleanup(previous, updated, touchedIds);
     return true;
@@ -2390,8 +2512,10 @@ const outstandingWrites = new Set();
 export const writeThreadsPatch = (patch) => {
   const pending = { superseded: new Set(), syncCommitted: false };
   outstandingWrites.add(pending);
-  return serialized(() => writeThreadsPatchNow(patch, pending))
-    .finally(() => outstandingWrites.delete(pending));
+  return serialized(() => writeThreadsPatchNow(patch, pending)).finally(() => {
+    outstandingWrites.delete(pending);
+    if (outstandingWrites.size === 0) latestSyncCommit = null;
+  });
 };
 
 const REBASE_ATTEMPTS = 5;
@@ -2437,6 +2561,11 @@ const writeThreadsPatchNow = async (patch, pending) => {
       for (const file of write.files) await writeVersionFile(file.path, file.raw, file.suffix);
       metadata.push(write.entry);
     }
+    // Ensure any live-externalized blobs referenced by this patch have finished
+    // landing on disk before the manifest commits pointers to them.
+    if (inFlightLiveBlobWrites.size > 0) {
+      await Promise.allSettled([...inFlightLiveBlobWrites.values()]);
+    }
     // Only commit on top of the manifest the entries were computed from. If a
     // synchronous save committed while files or staged manifest shards were
     // written, rebase: its threads keep its (newer) state, and the rest of
@@ -2462,6 +2591,9 @@ export const writeThreadsPatchSync = (patch) => {
   const manifest = ensureManifestSync({ create: true });
   const metadata = [];
   const directory = getThreadsDirectoryPath();
+  // Ensure any live-externalized HTML blobs whose async writes have not yet
+  // landed are flushed synchronously before committing a manifest naming them.
+  flushPendingLiveBlobsSync(directory);
   for (const write of patchWritesSync(normalized, manifest)) {
     if (write.blobsToWrite?.size) {
       for (const [hash, html] of write.blobsToWrite) writeBlobFileSync(hash, html, directory);
@@ -2471,7 +2603,9 @@ export const writeThreadsPatchSync = (patch) => {
   }
   const updated = nextManifest(manifest, normalized, metadata);
   const touched = touchedIdsOf(normalized);
-  commitManifestSync(updated, manifest, touched);
+  const { shards, root } = commitManifestSync(updated, manifest, touched);
+  const syncSeq = ++syncCommitSeq;
+  latestSyncCommit = outstandingWrites.size > 0 ? { seq: syncSeq, directory, manifest: updated, shards, root } : null;
   for (const pending of outstandingWrites) {
     pending.syncCommitted = true;
     for (const id of touched) pending.superseded.add(id);
@@ -2920,13 +3054,20 @@ export const readThreadRecovery = async () => {
 };
 
 export const clearThreadsStorage = async () => {
+  if (inFlightLiveBlobWrites.size > 0) {
+    await Promise.allSettled([...inFlightLiveBlobWrites.values()]);
+  }
   initializingStorage = false;
   manifestCache = null;
   shardCache = new Map();
   retainedPrevious = null;
+  latestSyncCommit = null;
   damagedVersionFiles.clear();
   knownBlobs.clear();
   damagedBlobs.clear();
+  pendingLiveBlobs.clear();
+  pendingLiveBlobBytes = 0;
+  inFlightLiveBlobWrites.clear();
   recentLiveBlobs.clear();
   if (sweepTimer) {
     clearTimeout(sweepTimer);
@@ -2949,9 +3090,13 @@ export const resetThreadStorageStateForTests = () => {
   migratedThisLaunch = false;
   reportedDamage = false;
   retainedPrevious = null;
+  latestSyncCommit = null;
   damagedVersionFiles.clear();
   knownBlobs.clear();
   damagedBlobs.clear();
+  pendingLiveBlobs.clear();
+  pendingLiveBlobBytes = 0;
+  inFlightLiveBlobWrites.clear();
   recentLiveBlobs.clear();
   if (legacyRetirement) clearTimeout(legacyRetirement);
   legacyRetirement = null;
@@ -2963,4 +3108,11 @@ export const resetThreadStorageStateForTests = () => {
   swept = false;
   initializingStorage = false;
   clearSearchTexts();
+};
+
+/** Tests only: awaits any in-flight background writes for live-externalized blobs. */
+export const waitForPendingLiveBlobsForTests = async () => {
+  while (inFlightLiveBlobWrites.size > 0) {
+    await Promise.allSettled([...inFlightLiveBlobWrites.values()]);
+  }
 };

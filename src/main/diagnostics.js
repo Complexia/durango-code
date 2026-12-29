@@ -39,24 +39,41 @@ export const originOnly = (url) => {
  * @param directory  folder for the log files
  * @param redact  (text) => text without secrets
  */
-export const createDiagnosticsLog = ({ directory, redact = (text) => text, maxBytes = MAX_LOG_BYTES, now = () => new Date() }) => {
+export const createDiagnosticsLog = ({
+  directory,
+  redact = (text) => text,
+  maxBytes = MAX_LOG_BYTES,
+  flushMs = FLUSH_MS,
+  now = () => new Date(),
+}) => {
   const file = path.join(directory, LOG_FILE);
   const previous = path.join(directory, PREVIOUS_LOG_FILE);
   let pending = '';
   let dropped = 0;
   let timer = null;
   let ready = false;
+  let inFlightFlush = null;
 
-  const flush = () => {
+  const takePending = () => {
     if (timer) clearTimeout(timer);
     timer = null;
-    if (!pending) return;
+    if (!pending) return '';
     const text = dropped ? `${pending}(${dropped} more entries dropped)\n` : pending;
     pending = '';
     dropped = 0;
+    return text;
+  };
+
+  // Synchronous flush reserved for `process.on('exit')` (where async I/O
+  // cannot complete) and explicit synchronous callers.
+  const flush = () => {
+    const text = takePending();
+    if (!text) return;
     try {
-      if (!ready) mkdirSync(directory, { recursive: true, mode: 0o700 });
-      ready = true;
+      if (!ready) {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        ready = true;
+      }
       let size = 0;
       try {
         size = statSync(file).size;
@@ -66,6 +83,48 @@ export const createDiagnosticsLog = ({ directory, redact = (text) => text, maxBy
     } catch {
       // A full or read-only disk must not turn logging into another failure.
     }
+  };
+
+  // Async flush used by the periodic timer and `read()`. An in-flight guard
+  // coalesces overlapping flushes and drains entries that arrive while a
+  // write is in progress so nothing stalls the main event loop.
+  const flushAsync = () => {
+    if (inFlightFlush) return inFlightFlush;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (!pending) return Promise.resolve();
+    const run = (async () => {
+      while (pending) {
+        const text = takePending();
+        if (!text) break;
+        try {
+          if (!ready) {
+            await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+            ready = true;
+          }
+          let size = 0;
+          try {
+            size = (await fs.stat(file)).size;
+          } catch {}
+          if (size > 0 && size + text.length > maxBytes) {
+            await fs.rename(file, previous).catch((error) => {
+              if (error?.code !== 'ENOENT') throw error;
+            });
+          }
+          await fs.appendFile(file, text, { mode: 0o600 });
+        } catch {
+          // A full or read-only disk must not turn logging into another failure.
+        }
+      }
+    })().finally(() => {
+      if (inFlightFlush === run) inFlightFlush = null;
+      if (pending && !timer) {
+        timer = setTimeout(() => void flushAsync(), flushMs);
+        timer.unref?.();
+      }
+    });
+    inFlightFlush = run;
+    return run;
   };
 
   const write = (level, ...args) => {
@@ -81,19 +140,19 @@ export const createDiagnosticsLog = ({ directory, redact = (text) => text, maxBy
       return;
     }
     pending += `${now().toISOString()} ${level} ${text}\n`;
-    if (!timer) {
-      timer = setTimeout(flush, FLUSH_MS);
+    if (!timer && !inFlightFlush) {
+      timer = setTimeout(() => void flushAsync(), flushMs);
       timer.unref?.();
     }
   };
 
   const read = async () => {
-    flush();
+    await flushAsync();
     const parts = await Promise.all([previous, file].map((name) => fs.readFile(name, 'utf8').catch(() => '')));
     return parts.join('');
   };
 
-  return { write, flush, read };
+  return { write, flush, flushAsync, read };
 };
 
 /** Also records what `target` (console) prints as warnings and errors. */

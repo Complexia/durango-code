@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { constants as fsConstants, rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +18,7 @@ import { saveTurnDiff } from './turn-diffs.js';
 const MAX_FILES = 300;
 const MAX_UNTRACKED_BYTES = 5 * 1024 * 1024;
 const MAX_UNTRACKED_FILES = 5_000;
+const LSTAT_CONCURRENCY = 32;
 const POLL_GAP_MS = 10_000;
 const RUNNING_POLL_MS = 15_000;
 const GIT_COMMAND_POLL_MS = 3_000;
@@ -145,22 +146,32 @@ const withStep = (files, ...step) => {
   return files;
 };
 
+const copyIndexFile = async (source, destination) => {
+  try {
+    await fs.copyFile(source, destination, fsConstants.COPYFILE_FICLONE);
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw error;
+    await fs.copyFile(source, destination);
+  }
+};
+
 /** One folder: its last tree, and what the turn changed in it so far. */
 const createRoot = async ({ dir, tempDir, workspace, repo, fresh = false }) => {
   const [toplevel, gitDir, commonDir] = (
     await runGit(dir, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir'])
   ).trim().split('\n');
-  const folder = mkdtempSync(path.join(tempDir, 'root-'));
+  const folder = await fs.mkdtemp(path.join(tempDir, 'root-'));
   const objects = path.join(folder, 'objects');
   const index = path.join(folder, 'index');
   const reflog = path.join(gitDir, 'logs', 'HEAD');
-  mkdirSync(objects);
+  await fs.mkdir(objects);
+  const sourceIndex = path.join(gitDir, 'index');
   try {
-    copyFileSync(path.join(gitDir, 'index'), index);
+    await copyIndexFile(sourceIndex, index);
     // Git trusts a file's size and date only when they are older than the
     // index, so the copy has to keep the original's date.
-    const { atime, mtime } = statSync(path.join(gitDir, 'index'));
-    utimesSync(index, atime, mtime);
+    const { atime, mtime } = await fs.stat(sourceIndex);
+    await fs.utimes(index, atime, mtime);
   } catch {
     // A repository without an index yet.
   }
@@ -175,14 +186,29 @@ const createRoot = async ({ dir, tempDir, workspace, repo, fresh = false }) => {
 
   const writeTree = async () => {
     // Only this queue uses the index: a lock is left from a git that was cut off.
-    rmSync(`${index}.lock`, { force: true });
+    await fs.rm(`${index}.lock`, { force: true });
     await git(['add', '-u']);
     const untracked = (await git(['ls-files', '-o', '--exclude-standard', '-z'])).split('\0');
+    const candidates = untracked.slice(0, MAX_UNTRACKED_FILES).filter((file) => file && !file.endsWith('/'));
     const small = [];
-    for (const file of untracked.slice(0, MAX_UNTRACKED_FILES)) {
-      if (!file || file.endsWith('/')) continue;
-      const stat = await fs.lstat(path.join(toplevel, file)).catch(() => null);
-      if (stat && stat.size <= MAX_UNTRACKED_BYTES && (stat.isFile() || stat.isSymbolicLink())) small.push(file);
+    if (candidates.length) {
+      const keep = new Array(candidates.length).fill(false);
+      let cursor = 0;
+      const workerCount = Math.min(LSTAT_CONCURRENCY, candidates.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < candidates.length) {
+            const idx = cursor++;
+            const stat = await fs.lstat(path.join(toplevel, candidates[idx])).catch(() => null);
+            if (stat && stat.size <= MAX_UNTRACKED_BYTES && (stat.isFile() || stat.isSymbolicLink())) {
+              keep[idx] = true;
+            }
+          }
+        })
+      );
+      for (let i = 0; i < candidates.length; i += 1) {
+        if (keep[i]) small.push(candidates[i]);
+      }
     }
     if (small.length) await git(['update-index', '--add', '-z', '--stdin'], { input: `${small.join('\0')}\0` });
     return (await git(['write-tree'])).trim();
@@ -285,26 +311,47 @@ const createRoot = async ({ dir, tempDir, workspace, repo, fresh = false }) => {
 // already reported: two threads in one folder must not both claim it.
 const trackers = new Map(); // threadId -> Set(tracker)
 const claims = new Map(); // folder -> Map(file -> blob)
-let tempRoot = null;
+let tempRootPromise = null;
 let listening = false;
 
-const ensureTempRoot = () => {
-  if (tempRoot) return tempRoot;
-  // Left behind by a run that crashed.
+const sweepStaleTempRoots = async (currentName) => {
+  // Left behind by a run that crashed; swept asynchronously in the background
+  // so it never blocks or delays the first turn.
   try {
-    for (const name of readdirSync(os.tmpdir())) {
-      if (!name.startsWith(TEMP_PREFIX)) continue;
+    const tmpdir = os.tmpdir();
+    const entries = await fs.readdir(tmpdir);
+    for (const name of entries) {
+      if (!name.startsWith(TEMP_PREFIX) || name === currentName) continue;
       const pid = Number.parseInt(name.slice(TEMP_PREFIX.length), 10);
       try {
         if (pid) process.kill(pid, 0);
       } catch (error) {
-        if (error?.code === 'ESRCH') rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true });
+        if (error?.code === 'ESRCH') {
+          await fs.rm(path.join(tmpdir, name), { recursive: true, force: true }).catch(() => {});
+        }
       }
     }
   } catch {}
-  tempRoot = mkdtempSync(path.join(os.tmpdir(), `${TEMP_PREFIX}${process.pid}-`));
-  process.once('exit', () => rmSync(tempRoot, { recursive: true, force: true }));
-  return tempRoot;
+};
+
+const ensureTempRoot = () => {
+  if (tempRootPromise) return tempRootPromise;
+  tempRootPromise = fs
+    .mkdtemp(path.join(os.tmpdir(), `${TEMP_PREFIX}${process.pid}-`))
+    .then((dir) => {
+      process.once('exit', () => {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      });
+      void sweepStaleTempRoots(path.basename(dir));
+      return dir;
+    })
+    .catch((error) => {
+      tempRootPromise = null;
+      throw error;
+    });
+  return tempRootPromise;
 };
 
 const realpath = (dir) => fs.realpath(dir).catch(() => path.resolve(dir));
@@ -316,6 +363,7 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
   const roots = new Map(); // folder -> root
   const seen = new Set();
   let tempDir = null;
+  let tempDirPromise = null;
   let queue = Promise.resolve();
   let saving = Promise.resolve();
   let timer = null;
@@ -323,6 +371,21 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
   let slow = false;
   let commandRunning = false;
   let disposed = false;
+
+  const ensureTrackerTempDir = () => {
+    if (tempDirPromise) return tempDirPromise;
+    tempDirPromise = ensureTempRoot()
+      .then((rootDir) => fs.mkdtemp(path.join(rootDir, 'turn-')))
+      .then((dir) => {
+        tempDir = dir;
+        return dir;
+      })
+      .catch((error) => {
+        tempDirPromise = null;
+        throw error;
+      });
+    return tempDirPromise;
+  };
 
   const add = async (options) => {
     const dir = await realpath(options.dir);
@@ -336,8 +399,9 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
     if (disposed || seen.has(dir)) return;
     seen.add(dir);
     try {
-      tempDir ??= mkdtempSync(path.join(ensureTempRoot(), 'turn-'));
-      const root = await createRoot({ ...options, dir, tempDir });
+      const trackerTempDir = await ensureTrackerTempDir();
+      if (disposed) return;
+      const root = await createRoot({ ...options, dir, tempDir: trackerTempDir });
       const canonical = await realpath(root.dir);
       if (!disposed && !roots.has(canonical)) roots.set(canonical, root);
     } catch {
@@ -449,7 +513,13 @@ const createTracker = ({ threadId, projectPath, listWorkspaces }) => {
     const set = trackers.get(threadId);
     set?.delete(tracker);
     if (!set?.size) trackers.delete(threadId);
-    void queue.then(() => saving).then(() => (tempDir ? fs.rm(tempDir, { recursive: true, force: true }) : undefined)).catch(() => {});
+    void queue
+      .then(() => saving)
+      .then(async () => {
+        const dir = tempDir ?? (tempDirPromise ? await tempDirPromise.catch(() => null) : null);
+        if (dir) await fs.rm(dir, { recursive: true, force: true });
+      })
+      .catch(() => {});
   };
   return tracker;
 };

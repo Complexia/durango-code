@@ -645,8 +645,31 @@ export const runShellCommand = async (command, timeout = 30000, env = {}, option
 
 export const COMMAND_PATH_CACHE_TTL_MS = 5 * 60 * 1000;
 export const COMMAND_PATH_MISS_CACHE_TTL_MS = 5 * 1000;
+export const SYNC_COMMAND_PATH_CACHE_TTL_MS = 30 * 1000;
+export const SYNC_COMMAND_PATH_CACHE_MAX_SIZE = 256;
 export const commandPathCache = new Map();
 export const commandPathPromises = new Map();
+export const syncCommandPathCache = new Map();
+
+const setBoundedSyncCommandPathCache = (key, resolvedPath, now) => {
+  const ttl = resolvedPath ? SYNC_COMMAND_PATH_CACHE_TTL_MS : COMMAND_PATH_MISS_CACHE_TTL_MS;
+  syncCommandPathCache.delete(key);
+  if (syncCommandPathCache.size >= SYNC_COMMAND_PATH_CACHE_MAX_SIZE) {
+    for (const [entryKey, entry] of syncCommandPathCache) {
+      if (entry.expiresAt <= now || entry.epoch !== commandPathCacheEpoch) {
+        syncCommandPathCache.delete(entryKey);
+      }
+    }
+    while (syncCommandPathCache.size >= SYNC_COMMAND_PATH_CACHE_MAX_SIZE) {
+      syncCommandPathCache.delete(syncCommandPathCache.keys().next().value);
+    }
+  }
+  syncCommandPathCache.set(key, {
+    path: resolvedPath,
+    epoch: commandPathCacheEpoch,
+    expiresAt: now + ttl,
+  });
+};
 export const parseCommandPath = (stdout) => {
   const lines = String(stdout || '')
     .split(/\r?\n/)
@@ -699,50 +722,74 @@ export const findExecutableInPathSync = (
   const trimmed = command.trim();
   if (!trimmed || trimmed.includes('\0')) return null;
 
+  const useCache = checkExecutable === isExecutableFileSync && checkMiseWrapper === undefined;
+  const rawPath = env?.PATH || '';
+  const cacheKey = useCache ? `${trimmed}\0${rawPath}\0${platform}\0${allowMiseWrapper ? '1' : '0'}` : '';
+  const now = useCache ? Date.now() : 0;
+  if (useCache) {
+    const cached = syncCommandPathCache.get(cacheKey);
+    if (cached) {
+      if (cached.epoch === commandPathCacheEpoch && cached.expiresAt > now) {
+        syncCommandPathCache.delete(cacheKey);
+        syncCommandPathCache.set(cacheKey, cached);
+        return cached.path;
+      }
+      syncCommandPathCache.delete(cacheKey);
+    }
+  }
+
   const isMiseWrapperFn =
     checkMiseWrapper ?? (checkExecutable === isExecutableFileSync ? isMiseLazyWrapperSync : null);
 
+  let resolved = null;
   if (trimmed.includes('/')) {
-    if (!path.posix.isAbsolute(trimmed)) return null;
-    if (!checkExecutable(trimmed, platform)) return null;
-    if (!allowMiseWrapper && isMiseWrapperFn && isMiseWrapperFn(trimmed)) return null;
-    return trimmed;
-  }
-
-  if (/\s/.test(trimmed)) return null;
-
-  const rawPath = env?.PATH || '';
-  const dirs = [];
-  const seen = new Set();
-  for (const dir of String(rawPath).split(':')) {
-    if (!dir || !path.posix.isAbsolute(dir) || seen.has(dir)) continue;
-    seen.add(dir);
-    dirs.push(dir);
-  }
-
-  let lastMiseIndex = -1;
-  for (let index = 0; index < dirs.length; index += 1) {
-    if (isMisePathDir(dirs[index])) lastMiseIndex = index;
-  }
-
-  let miseWrapperFallback = null;
-  for (let index = 0; index < dirs.length; index += 1) {
-    const dir = dirs[index];
-    const candidate = path.posix.join(dir, trimmed);
-    if (!checkExecutable(candidate, platform)) continue;
-    if (miseWrapperFallback) {
-      if (isMisePathDir(dir)) return candidate;
-      continue;
-    }
-    if (isMiseWrapperFn && !isMisePathDir(dir) && (index < lastMiseIndex || !allowMiseWrapper)) {
-      if (isMiseWrapperFn(candidate)) {
-        miseWrapperFallback = candidate;
-        continue;
+    if (path.posix.isAbsolute(trimmed) && checkExecutable(trimmed, platform)) {
+      if (allowMiseWrapper || !isMiseWrapperFn || !isMiseWrapperFn(trimmed)) {
+        resolved = trimmed;
       }
     }
-    return candidate;
+  } else if (!/\s/.test(trimmed)) {
+    const dirs = [];
+    const seen = new Set();
+    for (const dir of String(rawPath).split(':')) {
+      if (!dir || !path.posix.isAbsolute(dir) || seen.has(dir)) continue;
+      seen.add(dir);
+      dirs.push(dir);
+    }
+
+    let lastMiseIndex = -1;
+    for (let index = 0; index < dirs.length; index += 1) {
+      if (isMisePathDir(dirs[index])) lastMiseIndex = index;
+    }
+
+    let miseWrapperFallback = null;
+    for (let index = 0; index < dirs.length; index += 1) {
+      const dir = dirs[index];
+      const candidate = path.posix.join(dir, trimmed);
+      if (!checkExecutable(candidate, platform)) continue;
+      if (miseWrapperFallback) {
+        if (isMisePathDir(dir)) {
+          resolved = candidate;
+          break;
+        }
+        continue;
+      }
+      if (isMiseWrapperFn && !isMisePathDir(dir) && (index < lastMiseIndex || !allowMiseWrapper)) {
+        if (isMiseWrapperFn(candidate)) {
+          miseWrapperFallback = candidate;
+          continue;
+        }
+      }
+      resolved = candidate;
+      break;
+    }
+    if (!resolved && allowMiseWrapper) resolved = miseWrapperFallback;
   }
-  return allowMiseWrapper ? miseWrapperFallback : null;
+
+  if (useCache) {
+    setBoundedSyncCommandPathCache(cacheKey, resolved, now);
+  }
+  return resolved;
 };
 
 // npm installs an extensionless POSIX shim next to the Windows .cmd file.
@@ -902,8 +949,10 @@ export const resyncShellPath = async () => {
   commandPathCacheEpoch += 1;
   commandPathCache.clear();
   commandPathPromises.clear();
+  syncCommandPathCache.clear();
   await startShellPathSync();
   commandPathCacheEpoch += 1;
   commandPathCache.clear();
   commandPathPromises.clear();
+  syncCommandPathCache.clear();
 };

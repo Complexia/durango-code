@@ -61,6 +61,7 @@ const {
   agentsSkillsDirectory,
   extractArchive,
   geminiUserSkillsDirectory,
+  installBundledSkillsFrom,
   listSkills,
   managedSkillRoots,
   skillsDirectory,
@@ -678,6 +679,67 @@ try {
     } finally {
       watcher.stop();
     }
+  });
+
+  // 10. installBundledSkillsFrom fast-path & dirty-receipt skip
+  await test('installBundledSkillsFrom: unchanged second run skips rewriting receipts; source change invalidates stamp', async () => {
+    const bundledDir = path.join(testRoot, 'bundled-fastpath');
+    const skillADir = path.join(bundledDir, 'fast-bundle-a');
+    const skillBDir = path.join(bundledDir, 'fast-bundle-b');
+    await Promise.all([
+      fs.mkdir(skillADir, { recursive: true }),
+      fs.mkdir(skillBDir, { recursive: true }),
+    ]);
+    await fs.writeFile(
+      path.join(skillADir, 'SKILL.md'),
+      '---\nname: fast-bundle-a\ndescription: First bundled skill for fast-path verification.\n---\n# A v1\n',
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(skillBDir, 'SKILL.md'),
+      '---\nname: fast-bundle-b\ndescription: Second bundled skill for fast-path verification.\n---\n# B v1\n',
+      'utf-8'
+    );
+
+    const receiptFile = path.join(testHome, '.claude', '.orion-bundled-skills.json');
+    const first = await installBundledSkillsFrom(bundledDir);
+    assert.deepEqual(first.installed.sort(), ['fast-bundle-a', 'fast-bundle-b']);
+
+    // Backdate receipt mtime so any rewrite is unambiguously detectable.
+    const past = new Date(Date.now() - 10_000);
+    await fs.utimes(receiptFile, past, past);
+    const statBefore = await fs.stat(receiptFile, { bigint: true });
+    const receiptBefore = JSON.parse(await fs.readFile(receiptFile, 'utf-8'));
+    assert.ok(typeof receiptBefore.stamp === 'string' && receiptBefore.stamp.length === 64, 'receipt records bundled stamp');
+
+    // Second unchanged run hits fast path and does NOT rewrite receipts.
+    const second = await installBundledSkillsFrom(bundledDir);
+    assert.deepEqual(second.installed, []);
+    assert.deepEqual(second.skipped.sort(), ['fast-bundle-a', 'fast-bundle-b']);
+    const statAfterSecond = await fs.stat(receiptFile, { bigint: true });
+    assert.equal(statAfterSecond.mtimeNs, statBefore.mtimeNs, 'unchanged second run must not rewrite receipts');
+    assert.equal(statAfterSecond.ino, statBefore.ino, 'unchanged second run must not atomically replace receipts');
+
+    // Removing an installed bundle falls through fast path to full scan, but still does not rewrite unchanged receipts.
+    await fs.rm(path.join(skillsDirectory(), 'fast-bundle-b'), { recursive: true, force: true });
+    await fs.rm(path.join(agentsSkillsDirectory(), 'fast-bundle-b'), { force: true });
+    const afterDelete = await installBundledSkillsFrom(bundledDir);
+    assert.deepEqual(afterDelete.installed, []);
+    assert.deepEqual(afterDelete.skipped.sort(), ['fast-bundle-a', 'fast-bundle-b']);
+    const statAfterDelete = await fs.stat(receiptFile, { bigint: true });
+    assert.equal(statAfterDelete.mtimeNs, statBefore.mtimeNs, 'full scan with unchanged receipts must not rewrite receipts');
+
+    // Updating a bundled source file invalidates the stamp, auto-updates the remaining skill, and updates receipts.
+    await fs.writeFile(
+      path.join(skillADir, 'SKILL.md'),
+      '---\nname: fast-bundle-a\ndescription: First bundled skill updated to version two.\n---\n# A v2\n',
+      'utf-8'
+    );
+    const third = await installBundledSkillsFrom(bundledDir);
+    assert.deepEqual(third.updated, ['fast-bundle-a']);
+    assert.match(await fs.readFile(path.join(skillsDirectory(), 'fast-bundle-a', 'SKILL.md'), 'utf-8'), /# A v2/);
+    const receiptAfterUpdate = JSON.parse(await fs.readFile(receiptFile, 'utf-8'));
+    assert.notEqual(receiptAfterUpdate.stamp, receiptBefore.stamp, 'source change updates receipt stamp');
   });
 
   console.log(`\nAll ${passed} skills-extras tests passed.`);

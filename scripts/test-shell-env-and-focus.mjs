@@ -29,6 +29,8 @@ import {
   shellPathProbeCommand,
   spawnSpecForArgv,
   startShellPathSync,
+  SYNC_COMMAND_PATH_CACHE_MAX_SIZE,
+  syncCommandPathCache,
   waitForPendingProbeShutdowns,
   withLoginShellEnv,
   withLoopbackNoProxy,
@@ -859,6 +861,65 @@ process.exit(1);
       { shell: '/bin/bash' }
     );
     assert.equal(shellRun.stdout.trim(), 'real-mise-binary');
+
+    // Sync PATH lookup caching: hits cache by (command, PATH, platform, allowMiseWrapper),
+    // enforces max-size bound, and invalidates when commandPathCacheEpoch advances.
+    {
+      const cacheBinA = path.join(miseFixtureDir, 'cache-bin-a');
+      const cacheBinB = path.join(miseFixtureDir, 'cache-bin-b');
+      await mkdir(cacheBinA, { recursive: true });
+      await mkdir(cacheBinB, { recursive: true });
+      const cachedTool = path.join(cacheBinA, 'cached-sync-tool');
+      await writeFile(cachedTool, '#!/bin/sh\necho ok\n', 'utf8');
+      await chmod(cachedTool, 0o755);
+
+      syncCommandPathCache.clear();
+      const envA = { PATH: `${cacheBinA}:${cacheBinB}` };
+      assert.equal(
+        findExecutableInPathSync('cached-sync-tool', envA, 'linux', { allowMiseWrapper: true }),
+        cachedTool,
+        'initial sync lookup resolves executable'
+      );
+
+      // Remove binary from disk: cached lookup with identical key still returns cached path.
+      await rm(cachedTool, { force: true });
+      assert.equal(
+        findExecutableInPathSync('cached-sync-tool', envA, 'linux', { allowMiseWrapper: true }),
+        cachedTool,
+        'repeat lookup hits syncCommandPathCache without re-probing filesystem'
+      );
+
+      // Different allowMiseWrapper or PATH key bypasses the cached entry.
+      assert.equal(
+        findExecutableInPathSync('cached-sync-tool', envA, 'linux', { allowMiseWrapper: false }),
+        null,
+        'allowMiseWrapper is part of the sync PATH cache key'
+      );
+      assert.equal(
+        findExecutableInPathSync('cached-sync-tool', { PATH: cacheBinA }, 'linux', { allowMiseWrapper: true }),
+        null,
+        'env.PATH is part of the sync PATH cache key'
+      );
+
+      // Advancing commandPathCacheEpoch via resyncShellPath() invalidates cached sync lookups.
+      await resyncShellPath();
+      assert.equal(syncCommandPathCache.size, 0, 'resyncShellPath clears syncCommandPathCache');
+      assert.equal(
+        findExecutableInPathSync('cached-sync-tool', envA, 'linux', { allowMiseWrapper: true }),
+        null,
+        'post-resync lookup observes deleted binary'
+      );
+
+      // Bounded cache size never exceeds SYNC_COMMAND_PATH_CACHE_MAX_SIZE.
+      for (let i = 0; i < SYNC_COMMAND_PATH_CACHE_MAX_SIZE + 32; i += 1) {
+        findExecutableInPathSync(`nonexistent-bounded-cmd-${i}`, { PATH: cacheBinB }, 'linux');
+      }
+      assert.ok(
+        syncCommandPathCache.size <= SYNC_COMMAND_PATH_CACHE_MAX_SIZE,
+        `expected syncCommandPathCache size <= ${SYNC_COMMAND_PATH_CACHE_MAX_SIZE}, got ${syncCommandPathCache.size}`
+      );
+      syncCommandPathCache.clear();
+    }
   } finally {
     await rm(miseFixtureDir, { recursive: true, force: true });
   }

@@ -274,6 +274,22 @@ const tests = {
     assert.equal(parseTreePatches(raw + patch('one')).size, 0);
     assert.deepEqual([...parseTreePatches(raw + patch('one') + patch('two'), { cut: true }).keys()], ['one']);
   },
+  'handles many untracked files with bounded concurrent lstat in order': async () => {
+    const dir = makeRepo();
+    const turn = await begin(dir);
+    const total = 80;
+    for (let i = 0; i < total; i += 1) {
+      write(dir, `batch/file-${String(i).padStart(3, '0')}.txt`, `entry ${i}\n`);
+    }
+    fs.writeFileSync(path.join(dir, 'batch/too-big.dat'), Buffer.alloc(6 * 1024 * 1024));
+    fs.symlinkSync('file-000.txt', path.join(dir, 'batch/link.txt'));
+    const files = await summarizeChangedFiles(turn);
+    const expected = [
+      ...Array.from({ length: total }, (_, i) => `batch/file-${String(i).padStart(3, '0')}.txt added +1 -0`),
+      'batch/link.txt added +1 -0',
+    ];
+    assert.deepEqual(short(files), expected);
+  },
   'removes its temporary files': async () => {
     await until(() => {
       const mine = fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(`durango-turn-changes-${process.pid}-`));

@@ -13,6 +13,7 @@ try {
   const {
     BLOB_EXTERNALIZE_MIN_CHARS,
     clearThreadsStorage,
+    externalizeActivityHtmlBlobs,
     externalizeActivityHtmlBlobsSync,
     readAllThreads,
     readThreadBlob,
@@ -31,9 +32,11 @@ try {
     searchThreadBodies,
     searchThreadExcerpts,
     sweepUnreferencedFilesNow,
+    waitForPendingLiveBlobsForTests,
     writeThreadsPatch,
     writeThreadsPatchSync,
   } = await import('../src/main/thread-storage.js');
+  const { emitAgentEvent, setActivityBlobExternalizer } = await import('../src/main/events.js');
   const { readThreadForAgent } = await import('../src/main/thread-reader.js');
 
   const encode = (id) => Buffer.from(id).toString('base64url');
@@ -1089,6 +1092,46 @@ try {
     assert.match(localEvent.activity.visual.htmlBlob, /^[0-9a-f]{64}$/);
     assert.equal(await readThreadBlob(localEvent.activity.visual.htmlBlob), largeVisualHtml);
     assert.equal(await readThreadBlob('not-a-valid-hash'), null);
+
+    // Live delivery via events.js externalizes without synchronous disk I/O:
+    // immediately readable via readThreadBlob (in-memory read-through cache)
+    // and lands on disk asynchronously.
+    const liveDeliveryHtml = `<article><h2>Live Async</h2><p>${'L'.repeat(BLOB_EXTERNALIZE_MIN_CHARS + 768)}</p></article>`;
+    const deliveredToRenderer = [];
+    const fakeWebContents = {
+      isDestroyed: () => false,
+      send: (channel, payload) => deliveredToRenderer.push({ channel, payload }),
+    };
+    setActivityBlobExternalizer(externalizeActivityHtmlBlobs);
+    try {
+      emitAgentEvent(fakeWebContents, {
+        runId: 'run-live-async',
+        threadId: 'thread-live-async',
+        type: 'activity',
+        activity: {
+          key: 'visual:live-async',
+          type: 'tool',
+          kind: 'visual',
+          title: 'Live Async Chart',
+          status: 'done',
+          visual: { html: liveDeliveryHtml, title: 'Live Async Chart' },
+        },
+      });
+    } finally {
+      setActivityBlobExternalizer(null);
+    }
+    assert.equal(deliveredToRenderer.length, 1);
+    const liveDeliveredHash = deliveredToRenderer[0].payload.activity.visual.htmlBlob;
+    assert.equal(deliveredToRenderer[0].payload.activity.visual.html, undefined);
+    assert.match(liveDeliveredHash, /^[0-9a-f]{64}$/);
+    // Immediately readable before waiting for disk persistence.
+    assert.equal(await readThreadBlob(liveDeliveredHash), liveDeliveryHtml, 'live-externalized blob is immediately readable via read-through cache');
+    // Persists asynchronously to disk and remains readable after in-memory cache reset.
+    await waitForPendingLiveBlobsForTests();
+    const liveBlobDiskPath = path.join(getThreadsDirectoryPath(), 'blobs', `${liveDeliveredHash}.html`);
+    assert.equal(await fs.readFile(liveBlobDiskPath, 'utf8'), liveDeliveryHtml, 'live-externalized blob lands on disk asynchronously');
+    resetThreadStorageStateForTests();
+    assert.equal(await readThreadBlob(liveDeliveredHash), liveDeliveryHtml, 'persisted live blob reads back from disk after cache eviction');
 
     const blobThread1 = {
       ...first,
