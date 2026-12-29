@@ -5,6 +5,25 @@ description: Build, run and verify local Andromedus apps. Use when the user requ
 
 # Andromedus
 
+## Integrate an existing game
+
+Keep the engine, renderer, save format and build. Check the host's network and
+storage rules before adding dependencies. If CLI help lists inspect storage,
+run `andromedus inspect storage --json` at the game root. This source scan is
+read-only. Trace dynamic keys, wrappers and save conflicts manually. Do not
+print player data or migrate settings, credentials or an entire origin.
+
+Use the [game recipes](https://andromedus.dev/games) and, for native clients,
+the [project HTTP contract](https://andromedus.dev/openapi.json). Choose a
+private live document for editable fields, a revisioned mutation for an
+existing slot or private files for large replays. Use trusted server functions
+for valuable rewards. Keep high-frequency physics in the simulation.
+
+For an import, confirm the owner and source slot. Keep the original, refuse
+an occupied destination and check a read-back before switching. Test offline
+retry, two devices, another identity and an existing remote save. Report
+what actually ran, including any untested engine or sandbox.
+
 ## Start locally
 
 Inspect the repository and its AGENTS.md first. Use a trusted directory. Check
