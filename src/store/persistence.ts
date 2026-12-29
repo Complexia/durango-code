@@ -351,6 +351,11 @@ const withThreadsGrafted = async (
       return value === null ? null : parsed;
     }
     loadedThreadsFromStorage = stored.present;
+    // The first launch saves its empty thread list before any settings. If it
+    // ended in between, this is still a new install, not a returning user.
+    if (value === null && !stored.shells.length && !recovery.length && !getStorageHealth().settingsUnavailable) {
+      return null;
+    }
     const transcripts: Record<string, ThreadTranscript> = {};
     const records = new Map<string, ThreadRecord>();
     for (const record of stored.threads) {

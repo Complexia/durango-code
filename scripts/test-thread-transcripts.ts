@@ -493,6 +493,24 @@ assert.equal(disk.has('interrupted'), false);
   assert.ok(singleIpc, 'single-IPC hydrateStore returns hydrated state');
   assert.deepEqual(singleIpc.state.threads.map((t) => t.id), ['h1']);
   assert.ok('h1' in singleIpc.state.transcripts, 'open-pane transcript grafted from single IPC');
+
+  // A first launch that ended after saving its empty thread list but before
+  // any settings is still a new install (null), so onboarding shows. With
+  // threads on disk, only the settings were lost.
+  const withoutSettings = async (threads: Array<ReturnType<typeof thread>>, recovery: unknown = null) => {
+    orionBridge.hydrateStore = async () => ({
+      store: { ok: true, value: null },
+      shells: {
+        ok: true,
+        value: JSON.stringify({ version: 2, present: true, shells: threads.map(manifestShell), threads }),
+        recovery,
+      },
+    });
+    return (await orionStorage.getItem('orion-storage')) as { state: { threads: Array<{ id: string }> } } | null;
+  };
+  assert.equal(await withoutSettings([]), null, 'no settings and no threads is a new install');
+  assert.deepEqual((await withoutSettings([h1]))?.state.threads.map((t) => t.id), ['h1']);
+  assert.deepEqual((await withoutSettings([], [h1]))?.state.threads.map((t) => t.id), ['h1'], 'recovered threads are kept');
   orionBridge.loadStore = prevLoadStore;
   orionBridge.loadThreadShells = prevLoadShells;
   delete orionBridge.hydrateStore;
