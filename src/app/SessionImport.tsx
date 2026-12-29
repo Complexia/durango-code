@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Folder, Loader2, MoreHorizontal, RefreshCw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AgentModel } from '../agentCatalog';
-import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, OrionBrandIcon } from '../providerIcons';
+import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, GrokBrandIcon, OrionBrandIcon } from '../providerIcons';
 import {
   detectImportedSessionUpdate,
   distinctImportProjects,
@@ -33,6 +33,7 @@ const PROVIDER_LABELS: Record<ImportProviderId, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
   antigravity: 'Antigravity',
+  grok: 'Grok',
 };
 
 // Transcripts are read a few sessions per IPC round trip so no single
@@ -150,6 +151,7 @@ const toThread = (
 const ProviderBadgeIcon = ({ providerId }: { providerId: ImportProviderId }) => {
   if (providerId === 'claude') return <ClaudeBrandIcon size={12} />;
   if (providerId === 'codex') return <CodexBrandIcon size={12} />;
+  if (providerId === 'grok') return <GrokBrandIcon size={12} />;
   return <AntigravityBrandIcon size={12} />;
 };
 
@@ -231,7 +233,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
         });
       } else {
         toast('Everything is already imported', {
-          description: 'No new Claude Code, Codex, or Antigravity conversations were found.',
+          description: 'No new Claude Code, Codex, Grok, or Antigravity conversations were found.',
         });
       }
       setPhase({ kind: 'idle' });
@@ -268,7 +270,9 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
           providerId,
           filePath,
           sessionId,
-          ...(providerId === 'antigravity' ? { cwd, title, createdAt, updatedAt } : {}),
+          ...(providerId === 'antigravity' || providerId === 'grok'
+            ? { cwd, title, createdAt, updatedAt }
+            : {}),
         })),
       })
       .catch((error: unknown) => ({ ok: false as const, error: String(error) }));
@@ -478,7 +482,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
                 providerId: session.providerId,
                 filePath: session.filePath,
                 sessionId: session.sessionId,
-                ...(session.providerId === 'antigravity'
+                ...(session.providerId === 'antigravity' || session.providerId === 'grok'
                   ? {
                       cwd: session.cwd,
                       title: session.title,
@@ -708,13 +712,16 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
           <span className="session-import-logo antigravity">
             <AntigravityBrandIcon size={13} />
           </span>
+          <span className="session-import-logo grok">
+            <GrokBrandIcon size={13} />
+          </span>
           <MoreHorizontal size={14} className="session-import-dots" />
           <span className="session-import-logo orion">
             <OrionBrandIcon size={18} />
           </span>
         </span>
         <span className="session-import-copy">
-          <span className="session-import-title">Import Claude Code, Codex &amp; Antigravity conversations</span>
+          <span className="session-import-title">Import Claude Code, Codex, Grok &amp; Antigravity conversations</span>
           <span className="session-import-subtitle">
             {busy && <Loader2 size={12} className="animate-spin" />}
             {phase.kind === 'done' && <Check size={12} />}

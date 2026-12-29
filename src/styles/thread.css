@@ -1343,6 +1343,12 @@
   box-shadow: -3px 0 0 var(--bg-base);
 }
 
+.session-import-logo.grok {
+  color: var(--text-primary);
+  margin-left: -12px;
+  box-shadow: -3px 0 0 var(--bg-base);
+}
+
 .session-import-dots {
   color: var(--text-muted);
 }

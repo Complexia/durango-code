@@ -12,7 +12,7 @@ assert.equal(grokSessionModeForAccessMode('read-only'), 'default');
 assert.equal(grokSessionModeForAccessMode('workspace-write'), 'default');
 assert.equal(grokSessionModeForAccessMode('full-access'), null);
 assert.equal(grokPermissionModeForAccessMode('read-only'), 'default');
-assert.equal(grokPermissionModeForAccessMode('workspace-write'), 'acceptEdits');
+assert.equal(grokPermissionModeForAccessMode('workspace-write'), 'default');
 assert.equal(grokPermissionModeForAccessMode('full-access'), null);
 
 const {
@@ -168,7 +168,7 @@ assert.deepEqual(grokCommand('read-only').slice(0, 4), [
 assert.deepEqual(grokCommand('workspace-write').slice(0, 4), [
   'grok',
   '--permission-mode',
-  'acceptEdits',
+  'default',
   'agent',
 ]);
 assert.deepEqual(grokCommand('full-access').slice(0, 3), ['grok', '--always-approve', 'agent']);

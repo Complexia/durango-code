@@ -65,11 +65,11 @@ type ProviderUpdateProgress = {
   updatedAt: string;
 };
 
-/** A Claude Code, Codex, or Antigravity session found locally that Orion can import. */
+/** A Claude Code, Codex, Antigravity, or Grok session found locally that Orion can import. */
 export type ImportableSessionSummary = {
   /** Hosted text snapshots require a separate user-initiated Chrome read. */
   source?: 'chatgpt';
-  providerId: 'claude' | 'codex' | 'antigravity';
+  providerId: 'claude' | 'codex' | 'antigravity' | 'grok';
   sessionId: string;
   filePath: string;
   cwd: string;
@@ -86,7 +86,7 @@ export type ImportableSessionSummary = {
 
 export type ImportedSessionTranscript = {
   source?: 'chatgpt';
-  providerId: 'claude' | 'codex' | 'antigravity';
+  providerId: 'claude' | 'codex' | 'antigravity' | 'grok';
   sessionId: string;
   cwd: string;
   title: string;
@@ -102,7 +102,7 @@ export type ImportedSessionTranscript = {
 };
 
 export type SessionImportWarning = {
-  providerId: 'claude' | 'codex' | 'antigravity';
+  providerId: 'claude' | 'codex' | 'antigravity' | 'grok';
   code: 'not-signed-in' | 'timeout' | 'truncated' | 'error';
   message: string;
 };

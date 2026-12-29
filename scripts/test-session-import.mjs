@@ -13,6 +13,9 @@ import { importedSessionBinding } from '../src/app/promptContext.tsx';
 
 import {
   listAntigravityAcpSessions,
+  parseGrokChatHistoryJsonl,
+  parseGrokExportMarkdown,
+  parseGrokUpdatesJsonl,
   readImportableSessions,
   scanImportableSessions,
 } from '../src/main/session-import.js';
@@ -35,11 +38,13 @@ const originalProviderEnv = {
   CODEX_HOME: process.env.CODEX_HOME,
   CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
   ANTIGRAVITY_CLI_HOME: process.env.ANTIGRAVITY_CLI_HOME,
+  GROK_HOME: process.env.GROK_HOME,
 };
 // Keep the default-root fixtures independent of the developer's environment.
 delete process.env.CODEX_HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
 delete process.env.ANTIGRAVITY_CLI_HOME;
+delete process.env.GROK_HOME;
 try {
   const project = path.join(home, 'work', 'my-app');
   await fs.mkdir(project, { recursive: true });
@@ -1433,6 +1438,165 @@ try {
   const localBinding = importedSessionBinding(customTranscripts.find((t) => t.providerId === 'codex'));
   assert.equal(localBinding.agentSessionIds.codex, codexId);
   assert.equal(localBinding.pendingResumeContext, undefined);
+
+  // --- Grok session import (Grok 2.0 agent-host + legacy updates.jsonl & chat_history.jsonl) ---
+  const grokHome = path.join(home, 'grok-import-home');
+  const grokAhId = '22222222-2222-4222-8222-222222222222';
+  const grokAhEmptyId = '22222222-2222-4222-8222-222222222223';
+  const grokAhArchivedId = '22222222-2222-4222-8222-222222222224';
+  const grokLegacyUpdatesId = '33333333-3333-4333-8333-333333333333';
+  const grokLegacyHistoryId = '44444444-4444-4444-8444-444444444444';
+
+  const ahDir = path.join(grokHome, 'agent-host', 'sessions', grokAhId);
+  await fs.mkdir(ahDir, { recursive: true });
+  await fs.writeFile(
+    path.join(ahDir, 'meta.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      sessionId: grokAhId,
+      title: 'Fix greeting in app.js',
+      createdAtMs: Date.parse('2026-12-23T05:09:00Z'),
+      updatedAtMs: Date.parse('2026-12-23T05:10:00Z'),
+      isArchived: false,
+      workspacePaths: [project],
+    })
+  );
+  await fs.writeFile(
+    path.join(ahDir, 'usage.json'),
+    JSON.stringify({
+      sessionId: grokAhId,
+      updatedAt: '2026-12-23T05:10:07Z',
+      session: { primaryModelId: 'grok-4.7' },
+      turns: [{ turnNumber: 1, endedAt: '2026-12-23T05:10:07Z' }],
+    })
+  );
+
+  // Empty probe session (no title, no turns) and archived session must be skipped.
+  await fs.mkdir(path.join(grokHome, 'agent-host', 'sessions', grokAhEmptyId), { recursive: true });
+  await fs.writeFile(
+    path.join(grokHome, 'agent-host', 'sessions', grokAhEmptyId, 'meta.json'),
+    JSON.stringify({ sessionId: grokAhEmptyId, createdAtMs: Date.parse('2026-12-23T05:11:00Z'), isArchived: false, workspacePaths: [project] })
+  );
+  await fs.mkdir(path.join(grokHome, 'agent-host', 'sessions', grokAhArchivedId), { recursive: true });
+  await fs.writeFile(
+    path.join(grokHome, 'agent-host', 'sessions', grokAhArchivedId, 'meta.json'),
+    JSON.stringify({ sessionId: grokAhArchivedId, title: 'Archived', createdAtMs: Date.parse('2026-12-23T05:12:00Z'), isArchived: true, workspacePaths: [project] })
+  );
+
+  // Legacy updates.jsonl session
+  const legacyUpdDir = path.join(grokHome, 'sessions', encodeURIComponent(project), grokLegacyUpdatesId);
+  await fs.mkdir(legacyUpdDir, { recursive: true });
+  await fs.writeFile(
+    path.join(legacyUpdDir, 'summary.json'),
+    JSON.stringify({
+      info: { id: grokLegacyUpdatesId, cwd: project },
+      generated_title: 'Legacy updates session',
+      created_at: '2026-11-01T07:00:00Z',
+      updated_at: '2026-11-01T07:05:00Z',
+      current_model_id: 'grok-4.6',
+      num_messages: 2,
+    })
+  );
+  await fs.writeFile(
+    path.join(legacyUpdDir, 'updates.jsonl'),
+    [
+      JSON.stringify({ params: { update: { sessionUpdate: 'user_message_chunk', content: { text: 'Inspect README' } } } }),
+      JSON.stringify({ params: { update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', kind: 'read', rawInput: { file_path: 'README.md' }, status: 'completed' } } }),
+      JSON.stringify({ params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Checked README.' } } } }),
+    ].join('\n') + '\n'
+  );
+
+  // Legacy chat_history.jsonl session
+  const legacyHistDir = path.join(grokHome, 'sessions', encodeURIComponent(project), grokLegacyHistoryId);
+  await fs.mkdir(legacyHistDir, { recursive: true });
+  await fs.writeFile(
+    path.join(legacyHistDir, 'chat_history.jsonl'),
+    [
+      JSON.stringify({ type: 'system', content: 'System prompt' }),
+      JSON.stringify({ type: 'user', content: [{ type: 'text', text: '<system-reminder>skip</system-reminder>' }, { type: 'text', text: 'Summarize changes' }] }),
+      JSON.stringify({ type: 'assistant', content: 'All changes summarized.' }),
+    ].join('\n') + '\n'
+  );
+
+  const grokScan = await scanImportableSessions({
+    home,
+    env: { GROK_HOME: grokHome },
+    includeAntigravity: false,
+    excludeSessionIds: [`grok:${grokLegacyHistoryId}`],
+  });
+  const scannedGrok = grokScan.sessions.filter((s) => s.providerId === 'grok');
+  assert.deepEqual(
+    scannedGrok.map((s) => s.sessionId),
+    [grokAhId, grokLegacyUpdatesId],
+    'Grok scan should list agent-host + legacy sessions, skipping empty, archived, and excluded ids'
+  );
+  assert.equal(scannedGrok[0].turnCount, 1);
+
+  const grokRead = await readImportableSessions({
+    home,
+    env: { GROK_HOME: grokHome },
+    sessions: scannedGrok,
+    exportGrokSession: async (id) => {
+      assert.equal(id, grokAhId);
+      return [
+        '## User',
+        '',
+        'Change Hello to Welcome in app.js',
+        '',
+        '## Assistant',
+        '',
+        'Updating app.js now.',
+        '',
+        '## Tools',
+        '',
+        '- Edit: /tmp/app.js',
+        '- Execute: git status (Check status)',
+        '',
+        '## Assistant',
+        '',
+        'Done!',
+      ].join('\n');
+    },
+  });
+  assert.equal(grokRead.length, 2);
+  assert.equal(grokRead[0]?.providerId, 'grok');
+  assert.equal(grokRead[0]?.model, 'grok-4.7');
+  assert.equal(grokRead[0]?.title, 'Fix greeting in app.js');
+  assert.equal(grokRead[0]?.messages.length, 2);
+  assert.equal(grokRead[0]?.messages[0]?.role, 'user');
+  assert.match(grokRead[0]?.messages[1]?.content ?? '', /Updating app\.js now\.\n\nDone!/);
+  assert.equal(grokRead[0]?.messages[1]?.activities?.length, 2);
+  assert.equal(grokRead[0]?.messages[1]?.activities?.[1]?.type, 'command');
+
+  assert.equal(grokRead[1]?.providerId, 'grok');
+  assert.equal(grokRead[1]?.model, 'grok-4.6');
+  assert.equal(grokRead[1]?.messages.length, 2);
+  assert.equal(grokRead[1]?.messages[1]?.activities?.length, 1);
+
+  // Direct parser unit assertions
+  const parsedHist = parseGrokChatHistoryJsonl(
+    await fs.readFile(path.join(legacyHistDir, 'chat_history.jsonl'), 'utf8')
+  );
+  assert.deepEqual(
+    parsedHist.map((m) => [m.role, m.content]),
+    [['user', 'Summarize changes'], ['agent', 'All changes summarized.']]
+  );
+  assert.equal(parseGrokExportMarkdown('no headings here').length, 0);
+  assert.equal(parseGrokUpdatesJsonl('').length, 0);
+
+  // Symlink escape under Grok root must be rejected.
+  const outsideGrok = path.join(home, 'outside-secret.json');
+  await fs.writeFile(outsideGrok, JSON.stringify({ sessionId: 'escape', workspacePaths: [project] }));
+  const escapeDir = path.join(grokHome, 'agent-host', 'sessions', 'escape');
+  await fs.mkdir(escapeDir, { recursive: true });
+  await fs.symlink(outsideGrok, path.join(escapeDir, 'meta.json'));
+  const [escapeResult] = await readImportableSessions({
+    home,
+    env: { GROK_HOME: grokHome },
+    sessions: [{ providerId: 'grok', sessionId: 'escape', filePath: path.join(escapeDir, 'meta.json') }],
+    exportGrokSession: async () => '## User\n\nHi\n\n## Assistant\n\nOk',
+  });
+  assert.equal(escapeResult, null, 'Grok import must reject symlink escapes outside GROK_HOME');
 } finally {
   for (const [key, value] of Object.entries(originalProviderEnv)) {
     if (value === undefined) delete process.env[key];

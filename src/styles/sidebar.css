@@ -813,6 +813,10 @@
   color: var(--usage-antigravity, #4285f4);
 }
 
+.thread-import-badge.grok {
+  color: var(--text-primary);
+}
+
 .thread-import-badge svg {
   display: block;
 }

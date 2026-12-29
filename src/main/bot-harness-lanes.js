@@ -43,6 +43,8 @@ import { closeAntigravitySession } from './antigravity-protocol.js';
 import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError, isAntigravityUnknownModelError } from './antigravity-driver.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
 import { getAntigravityClientVersion } from './antigravity-models-probe.js';
+import { grokPermissionModeForAccessMode, grokSessionModeForAccessMode } from './grok-access-mode.js';
+import { createWorkspaceBoundary } from './workspace-boundary.js';
 import { validateAntigravityAgent } from './command-for-model.js';
 
 // Bot replies on this machine's other harnesses: Codex (GPT), Antigravity
@@ -738,6 +740,8 @@ export const createAcpBotHarness = ({
           ? configuredAgyOptions.antigravityAgent
           : '';
     const checkedAgent = validateAntigravityAgent(rawAgent);
+    const grokPermissionMode =
+      provider === 'grok' ? grokPermissionModeForAccessMode(effectiveMode) : null;
     const argv =
       provider === 'antigravity'
         ? [
@@ -750,13 +754,21 @@ export const createAcpBotHarness = ({
           ]
         : [
             'grok',
-            ...(effectiveMode === 'full-access' ? ['--always-approve'] : []),
+            ...(grokPermissionMode
+              ? ['--permission-mode', grokPermissionMode]
+              : ['--always-approve']),
             'agent',
             '-m',
             model.slug,
             ...(effort ? ['--reasoning-effort', effort] : []),
             'stdio',
           ];
+    const allowedWorkspaceBoundaries = [
+      cwd,
+      ...(Array.isArray(projects) ? projects.filter((dir) => typeof dir === 'string' && dir) : []),
+    ].map((root) => createWorkspaceBoundary(root).isInsideWorkspace);
+    const isInsideAllowedWorkspace = (candidate) =>
+      allowedWorkspaceBoundaries.some((check) => check(candidate));
     const openOnce = async () => {
     const child = spawnProcess(argv, { cwd });
     let emitEvent = typeof onEvent === 'function' ? onEvent : () => {};
@@ -769,6 +781,32 @@ export const createAcpBotHarness = ({
     let usage = null;
     let contextTokens = 0;
     const tools = new Set();
+    const knownToolCalls = new Map();
+    const grokMutationTargets = (toolCall, known) => {
+      const targets = [];
+      const record = toolCall?.rawInput;
+      if (record && typeof record === 'object') {
+        for (const key of ['file_path', 'path', 'old_path', 'new_path', 'source', 'destination', 'target_path', 'target']) {
+          if (typeof record[key] === 'string' && record[key]) targets.push(record[key]);
+        }
+      }
+      for (const location of Array.isArray(toolCall?.locations) ? toolCall.locations : []) {
+        if (typeof location?.path === 'string' && location.path) targets.push(location.path);
+      }
+      if (!targets.length && typeof known?.filePath === 'string' && known.filePath) {
+        targets.push(known.filePath);
+      }
+      return targets;
+    };
+    const isBotToolsMcpCall = (toolCall, known) => {
+      const metaName = toolCall?._meta?.['x.ai/tool']?.name;
+      const candidates = [toolCall?.rawInput?.tool_name, known?.rawInputToolName, metaName];
+      return candidates.some(
+        (name) =>
+          typeof name === 'string' &&
+          (name.startsWith(`${BOT_TOOLS_SERVER}__`) || name.startsWith(`mcp__${BOT_TOOLS_SERVER}__`))
+      );
+    };
     const peer = createJsonRpcPeer(child, {
       onRequest: (message) => {
         inactivityTouch();
@@ -779,15 +817,55 @@ export const createAcpBotHarness = ({
           // `interaction_` call, its options are answers): nobody is there
           // during a bot reply, so it's cancelled, never answered for them.
           if (toolCallId.startsWith('interaction_')) return { outcome: { outcome: 'cancelled' } };
-          const toolKind = str(toolCall.kind).toLowerCase();
+          const known = toolCallId ? knownToolCalls.get(toolCallId) : null;
+          const meta = toolCall?._meta?.['x.ai/tool'] ?? null;
+          const toolKind = str(toolCall.kind || meta?.kind || known?.kind).toLowerCase();
+          const rawOptions = Array.isArray(message.params?.options) ? message.params.options : [];
+          if (provider === 'grok') {
+            const readOnly =
+              meta?.read_only === true ||
+              toolKind === 'read' ||
+              toolKind === 'search' ||
+              toolKind === 'fetch';
+            const isBotTool = isBotToolsMcpCall(toolCall, known);
+            let allow;
+            if (isBotTool || effectiveMode === 'full-access') {
+              allow = true;
+            } else if (effectiveMode === 'read-only') {
+              allow = readOnly;
+            } else if (readOnly) {
+              allow = true;
+            } else if (toolKind === 'execute' || toolKind === 'delete') {
+              allow = false;
+            } else {
+              const targets = grokMutationTargets(toolCall, known);
+              allow = targets.length > 0 && targets.every(isInsideAllowedWorkspace);
+            }
+            const pathGated = allow && effectiveMode === 'workspace-write' && !readOnly && !isBotTool;
+            const filteredOptions = rawOptions.filter(
+              (option) =>
+                !pathGated ||
+                (option?.kind !== 'allow_always' &&
+                  !/always/i.test(`${option?.optionId ?? ''} ${option?.name ?? ''}`))
+            );
+            const pick = (kinds, pattern) =>
+              kinds.map((wanted) => filteredOptions.find((option) => option?.kind === wanted)).find(Boolean) ??
+              filteredOptions.find((option) => pattern.test(`${option?.optionId ?? ''} ${option?.name ?? ''}`));
+            const chosen = allow
+              ? pick(pathGated ? ['allow_once'] : ['allow_once', 'allow_always'], /allow|approve|yes/i) ??
+                (pathGated ? undefined : filteredOptions[0])
+              : pick(['reject_once', 'reject_always'], /reject|deny|no/i);
+            return chosen
+              ? { outcome: { outcome: 'selected', optionId: chosen.optionId } }
+              : { outcome: { outcome: 'cancelled' } };
+          }
           if (effectiveMode === 'read-only') {
             // Supervised or external-agent turns never auto-approve mutating/shell calls.
             if (toolKind !== 'read') return { outcome: { outcome: 'cancelled' } };
           } else if (effectiveMode === 'workspace-write') {
             if (toolKind === 'execute' || toolKind === 'delete') return { outcome: { outcome: 'cancelled' } };
           }
-          const options = Array.isArray(message.params?.options) ? message.params.options : [];
-          const chosen = options.find((option) => option?.kind === 'allow_once') ?? options.find((option) => option?.kind === 'allow_always');
+          const chosen = rawOptions.find((option) => option?.kind === 'allow_once') ?? rawOptions.find((option) => option?.kind === 'allow_always');
           return chosen ? { outcome: { outcome: 'selected', optionId: chosen.optionId } } : { outcome: { outcome: 'cancelled' } };
         }
         return undefined;
@@ -810,6 +888,17 @@ export const createAcpBotHarness = ({
         if (kind === 'tool_call' || kind === 'tool_call_update') {
           const id = str(update.toolCallId);
           if (!id) return;
+          const prev = knownToolCalls.get(id) ?? {};
+          const rawInput = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : null;
+          const filePath = rawInput?.file_path ?? rawInput?.path ?? prev.filePath;
+          const rawInputToolName =
+            typeof rawInput?.tool_name === 'string' ? rawInput.tool_name : prev.rawInputToolName;
+          const nextKind = update.kind ?? update._meta?.['x.ai/tool']?.kind ?? prev.kind;
+          knownToolCalls.set(id, {
+            ...(typeof filePath === 'string' ? { filePath } : {}),
+            ...(typeof rawInputToolName === 'string' ? { rawInputToolName } : {}),
+            ...(typeof nextKind === 'string' ? { kind: nextKind } : {}),
+          });
           if (!tools.has(id) && update.status !== 'completed' && update.status !== 'failed') {
             tools.add(id);
             turnTools += 1;
@@ -937,6 +1026,13 @@ export const createAcpBotHarness = ({
             : null;
       if (wantedMode) {
         await peer.request('session/set_mode', { sessionId, modeId: wantedMode }, handshake).catch(() => {});
+        opening.check();
+      }
+    }
+    if (provider === 'grok') {
+      const grokSessionMode = grokSessionModeForAccessMode(effectiveMode);
+      if (grokSessionMode) {
+        await peer.request('session/set_mode', { sessionId, modeId: grokSessionMode }, handshake).catch(() => {});
         opening.check();
       }
     }

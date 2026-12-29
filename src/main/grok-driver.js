@@ -644,7 +644,7 @@ export const createGrokAcpDriver = ({
     const targets = [];
     const record = toolCall.rawInput;
     if (record && typeof record === 'object') {
-      for (const key of ['file_path', 'path', 'old_path', 'new_path', 'source', 'destination']) {
+      for (const key of ['file_path', 'path', 'old_path', 'new_path', 'source', 'destination', 'target_path', 'target']) {
         if (typeof record[key] === 'string' && record[key]) targets.push(record[key]);
       }
     }

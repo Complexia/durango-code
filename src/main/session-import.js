@@ -17,16 +17,21 @@ import {
   isSafeAntigravitySessionId,
 } from './antigravity-session-files.js';
 import { killAgentChild } from './run-registry.js';
+import { execResolvedCli } from './provider-cli.js';
 import { resolveCommandPath, trackActiveProbeChild } from './shell-env.js';
 import {
   activityFromCandidate,
   clampToolText,
   codexPlanActivity,
+  countDiffLines,
   formatToolInput,
   formatToolOutput,
+  normalizePlanStepStatus,
   stringifySummary,
+  summarizePlanProgress,
   summarizeToolInput,
 } from './stream-adapters.js';
+import { grokToolKindForName, grokToolLabel } from './grok-driver.js';
 
 // Imports conversations the user had directly in Claude Code, Codex, or
 // Antigravity into Orion threads. The thread keeps the provider's session id,
@@ -46,6 +51,8 @@ const TITLE_MAX_CHARS = 80;
 const IMPORT_TOOL_TEXT_LIMIT = 1500;
 const ANTIGRAVITY_LIST_TIMEOUT_MS = 10_000;
 const ANTIGRAVITY_LIST_MAX_PAGES = 20;
+const GROK_EXPORT_TIMEOUT_MS = 10_000;
+const GROK_EXPORT_MAX_BUFFER = 8 * 1024 * 1024;
 
 const claudeProjectsRoot = (home) =>
   path.join(path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')), 'projects');
@@ -57,6 +64,17 @@ const antigravityHome = (home) =>
 const antigravityBrainRoot = (home) => path.join(antigravityHome(home), 'brain');
 const antigravityTranscriptPath = (home, sessionId) =>
   path.join(antigravityBrainRoot(home), sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+const grokHome = (home, env = process.env) =>
+  path.resolve(env.GROK_HOME || path.join(home, '.grok'));
+const grokAgentHostSessionsRoot = (home, env = process.env) =>
+  path.join(grokHome(home, env), 'agent-host', 'sessions');
+const grokLegacySessionsRoot = (home, env = process.env) =>
+  path.join(grokHome(home, env), 'sessions');
+const isSafeGrokSessionId = (value) =>
+  typeof value === 'string' &&
+  /^[a-zA-Z0-9._-]{1,128}$/.test(value) &&
+  value !== '.' &&
+  value !== '..';
 
 const parseJsonLines = (text) => {
   const values = [];
@@ -1724,11 +1742,746 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
  * Sessions whose id is in excludeSessionIds (already linked to an Orion thread)
  * are skipped, as are sessions whose working directory no longer exists.
  */
+// ---------------------------------------------------------------------------
+// Grok (Grok 2.0 `agent-host/sessions/<id>/` and legacy `sessions/<cwd>/<id>/`)
+// ---------------------------------------------------------------------------
+
+const isoFromMsOrString = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return new Date(value).toISOString();
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  return '';
+};
+
+const grokExportToolActivity = (line, index) => {
+  const match = /^([A-Za-z][A-Za-z0-9 _-]{0,32}):\s*([\s\S]*)$/.exec(line.trim());
+  const rawLabel = match ? match[1].trim() : 'Tool';
+  const detail = match ? match[2].trim() : line.trim();
+  const lower = rawLabel.toLowerCase();
+  const kind =
+    lower === 'execute' || lower === 'command' || lower === 'shell' || lower === 'bash'
+      ? 'execute'
+      : lower === 'edit' || lower === 'write' || lower === 'delete'
+        ? 'edit'
+        : lower === 'read' || lower === 'list' || lower === 'grep' || lower === 'glob'
+          ? 'read'
+          : lower.includes('search')
+            ? 'search'
+            : lower.includes('fetch')
+              ? 'fetch'
+              : lower === 'task' || lower === 'subagent'
+                ? 'task'
+                : 'tool';
+  const titleLabel = kind === 'execute' ? 'Command' : rawLabel;
+  return {
+    key: `grok-export-tool-${index}`,
+    type: kind === 'execute' ? 'command' : 'tool',
+    kind,
+    title: detail ? `${titleLabel} - ${stringifySummary(detail, 80)}` : titleLabel,
+    ...(detail ? { detail: clampToolText(detail, IMPORT_TOOL_TEXT_LIMIT) } : {}),
+    status: 'done',
+  };
+};
+
+/**
+ * Parse `grok export <sessionId>` Markdown (`## User`, `## Assistant`,
+ * `## Tools`, optional `## Thinking`) into Orion transcript messages.
+ */
+export const parseGrokExportMarkdown = (markdown, { createdAt = '', updatedAt = '' } = {}) => {
+  if (typeof markdown !== 'string' || !markdown.trim()) return [];
+  const sections = [];
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  let current = null;
+  for (const line of lines) {
+    const heading = /^##\s+(User|Assistant|Tools|Thinking|Reasoning)\s*$/i.exec(line);
+    if (heading) {
+      if (current) sections.push(current);
+      current = { kind: heading[1].toLowerCase(), lines: [] };
+      continue;
+    }
+    if (current) current.lines.push(line);
+  }
+  if (current) sections.push(current);
+
+  const fallbackTs = createdAt || updatedAt || new Date().toISOString();
+  const messages = [];
+  let activeAgent = null;
+  let toolCounter = 0;
+
+  const ensureAgent = () => {
+    if (!activeAgent) {
+      activeAgent = {
+        id: crypto.randomUUID(),
+        role: 'agent',
+        kind: 'agent-run',
+        status: 'done',
+        content: '',
+        activities: [],
+        ts: updatedAt || fallbackTs,
+      };
+      messages.push(activeAgent);
+    }
+    return activeAgent;
+  };
+
+  for (const section of sections) {
+    const body = section.lines.join('\n').trim();
+    if (!body) continue;
+    if (section.kind === 'user') {
+      const cleaned = stripPromptSuggestionInstruction(body).trim();
+      if (!cleaned) continue;
+      activeAgent = null;
+      messages.push({
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: cleaned,
+        ts: fallbackTs,
+      });
+    } else if (section.kind === 'assistant') {
+      const cleaned = stripPromptSuggestions(body).trim();
+      if (!cleaned) continue;
+      const agent = ensureAgent();
+      agent.content = agent.content ? `${agent.content}\n\n${cleaned}` : cleaned;
+    } else if (section.kind === 'thinking' || section.kind === 'reasoning') {
+      const agent = ensureAgent();
+      agent.activities.push({
+        key: `grok-export-reasoning-${toolCounter++}`,
+        type: 'reasoning',
+        title: 'Reasoning',
+        detail: clampToolText(body, IMPORT_TOOL_TEXT_LIMIT),
+        status: 'done',
+      });
+    } else if (section.kind === 'tools') {
+      const agent = ensureAgent();
+      const bullets = [];
+      for (const rawLine of section.lines) {
+        if (/^-\s+/.test(rawLine)) {
+          bullets.push(rawLine.replace(/^-\s+/, ''));
+        } else if (bullets.length > 0 && rawLine.trim()) {
+          bullets[bullets.length - 1] += `\n${rawLine}`;
+        }
+      }
+      for (const bullet of bullets) {
+        if (!bullet.trim()) continue;
+        agent.activities.push(grokExportToolActivity(bullet, toolCounter++));
+      }
+    }
+  }
+
+  const pruned = messages
+    .map((msg) => {
+      if (msg.role === 'agent' && msg.activities?.length === 0) {
+        const { activities: _empty, ...rest } = msg;
+        return rest;
+      }
+      return msg;
+    })
+    .filter((msg) => msg.role === 'user' || Boolean(msg.content) || Boolean(msg.activities?.length));
+
+  return pruned.some((msg) => msg.role === 'user') ? pruned : [];
+};
+
+/**
+ * Parse legacy Grok `updates.jsonl` (ACP `session/update` records) into Orion
+ * transcript messages with normalized tool calls, diffs, reasoning, and plans.
+ */
+export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' } = {}) => {
+  const records = parseJsonLines(content);
+  const messages = [];
+  let activeAgent = null;
+  let activeToolMap = new Map();
+  let pendingBreak = false;
+  let lastReasoning = '';
+  let reasoningIndex = 0;
+
+  const flushReasoning = () => {
+    const trimmed = lastReasoning.trim();
+    lastReasoning = '';
+    if (!trimmed || !activeAgent) return;
+    activeAgent.activities.push({
+      key: `grok-reasoning-${reasoningIndex++}`,
+      type: 'reasoning',
+      title: 'Reasoning',
+      detail: clampToolText(trimmed, IMPORT_TOOL_TEXT_LIMIT),
+      status: 'done',
+    });
+  };
+
+  const ensureAgent = (ts) => {
+    if (!activeAgent) {
+      activeAgent = {
+        id: crypto.randomUUID(),
+        role: 'agent',
+        kind: 'agent-run',
+        status: 'done',
+        content: '',
+        activities: [],
+        ts,
+      };
+      activeToolMap = new Map();
+      pendingBreak = false;
+      messages.push(activeAgent);
+    }
+    return activeAgent;
+  };
+
+  const tsForRecord = (record) =>
+    isoFromMsOrString(record?._meta?.agentTimestampMs) ||
+    (typeof record?.timestamp === 'number' && Number.isFinite(record.timestamp)
+      ? new Date(record.timestamp < 1e12 ? record.timestamp * 1000 : record.timestamp).toISOString()
+      : '') ||
+    updatedAt ||
+    createdAt ||
+    new Date().toISOString();
+
+  for (const record of records) {
+    const update = record?.params?.update;
+    if (!update || typeof update !== 'object') continue;
+    const kind = update.sessionUpdate;
+    const ts = tsForRecord(record);
+
+    if (kind === 'user_message_chunk') {
+      const text = typeof update.content?.text === 'string' ? update.content.text : '';
+      const cleaned = stripPromptSuggestionInstruction(text).trim();
+      if (!cleaned) continue;
+      if (messages.at(-1)?.role === 'user' && !activeAgent) {
+        messages.at(-1).content += text;
+      } else {
+        flushReasoning();
+        activeAgent = null;
+        messages.push({ id: crypto.randomUUID(), role: 'user', content: cleaned, ts });
+      }
+      continue;
+    }
+
+    if (kind === 'agent_thought_chunk') {
+      const text = typeof update.content?.text === 'string' ? update.content.text : '';
+      if (text) {
+        ensureAgent(ts);
+        lastReasoning += text;
+      }
+      continue;
+    }
+
+    if (kind === 'agent_message_chunk') {
+      const text = typeof update.content?.text === 'string' ? update.content.text : '';
+      if (!text) continue;
+      const agent = ensureAgent(ts);
+      flushReasoning();
+      const prefix = pendingBreak && agent.content ? '\n\n' : '';
+      pendingBreak = false;
+      agent.content += `${prefix}${text}`;
+      continue;
+    }
+
+    if (kind === 'plan') {
+      const agent = ensureAgent(ts);
+      flushReasoning();
+      const list = Array.isArray(update.entries) ? update.entries : [];
+      const plan = list.map((entry) => ({
+        content: String(entry?.content ?? ''),
+        status: normalizePlanStepStatus(entry?.status),
+      }));
+      const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+      const activity = {
+        key: 'plan',
+        type: 'plan',
+        kind: 'plan',
+        title: `Tasks (${summaryText})`,
+        status: allSettled ? (failed > 0 ? 'error' : 'done') : 'done',
+        plan,
+      };
+      const existingIdx = agent.activities.findIndex((a) => a.key === 'plan');
+      if (existingIdx >= 0) agent.activities[existingIdx] = activity;
+      else agent.activities.push(activity);
+      continue;
+    }
+
+    if (kind !== 'tool_call' && kind !== 'tool_call_update') continue;
+    const id = update.toolCallId;
+    if (typeof id !== 'string' || !id) continue;
+    const agent = ensureAgent(ts);
+    flushReasoning();
+    if (agent.content) pendingBreak = true;
+
+    let state = activeToolMap.get(id);
+    if (!state) {
+      state = { status: 'done' };
+      activeToolMap.set(id, state);
+    }
+    const meta = update._meta?.['x.ai/tool'] ?? null;
+    if (typeof meta?.name === 'string') state.toolName = meta.name;
+    const toolKind = update.kind ?? meta?.kind ?? state.kind ?? grokToolKindForName(state.toolName);
+    if (toolKind) state.kind = toolKind === 'write' ? 'edit' : toolKind;
+    if (typeof update.title === 'string' && update.title) state.grokTitle = update.title;
+    if (update.rawInput && typeof update.rawInput === 'object') {
+      state.input = clampToolText(formatToolInput(update.rawInput), IMPORT_TOOL_TEXT_LIMIT);
+      if (typeof update.rawInput.command === 'string') state.command = update.rawInput.command;
+      const fp = update.rawInput.file_path ?? update.rawInput.path;
+      if (typeof fp === 'string') state.filePath = fp;
+      if (typeof update.rawInput.query === 'string') state.query = update.rawInput.query;
+      if (typeof update.rawInput.url === 'string') state.query = update.rawInput.url;
+    }
+    if (Array.isArray(update.content)) {
+      for (const entry of update.content) {
+        if (entry?.type === 'diff' && typeof entry.path === 'string') {
+          state.filePath = entry.path;
+          state.diff = {
+            path: entry.path,
+            additions: countDiffLines(entry.newText),
+            deletions: countDiffLines(entry.oldText),
+          };
+        }
+        if (entry?.type === 'content' && typeof entry.content?.text === 'string' && entry.content.text) {
+          state.output = entry.content.text;
+        }
+      }
+    }
+    if (update.rawOutput && typeof update.rawOutput === 'object') {
+      if (typeof update.rawOutput.exit_code === 'number') state.exitCode = update.rawOutput.exit_code;
+      if (!state.output && typeof update.rawOutput.output_for_prompt === 'string' && update.rawOutput.output_for_prompt.trim()) {
+        state.output = update.rawOutput.output_for_prompt;
+      }
+    }
+    if (update.status === 'failed' || update.status === 'cancelled') state.status = 'error';
+    else if (update.status === 'completed') state.status = 'done';
+    if (typeof state.exitCode === 'number' && state.exitCode !== 0) state.status = 'error';
+
+    const label = state.toolName
+      ? grokToolLabel(state.toolName)
+      : { execute: 'Command', edit: 'Edit', read: 'Read', search: 'Web search', fetch: 'Web fetch', task: 'Subagent' }[state.kind] ?? 'Tool';
+    const activity = {
+      key: id,
+      type: state.kind === 'execute' ? 'command' : 'tool',
+      ...(state.kind ? { kind: state.kind } : {}),
+      title:
+        state.kind === 'execute' && state.command
+          ? `Command - ${stringifySummary(state.command, 80)}`
+          : (state.kind === 'search' || state.kind === 'fetch') && state.query
+            ? `${label} - ${stringifySummary(state.query, 80)}`
+            : state.filePath
+              ? `${label} - ${stringifySummary(state.filePath, 80)}`
+              : state.grokTitle || label,
+      ...(state.command ? { detail: state.command } : state.query ? { detail: state.query } : state.filePath ? { detail: state.filePath } : {}),
+      ...(state.input ? { input: state.input } : {}),
+      ...(state.output ? { output: clampToolText(formatToolOutput(state.output), IMPORT_TOOL_TEXT_LIMIT) } : {}),
+      ...(typeof state.exitCode === 'number' ? { exitCode: state.exitCode } : {}),
+      ...(state.diff ? { diff: state.diff } : {}),
+      status: state.status,
+    };
+    const existingIdx = agent.activities.findIndex((a) => a.key === id);
+    if (existingIdx >= 0) agent.activities[existingIdx] = activity;
+    else agent.activities.push(activity);
+  }
+  flushReasoning();
+
+  const pruned = messages
+    .map((msg) => {
+      if (msg.role === 'agent') {
+        const cleaned = stripPromptSuggestions(msg.content).trim();
+        const next = { ...msg, content: cleaned };
+        if (next.activities?.length === 0) delete next.activities;
+        return next;
+      }
+      return { ...msg, content: msg.content.trim() };
+    })
+    .filter((msg) => (msg.role === 'user' ? Boolean(msg.content) : Boolean(msg.content) || Boolean(msg.activities?.length)));
+
+  return pruned.some((msg) => msg.role === 'user') ? pruned : [];
+};
+
+const grokChatHistoryText = (content) => {
+  const parts =
+    typeof content === 'string'
+      ? [content]
+      : Array.isArray(content)
+        ? content
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+        : [];
+  return parts
+    .map((part) => part.trim())
+    .filter((part) => Boolean(part) && !part.startsWith('<system-reminder>'))
+    .join('\n\n');
+};
+
+/** Parse older legacy Grok `chat_history.jsonl` transcripts into Orion messages. */
+export const parseGrokChatHistoryJsonl = (content, { createdAt = '', updatedAt = '' } = {}) => {
+  const records = parseJsonLines(content);
+  const fallbackTs = createdAt || updatedAt || new Date().toISOString();
+  const messages = [];
+  for (const record of records) {
+    if (record?.type !== 'user' && record?.type !== 'assistant') continue;
+    const raw = grokChatHistoryText(record.content);
+    const cleaned =
+      record.type === 'user'
+        ? stripPromptSuggestionInstruction(raw).trim()
+        : stripPromptSuggestions(raw).trim();
+    if (!cleaned) continue;
+    const ts = isoFromMsOrString(record.timestamp) || fallbackTs;
+    if (record.type === 'user') {
+      messages.push({ id: crypto.randomUUID(), role: 'user', content: cleaned, ts });
+    } else {
+      const prev = messages.at(-1);
+      if (prev?.role === 'agent') {
+        prev.content = prev.content ? `${prev.content}\n\n${cleaned}` : cleaned;
+      } else {
+        messages.push({
+          id: crypto.randomUUID(),
+          role: 'agent',
+          kind: 'agent-run',
+          status: 'done',
+          content: cleaned,
+          ts,
+        });
+      }
+    }
+  }
+  return messages.some((msg) => msg.role === 'user') ? messages : [];
+};
+
+const defaultExportGrokSession = async (sessionId, { env = process.env } = {}) => {
+  const { stdout } = await execResolvedCli('grok', ['export', sessionId], {
+    timeout: GROK_EXPORT_TIMEOUT_MS,
+    maxBuffer: GROK_EXPORT_MAX_BUFFER,
+    env: { ...process.env, ...(env.GROK_HOME ? { GROK_HOME: env.GROK_HOME } : {}) },
+  });
+  return String(stdout || '');
+};
+
+const scanGrokSessions = async ({ home, env = process.env, isExcluded, consider }) => {
+  const seen = new Set();
+
+  // 1. Grok 2.0 unified (`$GROK_HOME/agent-host/sessions/<sessionId>/meta.json`)
+  const agentHostRoot = grokAgentHostSessionsRoot(home, env);
+  let ahEntries = [];
+  try {
+    ahEntries = await fs.readdir(agentHostRoot, { withFileTypes: true });
+  } catch {
+    ahEntries = [];
+  }
+  for (const entry of ahEntries) {
+    if (!entry.isDirectory() || !isSafeGrokSessionId(entry.name)) continue;
+    const sessionId = entry.name;
+    if (isExcluded('grok', sessionId) || seen.has(sessionId)) continue;
+    const metaPath = path.join(agentHostRoot, sessionId, 'meta.json');
+    const safeMeta = await readSafeFileUnderRoot(agentHostRoot, metaPath, { requiredExtension: '.json' });
+    if (safeMeta.status !== 'ok') continue;
+    let meta;
+    try {
+      meta = JSON.parse(safeMeta.content);
+    } catch {
+      continue;
+    }
+    if (!meta || typeof meta !== 'object' || meta.isArchived === true) continue;
+    const cwd =
+      Array.isArray(meta.workspacePaths) && typeof meta.workspacePaths[0] === 'string'
+        ? meta.workspacePaths[0].trim()
+        : '';
+    if (!cwd || isDurangoTempCwd(cwd)) continue;
+
+    let turnCount = 0;
+    let usageUpdatedAt = '';
+    const usagePath = path.join(agentHostRoot, sessionId, 'usage.json');
+    const safeUsage = await readSafeFileUnderRoot(agentHostRoot, usagePath, { requiredExtension: '.json' });
+    if (safeUsage.status === 'ok') {
+      try {
+        const usage = JSON.parse(safeUsage.content);
+        if (Array.isArray(usage?.turns)) turnCount = usage.turns.length;
+        usageUpdatedAt = isoFromMsOrString(usage?.updatedAt);
+      } catch {}
+    }
+
+    const title = titleFromText(meta.title);
+    // Skip empty sessions created by probes without any title or recorded turns.
+    if (!title && turnCount === 0) continue;
+
+    const createdAt = isoFromMsOrString(meta.createdAtMs) || new Date().toISOString();
+    const updatedAt =
+      latestIsoTimestamp(isoFromMsOrString(meta.updatedAtMs), usageUpdatedAt, createdAt) || createdAt;
+    seen.add(sessionId);
+    await consider({
+      providerId: 'grok',
+      sessionId,
+      filePath: metaPath,
+      cwd,
+      title,
+      ...(turnCount > 0 ? { turnCount } : {}),
+      createdAt,
+      updatedAt,
+    });
+  }
+
+  // 2. Legacy Grok (`$GROK_HOME/sessions/<encoded-cwd>/<sessionId>/`)
+  const legacyRoot = grokLegacySessionsRoot(home, env);
+  let projectEntries = [];
+  try {
+    projectEntries = await fs.readdir(legacyRoot, { withFileTypes: true });
+  } catch {
+    projectEntries = [];
+  }
+  for (const project of projectEntries) {
+    if (!project.isDirectory()) continue;
+    let decodedCwd = '';
+    try {
+      decodedCwd = decodeURIComponent(project.name);
+    } catch {
+      decodedCwd = '';
+    }
+    let sessionEntries = [];
+    try {
+      sessionEntries = await fs.readdir(path.join(legacyRoot, project.name), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const sessionEntry of sessionEntries) {
+      if (!sessionEntry.isDirectory() || !isSafeGrokSessionId(sessionEntry.name)) continue;
+      const sessionId = sessionEntry.name;
+      if (isExcluded('grok', sessionId) || seen.has(sessionId)) continue;
+      const sessionDir = path.join(legacyRoot, project.name, sessionId);
+      const updatesPath = path.join(sessionDir, 'updates.jsonl');
+      const historyPath = path.join(sessionDir, 'chat_history.jsonl');
+      let transcriptPath = null;
+      let transcriptStat = null;
+      for (const candidate of [updatesPath, historyPath]) {
+        const stat = await fs.stat(candidate).catch(() => null);
+        if (stat?.isFile() && stat.size > 0) {
+          transcriptPath = candidate;
+          transcriptStat = stat;
+          break;
+        }
+      }
+      if (!transcriptPath || !transcriptStat) continue;
+
+      let summary = null;
+      const summaryPath = path.join(sessionDir, 'summary.json');
+      const safeSummary = await readSafeFileUnderRoot(legacyRoot, summaryPath, { requiredExtension: '.json' });
+      if (safeSummary.status === 'ok') {
+        try {
+          summary = JSON.parse(safeSummary.content);
+        } catch {}
+      }
+      const cwd =
+        (typeof summary?.info?.cwd === 'string' && summary.info.cwd.trim()) || decodedCwd;
+      if (!cwd || isDurangoTempCwd(cwd)) continue;
+
+      const title = titleFromText(summary?.generated_title || summary?.session_summary);
+      const createdAt =
+        isoFromMsOrString(summary?.created_at) || transcriptStat.birthtime.toISOString();
+      const updatedAt =
+        latestIsoTimestamp(
+          isoFromMsOrString(summary?.updated_at),
+          isoFromMsOrString(summary?.last_active_at)
+        ) ||
+        latestIsoTimestamp(transcriptStat.mtime.toISOString(), createdAt) ||
+        transcriptStat.mtime.toISOString();
+      const messageCount =
+        typeof summary?.num_messages === 'number' && summary.num_messages > 0
+          ? summary.num_messages
+          : undefined;
+      seen.add(sessionId);
+      await consider({
+        providerId: 'grok',
+        sessionId,
+        filePath: transcriptPath,
+        cwd,
+        title,
+        ...(messageCount ? { messageCount } : {}),
+        createdAt,
+        updatedAt,
+      });
+    }
+  }
+};
+
+const convertGrokSession = async (
+  session,
+  { home, env = process.env, exportGrokSession = defaultExportGrokSession }
+) => {
+  const agentHostRoot = grokAgentHostSessionsRoot(home, env);
+  const legacyRoot = grokLegacySessionsRoot(home, env);
+  const resolved = typeof session?.filePath === 'string' && session.filePath ? path.resolve(session.filePath) : '';
+  const requestedId =
+    typeof session?.sessionId === 'string' && isSafeGrokSessionId(session.sessionId.trim())
+      ? session.sessionId.trim()
+      : null;
+
+  // Agent-host session (`$GROK_HOME/agent-host/sessions/<id>/meta.json`)
+  const safeMeta = resolved
+    ? await readSafeFileUnderRoot(agentHostRoot, resolved, { requiredExtension: '.json' })
+    : { status: 'unsafe' };
+  if (safeMeta.status === 'ok' && path.basename(resolved) === 'meta.json') {
+    const sessionDir = path.dirname(resolved);
+    const dirSessionId = path.basename(sessionDir);
+    if (!isSafeGrokSessionId(dirSessionId) || (requestedId && requestedId !== dirSessionId)) {
+      return null;
+    }
+    let meta;
+    try {
+      meta = JSON.parse(safeMeta.content);
+    } catch {
+      return null;
+    }
+    const metaSessionId = typeof meta?.sessionId === 'string' ? meta.sessionId.trim() : dirSessionId;
+    if (metaSessionId !== dirSessionId) return null;
+    const cwd =
+      (Array.isArray(meta?.workspacePaths) && typeof meta.workspacePaths[0] === 'string' && meta.workspacePaths[0].trim()) ||
+      (typeof session?.cwd === 'string' ? session.cwd.trim() : '');
+    if (!cwd) return null;
+
+    let model = null;
+    let usageUpdatedAt = '';
+    const safeUsage = await readSafeFileUnderRoot(agentHostRoot, path.join(sessionDir, 'usage.json'), {
+      requiredExtension: '.json',
+    });
+    if (safeUsage.status === 'ok') {
+      try {
+        const usage = JSON.parse(safeUsage.content);
+        if (typeof usage?.session?.primaryModelId === 'string' && usage.session.primaryModelId.trim()) {
+          model = usage.session.primaryModelId.trim();
+        }
+        usageUpdatedAt = isoFromMsOrString(usage?.updatedAt);
+      } catch {}
+    }
+    if (!model) {
+      const safeModel = await readSafeFileUnderRoot(
+        agentHostRoot,
+        path.join(sessionDir, 'grok-session-model'),
+        { requiredExtension: '' }
+      );
+      if (safeModel.status === 'ok' && safeModel.content.trim()) {
+        model = safeModel.content.trim();
+      }
+    }
+
+    const createdAt =
+      isoFromMsOrString(meta?.createdAtMs) ||
+      isoFromMsOrString(session?.createdAt) ||
+      new Date().toISOString();
+    const updatedAt =
+      latestIsoTimestamp(
+        isoFromMsOrString(meta?.updatedAtMs),
+        usageUpdatedAt,
+        isoFromMsOrString(session?.updatedAt),
+        createdAt
+      ) || createdAt;
+
+    let messages = [];
+    const safeUpdates = await readSafeFileUnderRoot(
+      agentHostRoot,
+      path.join(sessionDir, 'updates.jsonl'),
+      { requiredExtension: '.jsonl' }
+    );
+    if (safeUpdates.status === 'ok') {
+      messages = parseGrokUpdatesJsonl(safeUpdates.content, { createdAt, updatedAt });
+    }
+    if (messages.length === 0 && typeof exportGrokSession === 'function') {
+      try {
+        const exported = await exportGrokSession(dirSessionId, { env, cwd });
+        messages = parseGrokExportMarkdown(exported, { createdAt, updatedAt });
+      } catch {}
+    }
+    if (messages.length === 0) return null;
+    const prompts = messages.filter((msg) => msg.role === 'user').map((msg) => msg.content);
+    const title = titleFromText(meta?.title || session?.title) || titleFromPrompts(prompts) || 'Grok conversation';
+    return {
+      providerId: 'grok',
+      sessionId: dirSessionId,
+      cwd,
+      title,
+      createdAt,
+      updatedAt,
+      sourceTurnCount: prompts.length,
+      sourceMessageCount: messages.length,
+      model,
+      messages,
+    };
+  }
+
+  // Legacy session (`$GROK_HOME/sessions/<encoded-cwd>/<id>/(updates|chat_history).jsonl`)
+  const safeLegacy = resolved
+    ? await readSafeFileUnderRoot(legacyRoot, resolved, { requiredExtension: '.jsonl' })
+    : { status: 'unsafe' };
+  if (safeLegacy.status !== 'ok') return null;
+  const baseName = path.basename(resolved);
+  if (baseName !== 'updates.jsonl' && baseName !== 'chat_history.jsonl') return null;
+  const sessionDir = path.dirname(resolved);
+  const dirSessionId = path.basename(sessionDir);
+  if (!isSafeGrokSessionId(dirSessionId) || (requestedId && requestedId !== dirSessionId)) {
+    return null;
+  }
+
+  let summary = null;
+  const safeSummary = await readSafeFileUnderRoot(legacyRoot, path.join(sessionDir, 'summary.json'), {
+    requiredExtension: '.json',
+  });
+  if (safeSummary.status === 'ok') {
+    try {
+      summary = JSON.parse(safeSummary.content);
+    } catch {}
+  }
+  if (summary?.info?.id && summary.info.id !== dirSessionId) return null;
+  let decodedCwd = '';
+  try {
+    decodedCwd = decodeURIComponent(path.basename(path.dirname(sessionDir)));
+  } catch {}
+  const cwd =
+    (typeof summary?.info?.cwd === 'string' && summary.info.cwd.trim()) ||
+    decodedCwd ||
+    (typeof session?.cwd === 'string' ? session.cwd.trim() : '');
+  if (!cwd) return null;
+
+  const createdAt =
+    isoFromMsOrString(summary?.created_at) ||
+    isoFromMsOrString(session?.createdAt) ||
+    new Date().toISOString();
+  const updatedAt =
+    latestIsoTimestamp(
+      isoFromMsOrString(summary?.updated_at),
+      isoFromMsOrString(summary?.last_active_at),
+      isoFromMsOrString(session?.updatedAt),
+      createdAt
+    ) || createdAt;
+  const messages =
+    baseName === 'updates.jsonl'
+      ? parseGrokUpdatesJsonl(safeLegacy.content, { createdAt, updatedAt })
+      : parseGrokChatHistoryJsonl(safeLegacy.content, { createdAt, updatedAt });
+  if (messages.length === 0) return null;
+  const prompts = messages.filter((msg) => msg.role === 'user').map((msg) => msg.content);
+  const title =
+    titleFromText(summary?.generated_title || summary?.session_summary || session?.title) ||
+    titleFromPrompts(prompts) ||
+    'Grok conversation';
+  const model =
+    typeof summary?.current_model_id === 'string' && summary.current_model_id.trim()
+      ? summary.current_model_id.trim()
+      : null;
+
+  return {
+    providerId: 'grok',
+    sessionId: dirSessionId,
+    cwd,
+    title,
+    createdAt,
+    updatedAt,
+    sourceTurnCount: prompts.length,
+    sourceMessageCount: messages.length,
+    model,
+    messages,
+  };
+};
+
 export const scanImportableSessions = async ({
   excludeSessionIds = [],
   home = os.homedir(),
+  env = process.env,
   cwd = null,
   includeAntigravity = true,
+  includeGrok = true,
   listAntigravitySessions = null,
   spawnAgy = null,
   agyCommand = null,
@@ -1783,6 +2536,14 @@ export const scanImportableSessions = async ({
   }
 
   for (const session of await listChatGptSessions(codexHome(home))) await consider(session);
+
+  if (includeGrok !== false) {
+    try {
+      await scanGrokSessions({ home, env, isExcluded, consider });
+    } catch (error) {
+      console.warn('session-import: could not scan Grok sessions', error);
+    }
+  }
 
   // `agy acp` reads the OS user's own Antigravity store, so only invoke the
   // real CLI when scanning the user's real home (unless a test injects a mock).
@@ -1886,13 +2647,23 @@ export const scanImportableSessions = async ({
  * Convert scanned sessions into Orion transcripts. Returns one entry per
  * input; null where the file vanished or held no user prompt.
  */
-export const readImportableSessions = async ({ sessions = [], home = os.homedir() } = {}) => {
+export const readImportableSessions = async ({
+  sessions = [],
+  home = os.homedir(),
+  env = process.env,
+  exportGrokSession = defaultExportGrokSession,
+} = {}) => {
   const names = sessions.some((session) => session?.providerId === 'codex')
     ? await readCodexSessionNames(home)
     : new Map();
   const results = [];
   for (const session of sessions) {
     try {
+      if (session?.providerId === 'grok') {
+        results.push(await convertGrokSession(session, { home, env, exportGrokSession }));
+        await yieldToEventLoop();
+        continue;
+      }
       if (session?.providerId === 'antigravity') {
         const brainRoot = antigravityBrainRoot(home);
         const resolved = typeof session?.filePath === 'string' && session.filePath ? path.resolve(session.filePath) : '';

@@ -1772,6 +1772,161 @@ await test('P0-2 & P1-1: per-provider filtering, utility one-shot Antigravity ex
   assert.equal(dispatched.length, 2);
 });
 
+await test('Grok bot lane enforces --permission-mode default, session/set_mode, and workspace boundaries in workspace-write', async () => {
+  const wsDir = path.join(testRoot, 'grok-bot-ws');
+  const outsideDir = path.join(testRoot, 'grok-bot-outside');
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.writeFile(path.join(wsDir, 'inside.txt'), 'ok');
+  await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'secret');
+  const escapeLink = path.join(wsDir, 'escape-link.txt');
+  await fs.symlink(path.join(outsideDir, 'secret.txt'), escapeLink);
+
+  let spawnedArgv = null;
+  const seenMethods = [];
+  const permOutcomes = {};
+
+  const spawnProcess = (argv) => {
+    spawnedArgv = argv;
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.killed = false;
+    child.exitCode = null;
+    child.kill = () => {
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('close', 0);
+    };
+    const emit = (obj) => child.stdout.emit('data', `${JSON.stringify(obj)}\n`);
+    const permOptions = [
+      { optionId: 'allow_always', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+    ];
+    let pendingPromptId = null;
+    child.stdin = {
+      write(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method) seenMethods.push(msg.method);
+        if (msg.id >= 900 && msg.id <= 905 && msg.result) {
+          permOutcomes[msg.id] = msg.result.outcome;
+          if (Object.keys(permOutcomes).length === 6 && pendingPromptId !== null) {
+            emit({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Checked permissions.' } } },
+            });
+            emit({ jsonrpc: '2.0', id: pendingPromptId, result: {} });
+          }
+          return;
+        }
+        queueMicrotask(() => {
+          if (msg.method === 'initialize') {
+            emit({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: {
+                  loadSession: true,
+                  mcpCapabilities: { http: true },
+                  sessionCapabilities: { resume: {}, close: {} },
+                },
+              },
+            });
+            return;
+          }
+          if (msg.method === 'session/new') {
+            emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'grok-bot-sess-1' } });
+            return;
+          }
+          if (msg.method === 'session/set_mode') {
+            emit({ jsonrpc: '2.0', id: msg.id, result: {} });
+            return;
+          }
+          if (msg.method === 'session/prompt') {
+            pendingPromptId = msg.id;
+            // 900: in-workspace edit -> allow_once (never allow_always)
+            emit({
+              jsonrpc: '2.0',
+              id: 900,
+              method: 'session/request_permission',
+              params: { toolCall: { toolCallId: 't1', kind: 'edit', rawInput: { file_path: path.join(wsDir, 'inside.txt') } }, options: permOptions },
+            });
+            // 901: outside-workspace edit -> reject_once
+            emit({
+              jsonrpc: '2.0',
+              id: 901,
+              method: 'session/request_permission',
+              params: { toolCall: { toolCallId: 't2', kind: 'edit', rawInput: { file_path: path.join(outsideDir, 'secret.txt') } }, options: permOptions },
+            });
+            // 902: symlink escape edit -> reject_once
+            emit({
+              jsonrpc: '2.0',
+              id: 902,
+              method: 'session/request_permission',
+              params: { toolCall: { toolCallId: 't3', kind: 'edit', rawInput: { path: escapeLink } }, options: permOptions },
+            });
+            // 903: shell execute -> reject_once
+            emit({
+              jsonrpc: '2.0',
+              id: 903,
+              method: 'session/request_permission',
+              params: { toolCall: { toolCallId: 't4', kind: 'execute', rawInput: { command: 'rm -rf /' } }, options: permOptions },
+            });
+            // 904: allow_always-only on path-gated edit -> cancelled
+            emit({
+              jsonrpc: '2.0',
+              id: 904,
+              method: 'session/request_permission',
+              params: {
+                toolCall: { toolCallId: 't5', kind: 'edit', rawInput: { file_path: path.join(wsDir, 'inside.txt') } },
+                options: [{ optionId: 'allow_always', name: 'Allow always', kind: 'allow_always' }],
+              },
+            });
+            // 905: bot MCP tool -> allow_once
+            emit({
+              jsonrpc: '2.0',
+              id: 905,
+              method: 'session/request_permission',
+              params: {
+                toolCall: { toolCallId: 't6', kind: 'other', _meta: { 'x.ai/tool': { name: 'mcp__durango_bot__reply_in_chat' } } },
+                options: permOptions,
+              },
+            });
+            return;
+          }
+          if (msg.method === 'session/close') {
+            emit({ jsonrpc: '2.0', id: msg.id, result: {} });
+          }
+        });
+      },
+    };
+    return child;
+  };
+
+  const harness = createAcpBotHarness({ provider: 'grok', spawnProcess });
+  const lane = await harness.open({
+    cwd: wsDir,
+    model: { slug: 'grok-4.7' },
+    accessMode: 'workspace-write',
+  });
+  const reply = await lane.prompt('Edit inside.txt');
+  await lane.close();
+
+  assert.deepEqual(spawnedArgv.slice(0, 4), ['grok', '--permission-mode', 'default', 'agent']);
+  assert.ok(seenMethods.includes('session/set_mode'), 'Grok bot lane should set session mode for workspace-write');
+  assert.ok(seenMethods.includes('session/close'), 'Grok bot lane should send session/close on teardown');
+  assert.equal(reply.ok, true);
+  assert.deepEqual(permOutcomes[900], { outcome: 'selected', optionId: 'allow_once' });
+  assert.deepEqual(permOutcomes[901], { outcome: 'selected', optionId: 'reject_once' });
+  assert.deepEqual(permOutcomes[902], { outcome: 'selected', optionId: 'reject_once' });
+  assert.deepEqual(permOutcomes[903], { outcome: 'selected', optionId: 'reject_once' });
+  assert.deepEqual(permOutcomes[904], { outcome: 'cancelled' });
+  assert.deepEqual(permOutcomes[905], { outcome: 'selected', optionId: 'allow_once' });
+});
+
 await fs.rm(testRoot, { recursive: true, force: true }).catch(() => {});
 if (failures) {
   console.error(`\n${failures} bot harness test(s) failed.`);

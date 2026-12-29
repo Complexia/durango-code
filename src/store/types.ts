@@ -933,7 +933,7 @@ export type Thread = {
    * copies have no local session and start with pendingResumeContext.
    */
   importedFrom?: {
-    providerId: 'claude' | 'codex' | 'antigravity';
+    providerId: 'claude' | 'codex' | 'antigravity' | 'grok';
     sessionId: string;
     importedAt: string;
     lastSyncedAt?: string;
@@ -1397,7 +1397,7 @@ export interface OrionState {
   syncImportedThread: (
     threadId: string,
     incoming: {
-      providerId: 'claude' | 'codex' | 'antigravity';
+      providerId: 'claude' | 'codex' | 'antigravity' | 'grok';
       sessionId: string;
       messages: Message[];
       title?: string;
