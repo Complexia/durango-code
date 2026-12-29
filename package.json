@@ -45,6 +45,7 @@
     "test:asset-library": "node scripts/test-asset-library.mjs",
     "test:orion-mcps": "node scripts/run-electron-test.mjs scripts/test-orion-mcps.mjs",
     "test:account-connectors": "node --no-warnings scripts/test-account-connectors.mjs",
+    "test:durango-media": "node --no-warnings scripts/test-durango-media.mjs",
     "test:provider-mcps": "node scripts/run-electron-test.mjs scripts/test-provider-mcps.mjs",
     "test:thread-mentions": "node --no-warnings --experimental-strip-types scripts/test-thread-mentions.mjs",
     "test:model-mentions": "bun scripts/test-model-mentions.ts",
