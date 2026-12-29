@@ -52,34 +52,56 @@ const rewriteJsonSessionId = async (filePath, newId) => {
   } catch {}
 };
 
+const SAFE_GROK_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+const isDirectChildUnder = (rootDir, childName) => {
+  if (!SAFE_GROK_SESSION_ID.test(childName)) return false;
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedChild = path.resolve(resolvedRoot, childName);
+  return path.dirname(resolvedChild) === resolvedRoot;
+};
+
 const rewriteGrokAgentHostSqliteSessionId = async (sqlitePath, newId) => {
   const exists = await fs
     .stat(sqlitePath)
     .then((stat) => stat.isFile())
     .catch(() => false);
-  if (!exists) return;
+  if (!exists) return true;
   const sqlite = await loadSqlite();
-  if (!sqlite?.DatabaseSync) return;
+  if (!sqlite?.DatabaseSync) return false;
   let db = null;
+  let updated = false;
   try {
     db = new sqlite.DatabaseSync(sqlitePath);
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {}
     const row = db
       .prepare('SELECT value FROM ItemTable WHERE key = ?')
       .get('agentHost:sessionManifest');
-    if (row?.value) {
-      const parsed = JSON.parse(Buffer.from(row.value).toString('utf8'));
+    if (!row?.value) {
+      updated = true;
+    } else {
+      const wasString = typeof row.value === 'string';
+      const parsed = JSON.parse(wasString ? row.value : Buffer.from(row.value).toString('utf8'));
       if (parsed && typeof parsed === 'object') {
         parsed.sessionId = newId;
+        const serialized = JSON.stringify(parsed);
         db.prepare('UPDATE ItemTable SET value = ? WHERE key = ?').run(
-          Buffer.from(JSON.stringify(parsed), 'utf8'),
+          wasString ? serialized : Buffer.from(serialized, 'utf8'),
           'agentHost:sessionManifest'
         );
+        updated = true;
       }
     }
-  } catch {}
-  try {
-    db?.close();
-  } catch {}
+  } catch {
+    updated = false;
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+  return updated;
 };
 
 // Grok 2.0 unified sessions live at `$GROK_HOME/agent-host/sessions/<sessionId>/`
@@ -91,27 +113,34 @@ export const forkGrokSessionDir = async (
   sessionId,
   { env = process.env, home = app.getPath('home') } = {}
 ) => {
+  if (typeof sessionId !== 'string' || !SAFE_GROK_SESSION_ID.test(sessionId)) return null;
   const grokHome = path.resolve(env.GROK_HOME || path.join(home, '.grok'));
 
   const agentHostRoot = path.join(grokHome, 'agent-host', 'sessions');
-  const agentHostSource = path.join(agentHostRoot, sessionId);
-  const isAgentHostDir = await fs
-    .stat(agentHostSource)
-    .then((stat) => stat.isDirectory())
-    .catch(() => false);
-  if (isAgentHostDir) {
-    const newId = crypto.randomUUID();
-    const targetDir = path.join(agentHostRoot, newId);
-    await fs.cp(agentHostSource, targetDir, {
-      recursive: true,
-      filter: (src) => !src.endsWith('.lock'),
-    });
-    await Promise.all([
-      rewriteJsonSessionId(path.join(targetDir, 'meta.json'), newId),
-      rewriteJsonSessionId(path.join(targetDir, 'usage.json'), newId),
-      rewriteGrokAgentHostSqliteSessionId(path.join(targetDir, 'session.sqlite'), newId),
-    ]);
-    return newId;
+  if (isDirectChildUnder(agentHostRoot, sessionId)) {
+    const agentHostSource = path.join(agentHostRoot, sessionId);
+    const isAgentHostDir = await fs
+      .lstat(agentHostSource)
+      .then((stat) => stat.isDirectory() && !stat.isSymbolicLink())
+      .catch(() => false);
+    if (isAgentHostDir) {
+      const newId = crypto.randomUUID();
+      const targetDir = path.join(agentHostRoot, newId);
+      await fs.cp(agentHostSource, targetDir, {
+        recursive: true,
+        filter: (src) => !src.endsWith('.lock') && !src.endsWith('-shm'),
+      });
+      const [, , sqliteOk] = await Promise.all([
+        rewriteJsonSessionId(path.join(targetDir, 'meta.json'), newId),
+        rewriteJsonSessionId(path.join(targetDir, 'usage.json'), newId),
+        rewriteGrokAgentHostSqliteSessionId(path.join(targetDir, 'session.sqlite'), newId),
+      ]);
+      if (!sqliteOk) {
+        await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+        return null;
+      }
+      return newId;
+    }
   }
 
   const sessionsRoot = path.join(grokHome, 'sessions');
@@ -122,15 +151,17 @@ export const forkGrokSessionDir = async (
     return null;
   }
   for (const encodedCwd of encodedCwds) {
-    const sourceDir = path.join(sessionsRoot, encodedCwd, sessionId);
+    const projectRoot = path.join(sessionsRoot, encodedCwd);
+    if (!isDirectChildUnder(projectRoot, sessionId)) continue;
+    const sourceDir = path.join(projectRoot, sessionId);
     const isSessionDir = await fs
-      .stat(sourceDir)
-      .then((stat) => stat.isDirectory())
+      .lstat(sourceDir)
+      .then((stat) => stat.isDirectory() && !stat.isSymbolicLink())
       .catch(() => false);
     if (!isSessionDir) continue;
 
     const newId = crypto.randomUUID();
-    await fs.cp(sourceDir, path.join(sessionsRoot, encodedCwd, newId), { recursive: true });
+    await fs.cp(sourceDir, path.join(projectRoot, newId), { recursive: true });
     return newId;
   }
   return null;

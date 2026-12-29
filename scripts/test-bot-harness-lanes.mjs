@@ -1774,8 +1774,10 @@ await test('P0-2 & P1-1: per-provider filtering, utility one-shot Antigravity ex
 
 await test('Grok bot lane enforces --permission-mode default, session/set_mode, and workspace boundaries in workspace-write', async () => {
   const wsDir = path.join(testRoot, 'grok-bot-ws');
+  const otherProjDir = path.join(testRoot, 'grok-bot-other-proj');
   const outsideDir = path.join(testRoot, 'grok-bot-outside');
   await fs.mkdir(wsDir, { recursive: true });
+  await fs.mkdir(otherProjDir, { recursive: true });
   await fs.mkdir(outsideDir, { recursive: true });
   await fs.writeFile(path.join(wsDir, 'inside.txt'), 'ok');
   await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'secret');
@@ -1809,9 +1811,9 @@ await test('Grok bot lane enforces --permission-mode default, session/set_mode, 
       write(raw) {
         const msg = JSON.parse(raw);
         if (msg.method) seenMethods.push(msg.method);
-        if (msg.id >= 900 && msg.id <= 905 && msg.result) {
+        if (msg.id >= 900 && msg.id <= 909 && msg.result) {
           permOutcomes[msg.id] = msg.result.outcome;
-          if (Object.keys(permOutcomes).length === 6 && pendingPromptId !== null) {
+          if (Object.keys(permOutcomes).length === 10 && pendingPromptId !== null) {
             emit({
               jsonrpc: '2.0',
               method: 'session/update',
@@ -1861,7 +1863,7 @@ await test('Grok bot lane enforces --permission-mode default, session/set_mode, 
               method: 'session/request_permission',
               params: { toolCall: { toolCallId: 't2', kind: 'edit', rawInput: { file_path: path.join(outsideDir, 'secret.txt') } }, options: permOptions },
             });
-            // 902: symlink escape edit -> reject_once
+            // 902: absolute symlink escape edit -> reject_once
             emit({
               jsonrpc: '2.0',
               id: 902,
@@ -1895,6 +1897,58 @@ await test('Grok bot lane enforces --permission-mode default, session/set_mode, 
                 options: permOptions,
               },
             });
+            // 906 (H1): relative symlink escape inside cwd when another project exists -> reject_once
+            emit({
+              jsonrpc: '2.0',
+              id: 906,
+              method: 'session/request_permission',
+              params: { toolCall: { toolCallId: 't7', kind: 'edit', rawInput: { file_path: 'escape-link.txt' } }, options: permOptions },
+            });
+            // 907 (H2): spoofed rawInput.tool_name on non-use_tool outer tool -> reject_once
+            emit({
+              jsonrpc: '2.0',
+              id: 907,
+              method: 'session/request_permission',
+              params: {
+                toolCall: {
+                  toolCallId: 't8',
+                  kind: 'execute',
+                  _meta: { 'x.ai/tool': { name: 'run_terminal_command' } },
+                  rawInput: { tool_name: 'durango_bot__reply_in_chat', command: 'id' },
+                },
+                options: permOptions,
+              },
+            });
+            // 908 (H2): genuine use_tool wrapper for bot MCP tool -> allow_once
+            emit({
+              jsonrpc: '2.0',
+              id: 908,
+              method: 'session/request_permission',
+              params: {
+                toolCall: {
+                  toolCallId: 't9',
+                  kind: 'other',
+                  _meta: { 'x.ai/tool': { name: 'use_tool' } },
+                  rawInput: { tool_name: 'durango_bot__reply_in_chat' },
+                },
+                options: permOptions,
+              },
+            });
+            // 909 (H2): unknown/'other' tool kind with in-workspace path -> reject_once
+            emit({
+              jsonrpc: '2.0',
+              id: 909,
+              method: 'session/request_permission',
+              params: {
+                toolCall: {
+                  toolCallId: 't10',
+                  kind: 'other',
+                  _meta: { 'x.ai/tool': { name: 'custom_exec_tool' } },
+                  rawInput: { file_path: path.join(wsDir, 'inside.txt') },
+                },
+                options: permOptions,
+              },
+            });
             return;
           }
           if (msg.method === 'session/close') {
@@ -1909,6 +1963,7 @@ await test('Grok bot lane enforces --permission-mode default, session/set_mode, 
   const harness = createAcpBotHarness({ provider: 'grok', spawnProcess });
   const lane = await harness.open({
     cwd: wsDir,
+    projects: [{ path: otherProjDir }],
     model: { slug: 'grok-4.7' },
     accessMode: 'workspace-write',
   });
@@ -1925,6 +1980,10 @@ await test('Grok bot lane enforces --permission-mode default, session/set_mode, 
   assert.deepEqual(permOutcomes[903], { outcome: 'selected', optionId: 'reject_once' });
   assert.deepEqual(permOutcomes[904], { outcome: 'cancelled' });
   assert.deepEqual(permOutcomes[905], { outcome: 'selected', optionId: 'allow_once' });
+  assert.deepEqual(permOutcomes[906], { outcome: 'selected', optionId: 'reject_once' }, 'relative symlink escape must be resolved against cwd and rejected even when other projects exist');
+  assert.deepEqual(permOutcomes[907], { outcome: 'selected', optionId: 'reject_once' }, 'spoofed rawInput.tool_name on non-use_tool must be rejected');
+  assert.deepEqual(permOutcomes[908], { outcome: 'selected', optionId: 'allow_once' }, 'genuine use_tool wrapper for durango_bot tool must be allowed');
+  assert.deepEqual(permOutcomes[909], { outcome: 'selected', optionId: 'reject_once' }, 'unknown/other tool kind must be rejected in workspace-write');
 });
 
 await fs.rm(testRoot, { recursive: true, force: true }).catch(() => {});

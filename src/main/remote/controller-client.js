@@ -72,6 +72,7 @@ import {
   sanitizeAccessMode,
   sanitizeClaudeContextWindow,
   sanitizeCodexServiceTier,
+  sanitizeGrokServiceTier,
   sanitizeHopDepth,
   sanitizeLanRoute,
   sanitizeReasoningEffort,
@@ -2019,6 +2020,7 @@ export const runRemoteTurn = async ({
   accessMode,
   reasoningEffort,
   codexServiceTier,
+  grokServiceTier,
   claudeContextWindow,
   suppressPromptSuggestions,
   spawnedBy,
@@ -2032,6 +2034,7 @@ export const runRemoteTurn = async ({
     const requestedAccessMode = sanitizeAccessMode(accessMode);
     const requestedReasoningEffort = sanitizeReasoningEffort(reasoningEffort);
     const requestedCodexServiceTier = sanitizeCodexServiceTier(codexServiceTier);
+    const requestedGrokServiceTier = sanitizeGrokServiceTier(grokServiceTier);
     const requestedClaudeContextWindow = sanitizeClaudeContextWindow(claudeContextWindow);
     const requestedHopDepth = sanitizeHopDepth(hopDepth);
     const requestedOriginChain = sanitizeRemoteOriginChain(remoteOriginChain);
@@ -2059,6 +2062,7 @@ export const runRemoteTurn = async ({
           ...(requestedAccessMode ? { accessMode: requestedAccessMode } : {}),
           ...(requestedReasoningEffort ? { reasoningEffort: requestedReasoningEffort } : {}),
           ...(requestedCodexServiceTier ? { codexServiceTier: requestedCodexServiceTier } : {}),
+          ...(requestedGrokServiceTier ? { grokServiceTier: requestedGrokServiceTier } : {}),
           ...(requestedClaudeContextWindow ? { claudeContextWindow: requestedClaudeContextWindow } : {}),
           ...(suppressPromptSuggestions === true ? { suppressPromptSuggestions: true } : {}),
           ...(requestedHopDepth !== undefined ? { hopDepth: requestedHopDepth } : {}),
@@ -2426,7 +2430,7 @@ export const stopRemoteTurn = async ({ machineId, threadId } = {}) => {
 
 // Always use a distinct request. An older host must never interpret /btw as a turn.
 export const remoteBtw = async ({
-  machineId, threadId, action, exchangeId, question, modelId, reasoningEffort, codexServiceTier, claudeContextWindow,
+  machineId, threadId, action, exchangeId, question, modelId, reasoningEffort, codexServiceTier, grokServiceTier, claudeContextWindow,
 } = {}) => {
   try {
     const response = await clientRequest(
@@ -2436,7 +2440,7 @@ export const remoteBtw = async ({
         threadId,
         action,
         ...(action === 'ask'
-          ? { question, modelId, reasoningEffort, codexServiceTier, claudeContextWindow }
+          ? { question, modelId, reasoningEffort, codexServiceTier, grokServiceTier, claudeContextWindow }
           : { exchangeId, ...(action === 'reply' ? { question } : {}) }),
       },
       REQUEST_TIMEOUT_MS + CLIENT_RESPONSE_GRACE_MS,

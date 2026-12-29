@@ -1386,7 +1386,11 @@ const grokUnifiedModelEntry = (key, value) => {
   if (!slug) return null;
 
   const params = Array.isArray(value.parameterDefinitions) ? value.parameterDefinitions : [];
-  const effortParam = params.find((param) => GROK_EFFORT_PARAM_IDS.has(param?.id));
+  const effortParam = params.find(
+    (param) =>
+      GROK_EFFORT_PARAM_IDS.has(param?.id) &&
+      Array.isArray(param?.parameterType?.enumParameter?.values)
+  );
   const rawEffortOptions = effortParam?.parameterType?.enumParameter?.values;
   const reasoningEfforts = effortValues(rawEffortOptions, 'value');
   const grokFastSupported = params.some((param) => param?.id === 'fast');

@@ -71,10 +71,7 @@ const grokAgentHostSessionsRoot = (home, env = process.env) =>
 const grokLegacySessionsRoot = (home, env = process.env) =>
   path.join(grokHome(home, env), 'sessions');
 const isSafeGrokSessionId = (value) =>
-  typeof value === 'string' &&
-  /^[a-zA-Z0-9._-]{1,128}$/.test(value) &&
-  value !== '.' &&
-  value !== '..';
+  typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 
 const parseJsonLines = (text) => {
   const values = [];
@@ -1757,7 +1754,7 @@ const isoFromMsOrString = (value) => {
   return '';
 };
 
-const grokExportToolActivity = (line, index) => {
+const grokExportToolActivity = (line, index, { ts, contentOffset = 0 } = {}) => {
   const match = /^([A-Za-z][A-Za-z0-9 _-]{0,32}):\s*([\s\S]*)$/.exec(line.trim());
   const rawLabel = match ? match[1].trim() : 'Tool';
   const detail = match ? match[2].trim() : line.trim();
@@ -1778,12 +1775,15 @@ const grokExportToolActivity = (line, index) => {
                 : 'tool';
   const titleLabel = kind === 'execute' ? 'Command' : rawLabel;
   return {
+    id: newMessageId(),
     key: `grok-export-tool-${index}`,
     type: kind === 'execute' ? 'command' : 'tool',
     kind,
     title: detail ? `${titleLabel} - ${stringifySummary(detail, 80)}` : titleLabel,
-    ...(detail ? { detail: clampToolText(detail, IMPORT_TOOL_TEXT_LIMIT) } : {}),
+    ...(detail ? { detail: clampToolText(detail, 'head', IMPORT_TOOL_TEXT_LIMIT) } : {}),
     status: 'done',
+    contentOffset,
+    ...(ts ? { ts } : {}),
   };
 };
 
@@ -1796,12 +1796,23 @@ export const parseGrokExportMarkdown = (markdown, { createdAt = '', updatedAt = 
   const sections = [];
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   let current = null;
+  let activeFence = null;
   for (const line of lines) {
-    const heading = /^##\s+(User|Assistant|Tools|Thinking|Reasoning)\s*$/i.exec(line);
-    if (heading) {
-      if (current) sections.push(current);
-      current = { kind: heading[1].toLowerCase(), lines: [] };
-      continue;
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!activeFence) activeFence = marker;
+      else if (marker[0] === activeFence[0] && marker.length >= activeFence.length && /^\s*(`{3,}|~{3,})\s*$/.test(line)) {
+        activeFence = null;
+      }
+    }
+    if (!activeFence) {
+      const heading = /^##\s+(User|Assistant|Tools|Thinking|Reasoning)\s*$/i.exec(line);
+      if (heading) {
+        if (current) sections.push(current);
+        current = { kind: heading[1].toLowerCase(), lines: [] };
+        continue;
+      }
     }
     if (current) current.lines.push(line);
   }
@@ -1811,17 +1822,22 @@ export const parseGrokExportMarkdown = (markdown, { createdAt = '', updatedAt = 
   const messages = [];
   let activeAgent = null;
   let toolCounter = 0;
+  let turnIndex = -1;
 
   const ensureAgent = () => {
     if (!activeAgent) {
+      const ts = updatedAt || fallbackTs;
       activeAgent = {
-        id: crypto.randomUUID(),
+        id: newMessageId(),
         role: 'agent',
         kind: 'agent-run',
         status: 'done',
         content: '',
         activities: [],
-        ts: updatedAt || fallbackTs,
+        ts,
+        startedAt: ts,
+        completedAt: ts,
+        ...(turnIndex >= 0 ? { sourceTurnIndex: turnIndex } : {}),
       };
       messages.push(activeAgent);
     }
@@ -1835,11 +1851,13 @@ export const parseGrokExportMarkdown = (markdown, { createdAt = '', updatedAt = 
       const cleaned = stripPromptSuggestionInstruction(body).trim();
       if (!cleaned) continue;
       activeAgent = null;
+      turnIndex += 1;
       messages.push({
-        id: crypto.randomUUID(),
+        id: newMessageId(),
         role: 'user',
         content: cleaned,
         ts: fallbackTs,
+        sourceTurnIndex: turnIndex,
       });
     } else if (section.kind === 'assistant') {
       const cleaned = stripPromptSuggestions(body).trim();
@@ -1849,11 +1867,14 @@ export const parseGrokExportMarkdown = (markdown, { createdAt = '', updatedAt = 
     } else if (section.kind === 'thinking' || section.kind === 'reasoning') {
       const agent = ensureAgent();
       agent.activities.push({
-        key: `grok-export-reasoning-${toolCounter++}`,
-        type: 'reasoning',
+        id: newMessageId(),
+        key: `grok-export-thought-${toolCounter++}`,
+        type: 'thought',
         title: 'Reasoning',
-        detail: clampToolText(body, IMPORT_TOOL_TEXT_LIMIT),
+        detail: clampToolText(body, 'head', IMPORT_TOOL_TEXT_LIMIT),
         status: 'done',
+        contentOffset: agent.content.length,
+        ts: agent.ts,
       });
     } else if (section.kind === 'tools') {
       const agent = ensureAgent();
@@ -1867,7 +1888,12 @@ export const parseGrokExportMarkdown = (markdown, { createdAt = '', updatedAt = 
       }
       for (const bullet of bullets) {
         if (!bullet.trim()) continue;
-        agent.activities.push(grokExportToolActivity(bullet, toolCounter++));
+        agent.activities.push(
+          grokExportToolActivity(bullet, toolCounter++, {
+            ts: agent.ts,
+            contentOffset: agent.content.length,
+          })
+        );
       }
     }
   }
@@ -1896,35 +1922,47 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
   let activeToolMap = new Map();
   let pendingBreak = false;
   let lastReasoning = '';
+  let lastReasoningTs = '';
   let reasoningIndex = 0;
+  let turnIndex = -1;
 
   const flushReasoning = () => {
     const trimmed = lastReasoning.trim();
+    const ts = lastReasoningTs || activeAgent?.ts;
     lastReasoning = '';
+    lastReasoningTs = '';
     if (!trimmed || !activeAgent) return;
     activeAgent.activities.push({
-      key: `grok-reasoning-${reasoningIndex++}`,
-      type: 'reasoning',
+      id: newMessageId(),
+      key: `grok-thought-${reasoningIndex++}`,
+      type: 'thought',
       title: 'Reasoning',
-      detail: clampToolText(trimmed, IMPORT_TOOL_TEXT_LIMIT),
+      detail: clampToolText(trimmed, 'head', IMPORT_TOOL_TEXT_LIMIT),
       status: 'done',
+      contentOffset: activeAgent.content.length,
+      ...(ts ? { ts } : {}),
     });
   };
 
   const ensureAgent = (ts) => {
     if (!activeAgent) {
       activeAgent = {
-        id: crypto.randomUUID(),
+        id: newMessageId(),
         role: 'agent',
         kind: 'agent-run',
         status: 'done',
         content: '',
         activities: [],
         ts,
+        startedAt: ts,
+        completedAt: ts,
+        ...(turnIndex >= 0 ? { sourceTurnIndex: turnIndex } : {}),
       };
       activeToolMap = new Map();
       pendingBreak = false;
       messages.push(activeAgent);
+    } else if (ts) {
+      activeAgent.completedAt = ts;
     }
     return activeAgent;
   };
@@ -1953,7 +1991,8 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
       } else {
         flushReasoning();
         activeAgent = null;
-        messages.push({ id: crypto.randomUUID(), role: 'user', content: cleaned, ts });
+        turnIndex += 1;
+        messages.push({ id: newMessageId(), role: 'user', content: cleaned, ts, sourceTurnIndex: turnIndex });
       }
       continue;
     }
@@ -1962,6 +2001,7 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
       const text = typeof update.content?.text === 'string' ? update.content.text : '';
       if (text) {
         ensureAgent(ts);
+        if (!lastReasoningTs) lastReasoningTs = ts;
         lastReasoning += text;
       }
       continue;
@@ -1987,15 +2027,19 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
         status: normalizePlanStepStatus(entry?.status),
       }));
       const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+      const existingIdx = agent.activities.findIndex((a) => a.key === 'plan');
+      const existing = existingIdx >= 0 ? agent.activities[existingIdx] : null;
       const activity = {
+        id: existing?.id ?? newMessageId(),
         key: 'plan',
         type: 'plan',
         kind: 'plan',
         title: `Tasks (${summaryText})`,
         status: allSettled ? (failed > 0 ? 'error' : 'done') : 'done',
         plan,
+        contentOffset: existing?.contentOffset ?? agent.content.length,
+        ts: existing?.ts ?? ts,
       };
-      const existingIdx = agent.activities.findIndex((a) => a.key === 'plan');
       if (existingIdx >= 0) agent.activities[existingIdx] = activity;
       else agent.activities.push(activity);
       continue;
@@ -2010,7 +2054,7 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
 
     let state = activeToolMap.get(id);
     if (!state) {
-      state = { status: 'done' };
+      state = { status: 'done', activityId: newMessageId(), contentOffset: agent.content.length, ts };
       activeToolMap.set(id, state);
     }
     const meta = update._meta?.['x.ai/tool'] ?? null;
@@ -2019,7 +2063,7 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
     if (toolKind) state.kind = toolKind === 'write' ? 'edit' : toolKind;
     if (typeof update.title === 'string' && update.title) state.grokTitle = update.title;
     if (update.rawInput && typeof update.rawInput === 'object') {
-      state.input = clampToolText(formatToolInput(update.rawInput), IMPORT_TOOL_TEXT_LIMIT);
+      state.input = clampToolText(formatToolInput(update.rawInput), 'head', IMPORT_TOOL_TEXT_LIMIT);
       if (typeof update.rawInput.command === 'string') state.command = update.rawInput.command;
       const fp = update.rawInput.file_path ?? update.rawInput.path;
       if (typeof fp === 'string') state.filePath = fp;
@@ -2055,6 +2099,7 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
       ? grokToolLabel(state.toolName)
       : { execute: 'Command', edit: 'Edit', read: 'Read', search: 'Web search', fetch: 'Web fetch', task: 'Subagent' }[state.kind] ?? 'Tool';
     const activity = {
+      id: state.activityId,
       key: id,
       type: state.kind === 'execute' ? 'command' : 'tool',
       ...(state.kind ? { kind: state.kind } : {}),
@@ -2068,10 +2113,12 @@ export const parseGrokUpdatesJsonl = (content, { createdAt = '', updatedAt = '' 
               : state.grokTitle || label,
       ...(state.command ? { detail: state.command } : state.query ? { detail: state.query } : state.filePath ? { detail: state.filePath } : {}),
       ...(state.input ? { input: state.input } : {}),
-      ...(state.output ? { output: clampToolText(formatToolOutput(state.output), IMPORT_TOOL_TEXT_LIMIT) } : {}),
+      ...(state.output ? { output: clampToolText(formatToolOutput(state.output), 'both', IMPORT_TOOL_TEXT_LIMIT) } : {}),
       ...(typeof state.exitCode === 'number' ? { exitCode: state.exitCode } : {}),
       ...(state.diff ? { diff: state.diff } : {}),
       status: state.status,
+      contentOffset: state.contentOffset,
+      ts: state.ts,
     };
     const existingIdx = agent.activities.findIndex((a) => a.key === id);
     if (existingIdx >= 0) agent.activities[existingIdx] = activity;
@@ -2145,6 +2192,9 @@ export const parseGrokChatHistoryJsonl = (content, { createdAt = '', updatedAt =
 };
 
 const defaultExportGrokSession = async (sessionId, { env = process.env } = {}) => {
+  if (!isSafeGrokSessionId(sessionId)) {
+    throw new Error('Invalid Grok session id.');
+  }
   const { stdout } = await execResolvedCli('grok', ['export', sessionId], {
     timeout: GROK_EXPORT_TIMEOUT_MS,
     maxBuffer: GROK_EXPORT_MAX_BUFFER,
@@ -2248,8 +2298,8 @@ const scanGrokSessions = async ({ home, env = process.env, isExcluded, consider 
       let transcriptPath = null;
       let transcriptStat = null;
       for (const candidate of [updatesPath, historyPath]) {
-        const stat = await fs.stat(candidate).catch(() => null);
-        if (stat?.isFile() && stat.size > 0) {
+        const stat = await fs.lstat(candidate).catch(() => null);
+        if (stat?.isFile() && !stat.isSymbolicLink() && stat.size > 0) {
           transcriptPath = candidate;
           transcriptStat = stat;
           break;
@@ -2335,6 +2385,7 @@ const convertGrokSession = async (
 
     let model = null;
     let usageUpdatedAt = '';
+    let usageTurnCount = 0;
     const safeUsage = await readSafeFileUnderRoot(agentHostRoot, path.join(sessionDir, 'usage.json'), {
       requiredExtension: '.json',
     });
@@ -2344,6 +2395,7 @@ const convertGrokSession = async (
         if (typeof usage?.session?.primaryModelId === 'string' && usage.session.primaryModelId.trim()) {
           model = usage.session.primaryModelId.trim();
         }
+        if (Array.isArray(usage?.turns)) usageTurnCount = usage.turns.length;
         usageUpdatedAt = isoFromMsOrString(usage?.updatedAt);
       } catch {}
     }
@@ -2395,7 +2447,7 @@ const convertGrokSession = async (
       title,
       createdAt,
       updatedAt,
-      sourceTurnCount: prompts.length,
+      sourceTurnCount: Math.max(prompts.length, usageTurnCount),
       sourceMessageCount: messages.length,
       model,
       messages,
@@ -2461,6 +2513,11 @@ const convertGrokSession = async (
       ? summary.current_model_id.trim()
       : null;
 
+  const summaryMessageCount =
+    typeof summary?.num_messages === 'number' && summary.num_messages > 0
+      ? summary.num_messages
+      : 0;
+
   return {
     providerId: 'grok',
     sessionId: dirSessionId,
@@ -2469,7 +2526,7 @@ const convertGrokSession = async (
     createdAt,
     updatedAt,
     sourceTurnCount: prompts.length,
-    sourceMessageCount: messages.length,
+    sourceMessageCount: Math.max(messages.length, summaryMessageCount),
     model,
     messages,
   };

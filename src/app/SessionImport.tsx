@@ -574,7 +574,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
 
     const projectOptions = distinctImportProjects(phase.sessions, currentProject?.path ?? null);
     const providerSet = new Set<ImportProviderId>(phase.sessions.map((session) => session.providerId));
-    const availableProviders = (['claude', 'codex', 'antigravity'] as ImportProviderId[]).filter((id) =>
+    const availableProviders = (['claude', 'codex', 'antigravity', 'grok'] as ImportProviderId[]).filter((id) =>
       providerSet.has(id)
     );
 

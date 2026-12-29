@@ -1285,6 +1285,7 @@ export type RemoteBtwAction =
       modelId?: string;
       reasoningEffort?: string;
       codexServiceTier?: 'default' | 'priority';
+      grokServiceTier?: 'default' | 'fast';
       claudeContextWindow?: '200k' | '1m';
     }
   | { action: 'reply'; exchangeId: string; question: string }
@@ -1382,6 +1383,8 @@ export type RemoteCommandRequest = {
     reasoningEffort?: string;
     /** Codex-only service tier. Ignored for other providers. */
     codexServiceTier?: 'default' | 'priority';
+    /** Grok-only service tier. Ignored for other providers. */
+    grokServiceTier?: 'default' | 'fast';
     /** Claude-only context window. Ignored for other providers. */
     claudeContextWindow?: '200k' | '1m';
     source?: { machineId: string; machineName: string };
@@ -4122,6 +4125,7 @@ type OrionCodexBrowserIntegrationStatus = {
           | 'ultrathink'
           | 'persistent';
         codexServiceTier?: 'default' | 'priority';
+        grokServiceTier?: 'default' | 'fast';
         claudeContextWindow?: '200k' | '1m';
         prompt: string;
         suppressPromptSuggestions?: boolean;

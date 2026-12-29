@@ -36,6 +36,7 @@ export const remoteTurnSettings = (thread: Thread, providerId: ProviderId | null
     accessMode: thread.accessMode,
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(providerId === 'codex' && thread.codexServiceTier ? { codexServiceTier: thread.codexServiceTier } : {}),
+    ...(providerId === 'grok' && thread.grokServiceTier ? { grokServiceTier: thread.grokServiceTier } : {}),
     ...(providerId === 'claude' && thread.claudeContextWindow
       ? { claudeContextWindow: thread.claudeContextWindow }
       : {}),
@@ -253,6 +254,7 @@ export const REMOTE_SETTING_FIELDS = [
   'claudeReasoningEffort',
   'claudeContextWindow',
   'grokReasoningEffort',
+  'grokServiceTier',
   'museReasoningEffort',
   'antigravityReasoningEffort',
   'openCodeReasoningEffort',
@@ -337,6 +339,7 @@ export const remoteTurnSettingsToSend = (thread: Thread, providerId: ProviderId 
     accessMode: 'accessMode',
     reasoningEffort: effortFieldOf(providerId),
     codexServiceTier: 'codexServiceTier',
+    grokServiceTier: 'grokServiceTier',
     claudeContextWindow: 'claudeContextWindow',
   };
   const localEdits = new Set(thread.remote?.localEditedSettings ?? []);

@@ -172,6 +172,9 @@ export function registerAgentTurnIpc({
   const antigravityLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
   const antigravityKnownSlashCommandProjects = new Set(); // projectPaths queried or pushed for Antigravity
   const grokLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
+  grokSessionManager.onDispose(() => {
+    grokLiveSlashCommandsByProject.clear();
+  });
   const codexKnownSlashCommandProjects = new Set(); // projectPaths queried for Codex
   // Monotonic counter incremented on every skill mutation so retiring `agy acp`
   // turns or overlapping discovery promises cannot overwrite newer slash commands.
@@ -250,6 +253,7 @@ export function registerAgentTurnIpc({
   };
 
   const refreshAllProvidersAfterSkillChange = async (extraProjectPath) => {
+    grokLiveSlashCommandsByProject.clear();
     await Promise.allSettled([
       refreshAntigravityAfterSkillChange(extraProjectPath),
       refreshClaudeAfterSkillChange(extraProjectPath),
@@ -2270,7 +2274,13 @@ export function registerAgentTurnIpc({
             activeAgentRuns.delete(runId);
             const wasStopped = stoppedAgentRuns.delete(runId);
             if (finalized) return;
-            void finalizeRun(exitCode ?? 1, { wasStopped });
+            const code = exitCode ?? 1;
+            if (!wasStopped && !turnCompleted && code === 0) {
+              fatalError = fatalError ?? 'Grok agent exited before finishing the turn.';
+              void finalizeRun(1, { wasStopped: false });
+              return;
+            }
+            void finalizeRun(code, { wasStopped });
           },
         });
       } else {
@@ -2482,8 +2492,7 @@ export function registerAgentTurnIpc({
         if (antigravityLease) {
           await antigravityLease.release({ keepAlive: antigravityLease.reused });
           antigravityLease = null;
-        }
-        if (grokLease) {
+        } else if (grokLease) {
           await grokLease.release({ keepAlive: grokLease.reused });
           grokLease = null;
         } else {

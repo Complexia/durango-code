@@ -339,7 +339,15 @@ export const grokReasoningOptionsForModel = (
 export const getEffectiveGrokReasoningEffort = (
   model: AgentModel | undefined,
   effort: GrokReasoningEffort | undefined
-): GrokReasoningEffort => clampEffort(grokReasoningOptionsForModel(model), effort, defaultGrokReasoningEffort);
+): GrokReasoningEffort => {
+  const options = grokReasoningOptionsForModel(model);
+  const fallback =
+    model?.defaultReasoningEffort &&
+    options.some((option) => option.value === model.defaultReasoningEffort)
+      ? (model.defaultReasoningEffort as GrokReasoningEffort)
+      : defaultGrokReasoningEffort;
+  return clampEffort(options, effort, fallback);
+};
 
 export const defaultGrokServiceTier: GrokServiceTier = 'default';
 
@@ -877,6 +885,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     providerLabel: 'Grok',
     label: 'Grok 4.7',
     slug: 'grok-4.7',
+    grokFastSupported: true,
     shortcut: '⌘1',
     favorite: true,
   },
@@ -894,6 +903,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     providerLabel: 'Grok',
     label: 'Grok 4.6',
     slug: 'grok-4.6',
+    grokFastSupported: true,
     shortcut: '⌘3',
   },
   {

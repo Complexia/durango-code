@@ -1772,7 +1772,7 @@ exit 1
   assert.equal(grokSignedOut.status, 'unauthenticated');
 
   const grokModelsFallbackOk = parseProviderAuthStatusOutput(grokConfig, {
-    stdout: 'You are logged in with cursor.com.\n\nDefault model: grok-4.7\n',
+    stdout: 'You are logged in with x.ai.\n\nDefault model: grok-4.7\n',
     stderr: '',
     failed: false,
   });

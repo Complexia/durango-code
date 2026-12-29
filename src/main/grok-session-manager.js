@@ -56,6 +56,8 @@ export const createGrokSessionManager = ({
   const sessions = new Map();
   /** @type {Set<Promise<void>>} */
   const pendingDestroys = new Set();
+  /** @type {Set<() => void>} */
+  const disposeListeners = new Set();
   let shuttingDown = false;
 
   const clearIdleTimer = (entry) => {
@@ -314,10 +316,12 @@ export const createGrokSessionManager = ({
     if (shuttingDown || typeof threadId !== 'string' || !threadId) return null;
     const signature = signatureFor({ cwd, accessMode, signatureArgs, mcpKey, envKey });
     const existing = sessions.get(threadId);
-    const sessionMatches =
-      !resumeSessionId ||
-      !existing?.sessionId ||
-      existing.sessionId === resumeSessionId;
+    const sessionMatches = Boolean(
+      existing?.initialized &&
+        resumeSessionId &&
+        existing.sessionId &&
+        existing.sessionId === resumeSessionId
+    );
 
     if (
       existing &&
@@ -410,6 +414,11 @@ export const createGrokSessionManager = ({
 
   const disposeAll = async ({ terminateBusy = false } = {}) => {
     shuttingDown = terminateBusy ? true : shuttingDown;
+    for (const listener of disposeListeners) {
+      try {
+        listener();
+      } catch {}
+    }
     const ops = [];
     for (const entry of [...sessions.values()]) {
       if (entry.destroyed) continue;
@@ -440,11 +449,18 @@ export const createGrokSessionManager = ({
     return { total: busy + idle, busy, idle, threads };
   };
 
+  const onDispose = (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    disposeListeners.add(listener);
+    return () => disposeListeners.delete(listener);
+  };
+
   return {
     acquire,
     disposeThread,
     recycleIdleSessions,
     disposeAll,
+    onDispose,
     shutdown: () => disposeAll({ terminateBusy: true }),
     snapshot,
   };

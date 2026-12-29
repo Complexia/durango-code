@@ -936,6 +936,220 @@ try {
       { name: 'feedback', description: 'Send feedback', argumentHint: 'text' },
     ]
   );
+
+  // H6: acquiring without matching resumeSessionId must NOT reuse a warm process.
+  const leaseNoResume = await manager.acquire({
+    threadId: 'thread-no-resume',
+    cwd: '/tmp/ws',
+    accessMode: 'full-access',
+    commandArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', 'stdio'],
+    signatureArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', 'stdio'],
+    envKey: '["grok:grok-4.7"]',
+    mcpKey: 'mcp-1',
+    createMcp,
+  });
+  const drvNoRes = createGrokAcpDriver({
+    child: leaseNoResume.child,
+    cwd: '/tmp/ws',
+    model: { providerId: 'grok', slug: 'grok-4.7' },
+    promptText: 'Turn A',
+    accessMode: 'full-access',
+    sessionState: leaseNoResume.entry,
+    nextRequestId: leaseNoResume.nextRequestId,
+    callbacks: { onSessionId() {}, onReasoning() {}, onText() {}, onActivity() {}, onFatal(err) { throw new Error(err); }, onTurnEnd() {} },
+  });
+  leaseNoResume.attachHandlers({ onMessage: (m) => drvNoRes.handleMessage(m) });
+  await drvNoRes.start();
+  drvNoRes.dispose();
+  await leaseNoResume.release({ keepAlive: true });
+
+  const leaseFresh = await manager.acquire({
+    threadId: 'thread-no-resume',
+    cwd: '/tmp/ws',
+    accessMode: 'full-access',
+    commandArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', 'stdio'],
+    signatureArgs: ['grok', '--always-approve', 'agent', '-m', 'grok-4.7', 'stdio'],
+    envKey: '["grok:grok-4.7"]',
+    mcpKey: 'mcp-1',
+    resumeSessionId: null,
+    createMcp,
+  });
+  assert.equal(leaseFresh.reused, false, 'omitted resumeSessionId must force a fresh session instead of reusing warm thread state');
+  await leaseFresh.release({ keepAlive: false });
+}
+
+// H2 & M3: Anti-spoofing for Orion MCP pre-approval, workspace-write allowlist,
+// and configOptions gating (never send unsupported `fast` option).
+{
+  const wsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-grok-sec-'));
+  try {
+    await fs.writeFile(path.join(wsDir, 'file.txt'), 'ok');
+    const permOptions = [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+    ];
+    const received = [];
+    const responses = new Map();
+    let pendingPromptId = null;
+    const child = new EventEmitter();
+    child.killed = false;
+    child.exitCode = null;
+    child.stdin = {
+      write(raw) {
+        const msg = JSON.parse(raw);
+        received.push(msg);
+        if (msg.id >= 700 && msg.id <= 703 && msg.result) {
+          responses.set(msg.id, msg.result.outcome);
+          if (responses.size === 4 && pendingPromptId !== null) {
+            queueMicrotask(() => {
+              driver.handleMessage({ jsonrpc: '2.0', id: pendingPromptId, result: {} });
+            });
+          }
+          return;
+        }
+        queueMicrotask(() => {
+          if (msg.method === 'initialize') {
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } },
+            });
+          } else if (msg.method === 'session/new') {
+            // Deliberately advertise NO `fast` option in configOptions.
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 'sec-sess-1',
+                configOptions: [{ id: 'reasoning_effort', currentValue: 'high', options: [{ value: 'high' }] }],
+                models: { currentModelId: 'grok-4.7' },
+              },
+            });
+          } else if (msg.method === 'session/set_mode') {
+            driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else if (msg.method === 'session/prompt') {
+            pendingPromptId = msg.id;
+            // 700: spoofed rawInput.tool_name on run_terminal_command -> MUST reject
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: 700,
+              method: 'session/request_permission',
+              params: {
+                toolCall: {
+                  toolCallId: 'spoof-1',
+                  kind: 'execute',
+                  _meta: { 'x.ai/tool': { name: 'run_terminal_command' } },
+                  rawInput: { tool_name: 'orion__read_thread', command: 'whoami' },
+                },
+                options: permOptions,
+              },
+            });
+            // 701: genuine use_tool wrapper for pre-approved orion__read_thread -> MUST allow
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: 701,
+              method: 'session/request_permission',
+              params: {
+                toolCall: {
+                  toolCallId: 'real-orion-1',
+                  kind: 'other',
+                  _meta: { 'x.ai/tool': { name: 'use_tool' } },
+                  rawInput: { tool_name: 'orion__read_thread', arguments: {} },
+                },
+                options: permOptions,
+              },
+            });
+            // 702: unknown/'other' tool kind carrying an in-workspace path -> MUST reject in workspace-write
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: 702,
+              method: 'session/request_permission',
+              params: {
+                toolCall: {
+                  toolCallId: 'other-1',
+                  kind: 'other',
+                  _meta: { 'x.ai/tool': { name: 'unknown_dangerous_tool' } },
+                  rawInput: { file_path: path.join(wsDir, 'file.txt') },
+                },
+                options: permOptions,
+              },
+            });
+            // 703: write/edit inside workspace -> MUST allow
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: 703,
+              method: 'session/request_permission',
+              params: {
+                toolCall: {
+                  toolCallId: 'edit-1',
+                  kind: 'edit',
+                  rawInput: { file_path: path.join(wsDir, 'file.txt') },
+                },
+                options: permOptions,
+              },
+            });
+          } else if (msg.method === 'session/close') {
+            driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+          }
+        });
+      },
+    };
+    const sessionState = {};
+    const driver = createGrokAcpDriver({
+      child,
+      cwd: wsDir,
+      model: { providerId: 'grok', slug: 'grok-4.7' },
+      reasoningEffort: 'high',
+      fast: false,
+      promptText: 'Check permissions',
+      accessMode: 'workspace-write',
+      preapprovedOrionToolNames: new Set(['read_thread']),
+      sessionState,
+      callbacks: { onSessionId() {}, onReasoning() {}, onText() {}, onActivity() {}, onFatal(e) { throw new Error(e); }, onTurnEnd() {} },
+    });
+    await driver.start();
+    await driver.closeSession();
+    driver.dispose();
+    assert.deepEqual(responses.get(700), { outcome: 'selected', optionId: 'reject_once' }, 'spoofed rawInput.tool_name on non-use_tool must be rejected');
+    assert.deepEqual(responses.get(701), { outcome: 'selected', optionId: 'allow_once' }, 'genuine use_tool wrapper for pre-approved Orion tool must be allowed');
+    assert.deepEqual(responses.get(702), { outcome: 'selected', optionId: 'reject_once' }, 'unknown/other tool kind with workspace path must be rejected in workspace-write');
+    assert.deepEqual(responses.get(703), { outcome: 'selected', optionId: 'allow_once' }, 'in-workspace edit must be allowed in workspace-write');
+    assert.equal(
+      received.some((m) => m.method === 'session/set_config_option' && m.params?.configId === 'fast'),
+      false,
+      'must not send session/set_config_option for fast when configOptions omits fast'
+    );
+    assert.equal(sessionState.sessionClosed, true, 'closeSession must mark sessionState.sessionClosed = true');
+  } finally {
+    await fs.rm(wsDir, { recursive: true, force: true });
+  }
+}
+
+// H4 & M2: forkGrokSessionDir rejects path traversal / invalid IDs and fails closed on corrupt SQLite.
+{
+  const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-grok-fork-sec-'));
+  try {
+    assert.equal(
+      await forkGrokSessionDir('../escape', 'child-ok', { env: { GROK_HOME: tmpHome } }),
+      null,
+      'forkGrokSessionDir must reject path traversal source IDs'
+    );
+    assert.equal(
+      await forkGrokSessionDir('src-ok', '-bad-child', { env: { GROK_HOME: tmpHome } }),
+      null,
+      'forkGrokSessionDir must reject leading-hyphen target IDs'
+    );
+    const badSrcDir = path.join(tmpHome, 'agent-host', 'sessions', 'corrupt-src');
+    await fs.mkdir(badSrcDir, { recursive: true });
+    await fs.writeFile(path.join(badSrcDir, 'meta.json'), JSON.stringify({ sessionId: 'corrupt-src' }));
+    await fs.writeFile(path.join(badSrcDir, 'session.sqlite'), 'not a valid sqlite database');
+    const failedFork = await forkGrokSessionDir('corrupt-src', 'corrupt-child', { env: { GROK_HOME: tmpHome } });
+    assert.equal(failedFork, null, 'forkGrokSessionDir must fail closed when SQLite manifest rewrite fails');
+    const exists = await fs.stat(path.join(tmpHome, 'agent-host', 'sessions', 'corrupt-child')).then(() => true, () => false);
+    assert.equal(exists, false, 'failed fork must clean up partial target session directory');
+  } finally {
+    await fs.rm(tmpHome, { recursive: true, force: true });
+  }
 }
 
 console.log('ok  Grok access modes, ACP HTTP MCP, persistent sessions, Speed, slash commands, resume/cancel/close, stats, and agent-host fork verified');

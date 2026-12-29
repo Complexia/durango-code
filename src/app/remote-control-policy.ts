@@ -80,6 +80,7 @@ type RemoteAgentSettingsThread = {
   claudeReasoningEffort?: string;
   claudeContextWindow?: string;
   grokReasoningEffort?: string;
+  grokServiceTier?: string;
   museReasoningEffort?: string;
   antigravityReasoningEffort?: string;
   openCodeReasoningEffort?: string;
@@ -160,6 +161,7 @@ export const remoteAgentSettingsPatch = (
     reasoningEffort?: string;
     persistent?: boolean;
     codexServiceTier?: string;
+    grokServiceTier?: string;
     claudeContextWindow?: string;
   }
 ): RemoteAgentSettingsThread => {
@@ -183,6 +185,15 @@ export const remoteAgentSettingsPatch = (
       thread.codexServiceTier !== input.codexServiceTier
     ) {
       patch.codexServiceTier = input.codexServiceTier;
+    }
+  }
+
+  if (input.grokServiceTier && model.providerId === 'grok') {
+    if (
+      (input.grokServiceTier === 'default' || input.grokServiceTier === 'fast') &&
+      thread.grokServiceTier !== input.grokServiceTier
+    ) {
+      patch.grokServiceTier = input.grokServiceTier;
     }
   }
 

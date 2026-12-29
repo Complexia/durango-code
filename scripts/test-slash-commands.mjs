@@ -144,24 +144,29 @@ assert.deepEqual(parseCodexThreadAction('search', 'plan review'), { action: 'sea
     grokFallback.some((c) => c.source === 'orion' && c.command.name === 'model'),
     'Grok slash menu should include Orion /model'
   );
-  for (const expected of ['compact', 'context', 'session-info', 'memory', 'flush', 'dream', 'always-approve', 'feedback']) {
+  for (const expected of ['compact', 'context', 'session-info', 'memory', 'flush', 'dream', 'feedback']) {
     assert.ok(
       grokFallback.some((c) => c.source === 'grok' && c.command.name === expected),
       `Grok fallback slash menu should include /${expected}`
     );
   }
+  assert.ok(
+    !grokFallback.some((c) => c.command.name === 'always-approve'),
+    'Grok fallback slash menu must not expose /always-approve (would bypass access-mode approval)'
+  );
   const grokLive = buildSlashCommandCandidates(
     { providerId: 'grok', claudeBacked: false, isTerminal: false },
     [
       { name: 'compact', description: 'Live compact', argumentHint: '' },
       { name: 'model', description: 'Grok model (overridden)', argumentHint: '' },
       { name: 'logout', description: 'Grok logout (hidden)', argumentHint: '' },
+      { name: 'always-approve', description: 'Grok always-approve (hidden)', argumentHint: 'on|off' },
     ]
   );
   assert.deepEqual(
     grokLive.map((c) => `${c.source}:${c.command.name}`),
     ['orion:model', 'grok:compact'],
-    'live Grok slash commands should replace fallback and filter overridden names'
+    'live Grok slash commands should replace fallback and filter overridden names including always-approve'
   );
 }
 

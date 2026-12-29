@@ -749,6 +749,7 @@ export const discoverUsageFiles = async (roots = usageLogRoots(), { antigravityC
     } catch {
       continue;
     }
+    const isAgentHostRoot = path.basename(path.dirname(path.resolve(grokRoot))) === 'agent-host';
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const entryDir = path.join(grokRoot, entry.name);
@@ -776,6 +777,7 @@ export const discoverUsageFiles = async (roots = usageLogRoots(), { antigravityC
         });
         continue;
       }
+      if (isAgentHostRoot) continue;
       // Legacy layout (`sessions/<encoded-cwd>/<sessionId>/usage.json`)
       let sessions = [];
       try {

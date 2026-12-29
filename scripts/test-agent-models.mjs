@@ -1577,6 +1577,23 @@ assert.equal(
   assert.equal(unifiedModels[2].contextWindow, 300000);
   assert.equal(unifiedModels[2].grokFastSupported, undefined);
 
+  // M7: boolean `reasoning` param must not shadow an enum `effort` param.
+  const [boolAndEnum] = grokModelsFromCache({
+    models: {
+      '0000': {
+        name: 'grok-hybrid',
+        serverModelName: 'grok-hybrid',
+        clientDisplayName: 'Grok Hybrid',
+        supportsAgent: true,
+        parameterDefinitions: [
+          { id: 'reasoning', parameterType: { booleanParameter: { values: [{ value: 'false' }, { value: 'true' }] } } },
+          { id: 'effort', parameterType: { enumParameter: { values: [{ value: 'low' }, { value: 'high' }] } } },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(boolAndEnum.reasoningEfforts, ['low', 'high'], 'boolean reasoning param must not shadow enum effort param');
+
   const grokHome = await mkdtemp(path.join(os.tmpdir(), 'orion-grok-cache-'));
   try {
     await mkdir(path.join(grokHome, 'agent-host'), { recursive: true });

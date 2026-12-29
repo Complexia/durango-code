@@ -308,6 +308,9 @@ export const sanitizeReasoningEffort = (value) =>
 export const sanitizeCodexServiceTier = (value) =>
   value === 'default' || value === 'priority' ? value : undefined;
 
+export const sanitizeGrokServiceTier = (value) =>
+  value === 'default' || value === 'fast' ? value : undefined;
+
 export const sanitizeClaudeContextWindow = (value) =>
   value === '200k' || value === '1m' ? value : undefined;
 

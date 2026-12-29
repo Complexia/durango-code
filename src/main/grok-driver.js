@@ -17,7 +17,6 @@ export const GROK_CANCEL_WAIT_MS = 1500;
 export const GROK_CLOSE_TIMEOUT_MS = 1500;
 
 export const GROK_FALLBACK_SLASH_COMMANDS = Object.freeze([
-  { name: 'always-approve', description: 'Toggle always-approve mode (skip all permission prompts)', argumentHint: 'on|off' },
   { name: 'compact', description: 'Compress conversation history to save context window', argumentHint: '' },
   { name: 'context', description: 'Show context window usage and session stats', argumentHint: '' },
   { name: 'dream', description: 'Run memory consolidation (merge new notes into organized topics)', argumentHint: '' },
@@ -348,6 +347,7 @@ export const createGrokAcpDriver = ({
   let pendingTextBreak = false;
   let turnActive = false;
   let activeSessionId = sessionState?.sessionId ?? null;
+  let currentModelId = sessionState?.modelId ?? null;
   let agentCapabilities = sessionState?.initialized?.agentCapabilities ?? {};
   let configOptions = Array.isArray(sessionState?.configOptions) ? sessionState.configOptions : null;
   let sessionClosed = false;
@@ -661,19 +661,27 @@ export const createGrokAcpDriver = ({
     const toolCall = params.toolCall ?? {};
     const meta = toolMeta(toolCall);
     const known = typeof toolCall.toolCallId === 'string' ? toolCalls.get(toolCall.toolCallId) : null;
-    const kind = toolCall.kind ?? meta?.kind ?? known?.kind;
+    const outerToolName =
+      typeof meta?.name === 'string' && meta.name
+        ? meta.name
+        : typeof known?.toolName === 'string' && known.toolName
+          ? known.toolName
+          : null;
+    const rawKind = toolCall.kind ?? meta?.kind ?? known?.kind ?? grokToolKindForName(outerToolName);
+    const kind = rawKind === 'write' ? 'edit' : rawKind;
     const readOnly =
       meta?.read_only === true || kind === 'read' || kind === 'search' || kind === 'fetch';
     // Orion's own MCP tools are safe in every mode: the spawned subthread
     // runs with the driver thread's access mode, never more; stopping one
     // only halts Orion's own child run; read_thread only reads persisted
-    // transcripts. Grok routes deferred MCP calls through use_tool
-    // (rawInput.tool_name) or directly via MCP tool metadata (_meta['x.ai/tool'].name).
+    // transcripts. Only inspect rawInput.tool_name when the outer tool is
+    // genuinely `use_tool` so other tools cannot spoof a pre-approved MCP name.
     // Titles are presentation fields and must not grant an exemption.
     const grokMcpToolName =
-      extractOrionMcpToolName(toolCall.rawInput?.tool_name) ??
-      extractOrionMcpToolName(known?.rawInputToolName) ??
-      extractOrionMcpToolName(meta?.name);
+      outerToolName === 'use_tool'
+        ? extractOrionMcpToolName(toolCall.rawInput?.tool_name) ??
+          extractOrionMcpToolName(known?.rawInputToolName)
+        : extractOrionMcpToolName(meta?.name);
     // The Durango Chat tools follow the same rule (`remember` excluded in
     // Read only — see thread-reader-routing.js).
     const isOrionSpawn =
@@ -687,9 +695,7 @@ export const createGrokAcpDriver = ({
       allow = readOnly;
     } else if (readOnly) {
       allow = true;
-    } else if (kind === 'execute') {
-      allow = false;
-    } else {
+    } else if (kind === 'edit' || kind === 'move' || kind === 'delete') {
       const targets = mutationTargets(toolCall, known);
       allow = targets.length > 0 && targets.every(isInsideWorkspace);
       if (!allow) {
@@ -697,6 +703,8 @@ export const createGrokAcpDriver = ({
           ? 'mode only permits file changes inside the workspace.'
           : 'mode requires a known target path for file changes.';
       }
+    } else {
+      allow = false;
     }
 
     // A path-gated approval must never persist ("Allow for this session"
@@ -768,6 +776,7 @@ export const createGrokAcpDriver = ({
   const closeSession = async () => {
     if (
       sessionClosed ||
+      sessionState?.sessionClosed ||
       disposed ||
       !activeSessionId ||
       !agentCapabilities?.sessionCapabilities?.close
@@ -775,6 +784,7 @@ export const createGrokAcpDriver = ({
       return;
     }
     sessionClosed = true;
+    if (sessionState) sessionState.sessionClosed = true;
     await requestBounded('session/close', { sessionId: activeSessionId }, closeTimeoutMs);
   };
 
@@ -830,8 +840,9 @@ export const createGrokAcpDriver = ({
       configOptions = result.configOptions;
       if (sessionState) sessionState.configOptions = configOptions;
       const modelOpt = configOptions.find((opt) => opt?.id === 'model');
-      if (sessionState && typeof modelOpt?.currentValue === 'string') {
-        sessionState.modelId = modelOpt.currentValue;
+      if (typeof modelOpt?.currentValue === 'string' && modelOpt.currentValue) {
+        currentModelId = modelOpt.currentValue;
+        if (sessionState) sessionState.modelId = currentModelId;
       }
       const effortOpt = configOptions.find((opt) => GROK_EFFORT_CONFIG_IDS.includes(opt?.id));
       if (sessionState && typeof effortOpt?.currentValue === 'string') {
@@ -842,16 +853,22 @@ export const createGrokAcpDriver = ({
         sessionState.fast = fastOpt.currentValue === 'true';
       }
     }
-    const currentModelId =
+    const reportedModelId =
       result.models?.currentModelId ?? result._meta?.modelState?.currentModelId;
-    if (sessionState && typeof currentModelId === 'string' && currentModelId) {
-      sessionState.modelId = currentModelId;
+    if (typeof reportedModelId === 'string' && reportedModelId) {
+      currentModelId = reportedModelId;
+      if (sessionState) sessionState.modelId = reportedModelId;
     }
   };
 
   const applySessionSettings = async (sessionId, reusedSession) => {
     const wantedModelSlug = typeof model?.slug === 'string' && model.slug ? model.slug : null;
-    if (wantedModelSlug && (reusedSession ? sessionState?.modelId !== wantedModelSlug : sessionState?.modelId && sessionState.modelId !== wantedModelSlug)) {
+    if (
+      wantedModelSlug &&
+      (reusedSession
+        ? currentModelId !== wantedModelSlug
+        : currentModelId && currentModelId !== wantedModelSlug)
+    ) {
       const setModelRes = await request('session/set_model', {
         sessionId,
         modelId: wantedModelSlug,
@@ -859,18 +876,21 @@ export const createGrokAcpDriver = ({
       if (disposed || cancelling) return;
       if (!setModelRes.error) {
         syncSessionOptionsFromResult(setModelRes.result);
+        currentModelId = wantedModelSlug;
         if (sessionState) sessionState.modelId = wantedModelSlug;
       }
     }
 
+    const hasKnownConfigOptions = Array.isArray(configOptions);
+
     if (typeof reasoningEffort === 'string' && reasoningEffort) {
-      const effortOpt = Array.isArray(configOptions)
+      const effortOpt = hasKnownConfigOptions
         ? configOptions.find((opt) => GROK_EFFORT_CONFIG_IDS.includes(opt?.id))
         : null;
       const currentEffort = effortOpt?.currentValue ?? sessionState?.reasoningEffort ?? null;
       const shouldSetEffort = effortOpt
         ? effortOpt.currentValue !== reasoningEffort
-        : reusedSession && currentEffort !== reasoningEffort;
+        : !hasKnownConfigOptions && reusedSession && currentEffort !== reasoningEffort;
       if (shouldSetEffort) {
         const configId = effortOpt?.id ?? 'reasoning_effort';
         const res = await request('session/set_config_option', {
@@ -888,12 +908,12 @@ export const createGrokAcpDriver = ({
 
     if (typeof fast === 'boolean') {
       const wantedFastStr = fast ? 'true' : 'false';
-      const fastOpt = Array.isArray(configOptions)
+      const fastOpt = hasKnownConfigOptions
         ? configOptions.find((opt) => opt?.id === 'fast')
         : null;
       const shouldSetFast = fastOpt
         ? fastOpt.currentValue !== wantedFastStr
-        : fast === true || (reusedSession && sessionState?.fast !== fast);
+        : !hasKnownConfigOptions && (fast === true || (reusedSession && sessionState?.fast !== fast));
       if (shouldSetFast) {
         const res = await request('session/set_config_option', {
           sessionId,
@@ -948,7 +968,8 @@ export const createGrokAcpDriver = ({
     let reusedSession = false;
     if (
       sessionState?.sessionId &&
-      (!resumeSessionId || sessionState.sessionId === resumeSessionId)
+      resumeSessionId &&
+      sessionState.sessionId === resumeSessionId
     ) {
       sessionId = sessionState.sessionId;
       reusedSession = true;

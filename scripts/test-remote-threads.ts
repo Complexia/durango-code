@@ -18,6 +18,7 @@ import {
   remoteThreadsToReadAhead,
   remoteTurnSettings,
 } from '../src/app/remoteThreads';
+import { remoteAgentSettingsPatch } from '../src/app/remote-control-policy';
 import type { Message, Thread } from '../src/store';
 
 const thread = {
@@ -31,6 +32,8 @@ const thread = {
   claudeContextWindow: '1m',
   codexReasoningEffort: 'low',
   codexServiceTier: 'priority',
+  grokReasoningEffort: 'high',
+  grokServiceTier: 'fast',
   createdAt: '2026-11-09T00:00:00.000Z',
 } as unknown as Thread;
 
@@ -47,6 +50,47 @@ assert.deepEqual(remoteTurnSettings({ ...thread, modelId: 'codex:gpt' } as Threa
   reasoningEffort: 'low',
   codexServiceTier: 'priority',
 });
+assert.deepEqual(remoteTurnSettings({ ...thread, modelId: 'grok:grok-4.7' } as Thread, 'grok'), {
+  modelId: 'grok:grok-4.7',
+  accessMode: 'full-access',
+  reasoningEffort: 'high',
+  grokServiceTier: 'fast',
+});
+assert.deepEqual(
+  remoteAgentSettingsPatch(
+    { modelId: 'grok:grok-4.7', grokServiceTier: 'default' },
+    { providerId: 'grok', slug: 'grok-4.7' },
+    { grokServiceTier: 'fast' }
+  ),
+  { grokServiceTier: 'fast' }
+);
+assert.deepEqual(
+  remoteAgentSettingsPatch(
+    { modelId: 'codex:gpt' },
+    { providerId: 'codex', slug: 'gpt' },
+    { grokServiceTier: 'fast' }
+  ),
+  {}
+);
+{
+  const grokMirror = {
+    ...thread,
+    modelId: 'grok:grok-4.7',
+    grokServiceTier: 'fast',
+    remote: {
+      machineId: 'm',
+      machineName: 'omarchy',
+      threadId: 'h-grok',
+      hostSettings: { modelId: 'grok:grok-4.7', accessMode: 'full-access', grokReasoningEffort: 'high', grokServiceTier: 'default' },
+    },
+  } as unknown as Thread;
+  assert.deepEqual(remoteTurnSettingsToSend(grokMirror, 'grok'), { grokServiceTier: 'fast' });
+  const adopted = adoptRemoteSettings(
+    { ...grokMirror, grokServiceTier: 'default' } as Thread,
+    { modelId: 'grok:grok-4.7', accessMode: 'full-access', grokReasoningEffort: 'high', grokServiceTier: 'fast' }
+  );
+  assert.deepEqual(adopted.patch, { grokServiceTier: 'fast' });
+}
 assert.deepEqual(remoteTurnSettings(thread, undefined), { modelId: 'claude:opus', accessMode: 'full-access' });
 console.log('ok  remote turns carry the thread’s settings for its provider');
 

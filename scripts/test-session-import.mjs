@@ -1567,13 +1567,16 @@ try {
   assert.match(grokRead[0]?.messages[1]?.content ?? '', /Updating app\.js now\.\n\nDone!/);
   assert.equal(grokRead[0]?.messages[1]?.activities?.length, 2);
   assert.equal(grokRead[0]?.messages[1]?.activities?.[1]?.type, 'command');
+  assert.ok(grokRead[0]?.messages[1]?.activities?.every((a) => typeof a.id === 'string' && a.id.length > 0 && typeof a.contentOffset === 'number'), 'exported activities must carry id and contentOffset');
+  assert.equal(grokRead[0]?.sourceTurnCount, scannedGrok[0].turnCount, 'agent-host sourceTurnCount should align with scanned turnCount');
 
   assert.equal(grokRead[1]?.providerId, 'grok');
   assert.equal(grokRead[1]?.model, 'grok-4.6');
   assert.equal(grokRead[1]?.messages.length, 2);
   assert.equal(grokRead[1]?.messages[1]?.activities?.length, 1);
+  assert.equal(grokRead[1]?.sourceMessageCount, scannedGrok[1].messageCount, 'legacy sourceMessageCount should align with scanned messageCount');
 
-  // Direct parser unit assertions
+  // Direct parser unit assertions (H7: fenced code blocks, thought type, activity ids/offsets, tool clamping)
   const parsedHist = parseGrokChatHistoryJsonl(
     await fs.readFile(path.join(legacyHistDir, 'chat_history.jsonl'), 'utf8')
   );
@@ -1583,6 +1586,76 @@ try {
   );
   assert.equal(parseGrokExportMarkdown('no headings here').length, 0);
   assert.equal(parseGrokUpdatesJsonl('').length, 0);
+
+  const fencedExport = parseGrokExportMarkdown([
+    '## User',
+    '',
+    'Show markdown example:',
+    '```markdown',
+    '## User',
+    'Not a real heading',
+    '## Assistant',
+    'Still inside code block',
+    '```',
+    '',
+    '## Thinking',
+    '',
+    'Considering the snippet carefully.',
+    '',
+    '## Assistant',
+    '',
+    'Here is your answer.',
+  ].join('\n'));
+  assert.equal(fencedExport.length, 2, 'headings inside fenced code blocks must not split turns');
+  assert.match(fencedExport[0].content, /## User\nNot a real heading/);
+  assert.equal(fencedExport[1].activities?.[0]?.type, 'thought', 'thinking blocks must emit type=thought');
+  assert.ok(fencedExport[1].activities?.[0]?.id && typeof fencedExport[1].activities?.[0]?.contentOffset === 'number');
+
+  const bigOutput = 'x'.repeat(25_000);
+  const parsedUpdates = parseGrokUpdatesJsonl([
+    JSON.stringify({ params: { update: { sessionUpdate: 'user_message_chunk', content: { text: 'Run check' } } } }),
+    JSON.stringify({ params: { update: { sessionUpdate: 'agent_thought_chunk', content: { text: 'Thinking step' } } } }),
+    JSON.stringify({ params: { update: { sessionUpdate: 'tool_call', toolCallId: 'tc-big', kind: 'execute', rawInput: { command: 'echo hi' }, content: [{ type: 'text', text: bigOutput }], status: 'completed' } } }),
+    JSON.stringify({ params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Finished.' } } } }),
+  ].join('\n'));
+  assert.equal(parsedUpdates.length, 2);
+  assert.equal(parsedUpdates[1].activities?.[0]?.type, 'thought', 'legacy agent_thought_chunk must emit type=thought');
+  assert.ok(parsedUpdates[1].activities?.every((a) => typeof a.id === 'string' && a.id.length > 0 && typeof a.contentOffset === 'number'));
+  assert.ok((parsedUpdates[1].activities?.[1]?.detail?.length ?? 0) <= 13_000, 'legacy tool detail must be clamped to IMPORT_TOOL_TEXT_LIMIT');
+
+  // H3: Leading-hyphen session IDs and symlinked legacy transcripts must be rejected.
+  const dashDir = path.join(grokHome, 'agent-host', 'sessions', '--output=pwn');
+  await fs.mkdir(dashDir, { recursive: true });
+  await fs.writeFile(
+    path.join(dashDir, 'meta.json'),
+    JSON.stringify({ sessionId: '--output=pwn', title: 'Dash', createdAtMs: Date.now(), workspacePaths: [project] })
+  );
+  const [dashRead] = await readImportableSessions({
+    home,
+    env: { GROK_HOME: grokHome },
+    sessions: [{ providerId: 'grok', sessionId: '--output=pwn', filePath: path.join(dashDir, 'meta.json') }],
+    exportGrokSession: async () => { throw new Error('exportGrokSession must not be called for leading-hyphen IDs'); },
+  });
+  assert.equal(dashRead, null, 'Grok import must reject leading-hyphen session IDs');
+
+  const outsideTranscript = path.join(home, 'outside-updates.jsonl');
+  await fs.writeFile(
+    outsideTranscript,
+    JSON.stringify({ params: { update: { sessionUpdate: 'user_message_chunk', content: { text: 'Secret' } } } }) + '\n'
+  );
+  const symlinkLegacyDir = path.join(grokHome, 'sessions', encodeURIComponent(project), 'legacy-symlink-escape');
+  await fs.mkdir(symlinkLegacyDir, { recursive: true });
+  await fs.symlink(outsideTranscript, path.join(symlinkLegacyDir, 'updates.jsonl'));
+  const scanAfterSymlink = await scanImportableSessions({
+    home,
+    env: { GROK_HOME: grokHome },
+    includeAntigravity: false,
+  });
+  assert.equal(
+    scanAfterSymlink.sessions.some((s) => s.sessionId === 'legacy-symlink-escape' || s.sessionId === '--output=pwn'),
+    false,
+    'Grok scan must skip symlinked legacy transcripts and leading-hyphen session IDs'
+  );
 
   // Symlink escape under Grok root must be rejected.
   const outsideGrok = path.join(home, 'outside-secret.json');

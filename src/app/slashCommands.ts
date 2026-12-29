@@ -269,7 +269,6 @@ export const ANTIGRAVITY_BUILTIN_FALLBACK: SlashCommandInfo[] = [
 // Seed list shown before a Grok ACP session reports its live availableCommands.
 // Replaced once live data lands.
 export const GROK_BUILTIN_FALLBACK: SlashCommandInfo[] = [
-  { name: 'always-approve', description: 'Toggle always-approve mode (skip all permission prompts)', argumentHint: 'on|off' },
   { name: 'compact', description: 'Compress conversation history to save context window', argumentHint: '' },
   { name: 'context', description: 'Show context window usage and session stats', argumentHint: '' },
   { name: 'dream', description: 'Run memory consolidation (merge new notes into organized topics)', argumentHint: '' },
@@ -284,7 +283,7 @@ export const GROK_BUILTIN_FALLBACK: SlashCommandInfo[] = [
 // /rewind — session picking is Orion's thread list).
 export const OVERRIDDEN_CLAUDE_COMMANDS = new Set(['clear', 'model', 'resume', 'rewind']);
 export const OVERRIDDEN_ANTIGRAVITY_COMMANDS = new Set(['model', 'logout']);
-export const OVERRIDDEN_GROK_COMMANDS = new Set(['model', 'logout']);
+export const OVERRIDDEN_GROK_COMMANDS = new Set(['model', 'logout', 'always-approve']);
 
 /**
  * The slash menu is active only while the whole draft is a single

@@ -8794,13 +8794,14 @@ const App: React.FC = () => {
         return;
       }
       if (selectedThread.remote) {
-        const { modelId, reasoningEffort, codexServiceTier, claudeContextWindow } =
+        const { modelId, reasoningEffort, codexServiceTier, grokServiceTier, claudeContextWindow } =
           remoteTurnSettingsToSend(selectedThread, selectedAgentModel?.providerId);
         composerDraft.setText('');
         pinThreadToBottom(selectedThreadId);
         const result = await sendRemoteBtw(selectedThread, {
           action: 'ask', question, modelId, reasoningEffort,
           ...(codexServiceTier === 'priority' || codexServiceTier === 'default' ? { codexServiceTier } : {}),
+          ...(grokServiceTier === 'fast' || grokServiceTier === 'default' ? { grokServiceTier } : {}),
           ...(claudeContextWindow === '200k' || claudeContextWindow === '1m' ? { claudeContextWindow } : {}),
         });
         if (!result.ok) {
@@ -10107,6 +10108,10 @@ const App: React.FC = () => {
           command.codexServiceTier === 'default' || command.codexServiceTier === 'priority'
             ? command.codexServiceTier
             : undefined;
+        const requestedGrokServiceTier =
+          command.grokServiceTier === 'default' || command.grokServiceTier === 'fast'
+            ? command.grokServiceTier
+            : undefined;
         const requestedClaudeContextWindow =
           command.claudeContextWindow === '200k' || command.claudeContextWindow === '1m'
             ? command.claudeContextWindow
@@ -10168,7 +10173,7 @@ const App: React.FC = () => {
               | 'claudeReasoningEffort'
               | 'claudeContextWindow'
               | 'grokReasoningEffort'
-        | 'grokServiceTier'
+              | 'grokServiceTier'
               | 'museReasoningEffort'
               | 'antigravityReasoningEffort'
               | 'openCodeReasoningEffort'
@@ -10211,6 +10216,7 @@ const App: React.FC = () => {
               reasoningEffort: requestedReasoningEffort,
               persistent: command.persistent,
               codexServiceTier: requestedCodexServiceTier,
+              grokServiceTier: requestedGrokServiceTier,
               claudeContextWindow: requestedClaudeContextWindow,
             }) as Partial<Thread>
           );
@@ -10267,6 +10273,7 @@ const App: React.FC = () => {
               reasoningEffort: requestedReasoningEffort,
               persistent: command.persistent,
               codexServiceTier: requestedCodexServiceTier,
+              grokServiceTier: requestedGrokServiceTier,
               claudeContextWindow: requestedClaudeContextWindow,
             }) as Partial<Thread>;
             if (Object.keys(settingsPatch).length > 0) updateThread(threadId, settingsPatch);
@@ -11099,6 +11106,10 @@ const App: React.FC = () => {
           command.codexServiceTier === 'default' || command.codexServiceTier === 'priority'
             ? command.codexServiceTier
             : undefined;
+        const requestedGrokServiceTier =
+          command.grokServiceTier === 'default' || command.grokServiceTier === 'fast'
+            ? command.grokServiceTier
+            : undefined;
         const requestedClaudeContextWindow =
           command.claudeContextWindow === '200k' || command.claudeContextWindow === '1m'
             ? command.claudeContextWindow
@@ -11119,6 +11130,13 @@ const App: React.FC = () => {
             ok: false,
             threadId,
             error: `codex_service_tier only applies to Codex models (this thread uses ${targetModel?.label ?? targetModelId}).`,
+          };
+        }
+        if (command.grokServiceTier && targetModel?.providerId !== 'grok') {
+          return {
+            ok: false,
+            threadId,
+            error: `grok_service_tier only applies to Grok models (this thread uses ${targetModel?.label ?? targetModelId}).`,
           };
         }
         if (command.claudeContextWindow && targetModel?.providerId !== 'claude') {
@@ -11168,7 +11186,7 @@ const App: React.FC = () => {
             | 'claudeReasoningEffort'
             | 'claudeContextWindow'
             | 'grokReasoningEffort'
-        | 'grokServiceTier'
+            | 'grokServiceTier'
             | 'museReasoningEffort'
             | 'antigravityReasoningEffort'
             | 'openCodeReasoningEffort'
@@ -11181,6 +11199,7 @@ const App: React.FC = () => {
           remoteAgentSettingsPatch(thread, targetModel, {
             reasoningEffort: command.reasoningEffort,
             codexServiceTier: requestedCodexServiceTier,
+            grokServiceTier: requestedGrokServiceTier,
             claudeContextWindow: requestedClaudeContextWindow,
           }) as Partial<Thread>
         );
@@ -11293,6 +11312,7 @@ const App: React.FC = () => {
           ...(incoming.claudeReasoningEffort ? { claudeReasoningEffort: incoming.claudeReasoningEffort } : {}),
           ...(incoming.claudeContextWindow ? { claudeContextWindow: incoming.claudeContextWindow } : {}),
           ...(incoming.grokReasoningEffort ? { grokReasoningEffort: incoming.grokReasoningEffort } : {}),
+          ...(incoming.grokServiceTier ? { grokServiceTier: incoming.grokServiceTier } : {}),
           ...(incoming.museReasoningEffort ? { museReasoningEffort: incoming.museReasoningEffort } : {}),
           ...(incoming.antigravityReasoningEffort
             ? { antigravityReasoningEffort: incoming.antigravityReasoningEffort }

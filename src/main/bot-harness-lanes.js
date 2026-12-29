@@ -44,6 +44,7 @@ import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError, isAntigravityUnknownM
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
 import { getAntigravityClientVersion } from './antigravity-models-probe.js';
 import { grokPermissionModeForAccessMode, grokSessionModeForAccessMode } from './grok-access-mode.js';
+import { grokToolKindForName } from './grok-driver.js';
 import { createWorkspaceBoundary } from './workspace-boundary.js';
 import { validateAntigravityAgent } from './command-for-model.js';
 
@@ -767,8 +768,14 @@ export const createAcpBotHarness = ({
       cwd,
       ...(Array.isArray(projects) ? projects.filter((dir) => typeof dir === 'string' && dir) : []),
     ].map((root) => createWorkspaceBoundary(root).isInsideWorkspace);
-    const isInsideAllowedWorkspace = (candidate) =>
-      allowedWorkspaceBoundaries.some((check) => check(candidate));
+    // Resolve relative paths once against `cwd` (the directory Grok executes
+    // tools in) so a symlink inside `cwd` cannot be checked relative to a
+    // different project root where the symlink does not exist.
+    const isInsideAllowedWorkspace = (candidate) => {
+      if (typeof candidate !== 'string' || !candidate) return false;
+      const resolved = path.resolve(cwd, candidate);
+      return allowedWorkspaceBoundaries.some((check) => check(resolved));
+    };
     const openOnce = async () => {
     const child = spawnProcess(argv, { cwd });
     let emitEvent = typeof onEvent === 'function' ? onEvent : () => {};
@@ -800,7 +807,18 @@ export const createAcpBotHarness = ({
     };
     const isBotToolsMcpCall = (toolCall, known) => {
       const metaName = toolCall?._meta?.['x.ai/tool']?.name;
-      const candidates = [toolCall?.rawInput?.tool_name, known?.rawInputToolName, metaName];
+      const outerName =
+        typeof metaName === 'string' && metaName
+          ? metaName
+          : typeof known?.toolName === 'string' && known.toolName
+            ? known.toolName
+            : null;
+      // Only trust `rawInput.tool_name` when the outer tool is `use_tool` so
+      // unrelated tools cannot spoof a pre-approved bot MCP name.
+      const candidates =
+        outerName === 'use_tool'
+          ? [toolCall?.rawInput?.tool_name, known?.rawInputToolName]
+          : [metaName];
       return candidates.some(
         (name) =>
           typeof name === 'string' &&
@@ -819,7 +837,11 @@ export const createAcpBotHarness = ({
           if (toolCallId.startsWith('interaction_')) return { outcome: { outcome: 'cancelled' } };
           const known = toolCallId ? knownToolCalls.get(toolCallId) : null;
           const meta = toolCall?._meta?.['x.ai/tool'] ?? null;
-          const toolKind = str(toolCall.kind || meta?.kind || known?.kind).toLowerCase();
+          const outerName = meta?.name ?? known?.toolName;
+          const rawKind = str(
+            toolCall.kind || meta?.kind || known?.kind || grokToolKindForName(outerName)
+          ).toLowerCase();
+          const toolKind = rawKind === 'write' ? 'edit' : rawKind;
           const rawOptions = Array.isArray(message.params?.options) ? message.params.options : [];
           if (provider === 'grok') {
             const readOnly =
@@ -835,11 +857,11 @@ export const createAcpBotHarness = ({
               allow = readOnly;
             } else if (readOnly) {
               allow = true;
-            } else if (toolKind === 'execute' || toolKind === 'delete') {
-              allow = false;
-            } else {
+            } else if (toolKind === 'edit' || toolKind === 'move') {
               const targets = grokMutationTargets(toolCall, known);
               allow = targets.length > 0 && targets.every(isInsideAllowedWorkspace);
+            } else {
+              allow = false;
             }
             const pathGated = allow && effectiveMode === 'workspace-write' && !readOnly && !isBotTool;
             const filteredOptions = rawOptions.filter(
@@ -894,10 +916,15 @@ export const createAcpBotHarness = ({
           const rawInputToolName =
             typeof rawInput?.tool_name === 'string' ? rawInput.tool_name : prev.rawInputToolName;
           const nextKind = update.kind ?? update._meta?.['x.ai/tool']?.kind ?? prev.kind;
+          const nextToolName =
+            typeof update._meta?.['x.ai/tool']?.name === 'string'
+              ? update._meta['x.ai/tool'].name
+              : prev.toolName;
           knownToolCalls.set(id, {
             ...(typeof filePath === 'string' ? { filePath } : {}),
             ...(typeof rawInputToolName === 'string' ? { rawInputToolName } : {}),
             ...(typeof nextKind === 'string' ? { kind: nextKind } : {}),
+            ...(typeof nextToolName === 'string' ? { toolName: nextToolName } : {}),
           });
           if (!tools.has(id) && update.status !== 'completed' && update.status !== 'failed') {
             tools.add(id);
