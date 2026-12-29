@@ -1418,7 +1418,7 @@ if (
       // session, access mode or run id. Only an exchange can be dismissed.
       const btw = { t: 'btw', threadId: 't-auto', action: 'ask', question: '  Progress?  ',
         modelId: 'claude:sonnet', reasoningEffort: 'high', claudeContextWindow: '1m',
-        accessMode: 'full-access', resumeSessionId: 'wrong', runId: 'main', codexServiceTier: 'bad' };
+        accessMode: 'full-access', resumeSessionId: 'wrong', runId: 'main', codexServiceTier: 'bad', grokServiceTier: 'bad' };
       const beforeBtw = dispatchedCommands.length;
       for (const invalid of [{ question: ' ' }, { threadId: '' }, { action: 'dismiss' }, { action: 'stop' }]) {
         assert.equal((await rpc({ ...btw, ...invalid })).ok, false);
@@ -1429,7 +1429,7 @@ if (
       assert.equal(asked.kind, 'btw');
       assert.equal(asked.threadId, 't-auto');
       assert.deepEqual(asked.btw, { action: 'ask', question: 'Progress?', modelId: 'claude:sonnet',
-        reasoningEffort: 'high', claudeContextWindow: '1m', codexServiceTier: undefined });
+        reasoningEffort: 'high', claudeContextWindow: '1m', codexServiceTier: undefined, grokServiceTier: undefined });
       assert.equal(asked.accessMode, undefined);
       assert.equal(asked.runId, undefined);
       assert.equal((await rpc({ t: 'follow', threadIds: ['t-auto'] })).ok, true);
@@ -4341,12 +4341,14 @@ if (
       prompt: 'run with high reasoning',
       reasoningEffort: 'high',
       codexServiceTier: 'priority',
+      grokServiceTier: 'fast',
       claudeContextWindow: '1m',
     });
     assert.equal((await nextMessage()).message.ok, true);
     const validEffortCommand = (await validEffortSeen).command;
     assert.equal(validEffortCommand.reasoningEffort, 'high');
     assert.equal(validEffortCommand.codexServiceTier, 'priority');
+    assert.equal(validEffortCommand.grokServiceTier, 'fast');
     assert.equal(validEffortCommand.claudeContextWindow, '1m');
     const invalidEffortSeen = host.waitFor('commandSeen');
     channel.send({
@@ -4357,6 +4359,7 @@ if (
       reasoningEffort: 'ludicrous',
       suppressPromptSuggestions: 'true',
       codexServiceTier: 'turbo',
+      grokServiceTier: 'turbo',
       claudeContextWindow: '10m',
     });
     assert.equal((await nextMessage()).message.ok, true, 'unknown effort fields must not fail the turn');
@@ -4364,6 +4367,7 @@ if (
     assert.equal(invalidEffortCommand.reasoningEffort, undefined);
     assert.equal(invalidEffortCommand.suppressPromptSuggestions, undefined);
     assert.equal(invalidEffortCommand.codexServiceTier, undefined);
+    assert.equal(invalidEffortCommand.grokServiceTier, undefined);
     assert.equal(invalidEffortCommand.claudeContextWindow, undefined);
     console.log('ok  runTurn passes valid reasoning/tier/context through and drops unknown values');
 
