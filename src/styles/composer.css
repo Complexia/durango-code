@@ -241,6 +241,8 @@
 .chat-input {
   display: block;
   width: 100%;
+  min-width: 0;
+  field-sizing: content;
   background: transparent;
   border: 0;
   color: var(--text-primary);
@@ -251,8 +253,8 @@
   resize: none;
   font-family: inherit;
 
-  /* Auto-grows via JS to fit content; cap keeps the whole composer
-     (textarea + controls + padding) within ~2/3 of the viewport. */
+  /* Auto-grows via CSS field-sizing: content (with JS fallback); cap keeps
+     the whole composer (textarea + controls + padding) within ~2/3 of the viewport. */
   max-height: calc(66vh - 90px);
   overflow-y: auto;
   scrollbar-gutter: stable;

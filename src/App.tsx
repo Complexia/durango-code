@@ -177,7 +177,6 @@ import {
   type GrokServiceTier,
   type MuseReasoningEffort,
 } from './agentCatalog';
-import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, GrokBrandIcon } from './providerIcons';
 import { removeBootSkeleton } from './app/bootSkeleton';
 
 // Reuses public/icon.png emitted next to index.html (avoids a duplicate PNG in app.asar).
@@ -570,48 +569,225 @@ const renderThreadCliBadge = (thread: Thread) =>
     </span>
   ) : null;
 
-const renderThreadStatusDot = (thread: Thread) => {
-  if (thread.status === 'running') {
-    return <span className="thread-working-dot" title="Working" />;
-  }
-  // Imported from Claude Code / Codex / Antigravity / Grok and not opened yet:
-  // the source provider's mark takes the unseen dot's place until the thread is opened.
-  if (thread.importedUnseen && thread.importedFrom) {
-    const source =
-      thread.importedFrom.providerId === 'claude'
-        ? 'Claude Code'
-        : thread.importedFrom.providerId === 'antigravity'
-          ? 'Antigravity'
-          : thread.importedFrom.providerId === 'grok'
-            ? 'Grok'
-            : 'Codex';
-    const Icon =
-      thread.importedFrom.providerId === 'claude'
-        ? ClaudeBrandIcon
-        : thread.importedFrom.providerId === 'antigravity'
-          ? AntigravityBrandIcon
-          : thread.importedFrom.providerId === 'grok'
-            ? GrokBrandIcon
-            : CodexBrandIcon;
-    return (
-      <span
-        className={`thread-import-badge ${thread.importedFrom.providerId}`}
-        title={`Imported from ${source} — not opened yet`}
-        aria-label={`Imported from ${source}`}
-      >
-        <Icon size={10} />
-      </span>
-    );
-  }
-  if (!thread.finishedUnseenAt) return null;
-  const failed = thread.status === 'error';
-  return (
-    <span
-      className={`thread-finished-dot ${failed ? 'error' : ''}`}
-      title={failed ? 'Failed — not opened yet' : 'Finished — not opened yet'}
-    />
-  );
+const DEFAULT_TASKS_CARD_STATE = {
+  position: null as { x: number; y: number } | null,
+  collapsed: false,
+  dismissedFor: null as string | null,
 };
+
+type AgentThreadPaneProps = {
+  thread: Thread;
+  project: Project | null;
+  projectPath?: string;
+  focused: boolean;
+  split: boolean;
+  needsAttention: boolean;
+  isTerminal: boolean;
+  workspaceUnavailable: boolean;
+  canChangeProject: boolean;
+  mediaBaseDirs: string[];
+  isSending: boolean;
+  steerSupported: boolean;
+  steerReady: boolean;
+  userActions: React.ComponentProps<typeof UserActionCards>['actions'];
+  questionSubagents: React.ComponentProps<typeof CodexQuestions>['subagents'];
+  remoteMachineUnreachable: React.ComponentProps<typeof ChatTranscript>['remoteMachineUnreachable'];
+  welcomeBanner: React.ComponentProps<typeof ChatTranscript>['welcomeBanner'];
+  tasksCardPosition: React.ComponentProps<typeof ChatTranscript>['tasksCardPosition'];
+  tasksCardCollapsed: boolean;
+  tasksCardDismissedFor: string | null;
+  chatRefs: PaneChatRefs;
+  chatScrollPositionsRef: React.ComponentProps<typeof ChatTranscript>['chatScrollPositionsRef'];
+  terminalGeneralInstructions: string;
+  composerNode: React.ReactNode;
+  agentModels: AgentModel[];
+  authenticatingProviderId: React.ComponentProps<typeof ChatTranscript>['authenticatingProviderId'];
+  onFocus: (threadId: string) => void;
+  onClose: (threadId: string) => void;
+  onMaximize?: (threadId: string) => void;
+  onOpenProjectPicker: React.ComponentProps<typeof ChatTranscript>['onOpenProjectPicker'];
+  onMoveTasksCard: React.ComponentProps<typeof ChatTranscript>['onMoveTasksCard'];
+  onToggleTasksCard: React.ComponentProps<typeof ChatTranscript>['onToggleTasksCard'];
+  onDismissTasksCard: React.ComponentProps<typeof ChatTranscript>['onDismissTasksCard'];
+  onContinueBtw: React.ComponentProps<typeof ChatTranscript>['onContinueBtw'];
+  onDismissBtwExchange: React.ComponentProps<typeof ChatTranscript>['onDismissBtwExchange'];
+  onAuthenticateProvider: React.ComponentProps<typeof ChatTranscript>['onAuthenticateProvider'];
+  onContinueRetryableError: React.ComponentProps<typeof ChatTranscript>['onContinueRetryableError'];
+  onSelectAnotherModel: React.ComponentProps<typeof ChatTranscript>['onSelectAnotherModel'];
+  onDiscardClaudeBackgroundTasks: React.ComponentProps<typeof ChatTranscript>['onDiscardClaudeBackgroundTasks'];
+  onSteerQueuedMessage: React.ComponentProps<typeof ChatTranscript>['onSteerQueuedMessage'];
+  onEditQueuedMessage: React.ComponentProps<typeof ChatTranscript>['onEditQueuedMessage'];
+  onEditMessage: React.ComponentProps<typeof ChatTranscript>['onEditMessage'];
+  onSendMcpAppMessage: React.ComponentProps<typeof ChatTranscript>['onSendMcpAppMessage'];
+  onOpenFileInCode: React.ComponentProps<typeof ChatTranscript>['onOpenFileInCode'];
+  onUserActionDone: React.ComponentProps<typeof UserActionCards>['onDone'];
+  onUserActionReply: React.ComponentProps<typeof UserActionCards>['onReply'];
+  onUserActionDismiss: React.ComponentProps<typeof UserActionCards>['onDismiss'];
+  onUserActionWatch: React.ComponentProps<typeof UserActionCards>['onWatch'];
+  onSecretAnswer: React.ComponentProps<typeof UserActionCards>['onSecretAnswer'];
+  onAsyncAnswer: React.ComponentProps<typeof CodexQuestions>['onAsyncAnswer'];
+  explainApproval: React.ComponentProps<typeof CodexQuestions>['explainApproval'];
+  remoteTitle: React.ComponentProps<typeof CodexQuestions>['remoteTitle'];
+};
+
+// Memoized per-pane boundary so background split panes skip reconciling
+// ThreadPane, DeviceCard, ChatTranscript, UserActionCards, and CodexQuestions
+// when unrelated App state or the focused pane updates.
+const AgentThreadPane = React.memo(function AgentThreadPane({
+  thread,
+  project,
+  projectPath,
+  focused,
+  split,
+  needsAttention,
+  isTerminal,
+  workspaceUnavailable,
+  canChangeProject,
+  mediaBaseDirs,
+  isSending,
+  steerSupported,
+  steerReady,
+  userActions,
+  questionSubagents,
+  remoteMachineUnreachable,
+  welcomeBanner,
+  tasksCardPosition,
+  tasksCardCollapsed,
+  tasksCardDismissedFor,
+  chatRefs,
+  chatScrollPositionsRef,
+  terminalGeneralInstructions,
+  composerNode,
+  agentModels,
+  authenticatingProviderId,
+  onFocus,
+  onClose,
+  onMaximize,
+  onOpenProjectPicker,
+  onMoveTasksCard,
+  onToggleTasksCard,
+  onDismissTasksCard,
+  onContinueBtw,
+  onDismissBtwExchange,
+  onAuthenticateProvider,
+  onContinueRetryableError,
+  onSelectAnotherModel,
+  onDiscardClaudeBackgroundTasks,
+  onSteerQueuedMessage,
+  onEditQueuedMessage,
+  onEditMessage,
+  onSendMcpAppMessage,
+  onOpenFileInCode,
+  onUserActionDone,
+  onUserActionReply,
+  onUserActionDismiss,
+  onUserActionWatch,
+  onSecretAnswer,
+  onAsyncAnswer,
+  explainApproval,
+  remoteTitle,
+}: AgentThreadPaneProps) {
+  return (
+    <ThreadPane
+      thread={thread}
+      project={project}
+      focused={focused}
+      split={split}
+      needsAttention={needsAttention}
+      onFocus={onFocus}
+      onClose={onClose}
+      onMaximize={onMaximize}
+    >
+      <DeviceCard threadId={thread.id} />
+      {isTerminal ? (
+        // Mounting spawns the CLI: hold off while the thread's
+        // workspace is being removed so it never opens in a
+        // directory that is about to go away.
+        workspaceUnavailable ? (
+          <div className="terminal-view" />
+        ) : (
+          <React.Suspense fallback={<div className="terminal-view" />}>
+            <TerminalView
+              key={thread.id}
+              threadId={thread.id}
+              projectPath={projectPath ?? ''}
+              accessMode={
+                thread.accessMode === 'auto'
+                  ? 'workspace-write'
+                  : (thread.accessMode ?? 'full-access')
+              }
+              focused={focused}
+              resumeSessionId={thread.agentSessionIds?.claude}
+              forkSession={thread.pendingForkProviders?.includes('claude')}
+              generalInstructions={terminalGeneralInstructions}
+            />
+          </React.Suspense>
+        )
+      ) : (
+        <PaneErrorBoundary name="Conversation" resetKey={thread.id}>
+          <ChatTranscript
+            threadId={thread.id}
+            focused={focused}
+            projectName={project?.name}
+            canChangeProject={canChangeProject}
+            onOpenProjectPicker={onOpenProjectPicker}
+            agentModels={agentModels}
+            welcomeBanner={welcomeBanner}
+            mediaBaseDirs={mediaBaseDirs}
+            isSending={isSending}
+            remoteMachineUnreachable={remoteMachineUnreachable}
+            steerSupported={steerSupported}
+            steerReady={steerReady}
+            authenticatingProviderId={authenticatingProviderId}
+            {...chatRefs}
+            chatScrollPositionsRef={chatScrollPositionsRef}
+            tasksCardPosition={tasksCardPosition}
+            tasksCardCollapsed={tasksCardCollapsed}
+            tasksCardDismissedFor={tasksCardDismissedFor}
+            onMoveTasksCard={onMoveTasksCard}
+            onToggleTasksCard={onToggleTasksCard}
+            onDismissTasksCard={onDismissTasksCard}
+            onContinueBtw={onContinueBtw}
+            onDismissBtwExchange={onDismissBtwExchange}
+            onAuthenticateProvider={onAuthenticateProvider}
+            onContinueRetryableError={onContinueRetryableError}
+            onSelectAnotherModel={onSelectAnotherModel}
+            onDiscardClaudeBackgroundTasks={onDiscardClaudeBackgroundTasks}
+            onSteerQueuedMessage={onSteerQueuedMessage}
+            onEditQueuedMessage={onEditQueuedMessage}
+            onEditMessage={onEditMessage}
+            onSendMcpAppMessage={onSendMcpAppMessage}
+            onOpenFileInCode={onOpenFileInCode}
+          />
+        </PaneErrorBoundary>
+      )}
+      <div className={`pane-attention-area${focused ? ' with-composer' : ''}`}>
+        <UserActionCards
+          actions={userActions}
+          currentThreadId={thread.id}
+          onDone={onUserActionDone}
+          onReply={onUserActionReply}
+          onDismiss={onUserActionDismiss}
+          onWatch={onUserActionWatch}
+          onSecretAnswer={onSecretAnswer}
+        />
+        <CodexQuestions
+          threadId={thread.id}
+          onAsyncAnswer={onAsyncAnswer}
+          explainApproval={explainApproval}
+          subagents={questionSubagents}
+          remoteTitle={remoteTitle}
+          remote={
+            thread.remote?.threadId
+              ? (thread.remote as { machineId: string; machineName: string; threadId: string })
+              : undefined
+          }
+        />
+      </div>
+      {composerNode}
+    </ThreadPane>
+  );
+});
 
 const replyBaseDirs = (thread: Thread | undefined, projectPath?: string, extraDirs: string[] = []) => {
   // Candidate dirs for resolving relative media paths in agent markdown: the
@@ -9653,17 +9829,31 @@ const App: React.FC = () => {
 
   // The approval card's "What it will do": a hidden turn on the
   // text-generation model. Without one, the card shows the call as is.
-  const explainApproval: ExplainApproval | undefined = createExplainApproval({
-    resolveUtilityTurn,
-    selectedThread,
-    activeWorkingDir,
-  });
+  // Keep both callbacks referentially stable across App re-renders so
+  // CodexQuestions' React.memo boundary is preserved.
+  const canExplainApproval =
+    typeof window.orion?.explainApproval === 'function' && Boolean(resolvedUtilityModelId);
+  const explainApprovalStable = useLatestCallback<Parameters<ExplainApproval>, ReturnType<ExplainApproval>>(
+    (approval, key) => {
+      const explain = createExplainApproval({
+        resolveUtilityTurn,
+        selectedThread,
+        activeWorkingDir,
+      });
+      return explain ? explain(approval, key) : Promise.resolve(null);
+    }
+  );
+  const explainApproval: ExplainApproval | undefined = useMemo(
+    () => (canExplainApproval ? explainApprovalStable : undefined),
+    [canExplainApproval, explainApprovalStable]
+  );
 
-  const answerAsyncQuestion = createAnswerAsyncQuestion({
+  const answerAsyncQuestionImpl = createAnswerAsyncQuestion({
     steeringCoordinatorRef,
     recordSteeredMessage,
     performSteerWithContent,
   });
+  const answerAsyncQuestion = useLatestCallback(answerAsyncQuestionImpl);
 
   // Composer ⚡ / ⌘⏎: steer with the current draft.
   const steerActiveAgent = async () => {
@@ -12265,339 +12455,391 @@ const App: React.FC = () => {
     }
     updateThread(selectedThread.id, patch);
   };
+  const updateSelectedThreadAgentSettingStable = useLatestCallback(updateSelectedThreadAgentSetting);
+
+  const agentSettingsPopoverOpen =
+    !isNativeSubagentThread &&
+    (composerControlsCompact
+      ? composerMenuOpen && composerMenuSection === 'agent'
+      : codexSettingsOpen);
+  const accessModePopoverOpen =
+    !accessModeLocked &&
+    (composerControlsCompact
+      ? composerMenuOpen && composerMenuSection === 'access'
+      : accessModeOpen);
+  const activeSkillsPopoverOpen =
+    !isTerminalThread &&
+    Boolean(selectedThreadSkillProvider) &&
+    (composerControlsCompact
+      ? composerMenuOpen && composerMenuSection === 'skills'
+      : skillsPopoverOpen);
 
   // Popover bodies, lifted out of their chips so the overflow menu can show the
-  // same options inline instead of duplicating them.
-  const agentSettingsOptionsBody = selectedThread && shouldShowAgentSettings && !isNativeSubagentThread ? (
-    selectedAgentModel?.providerId === 'opencode' ? (
-      <div className="codex-settings-section">
-        <div className="codex-settings-heading">Variant</div>
-        <div className="codex-settings-options">
-          {selectedOpenCodeReasoningOptions.map((option) => {
-            const selected = selectedOpenCodeReasoning === option.value;
-            return (
-              <button
-                key={option.value}
-                className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                disabled={isNativeSubagentThread}
-                onClick={() =>
-                  updateSelectedThreadAgentSetting({
-                    openCodeReasoningEffort: option.value,
-                  })
-                }
-              >
-                <span className="settings-check">{selected && <Check size={17} />}</span>
-                <span>{option.label}</span>
-              </button>
-            );
-          })}
+  // same options inline instead of duplicating them. Memoized and kept null
+  // while closed so unrelated App renders do not defeat Composer's React.memo.
+  const agentSettingsOptions = useMemo(() => {
+    if (!agentSettingsPopoverOpen || !selectedThread || !shouldShowAgentSettings || isNativeSubagentThread) {
+      return null;
+    }
+    const agentSettingsOptionsBody =
+      selectedAgentModel?.providerId === 'opencode' ? (
+        <div className="codex-settings-section">
+          <div className="codex-settings-heading">Variant</div>
+          <div className="codex-settings-options">
+            {selectedOpenCodeReasoningOptions.map((option) => {
+              const selected = selectedOpenCodeReasoning === option.value;
+              return (
+                <button
+                  key={option.value}
+                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                  disabled={isNativeSubagentThread}
+                  onClick={() =>
+                    updateSelectedThreadAgentSettingStable({
+                      openCodeReasoningEffort: option.value,
+                    })
+                  }
+                >
+                  <span className="settings-check">{selected && <Check size={17} />}</span>
+                  <span>{option.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
-    ) : selectedAgentModel?.providerId === 'muse' ? (
-      <div className="codex-settings-section">
-        <div className="codex-settings-heading">Reasoning</div>
-        <div className="codex-settings-options">
-          {selectedMuseReasoningOptions.map((option) => {
-            const selected = selectedMuseReasoning === option.value;
-            return (
-              <button
-                key={option.value}
-                className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                disabled={isNativeSubagentThread}
-                onClick={() =>
-                  updateSelectedThreadAgentSetting({
-                    museReasoningEffort: option.value as MuseReasoningEffort,
-                  })
-                }
-              >
-                <span className="settings-check">{selected && <Check size={17} />}</span>
-                <span>
-                  {option.label}
-                  {option.default ? ' (default)' : ''}
-                </span>
-              </button>
-            );
-          })}
+      ) : selectedAgentModel?.providerId === 'muse' ? (
+        <div className="codex-settings-section">
+          <div className="codex-settings-heading">Reasoning</div>
+          <div className="codex-settings-options">
+            {selectedMuseReasoningOptions.map((option) => {
+              const selected = selectedMuseReasoning === option.value;
+              return (
+                <button
+                  key={option.value}
+                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                  disabled={isNativeSubagentThread}
+                  onClick={() =>
+                    updateSelectedThreadAgentSettingStable({
+                      museReasoningEffort: option.value as MuseReasoningEffort,
+                    })
+                  }
+                >
+                  <span className="settings-check">{selected && <Check size={17} />}</span>
+                  <span>
+                    {option.label}
+                    {option.default ? ' (default)' : ''}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
-    ) : selectedAgentModel?.providerId === 'antigravity' ? (
-      <>
-        {selectedAntigravityReasoningOptions.length > 0 && (
-          <>
-            <div className="codex-settings-section">
-              <div className="codex-settings-heading">Reasoning</div>
-              <div className="codex-settings-options">
-                {selectedAntigravityReasoningOptions.map((option) => {
-                  const selected = selectedAntigravityReasoning === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                      disabled={isNativeSubagentThread}
-                      onClick={() =>
-                        updateSelectedThreadAgentSetting({
-                          antigravityReasoningEffort: option.value as AntigravityReasoningEffort,
-                        })
-                      }
-                    >
-                      <span className="settings-check">{selected && <Check size={17} />}</span>
-                      <span>
-                        {option.label}
-                        {option.default ? ' (default)' : ''}
-                      </span>
-                    </button>
-                  );
-                })}
+      ) : selectedAgentModel?.providerId === 'antigravity' ? (
+        <>
+          {selectedAntigravityReasoningOptions.length > 0 && (
+            <>
+              <div className="codex-settings-section">
+                <div className="codex-settings-heading">Reasoning</div>
+                <div className="codex-settings-options">
+                  {selectedAntigravityReasoningOptions.map((option) => {
+                    const selected = selectedAntigravityReasoning === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                        disabled={isNativeSubagentThread}
+                        onClick={() =>
+                          updateSelectedThreadAgentSettingStable({
+                            antigravityReasoningEffort: option.value as AntigravityReasoningEffort,
+                          })
+                        }
+                      >
+                        <span className="settings-check">{selected && <Check size={17} />}</span>
+                        <span>
+                          {option.label}
+                          {option.default ? ' (default)' : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+              <div className="codex-settings-divider" />
+            </>
+          )}
+          <React.Suspense fallback={null}>
+            <AntigravityThreadOverrides
+              threadId={selectedThread.id}
+              globalOptions={normalizedProviderSettings.antigravity?.options}
+              projectOverrides={activeThreadProject?.antigravityOverrides}
+              threadOverrides={selectedThread.remote ? undefined : selectedThread.antigravityOverrides}
+              disabled={isNativeSubagentThread || Boolean(selectedThread.remote)}
+              disabledNotice={
+                selectedThread.remote
+                  ? 'Per-thread Antigravity overrides apply to local threads only.'
+                  : undefined
+              }
+              onChange={(nextOverrides) => {
+                if (selectedThread.remote) return;
+                updateSelectedThreadAgentSettingStable({ antigravityOverrides: nextOverrides });
+              }}
+            />
+          </React.Suspense>
+        </>
+      ) : selectedAgentModel?.providerId === 'grok' ? (
+        <>
+          <div className="codex-settings-section">
+            <div className="codex-settings-heading">Reasoning</div>
+            <div className="codex-settings-options">
+              {selectedGrokReasoningOptions.map((option) => {
+                const selected = selectedGrokReasoning === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                    disabled={isNativeSubagentThread}
+                    onClick={() =>
+                      updateSelectedThreadAgentSettingStable({
+                        grokReasoningEffort: option.value as GrokReasoningEffort,
+                      })
+                    }
+                  >
+                    <span className="settings-check">{selected && <Check size={17} />}</span>
+                    <span>
+                      {option.label}
+                      {option.default ? ' (default)' : ''}
+                      {option.description && (
+                        <span className="codex-settings-row-description">{option.description}</span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-            <div className="codex-settings-divider" />
-          </>
-        )}
-        <React.Suspense fallback={null}>
-          <AntigravityThreadOverrides
-            threadId={selectedThread.id}
-            globalOptions={normalizedProviderSettings.antigravity?.options}
-            projectOverrides={activeThreadProject?.antigravityOverrides}
-            threadOverrides={selectedThread.remote ? undefined : selectedThread.antigravityOverrides}
-            disabled={isNativeSubagentThread || Boolean(selectedThread.remote)}
-            disabledNotice={
-              selectedThread.remote
-                ? 'Per-thread Antigravity overrides apply to local threads only.'
-                : undefined
-            }
-            onChange={(nextOverrides) => {
-              if (selectedThread.remote) return;
-              updateSelectedThreadAgentSetting({ antigravityOverrides: nextOverrides });
-            }}
-          />
-        </React.Suspense>
-      </>
-    ) : selectedAgentModel?.providerId === 'grok' ? (
-      <>
-        <div className="codex-settings-section">
-          <div className="codex-settings-heading">Reasoning</div>
-          <div className="codex-settings-options">
-            {selectedGrokReasoningOptions.map((option) => {
-              const selected = selectedGrokReasoning === option.value;
-              return (
-                <button
-                  key={option.value}
-                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                  disabled={isNativeSubagentThread}
-                  onClick={() =>
-                    updateSelectedThreadAgentSetting({
-                      grokReasoningEffort: option.value as GrokReasoningEffort,
-                    })
-                  }
-                >
-                  <span className="settings-check">{selected && <Check size={17} />}</span>
-                  <span>
-                    {option.label}
-                    {option.default ? ' (default)' : ''}
-                    {option.description && (
-                      <span className="codex-settings-row-description">{option.description}</span>
-                    )}
-                  </span>
-                </button>
-              );
-            })}
           </div>
-        </div>
-        {selectedGrokServiceTierOptions.length > 1 && (
-          <>
-            <div className="codex-settings-divider" />
-            <div className="codex-settings-section">
-              <div className="codex-settings-heading">Speed</div>
-              <div className="codex-settings-options">
-                {selectedGrokServiceTierOptions.map((option) => {
-                  const selected = selectedGrokServiceTier === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                      disabled={isNativeSubagentThread}
-                      onClick={() =>
-                        updateSelectedThreadAgentSetting({
-                          grokServiceTier: option.value as GrokServiceTier,
-                        })
-                      }
-                    >
-                      <span className="settings-check">{selected && <Check size={17} />}</span>
-                      <span>
-                        {option.label}
-                        {option.description && (
-                          <span className="codex-settings-row-description">{option.description}</span>
-                        )}
-                        {option.default ? ' (default)' : ''}
-                      </span>
-                    </button>
-                  );
-                })}
+          {selectedGrokServiceTierOptions.length > 1 && (
+            <>
+              <div className="codex-settings-divider" />
+              <div className="codex-settings-section">
+                <div className="codex-settings-heading">Speed</div>
+                <div className="codex-settings-options">
+                  {selectedGrokServiceTierOptions.map((option) => {
+                    const selected = selectedGrokServiceTier === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                        disabled={isNativeSubagentThread}
+                        onClick={() =>
+                          updateSelectedThreadAgentSettingStable({
+                            grokServiceTier: option.value as GrokServiceTier,
+                          })
+                        }
+                      >
+                        <span className="settings-check">{selected && <Check size={17} />}</span>
+                        <span>
+                          {option.label}
+                          {option.description && (
+                            <span className="codex-settings-row-description">{option.description}</span>
+                          )}
+                          {option.default ? ' (default)' : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+            </>
+          )}
+        </>
+      ) : selectedAgentModel?.providerId === 'claude' ? (
+        <>
+          <div className="codex-settings-section">
+            <div className="codex-settings-heading">Reasoning</div>
+            <div className="codex-settings-options">
+              {selectedClaudeReasoningOptions.map((option) => {
+                const selected = selectedClaudeReasoning === option.value;
+                const isDefault = option.value === defaultClaudeReasoningEffort;
+                return (
+                  <button
+                    key={option.value}
+                    className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                    disabled={isNativeSubagentThread}
+                    onClick={() =>
+                      updateSelectedThreadAgentSettingStable({
+                        claudeReasoningEffort: option.value as ClaudeReasoningEffort,
+                      })
+                    }
+                  >
+                    <span className="settings-check">{selected && <Check size={17} />}</span>
+                    <span>
+                      {option.label}
+                      {isDefault ? ' (default)' : ''}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-          </>
+          </div>
+
+          <div className="codex-settings-divider" />
+
+          <div className="codex-settings-section">
+            <div className="codex-settings-heading">Context Window</div>
+            <div className="codex-settings-options">
+              {claudeContextWindowOptions.map((option) => {
+                const selected = effectiveClaudeContextWindow === option.value;
+                const oneMillionOnly =
+                  !!selectedAgentModel && claudeOneMillionOnlyModelSlugs.has(selectedAgentModel.slug);
+                const disabled = isNativeSubagentThread || (oneMillionOnly && option.value === '200k');
+                return (
+                  <button
+                    key={option.value}
+                    className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                    onClick={() =>
+                      updateSelectedThreadAgentSettingStable({
+                        claudeContextWindow: option.value as ClaudeContextWindow,
+                      })
+                    }
+                    disabled={disabled}
+                    title={
+                      oneMillionOnly && option.value === '200k' && selectedAgentModel
+                        ? `${selectedAgentModel.label} uses 1M context unless limited by Claude configuration or your provider`
+                        : undefined
+                    }
+                  >
+                    <span className="settings-check">{selected && <Check size={17} />}</span>
+                    <span>
+                      {option.label}
+                      {option.value === defaultClaudeContextWindow && !oneMillionOnly
+                        ? ' (default)'
+                        : ''}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="codex-settings-section">
+            <div className="codex-settings-heading">Reasoning</div>
+            <div className="codex-settings-options">
+              {selectedCodexReasoningOptions.map((option) => {
+                const selected = selectedCodexReasoning === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                    disabled={isNativeSubagentThread}
+                    onClick={() =>
+                      updateSelectedThreadAgentSettingStable({
+                        codexReasoningEffort: option.value as CodexReasoningEffort,
+                      })
+                    }
+                  >
+                    <span className="settings-check">{selected && <Check size={17} />}</span>
+                    <span>
+                      {option.label}
+                      {option.default ? ' (default)' : ''}
+                      {option.description && (
+                        <span className="codex-settings-row-description">{option.description}</span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="codex-settings-divider" />
+
+          <div className="codex-settings-section">
+            <div className="codex-settings-heading">Service Tier</div>
+            <div className="codex-settings-options">
+              {codexServiceTierOptions.map((option) => {
+                const selected = selectedCodexServiceTier === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                    disabled={isNativeSubagentThread}
+                    onClick={() =>
+                      updateSelectedThreadAgentSettingStable({
+                        codexServiceTier: option.value as CodexServiceTier,
+                      })
+                    }
+                  >
+                    <span className="settings-check">{selected && <Check size={17} />}</span>
+                    <span>
+                      {option.label}
+                      {option.description && (
+                        <span className="codex-settings-row-description">{option.description}</span>
+                      )}
+                      {option.default ? ' (default)' : ''}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      );
+
+    return (
+      <>
+        {composerIsSending && (
+          <div className="codex-settings-hint" role="note">
+            {MID_TURN_PICKER_HINT}
+          </div>
+        )}
+        {agentSettingsOptionsBody}
+        {composerIsSending && activeRunId && !selectedThread.remote &&
+          selectedAgentModel?.providerId === 'codex' && normalizedProviderSettings.codex?.options?.codexStepSwitching &&
+          activeRunMetaRef.current.get(activeRunId)?.modelId?.startsWith('codex:') &&
+          activeRunMetaRef.current.get(activeRunId)?.steerSupported &&
+          !activeRunMetaRef.current.get(activeRunId)?.isCodexGoal && (
+          <button className="codex-settings-row" onClick={async () => {
+            const result = await window.orion?.codexStepSettings({
+              threadId: selectedThread.id, runId: activeRunId, modelId: selectedAgentModel.id,
+              effort: selectedCodexReasoning, tier: selectedCodexServiceTier,
+            }).catch(() => null);
+            if (result?.ok) toast.success('Applied to the next step of this turn.');
+            else toast.error(result?.error || 'Could not change the running turn.');
+          }}>Apply to this turn too</button>
         )}
       </>
-    ) : selectedAgentModel?.providerId === 'claude' ? (
-      <>
-        <div className="codex-settings-section">
-          <div className="codex-settings-heading">Reasoning</div>
-          <div className="codex-settings-options">
-            {selectedClaudeReasoningOptions.map((option) => {
-              const selected = selectedClaudeReasoning === option.value;
-              const isDefault = option.value === defaultClaudeReasoningEffort;
-              return (
-                <button
-                  key={option.value}
-                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                  disabled={isNativeSubagentThread}
-                  onClick={() =>
-                    updateSelectedThreadAgentSetting({
-                      claudeReasoningEffort: option.value as ClaudeReasoningEffort,
-                    })
-                  }
-                >
-                  <span className="settings-check">{selected && <Check size={17} />}</span>
-                  <span>
-                    {option.label}
-                    {isDefault ? ' (default)' : ''}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="codex-settings-divider" />
-
-        <div className="codex-settings-section">
-          <div className="codex-settings-heading">Context Window</div>
-          <div className="codex-settings-options">
-            {claudeContextWindowOptions.map((option) => {
-              const selected = effectiveClaudeContextWindow === option.value;
-              const oneMillionOnly =
-                !!selectedAgentModel && claudeOneMillionOnlyModelSlugs.has(selectedAgentModel.slug);
-              const disabled = isNativeSubagentThread || (oneMillionOnly && option.value === '200k');
-              return (
-                <button
-                  key={option.value}
-                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                  onClick={() =>
-                    updateSelectedThreadAgentSetting({
-                      claudeContextWindow: option.value as ClaudeContextWindow,
-                    })
-                  }
-                  disabled={disabled}
-                  title={
-                    oneMillionOnly && option.value === '200k' && selectedAgentModel
-                      ? `${selectedAgentModel.label} uses 1M context unless limited by Claude configuration or your provider`
-                      : undefined
-                  }
-                >
-                  <span className="settings-check">{selected && <Check size={17} />}</span>
-                  <span>
-                    {option.label}
-                    {option.value === defaultClaudeContextWindow && !oneMillionOnly
-                      ? ' (default)'
-                      : ''}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </>
-    ) : (
-      <>
-        <div className="codex-settings-section">
-          <div className="codex-settings-heading">Reasoning</div>
-          <div className="codex-settings-options">
-            {selectedCodexReasoningOptions.map((option) => {
-              const selected = selectedCodexReasoning === option.value;
-              return (
-                <button
-                  key={option.value}
-                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                  disabled={isNativeSubagentThread}
-                  onClick={() =>
-                    updateSelectedThreadAgentSetting({
-                      codexReasoningEffort: option.value as CodexReasoningEffort,
-                    })
-                  }
-                >
-                  <span className="settings-check">{selected && <Check size={17} />}</span>
-                  <span>
-                    {option.label}
-                    {option.default ? ' (default)' : ''}
-                    {option.description && (
-                      <span className="codex-settings-row-description">{option.description}</span>
-                    )}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="codex-settings-divider" />
-
-        <div className="codex-settings-section">
-          <div className="codex-settings-heading">Service Tier</div>
-          <div className="codex-settings-options">
-            {codexServiceTierOptions.map((option) => {
-              const selected = selectedCodexServiceTier === option.value;
-              return (
-                <button
-                  key={option.value}
-                  className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                  disabled={isNativeSubagentThread}
-                  onClick={() =>
-                    updateSelectedThreadAgentSetting({
-                      codexServiceTier: option.value as CodexServiceTier,
-                    })
-                  }
-                >
-                  <span className="settings-check">{selected && <Check size={17} />}</span>
-                  <span>
-                    {option.label}
-                    {option.description && (
-                      <span className="codex-settings-row-description">{option.description}</span>
-                    )}
-                    {option.default ? ' (default)' : ''}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </>
-    )
-  ) : null;
-
-  const agentSettingsOptions = agentSettingsOptionsBody ? (
-    <>
-      {composerIsSending && (
-        <div className="codex-settings-hint" role="note">
-          {MID_TURN_PICKER_HINT}
-        </div>
-      )}
-      {agentSettingsOptionsBody}
-      {composerIsSending && activeRunId && selectedThread && !selectedThread.remote &&
-        selectedAgentModel?.providerId === 'codex' && normalizedProviderSettings.codex?.options?.codexStepSwitching &&
-        activeRunMetaRef.current.get(activeRunId)?.modelId?.startsWith('codex:') &&
-        activeRunMetaRef.current.get(activeRunId)?.steerSupported &&
-        !activeRunMetaRef.current.get(activeRunId)?.isCodexGoal && (
-        <button className="codex-settings-row" onClick={async () => {
-          const result = await window.orion?.codexStepSettings({
-            threadId: selectedThread.id, runId: activeRunId, modelId: selectedAgentModel.id,
-            effort: selectedCodexReasoning, tier: selectedCodexServiceTier,
-          }).catch(() => null);
-          if (result?.ok) toast.success('Applied to the next step of this turn.');
-          else toast.error(result?.error || 'Could not change the running turn.');
-        }}>Apply to this turn too</button>
-      )}
-    </>
-  ) : null;
+    );
+  }, [
+    activeRunId,
+    activeThreadProject?.antigravityOverrides,
+    agentSettingsPopoverOpen,
+    codexServiceTierOptions,
+    composerIsSending,
+    effectiveClaudeContextWindow,
+    isNativeSubagentThread,
+    normalizedProviderSettings.antigravity?.options,
+    normalizedProviderSettings.codex?.options?.codexStepSwitching,
+    selectedAgentModel,
+    selectedAntigravityReasoning,
+    selectedAntigravityReasoningOptions,
+    selectedClaudeReasoning,
+    selectedClaudeReasoningOptions,
+    selectedCodexReasoning,
+    selectedCodexReasoningOptions,
+    selectedCodexServiceTier,
+    selectedGrokReasoning,
+    selectedGrokReasoningOptions,
+    selectedGrokServiceTier,
+    selectedGrokServiceTierOptions,
+    selectedMuseReasoning,
+    selectedMuseReasoningOptions,
+    selectedOpenCodeReasoning,
+    selectedOpenCodeReasoningOptions,
+    selectedThread,
+    shouldShowAgentSettings,
+    updateSelectedThreadAgentSettingStable,
+  ]);
 
   const agentSettingsBaseTitle =
     selectedAgentModel?.providerId === 'claude'
@@ -12614,39 +12856,52 @@ const App: React.FC = () => {
               ? 'OpenCode model variant'
               : 'Codex reasoning and service tier';
 
-  const accessModeList = selectedThread ? (
-    <div className="codex-settings-options">
-      {selectedAccessModeOptions.map((option) => {
-        const selected = selectedAccessMode === option.value;
-        return (
-          <button
-            key={option.value}
-            type="button"
-            className={`codex-settings-row ${selected ? 'selected' : ''}`}
-            disabled={accessModeLocked}
-            onClick={() => {
-              if (accessModeLocked) return;
-              const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
-              if (
-                !fresh ||
-                fresh.subagent ||
-                Boolean(activeRunsByThreadRef.current[fresh.id]) ||
-                (Boolean(fresh.remote) && fresh.status === 'running')
-              ) {
-                return;
-              }
-              updateThread(selectedThread.id, { accessMode: option.value });
-              setAccessModeOpen(false);
-              setComposerMenuSection(null);
-            }}
-          >
-            <span className="settings-check">{selected && <Check size={17} />}</span>
-            <span>{option.label}</span>
-          </button>
-        );
-      })}
-    </div>
-  ) : null;
+  const selectedThreadIdForComposer = selectedThread?.id ?? null;
+  const accessModeList = useMemo(() => {
+    if (!accessModePopoverOpen || !selectedThreadIdForComposer) return null;
+    return (
+      <div className="codex-settings-options">
+        {selectedAccessModeOptions.map((option) => {
+          const selected = selectedAccessMode === option.value;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              className={`codex-settings-row ${selected ? 'selected' : ''}`}
+              disabled={accessModeLocked}
+              onClick={() => {
+                if (accessModeLocked) return;
+                const fresh = useOrionStore
+                  .getState()
+                  .threads.find((candidate) => candidate.id === selectedThreadIdForComposer);
+                if (
+                  !fresh ||
+                  fresh.subagent ||
+                  Boolean(activeRunsByThreadRef.current[fresh.id]) ||
+                  (Boolean(fresh.remote) && fresh.status === 'running')
+                ) {
+                  return;
+                }
+                updateThread(selectedThreadIdForComposer, { accessMode: option.value });
+                setAccessModeOpen(false);
+                setComposerMenuSection(null);
+              }}
+            >
+              <span className="settings-check">{selected && <Check size={17} />}</span>
+              <span>{option.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  }, [
+    accessModeLocked,
+    accessModePopoverOpen,
+    selectedAccessMode,
+    selectedAccessModeOptions,
+    selectedThreadIdForComposer,
+    updateThread,
+  ]);
 
   const agentSettingsSummary =
     selectedAgentModel?.providerId === 'opencode'
@@ -12940,12 +13195,633 @@ const App: React.FC = () => {
       return rest;
     });
   }, []);
-  // Base branches the Codex "/review base" picker offers.
-  const reviewBranches = useMemo(
-    () => (gitState?.branches ?? []).filter((branch) => !branch.current).map((branch) => branch.name),
-    [gitState?.branches]
-  );
+  // Base branches the Codex "/review base" picker offers. Preserve array
+  // identity across git refreshes when the branch names did not change so
+  // Composer's React.memo stays intact.
+  const reviewBranchesRef = useRef<string[]>([]);
+  const reviewBranches = useMemo(() => {
+    const next = (gitState?.branches ?? []).filter((branch) => !branch.current).map((branch) => branch.name);
+    const prev = reviewBranchesRef.current;
+    if (prev.length === next.length && prev.every((name, index) => name === next[index])) {
+      return prev;
+    }
+    reviewBranchesRef.current = next;
+    return next;
+  }, [gitState?.branches]);
   const btwAvailable = selectedThreadCodex || selectedThreadClaudeBacked || selectedThreadAntigravity;
+
+  const compactSelectedThreadStable = useLatestCallback(() => {
+    if (!selectedThread) return;
+    void (selectedThreadCodex
+      ? compactCodexThread(selectedThread)
+      : compactClaudeThread(selectedThread));
+  });
+  const openUsageSettings = useCallback(() => {
+    setSettingsTab('usage');
+    setSettingsOpen(true);
+  }, []);
+  const handleDraftSkillWithAgentStable = useLatestCallback(handleDraftSkillWithAgent);
+
+  const composerMcpRow = useMemo(() => {
+    if (attachedOrionMcps.length === 0 || !selectedThreadIdForComposer || isTerminalThread) {
+      return null;
+    }
+    return (
+      <div className="composer-mcp-row">
+        {attachedOrionMcps.map((server) => (
+          <div
+            key={server.id}
+            className={`composer-mcp-chip${server.status === 'needs-sign-in' ? ' needs-sign-in' : ''}`}
+            title={
+              server.status === 'needs-sign-in'
+                ? `@${server.nickname} needs a new sign-in in Settings → Skills & MCPs`
+                : `@${server.nickname} is loaded for every turn in this thread`
+            }
+          >
+            <Plug size={12} />
+            <span>@{server.nickname}</span>
+            <button
+              type="button"
+              onClick={() => {
+                const current = useOrionStore
+                  .getState()
+                  .threads.find((candidate) => candidate.id === selectedThreadIdForComposer);
+                updateThread(selectedThreadIdForComposer, {
+                  mcpServerIds: (current?.mcpServerIds ?? []).filter((id) => id !== server.id),
+                });
+              }}
+              title="Stop loading this MCP in this thread"
+              aria-label={`Remove @${server.nickname} MCP from thread`}
+            >
+              <X size={11} />
+            </button>
+          </div>
+        ))}
+      </div>
+    );
+  }, [attachedOrionMcps, isTerminalThread, selectedThreadIdForComposer, updateThread]);
+
+  const modelPickerPopoverOpen = modelPickerOpen && !isNativeSubagentThread && !selectedTerminalRunning;
+  const selectedThreadModelId = selectedThread?.modelId;
+  const modelPickerPopoverNode = useMemo(() => {
+    if (!modelPickerPopoverOpen || !selectedThreadIdForComposer) return null;
+    return (
+      <ModelPickerPopover
+        providers={agentProviders}
+        models={visibleAgentModels}
+        activeProviderId={activeProviderTab}
+        onActiveProviderChange={setActiveProviderTab}
+        search={modelSearch}
+        onSearchChange={setModelSearch}
+        selectedModelId={selectedAgentModel?.id ?? selectedThreadModelId}
+        hint={composerIsSending ? MID_TURN_PICKER_HINT : undefined}
+        durangoCreditsHint={durangoCreditsModelPickerHint}
+        onSelect={async (model) => {
+          if (isNativeSubagentThread) return;
+          const fresh = useOrionStore
+            .getState()
+            .threads.find((candidate) => candidate.id === selectedThreadIdForComposer);
+          if (!fresh || fresh.subagent) return;
+          if (
+            fresh.modelId === claudeCodeCliModelId &&
+            model.id !== claudeCodeCliModelId &&
+            fresh.status === 'running'
+          ) {
+            toast.error('Wait for the running Claude Code terminal turn to finish before switching models.');
+            setModelPickerOpen(false);
+            return;
+          }
+          if (
+            fresh.modelId === claudeCodeCliModelId &&
+            model.id !== claudeCodeCliModelId
+          ) {
+            try {
+              await window.orion?.terminalKill?.(selectedThreadIdForComposer);
+            } catch (error) {
+              console.error('Could not stop Claude Code terminal', error);
+            }
+          }
+          userPickedModelRef.current = true;
+          updateThread(selectedThreadIdForComposer, {
+            ...modelSelectionPatch(useOrionStore.getState(), fresh, model),
+            ...(fresh.modelId === claudeCodeCliModelId &&
+            model.id !== claudeCodeCliModelId
+              ? { status: 'idle' as const }
+              : {}),
+          });
+          setModelPickerOpen(false);
+          setModelSearch('');
+          if (
+            model.providerId !== 'codex' &&
+            model.providerId !== 'claude' &&
+            model.providerId !== 'grok' &&
+            model.providerId !== 'muse' &&
+            !(model.providerId === 'antigravity' && antigravityReasoningOptionsForModel(model).length > 0)
+          ) {
+            setCodexSettingsOpen(false);
+          }
+        }}
+        overlay={
+          activeProviderTab === 'claude' && claudeCodeCliModel ? (
+            <button
+              type="button"
+              className={`model-cli-overlay${
+                selectedThreadModelId === claudeCodeCliModelId ? ' selected' : ''
+              }`}
+              onClick={() => {
+                if (isNativeSubagentThread || composerIsSending) return;
+                const fresh = useOrionStore
+                  .getState()
+                  .threads.find((candidate) => candidate.id === selectedThreadIdForComposer);
+                if (
+                  !fresh ||
+                  fresh.subagent ||
+                  Boolean(activeRunsByThreadRef.current[fresh.id]) ||
+                  (Boolean(fresh.remote) && fresh.status === 'running')
+                ) {
+                  return;
+                }
+                if (fresh.modelId !== claudeCodeCliModelId) {
+                  updateThread(selectedThreadIdForComposer, {
+                    modelId: claudeCodeCliModelId,
+                  });
+                }
+                setModelPickerOpen(false);
+                setModelSearch('');
+              }}
+              disabled={claudeCodeCliModel.available === false || composerIsSending || isNativeSubagentThread}
+              title={
+                composerIsSending
+                  ? 'Stop the current turn before switching to Claude Code CLI'
+                  : (claudeCodeCliModel.unavailableReason ??
+                    'Open an interactive Claude Code terminal in this thread')
+              }
+            >
+              <span className="model-cli-overlay-glow" aria-hidden />
+              <Terminal size={14} strokeWidth={2.25} />
+              <span className="model-cli-overlay-label">Claude Code CLI</span>
+              {selectedThreadModelId === claudeCodeCliModelId && (
+                <Check size={13} strokeWidth={2.5} />
+              )}
+            </button>
+          ) : undefined
+        }
+      />
+    );
+  }, [
+    activeProviderTab,
+    claudeCodeCliModel,
+    composerIsSending,
+    durangoCreditsModelPickerHint,
+    isNativeSubagentThread,
+    modelPickerPopoverOpen,
+    modelSearch,
+    selectedAgentModel?.id,
+    selectedThreadIdForComposer,
+    selectedThreadModelId,
+    updateThread,
+    visibleAgentModels,
+  ]);
+
+  const selectedThreadProjectName =
+    selectedThreadProject && !isNoProjectId(selectedThreadProject.id)
+      ? selectedThreadProject.name
+      : null;
+  const activeSkillsPopoverNode = useMemo(() => {
+    if (!activeSkillsPopoverOpen || !selectedThreadSkillProvider) return null;
+    return (
+      <ActiveSkillsPopover
+        providerId={selectedThreadSkillProvider}
+        projectDir={selectedThreadProjectPath ?? null}
+        projectName={selectedThreadProjectName}
+        skills={composerSkills}
+        loading={composerSkillsLoading}
+        onToggleSkill={handleToggleComposerSkill}
+        onOpenSettings={openSkillsSettings}
+        onDraftSkillWithAgent={() =>
+          handleDraftSkillWithAgentStable({
+            scope: selectedThreadProjectPath ? 'project' : 'user',
+            projectDir: selectedThreadProjectPath ?? null,
+            providers: {
+              claude: selectedThreadSkillProvider === 'claude',
+              antigravity:
+                selectedThreadSkillProvider === 'antigravity' ||
+                selectedThreadSkillProvider === 'codex',
+              codex: selectedThreadSkillProvider === 'codex',
+            },
+          })
+        }
+        onClose={() => {
+          setSkillsPopoverOpen(false);
+          setComposerMenuOpen(false);
+          setComposerMenuSection(null);
+        }}
+      />
+    );
+  }, [
+    activeSkillsPopoverOpen,
+    composerSkills,
+    composerSkillsLoading,
+    handleDraftSkillWithAgentStable,
+    handleToggleComposerSkill,
+    openSkillsSettings,
+    selectedThreadProjectName,
+    selectedThreadProjectPath,
+    selectedThreadSkillProvider,
+  ]);
+
+  const selectedThreadPendingHandover = Boolean(
+    selectedThreadIdForComposer && pendingHandoverByThread[selectedThreadIdForComposer]
+  );
+  const selectedThreadPendingFork = Boolean(
+    selectedThread?.pendingForkProviders?.includes(selectedThreadCodex ? 'codex' : 'claude')
+  );
+  const selectedThreadContextMode = selectedThreadCodex
+    ? selectedAgentModel
+      ? codexContextModeLabel(
+          selectedAgentModel,
+          normalizedProviderSettings.codex?.options?.codexContextManagementMode
+        )
+      : undefined
+    : selectedClaudeContextWindowLabel;
+  const activeSkillsCount = activeSkillsForThread.length;
+
+  const composerToolbarControls = useMemo(() => {
+    if (!selectedThread) return null;
+    return (
+      <>
+        <div className="model-picker-anchor" ref={modelPickerRef}>
+          <button
+            type="button"
+            className="model-trigger"
+            onClick={() => {
+              if (isNativeSubagentThread || selectedTerminalRunning) return;
+              if (!modelPickerOpen) {
+                const providerId = selectedAgentModel?.providerId;
+                if (providerId) setActiveProviderTab(providerId);
+              }
+              setModelPickerOpen(!modelPickerOpen);
+            }}
+            disabled={isNativeSubagentThread || selectedTerminalRunning}
+            title={
+              selectedTerminalRunning
+                ? 'Wait for the running Claude Code terminal turn to finish before switching models'
+                : composerIsSending
+                  ? MID_TURN_PICKER_HINT
+                  : undefined
+            }
+          >
+            {selectedAgentModel &&
+              (() => {
+                const ProviderIcon =
+                  agentProviders.find((provider) => provider.id === selectedAgentModel.providerId)
+                    ?.icon ?? Play;
+                return <ProviderIcon size={15} />;
+              })()}
+            <span>{selectedAgentModel?.label ?? 'Select model'}</span>
+            <ChevronDown
+              size={14}
+              className={`model-trigger-chevron ${modelPickerOpen ? 'open' : ''}`}
+            />
+          </button>
+
+          {modelPickerPopoverNode}
+        </div>
+
+        {(selectedThreadCodex || (selectedThreadClaudeBacked && !isTerminalThread)) &&
+          selectedAgentModel &&
+          !selectedThread.remote &&
+          !isNativeSubagentThread && (
+          <CodexContext
+            key={selectedThread.id}
+            ref={codexContextRef}
+            provider={selectedThreadCodex ? 'codex' : 'claude'}
+            thread={selectedThread}
+            model={selectedAgentModel.label}
+            busy={
+              composerIsSending ||
+              selectedThreadWorkspaceUnavailable ||
+              selectedThreadPendingHandover ||
+              selectedThreadPendingFork
+            }
+            contextMode={selectedThreadContextMode}
+            onCompact={compactSelectedThreadStable}
+            onUsage={openUsageSettings}
+          />
+        )}
+        {composerControlsCompact ? (
+          /* No room for a chip per control: everything but the model picker
+             folds into one menu whose groups expand in place. */
+          <div className="composer-menu-anchor" ref={composerMenuRef}>
+            <button
+              type="button"
+              className={`composer-menu-trigger${composerMenuOpen ? ' open' : ''}`}
+              onClick={() => {
+                setComposerMenuOpen((open) => !open);
+                setComposerMenuSection(null);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={composerMenuOpen}
+              aria-label="Composer options"
+              title={`Options — ${agentSettingsSummary} · ${selectedAccessModeLabel}`}
+            >
+              <Menu size={16} />
+            </button>
+
+            {composerMenuOpen &&
+              createPortal(
+                <div ref={composerMenuPopoverRef} className="composer-menu" role="menu">
+                  {shouldShowAgentSettings && (
+                    <div className="composer-menu-group">
+                      <button
+                        type="button"
+                        className={`composer-menu-row ${composerMenuSection === 'agent' ? 'open' : ''}`}
+                        onClick={() =>
+                          setComposerMenuSection((section) =>
+                            section === 'agent' ? null : 'agent'
+                          )
+                        }
+                        disabled={isNativeSubagentThread}
+                        title={
+                          composerIsSending
+                            ? `${agentSettingsBaseTitle} — ${MID_TURN_PICKER_HINT}`
+                            : agentSettingsBaseTitle
+                        }
+                      >
+                        <SlidersHorizontal size={14} />
+                        <span className="composer-menu-row-label">
+                          {selectedAgentModel?.providerId === 'claude'
+                            ? 'Reasoning & context'
+                            : selectedAgentModel?.providerId === 'grok' ||
+                                selectedAgentModel?.providerId === 'muse' ||
+                                selectedAgentModel?.providerId === 'antigravity' ||
+                                selectedAgentModel?.providerId === 'opencode'
+                              ? 'Reasoning'
+                              : 'Reasoning & tier'}
+                        </span>
+                        <span className="composer-menu-row-value">{agentSettingsSummary}</span>
+                        <ChevronDown
+                          size={13}
+                          className={`model-trigger-chevron ${
+                            composerMenuSection === 'agent' ? 'open' : ''
+                          }`}
+                        />
+                      </button>
+                      {composerMenuSection === 'agent' && !isNativeSubagentThread && (
+                        <div className="composer-menu-panel">{agentSettingsOptions}</div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="composer-menu-group">
+                    <button
+                      type="button"
+                      className={`composer-menu-row ${composerMenuSection === 'access' ? 'open' : ''}`}
+                      onClick={() =>
+                        setComposerMenuSection((section) =>
+                          section === 'access' ? null : 'access'
+                        )
+                      }
+                      disabled={accessModeLocked}
+                    >
+                      <Shield size={14} />
+                      <span className="composer-menu-row-label">Access</span>
+                      <span className="composer-menu-row-value">{selectedAccessModeLabel}</span>
+                      <ChevronDown
+                        size={13}
+                        className={`model-trigger-chevron ${
+                          composerMenuSection === 'access' ? 'open' : ''
+                        }`}
+                      />
+                    </button>
+                    {composerMenuSection === 'access' && !accessModeLocked && (
+                      <div className="composer-menu-panel">{accessModeList}</div>
+                    )}
+                  </div>
+
+                  {!isTerminalThread && selectedThreadSkillProvider && (
+                    <div className="composer-menu-group">
+                      <button
+                        type="button"
+                        className={`composer-menu-row ${composerMenuSection === 'skills' ? 'open' : ''}`}
+                        onClick={() =>
+                          setComposerMenuSection((section) =>
+                            section === 'skills' ? null : 'skills'
+                          )
+                        }
+                        title={
+                          activeSkillsCount > 0
+                            ? `${activeSkillsCount} active ${activeSkillsCount === 1 ? 'skill' : 'skills'}`
+                            : 'Active skills'
+                        }
+                      >
+                        <Sparkles size={14} />
+                        <span className="composer-menu-row-label">Skills</span>
+                        <span className="composer-menu-row-value">
+                          {activeSkillsCount > 0 ? `${activeSkillsCount} active` : 'None'}
+                        </span>
+                        <ChevronDown
+                          size={13}
+                          className={`model-trigger-chevron ${
+                            composerMenuSection === 'skills' ? 'open' : ''
+                          }`}
+                        />
+                      </button>
+                      {composerMenuSection === 'skills' && (
+                        <div className="composer-menu-panel embedded-picker">
+                          {activeSkillsPopoverNode}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>,
+                document.body
+              )}
+          </div>
+        ) : (
+          <>
+            {shouldShowAgentSettings && (
+              <div className="codex-settings-anchor" ref={codexSettingsRef}>
+                <button
+                  type="button"
+                  className="codex-settings-trigger"
+                  onClick={() => setCodexSettingsOpen((open) => !open)}
+                  disabled={isNativeSubagentThread}
+                  title={
+                    composerIsSending
+                      ? `${agentSettingsBaseTitle} — ${MID_TURN_PICKER_HINT}`
+                      : agentSettingsBaseTitle
+                  }
+                >
+                  <span>
+                    {selectedAgentModel?.providerId === 'claude'
+                      ? selectedClaudeReasoningLabel
+                      : selectedAgentModel?.providerId === 'grok'
+                        ? selectedGrokReasoningLabel
+                        : selectedAgentModel?.providerId === 'muse'
+                          ? selectedMuseReasoningLabel
+                          : selectedAgentModel?.providerId === 'antigravity'
+                            ? selectedAntigravitySettingsSummary
+                            : selectedAgentModel?.providerId === 'opencode'
+                              ? selectedOpenCodeReasoningLabel
+                              : selectedCodexReasoningLabel}
+                  </span>
+                  {selectedAgentModel?.providerId !== 'grok' &&
+                    selectedAgentModel?.providerId !== 'muse' &&
+                    selectedAgentModel?.providerId !== 'antigravity' &&
+                    selectedAgentModel?.providerId !== 'opencode' && (
+                    <>
+                      <span className="control-dot">·</span>
+                      <span>
+                        {selectedAgentModel?.providerId === 'claude'
+                          ? selectedClaudeContextWindowLabel
+                          : selectedCodexServiceTierLabel}
+                      </span>
+                    </>
+                  )}
+                  <ChevronDown
+                    size={14}
+                    className={`model-trigger-chevron ${codexSettingsOpen ? 'open' : ''}`}
+                  />
+                </button>
+
+                {codexSettingsOpen && !isNativeSubagentThread && (
+                  <div className="codex-settings-popover">{agentSettingsOptions}</div>
+                )}
+              </div>
+            )}
+
+            <div className="access-mode-anchor" ref={accessModeRef}>
+              <button
+                type="button"
+                className="access-select"
+                onClick={() => setAccessModeOpen((open) => !open)}
+                disabled={accessModeLocked}
+                title="Access level"
+              >
+                <Shield size={15} />
+                <span>{selectedAccessModeLabel}</span>
+                <ChevronDown
+                  size={13}
+                  className={`model-trigger-chevron ${accessModeOpen ? 'open' : ''}`}
+                />
+              </button>
+
+              {accessModeOpen && !accessModeLocked && (
+                <div className="access-mode-popover">{accessModeList}</div>
+              )}
+            </div>
+
+            {!isTerminalThread && selectedThreadSkillProvider && (
+              <div className="task-picker-anchor" ref={skillsPickerRef}>
+                <button
+                  type="button"
+                  className={`model-trigger task-link-trigger ${activeSkillsCount > 0 ? 'linked' : ''}`}
+                  onClick={() => setSkillsPopoverOpen((open) => !open)}
+                  title={
+                    activeSkillsCount > 0
+                      ? `${activeSkillsCount} active ${activeSkillsCount === 1 ? 'skill' : 'skills'}`
+                      : 'Active skills'
+                  }
+                  aria-label="Active skills"
+                >
+                  <Sparkles size={14} />
+                  {activeSkillsCount > 0 && (
+                    <span className="task-link-count">{activeSkillsCount}</span>
+                  )}
+                </button>
+                {activeSkillsPopoverNode}
+              </div>
+            )}
+          </>
+        )}
+
+        <input
+          ref={attachmentInputRef}
+          className="composer-file-input"
+          type="file"
+          multiple
+          tabIndex={-1}
+          aria-hidden="true"
+          onChange={(event) => {
+            const files = event.currentTarget.files;
+            if (files?.length) void attachFiles(files);
+            // Let the same file be selected again after it is removed.
+            event.currentTarget.value = '';
+          }}
+        />
+        <button
+          type="button"
+          className="attachment-trigger"
+          onClick={() => attachmentInputRef.current?.click()}
+          disabled={isNativeSubagentThread || selectedThreadWorkspaceUnavailable}
+          title="Attach files"
+          aria-label="Attach files"
+        >
+          <Paperclip size={15} />
+        </button>
+      </>
+    );
+  }, [
+    accessModeList,
+    accessModeLocked,
+    accessModeOpen,
+    activeSkillsCount,
+    activeSkillsPopoverNode,
+    agentSettingsBaseTitle,
+    agentSettingsOptions,
+    agentSettingsSummary,
+    attachFiles,
+    codexSettingsOpen,
+    compactSelectedThreadStable,
+    composerControlsCompact,
+    composerIsSending,
+    composerMenuOpen,
+    composerMenuSection,
+    isNativeSubagentThread,
+    isTerminalThread,
+    modelPickerOpen,
+    modelPickerPopoverNode,
+    openUsageSettings,
+    selectedAccessModeLabel,
+    selectedAgentModel,
+    selectedAntigravitySettingsSummary,
+    selectedClaudeContextWindowLabel,
+    selectedClaudeReasoningLabel,
+    selectedCodexReasoningLabel,
+    selectedCodexServiceTierLabel,
+    selectedGrokReasoningLabel,
+    selectedMuseReasoningLabel,
+    selectedOpenCodeReasoningLabel,
+    selectedTerminalRunning,
+    selectedThread,
+    selectedThreadClaudeBacked,
+    selectedThreadCodex,
+    selectedThreadContextMode,
+    selectedThreadPendingFork,
+    selectedThreadPendingHandover,
+    selectedThreadSkillProvider,
+    selectedThreadWorkspaceUnavailable,
+    shouldShowAgentSettings,
+  ]);
+
+  const terminalGeneralInstructions = useMemo(
+    () =>
+      [
+        formatScopedInstructionsBody(
+          resolveScopedInstructions(normalizedInstructionsSettings, {
+            id: claudeCodeCliModelId,
+            providerId: 'claude',
+            providerLabel: 'Claude',
+            label: 'Claude Code CLI',
+          })
+        ),
+        terminalDurangoMemoryBlock,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    [normalizedInstructionsSettings, terminalDurangoMemoryBlock]
+  );
 
   const agentsThreadPanelVisible =
     !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');
@@ -13035,40 +13911,7 @@ const App: React.FC = () => {
         isSending={composerIsSending}
         steerSupported={steerSupported}
         steerReady={steerReady}
-        mcpRow={
-          <>
-            {attachedOrionMcps.length > 0 && selectedThread && !isTerminalThread && (
-              <div className="composer-mcp-row">
-                {attachedOrionMcps.map((server) => (
-                  <div
-                    key={server.id}
-                    className={`composer-mcp-chip${server.status === 'needs-sign-in' ? ' needs-sign-in' : ''}`}
-                    title={
-                      server.status === 'needs-sign-in'
-                        ? `@${server.nickname} needs a new sign-in in Settings → Skills & MCPs`
-                        : `@${server.nickname} is loaded for every turn in this thread`
-                    }
-                  >
-                    <Plug size={12} />
-                    <span>@{server.nickname}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateThread(selectedThread.id, {
-                          mcpServerIds: (selectedThread.mcpServerIds ?? []).filter((id) => id !== server.id),
-                        })
-                      }
-                      title="Stop loading this MCP in this thread"
-                      aria-label={`Remove @${server.nickname} MCP from thread`}
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        }
+        mcpRow={composerMcpRow}
         controlsClassName={`composer-controls${composerControlsCompact ? ' compact' : ''}`}
         controlsRef={composerControlsRef}
         onSend={sendFromComposer}
@@ -13080,488 +13923,7 @@ const App: React.FC = () => {
         promptSuggestion={showSuggestion ? suggestion.text : null}
         onDismissPromptSuggestion={dismissPromptSuggestion}
       >
-        <>
-          <div className="model-picker-anchor" ref={modelPickerRef}>
-            <button
-              type="button"
-              className="model-trigger"
-              onClick={() => {
-                if (isNativeSubagentThread || selectedTerminalRunning) return;
-                if (!modelPickerOpen) {
-                  const providerId = selectedAgentModel?.providerId;
-                  if (providerId) setActiveProviderTab(providerId);
-                }
-                setModelPickerOpen(!modelPickerOpen);
-              }}
-              disabled={isNativeSubagentThread || selectedTerminalRunning}
-              title={
-                selectedTerminalRunning
-                  ? 'Wait for the running Claude Code terminal turn to finish before switching models'
-                  : composerIsSending
-                    ? MID_TURN_PICKER_HINT
-                    : undefined
-              }
-            >
-              {selectedAgentModel &&
-                (() => {
-                  const ProviderIcon =
-                    agentProviders.find((provider) => provider.id === selectedAgentModel.providerId)
-                      ?.icon ?? Play;
-                  return <ProviderIcon size={15} />;
-                })()}
-              <span>{selectedAgentModel?.label ?? 'Select model'}</span>
-              <ChevronDown
-                size={14}
-                className={`model-trigger-chevron ${modelPickerOpen ? 'open' : ''}`}
-              />
-            </button>
-
-            {modelPickerOpen && !isNativeSubagentThread && !selectedTerminalRunning && (
-              <ModelPickerPopover
-                providers={agentProviders}
-                models={visibleAgentModels}
-                activeProviderId={activeProviderTab}
-                onActiveProviderChange={setActiveProviderTab}
-                search={modelSearch}
-                onSearchChange={setModelSearch}
-                selectedModelId={selectedAgentModel?.id ?? selectedThread.modelId}
-                hint={composerIsSending ? MID_TURN_PICKER_HINT : undefined}
-                durangoCreditsHint={durangoCreditsModelPickerHint}
-                onSelect={async (model) => {
-                  if (isNativeSubagentThread) return;
-                  const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
-                  if (!fresh || fresh.subagent) return;
-                  if (
-                    fresh.modelId === claudeCodeCliModelId &&
-                    model.id !== claudeCodeCliModelId &&
-                    fresh.status === 'running'
-                  ) {
-                    toast.error('Wait for the running Claude Code terminal turn to finish before switching models.');
-                    setModelPickerOpen(false);
-                    return;
-                  }
-                  if (
-                    fresh.modelId === claudeCodeCliModelId &&
-                    model.id !== claudeCodeCliModelId
-                  ) {
-                    try {
-                      await window.orion?.terminalKill?.(selectedThread.id);
-                    } catch (error) {
-                      console.error('Could not stop Claude Code terminal', error);
-                    }
-                  }
-                  userPickedModelRef.current = true;
-                  updateThread(selectedThread.id, {
-                    ...modelSelectionPatch(useOrionStore.getState(), fresh, model),
-                    ...(fresh.modelId === claudeCodeCliModelId &&
-                    model.id !== claudeCodeCliModelId
-                      ? { status: 'idle' as const }
-                      : {}),
-                  });
-                  setModelPickerOpen(false);
-                  setModelSearch('');
-                  if (
-                    model.providerId !== 'codex' &&
-                    model.providerId !== 'claude' &&
-                    model.providerId !== 'grok' &&
-                    model.providerId !== 'muse' &&
-                    !(model.providerId === 'antigravity' && antigravityReasoningOptionsForModel(model).length > 0)
-                  ) {
-                    setCodexSettingsOpen(false);
-                  }
-                }}
-                overlay={
-                  activeProviderTab === 'claude' && claudeCodeCliModel ? (
-                    <button
-                      type="button"
-                      className={`model-cli-overlay${
-                        selectedThread.modelId === claudeCodeCliModelId ? ' selected' : ''
-                      }`}
-                      onClick={() => {
-                        if (isNativeSubagentThread || composerIsSending) return;
-                        const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
-                        if (
-                          !fresh ||
-                          fresh.subagent ||
-                          Boolean(activeRunsByThreadRef.current[fresh.id]) ||
-                          (Boolean(fresh.remote) && fresh.status === 'running')
-                        ) {
-                          return;
-                        }
-                        if (fresh.modelId !== claudeCodeCliModelId) {
-                          updateThread(selectedThread.id, {
-                            modelId: claudeCodeCliModelId,
-                          });
-                        }
-                        setModelPickerOpen(false);
-                        setModelSearch('');
-                      }}
-                      disabled={claudeCodeCliModel.available === false || composerIsSending || isNativeSubagentThread}
-                      title={
-                        composerIsSending
-                          ? 'Stop the current turn before switching to Claude Code CLI'
-                          : (claudeCodeCliModel.unavailableReason ??
-                            'Open an interactive Claude Code terminal in this thread')
-                      }
-                    >
-                      <span className="model-cli-overlay-glow" aria-hidden />
-                      <Terminal size={14} strokeWidth={2.25} />
-                      <span className="model-cli-overlay-label">Claude Code CLI</span>
-                      {selectedThread.modelId === claudeCodeCliModelId && (
-                        <Check size={13} strokeWidth={2.5} />
-                      )}
-                    </button>
-                  ) : undefined
-                }
-              />
-            )}
-          </div>
-
-          {(selectedThreadCodex || (selectedThreadClaudeBacked && !isTerminalThread)) &&
-            selectedAgentModel &&
-            !selectedThread.remote &&
-            !isNativeSubagentThread && (
-            <CodexContext
-              key={selectedThread.id}
-              ref={codexContextRef}
-              provider={selectedThreadCodex ? 'codex' : 'claude'}
-              thread={selectedThread}
-              model={selectedAgentModel.label}
-              busy={
-                composerIsSending ||
-                selectedThreadWorkspaceUnavailable ||
-                Boolean(pendingHandoverByThread[selectedThread.id]) ||
-                Boolean(
-                  selectedThread.pendingForkProviders?.includes(selectedThreadCodex ? 'codex' : 'claude')
-                )
-              }
-              contextMode={
-                selectedThreadCodex
-                  ? codexContextModeLabel(
-                      selectedAgentModel,
-                      normalizedProviderSettings.codex?.options?.codexContextManagementMode
-                    )
-                  : selectedClaudeContextWindowLabel
-              }
-              onCompact={() =>
-                void (selectedThreadCodex
-                  ? compactCodexThread(selectedThread)
-                  : compactClaudeThread(selectedThread))
-              }
-              onUsage={() => { setSettingsTab('usage'); setSettingsOpen(true); }}
-            />
-          )}
-          {composerControlsCompact ? (
-            /* No room for a chip per control: everything but the model picker
-               folds into one menu whose groups expand in place. */
-            <div className="composer-menu-anchor" ref={composerMenuRef}>
-              <button
-                type="button"
-                className={`composer-menu-trigger${composerMenuOpen ? ' open' : ''}`}
-                onClick={() => {
-                  setComposerMenuOpen((open) => !open);
-                  setComposerMenuSection(null);
-                }}
-                aria-haspopup="menu"
-                aria-expanded={composerMenuOpen}
-                aria-label="Composer options"
-                title={`Options — ${agentSettingsSummary} · ${selectedAccessModeLabel}`}
-              >
-                <Menu size={16} />
-              </button>
-
-              {composerMenuOpen &&
-                createPortal(
-                  <div ref={composerMenuPopoverRef} className="composer-menu" role="menu">
-                    {shouldShowAgentSettings && (
-                      <div className="composer-menu-group">
-                        <button
-                          type="button"
-                          className={`composer-menu-row ${composerMenuSection === 'agent' ? 'open' : ''}`}
-                          onClick={() =>
-                            setComposerMenuSection((section) =>
-                              section === 'agent' ? null : 'agent'
-                            )
-                          }
-                          disabled={isNativeSubagentThread}
-                          title={
-                            composerIsSending
-                              ? `${agentSettingsBaseTitle} — ${MID_TURN_PICKER_HINT}`
-                              : agentSettingsBaseTitle
-                          }
-                        >
-                          <SlidersHorizontal size={14} />
-                          <span className="composer-menu-row-label">
-                            {selectedAgentModel?.providerId === 'claude'
-                              ? 'Reasoning & context'
-                              : selectedAgentModel?.providerId === 'grok' ||
-                                  selectedAgentModel?.providerId === 'muse' ||
-                                  selectedAgentModel?.providerId === 'antigravity' ||
-                                  selectedAgentModel?.providerId === 'opencode'
-                                ? 'Reasoning'
-                                : 'Reasoning & tier'}
-                          </span>
-                          <span className="composer-menu-row-value">{agentSettingsSummary}</span>
-                          <ChevronDown
-                            size={13}
-                            className={`model-trigger-chevron ${
-                              composerMenuSection === 'agent' ? 'open' : ''
-                            }`}
-                          />
-                        </button>
-                        {composerMenuSection === 'agent' && !isNativeSubagentThread && (
-                          <div className="composer-menu-panel">{agentSettingsOptions}</div>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="composer-menu-group">
-                      <button
-                        type="button"
-                        className={`composer-menu-row ${composerMenuSection === 'access' ? 'open' : ''}`}
-                        onClick={() =>
-                          setComposerMenuSection((section) =>
-                            section === 'access' ? null : 'access'
-                          )
-                        }
-                        disabled={accessModeLocked}
-                      >
-                        <Shield size={14} />
-                        <span className="composer-menu-row-label">Access</span>
-                        <span className="composer-menu-row-value">{selectedAccessModeLabel}</span>
-                        <ChevronDown
-                          size={13}
-                          className={`model-trigger-chevron ${
-                            composerMenuSection === 'access' ? 'open' : ''
-                          }`}
-                        />
-                      </button>
-                      {composerMenuSection === 'access' && !accessModeLocked && (
-                        <div className="composer-menu-panel">{accessModeList}</div>
-                      )}
-                    </div>
-
-                    {!isTerminalThread && selectedThreadSkillProvider && (
-                      <div className="composer-menu-group">
-                        <button
-                          type="button"
-                          className={`composer-menu-row ${composerMenuSection === 'skills' ? 'open' : ''}`}
-                          onClick={() =>
-                            setComposerMenuSection((section) =>
-                              section === 'skills' ? null : 'skills'
-                            )
-                          }
-                          title={
-                            activeSkillsForThread.length > 0
-                              ? `${activeSkillsForThread.length} active ${activeSkillsForThread.length === 1 ? 'skill' : 'skills'}`
-                              : 'Active skills'
-                          }
-                        >
-                          <Sparkles size={14} />
-                          <span className="composer-menu-row-label">Skills</span>
-                          <span className="composer-menu-row-value">
-                            {activeSkillsForThread.length > 0
-                              ? `${activeSkillsForThread.length} active`
-                              : 'None'}
-                          </span>
-                          <ChevronDown
-                            size={13}
-                            className={`model-trigger-chevron ${
-                              composerMenuSection === 'skills' ? 'open' : ''
-                            }`}
-                          />
-                        </button>
-                        {composerMenuSection === 'skills' && (
-                          <div className="composer-menu-panel embedded-picker">
-                            <ActiveSkillsPopover
-                              providerId={selectedThreadSkillProvider}
-                              projectDir={selectedThreadProjectPath ?? null}
-                              projectName={
-                                selectedThreadProject && !isNoProjectId(selectedThreadProject.id)
-                                  ? selectedThreadProject.name
-                                  : null
-                              }
-                              skills={composerSkills}
-                              loading={composerSkillsLoading}
-                              onToggleSkill={handleToggleComposerSkill}
-                              onOpenSettings={openSkillsSettings}
-                              onDraftSkillWithAgent={() =>
-                                handleDraftSkillWithAgent({
-                                  scope: selectedThreadProjectPath ? 'project' : 'user',
-                                  projectDir: selectedThreadProjectPath ?? null,
-                                  providers: {
-                                    claude: selectedThreadSkillProvider === 'claude',
-                                    antigravity:
-                                      selectedThreadSkillProvider === 'antigravity' ||
-                                      selectedThreadSkillProvider === 'codex',
-                                    codex: selectedThreadSkillProvider === 'codex',
-                                  },
-                                })
-                              }
-                              onClose={() => {
-                                setComposerMenuOpen(false);
-                                setComposerMenuSection(null);
-                              }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>,
-                  document.body
-                )}
-            </div>
-          ) : (
-            <>
-              {shouldShowAgentSettings && (
-                <div className="codex-settings-anchor" ref={codexSettingsRef}>
-                  <button
-                    type="button"
-                    className="codex-settings-trigger"
-                    onClick={() => setCodexSettingsOpen((open) => !open)}
-                    disabled={isNativeSubagentThread}
-                    title={
-                      composerIsSending
-                        ? `${agentSettingsBaseTitle} — ${MID_TURN_PICKER_HINT}`
-                        : agentSettingsBaseTitle
-                    }
-                  >
-                    <span>
-                      {selectedAgentModel?.providerId === 'claude'
-                        ? selectedClaudeReasoningLabel
-                        : selectedAgentModel?.providerId === 'grok'
-                          ? selectedGrokReasoningLabel
-                          : selectedAgentModel?.providerId === 'muse'
-                            ? selectedMuseReasoningLabel
-                            : selectedAgentModel?.providerId === 'antigravity'
-                              ? selectedAntigravitySettingsSummary
-                              : selectedAgentModel?.providerId === 'opencode'
-                                ? selectedOpenCodeReasoningLabel
-                                : selectedCodexReasoningLabel}
-                    </span>
-                    {selectedAgentModel?.providerId !== 'grok' &&
-                      selectedAgentModel?.providerId !== 'muse' &&
-                      selectedAgentModel?.providerId !== 'antigravity' &&
-                      selectedAgentModel?.providerId !== 'opencode' && (
-                      <>
-                        <span className="control-dot">·</span>
-                        <span>
-                          {selectedAgentModel?.providerId === 'claude'
-                            ? selectedClaudeContextWindowLabel
-                            : selectedCodexServiceTierLabel}
-                        </span>
-                      </>
-                    )}
-                    <ChevronDown
-                      size={14}
-                      className={`model-trigger-chevron ${codexSettingsOpen ? 'open' : ''}`}
-                    />
-                  </button>
-
-                  {codexSettingsOpen && !isNativeSubagentThread && (
-                    <div className="codex-settings-popover">{agentSettingsOptions}</div>
-                  )}
-                </div>
-              )}
-
-              <div className="access-mode-anchor" ref={accessModeRef}>
-                <button
-                  type="button"
-                  className="access-select"
-                  onClick={() => setAccessModeOpen((open) => !open)}
-                  disabled={accessModeLocked}
-                  title="Access level"
-                >
-                  <Shield size={15} />
-                  <span>{selectedAccessModeLabel}</span>
-                  <ChevronDown
-                    size={13}
-                    className={`model-trigger-chevron ${accessModeOpen ? 'open' : ''}`}
-                  />
-                </button>
-
-                {accessModeOpen && !accessModeLocked && (
-                  <div className="access-mode-popover">{accessModeList}</div>
-                )}
-              </div>
-
-              {!isTerminalThread && selectedThreadSkillProvider && (
-                <div className="task-picker-anchor" ref={skillsPickerRef}>
-                  <button
-                    type="button"
-                    className={`model-trigger task-link-trigger ${activeSkillsForThread.length > 0 ? 'linked' : ''}`}
-                    onClick={() => setSkillsPopoverOpen((open) => !open)}
-                    title={
-                      activeSkillsForThread.length > 0
-                        ? `${activeSkillsForThread.length} active ${activeSkillsForThread.length === 1 ? 'skill' : 'skills'}`
-                        : 'Active skills'
-                    }
-                    aria-label="Active skills"
-                  >
-                    <Sparkles size={14} />
-                    {activeSkillsForThread.length > 0 && (
-                      <span className="task-link-count">{activeSkillsForThread.length}</span>
-                    )}
-                  </button>
-                  {skillsPopoverOpen && (
-                    <ActiveSkillsPopover
-                      providerId={selectedThreadSkillProvider}
-                      projectDir={selectedThreadProjectPath ?? null}
-                      projectName={
-                        selectedThreadProject && !isNoProjectId(selectedThreadProject.id)
-                          ? selectedThreadProject.name
-                          : null
-                      }
-                      skills={composerSkills}
-                      loading={composerSkillsLoading}
-                      onToggleSkill={handleToggleComposerSkill}
-                      onOpenSettings={openSkillsSettings}
-                      onDraftSkillWithAgent={() =>
-                        handleDraftSkillWithAgent({
-                          scope: selectedThreadProjectPath ? 'project' : 'user',
-                          projectDir: selectedThreadProjectPath ?? null,
-                          providers: {
-                            claude: selectedThreadSkillProvider === 'claude',
-                            antigravity:
-                              selectedThreadSkillProvider === 'antigravity' ||
-                              selectedThreadSkillProvider === 'codex',
-                            codex: selectedThreadSkillProvider === 'codex',
-                          },
-                        })
-                      }
-                      onClose={() => setSkillsPopoverOpen(false)}
-                    />
-                  )}
-                </div>
-              )}
-            </>
-          )}
-
-          <input
-            ref={attachmentInputRef}
-            className="composer-file-input"
-            type="file"
-            multiple
-            tabIndex={-1}
-            aria-hidden="true"
-            onChange={(event) => {
-              const files = event.currentTarget.files;
-              if (files?.length) void attachFiles(files);
-              // Let the same file be selected again after it is removed.
-              event.currentTarget.value = '';
-            }}
-          />
-          <button
-            type="button"
-            className="attachment-trigger"
-            onClick={() => attachmentInputRef.current?.click()}
-            disabled={isNativeSubagentThread || selectedThreadWorkspaceUnavailable}
-            title="Attach files"
-            aria-label="Attach files"
-          >
-            <Paperclip size={15} />
-          </button>
-        </>
+        {composerToolbarControls}
       </Composer>
     </div>
   ) : null;
@@ -13604,132 +13966,72 @@ const App: React.FC = () => {
           ) : (
             <SplitPanesGrid paneCount={threadPanes.length}>
               {threadPanes.map((pane) => {
-                const tasksCardState = tasksCardStates[pane.thread.id] ?? {
-                  position: null,
-                  collapsed: false,
-                  dismissedFor: null,
-                };
+                const tasksCardState = tasksCardStates[pane.thread.id] ?? DEFAULT_TASKS_CARD_STATE;
+                const split = threadPanes.length > 1;
                 return (
-                  <ThreadPane
+                  <AgentThreadPane
                     key={pane.thread.id}
                     thread={pane.thread}
                     project={pane.project}
+                    projectPath={pane.projectPath}
                     focused={pane.focused}
-                    split={threadPanes.length > 1}
+                    split={split}
                     needsAttention={attentionThreadIds.has(pane.thread.id)}
+                    isTerminal={pane.isTerminal}
+                    workspaceUnavailable={pane.workspaceUnavailable}
+                    canChangeProject={pane.canChangeProject}
+                    mediaBaseDirs={pane.mediaBaseDirs}
+                    isSending={pane.isSending}
+                    steerSupported={pane.steerSupported}
+                    steerReady={pane.steerReady}
+                    userActions={pane.userActions}
+                    questionSubagents={pane.questionSubagents}
+                    remoteMachineUnreachable={
+                      pane.thread.remote
+                        ? remoteMachineUnreachableReason(pane.thread.remote.machineId)
+                        : undefined
+                    }
+                    welcomeBanner={
+                      pane.focused && !pane.thread.remote && !pane.thread.subagent
+                        ? durangoCreditsWelcomeBanner
+                        : undefined
+                    }
+                    tasksCardPosition={tasksCardState.position}
+                    tasksCardCollapsed={tasksCardState.collapsed}
+                    tasksCardDismissedFor={tasksCardState.dismissedFor}
+                    chatRefs={paneChatRefs(pane.thread.id)}
+                    chatScrollPositionsRef={chatScrollPositionsRef}
+                    terminalGeneralInstructions={pane.isTerminal ? terminalGeneralInstructions : ''}
+                    composerNode={pane.focused ? composerNode : null}
+                    agentModels={agentModels}
+                    authenticatingProviderId={authenticatingProviderId}
                     onFocus={selectThread}
                     onClose={closeThreadPane}
-                    onMaximize={threadPanes.length > 1 ? maximizeThreadPane : undefined}
-                    statusDot={renderThreadStatusDot(pane.thread)}
-                  >
-                    <DeviceCard threadId={pane.thread.id} />
-                    {pane.isTerminal ? (
-                      // Mounting spawns the CLI: hold off while the thread's
-                      // workspace is being removed so it never opens in a
-                      // directory that is about to go away.
-                      pane.workspaceUnavailable ? (
-                        <div className="terminal-view" />
-                      ) : (
-                        <React.Suspense fallback={<div className="terminal-view" />}>
-                          <TerminalView
-                            key={pane.thread.id}
-                            threadId={pane.thread.id}
-                            projectPath={pane.projectPath ?? ''}
-                            accessMode={
-                              pane.thread.accessMode === 'auto'
-                                ? 'workspace-write'
-                                : (pane.thread.accessMode ?? 'full-access')
-                            }
-                            focused={pane.focused}
-                            resumeSessionId={pane.thread.agentSessionIds?.claude}
-                            forkSession={pane.thread.pendingForkProviders?.includes('claude')}
-                            generalInstructions={[
-                              formatScopedInstructionsBody(
-                                resolveScopedInstructions(normalizedInstructionsSettings, {
-                                  id: claudeCodeCliModelId,
-                                  providerId: 'claude',
-                                  providerLabel: 'Claude',
-                                  label: 'Claude Code CLI',
-                                })
-                              ),
-                              terminalDurangoMemoryBlock,
-                            ]
-                              .filter(Boolean)
-                              .join('\n\n')}
-                          />
-                        </React.Suspense>
-                      )
-                    ) : (
-                      <PaneErrorBoundary name="Conversation" resetKey={pane.thread.id}>
-                        <ChatTranscript
-                          threadId={pane.thread.id}
-                          focused={pane.focused}
-                          projectName={pane.project?.name}
-                          canChangeProject={pane.canChangeProject}
-                          onOpenProjectPicker={openProjectPicker}
-                          agentModels={agentModels}
-                          welcomeBanner={
-                            pane.focused && !pane.thread.remote && !pane.thread.subagent
-                              ? durangoCreditsWelcomeBanner
-                              : undefined
-                          }
-                          mediaBaseDirs={pane.mediaBaseDirs}
-                          isSending={pane.isSending}
-                          remoteMachineUnreachable={
-                            pane.thread.remote
-                              ? remoteMachineUnreachableReason(pane.thread.remote.machineId)
-                              : undefined
-                          }
-                          steerSupported={pane.steerSupported}
-                          steerReady={pane.steerReady}
-                          authenticatingProviderId={authenticatingProviderId}
-                          {...paneChatRefs(pane.thread.id)}
-                          chatScrollPositionsRef={chatScrollPositionsRef}
-                          tasksCardPosition={tasksCardState.position}
-                          tasksCardCollapsed={tasksCardState.collapsed}
-                          tasksCardDismissedFor={tasksCardState.dismissedFor}
-                          onMoveTasksCard={moveTasksCard}
-                          onToggleTasksCard={toggleTasksCard}
-                          onDismissTasksCard={dismissTasksCard}
-                          onContinueBtw={continueBtw}
-                          onDismissBtwExchange={dismissBtwExchange}
-                          onAuthenticateProvider={handleAuthenticateProvider}
-                          onContinueRetryableError={handleContinueRetryableError}
-                          onSelectAnotherModel={handleSelectAnotherModel}
-                          onDiscardClaudeBackgroundTasks={discardClaudeBackgroundTasks}
-                          onSteerQueuedMessage={steerQueuedMessage}
-                          onEditQueuedMessage={editQueuedMessage}
-                          onEditMessage={beginEditMessage}
-                          onSendMcpAppMessage={handleSendMcpAppMessage}
-                          onOpenFileInCode={handleOpenFileInCode}
-                        />
-                      </PaneErrorBoundary>
-                    )}
-                    <div className={`pane-attention-area${pane.focused ? ' with-composer' : ''}`}>
-                      <UserActionCards
-                        actions={pane.userActions}
-                        currentThreadId={pane.thread.id}
-                        onDone={onUserActionDone}
-                        onReply={onUserActionReply}
-                        onDismiss={onUserActionDismiss}
-                        onWatch={onUserActionWatch}
-                        onSecretAnswer={onSecretAnswer}
-                      />
-                      <CodexQuestions
-                        threadId={pane.thread.id}
-                        onAsyncAnswer={answerAsyncQuestion}
-                        explainApproval={explainApproval}
-                        subagents={pane.questionSubagents}
-                        remoteTitle={remoteThreadTitle}
-                        remote={
-                          pane.thread.remote?.threadId
-                            ? (pane.thread.remote as { machineId: string; machineName: string; threadId: string })
-                            : undefined
-                        }
-                      />
-                    </div>
-                    {pane.focused ? composerNode : null}
-                  </ThreadPane>
+                    onMaximize={split ? maximizeThreadPane : undefined}
+                    onOpenProjectPicker={openProjectPicker}
+                    onMoveTasksCard={moveTasksCard}
+                    onToggleTasksCard={toggleTasksCard}
+                    onDismissTasksCard={dismissTasksCard}
+                    onContinueBtw={continueBtw}
+                    onDismissBtwExchange={dismissBtwExchange}
+                    onAuthenticateProvider={handleAuthenticateProvider}
+                    onContinueRetryableError={handleContinueRetryableError}
+                    onSelectAnotherModel={handleSelectAnotherModel}
+                    onDiscardClaudeBackgroundTasks={discardClaudeBackgroundTasks}
+                    onSteerQueuedMessage={steerQueuedMessage}
+                    onEditQueuedMessage={editQueuedMessage}
+                    onEditMessage={beginEditMessage}
+                    onSendMcpAppMessage={handleSendMcpAppMessage}
+                    onOpenFileInCode={handleOpenFileInCode}
+                    onUserActionDone={onUserActionDone}
+                    onUserActionReply={onUserActionReply}
+                    onUserActionDismiss={onUserActionDismiss}
+                    onUserActionWatch={onUserActionWatch}
+                    onSecretAnswer={onSecretAnswer}
+                    onAsyncAnswer={answerAsyncQuestion}
+                    explainApproval={explainApproval}
+                    remoteTitle={remoteThreadTitle}
+                  />
                 );
               })}
             </SplitPanesGrid>

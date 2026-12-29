@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDashed, CircleX, Code2, Copy, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
 import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
 import { isSubagentReportActivity } from '../subagent-reports.js';
@@ -1490,19 +1490,78 @@ export const buildAgentRunSegments = (
   return segments;
 };
 
+// Shared 1 Hz clock for live elapsed durations (`useRunTicker`). One timer and
+// one `visibilitychange` listener serve every mounted consumer; the interval
+// runs only while there is at least one subscriber and the document is visible.
+const runTickerListeners = new Set<() => void>();
+let runTickerCount = 0;
+let runTickerIntervalId: number | null = null;
+let runTickerVisibilityBound = false;
+
+const emitRunTick = () => {
+  runTickerCount += 1;
+  for (const listener of [...runTickerListeners]) listener();
+};
+
+const stopRunTickerInterval = () => {
+  if (runTickerIntervalId !== null && typeof window !== 'undefined') {
+    window.clearInterval(runTickerIntervalId);
+    runTickerIntervalId = null;
+  }
+};
+
+const startRunTickerInterval = () => {
+  if (runTickerIntervalId !== null || typeof window === 'undefined') return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  runTickerIntervalId = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      stopRunTickerInterval();
+      return;
+    }
+    emitRunTick();
+  }, 1000);
+};
+
+const handleRunTickerVisibilityChange = () => {
+  if (runTickerListeners.size === 0) return;
+  if (document.hidden) {
+    stopRunTickerInterval();
+  } else {
+    emitRunTick();
+    startRunTickerInterval();
+  }
+};
+
+const subscribeRunTicker = (listener: () => void) => {
+  runTickerListeners.add(listener);
+  if (runTickerListeners.size === 1) {
+    if (typeof document !== 'undefined' && !runTickerVisibilityBound) {
+      document.addEventListener('visibilitychange', handleRunTickerVisibilityChange);
+      runTickerVisibilityBound = true;
+    }
+    startRunTickerInterval();
+  }
+  return () => {
+    runTickerListeners.delete(listener);
+    if (runTickerListeners.size === 0) {
+      stopRunTickerInterval();
+      if (typeof document !== 'undefined' && runTickerVisibilityBound) {
+        document.removeEventListener('visibilitychange', handleRunTickerVisibilityChange);
+        runTickerVisibilityBound = false;
+      }
+    }
+  };
+};
+
+const subscribeRunTickerNoop = () => () => {};
+const getRunTickerSnapshot = () => runTickerCount;
+const getDisabledRunTickerSnapshot = () => 0;
+
 // Re-render once a second while a run is active so the elapsed time ticks.
 export const useRunTicker = (enabled: boolean) => {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    if (!enabled) return undefined;
-    const tick = () => {
-      if (!document.hidden) setTick((value) => value + 1);
-    };
-    const id = window.setInterval(tick, 1000);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener('visibilitychange', tick);
-    };
-  }, [enabled]);
+  useSyncExternalStore(
+    enabled ? subscribeRunTicker : subscribeRunTickerNoop,
+    enabled ? getRunTickerSnapshot : getDisabledRunTickerSnapshot,
+    getDisabledRunTickerSnapshot
+  );
 };

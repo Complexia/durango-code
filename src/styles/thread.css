@@ -433,13 +433,21 @@
   border-bottom: 1px solid var(--border-subtle);
   font-size: 13px;
   font-weight: 500;
-  background: rgb(26 26 30 / 72%);
-  backdrop-filter: blur(12px);
+  background: var(--bg-raised);
   gap: 8px;
   flex-shrink: 0;
 }
 
+html.theme-panel-blur .panel-header {
+  background: rgb(26 26 30 / 72%);
+  backdrop-filter: blur(var(--theme-panel-blur, 12px));
+}
+
 .agents-panel-header {
+  background: var(--bg-raised);
+}
+
+html.has-theme-backdrop .agents-panel-header {
   background: color-mix(in srgb, var(--bg-raised) 80%, transparent);
 }
 
@@ -1839,7 +1847,6 @@
   border-radius: 10px;
   background: color-mix(in srgb, var(--bg-elevated) 95%, var(--bg-base));
   box-shadow: var(--shadow-md);
-  backdrop-filter: blur(12px);
 }
 
 .transcript-find-bar ~ .chat-scroll {
@@ -1950,7 +1957,6 @@
   border-radius: 10px;
   background: color-mix(in srgb, var(--bg-elevated) 96%, var(--bg-base));
   box-shadow: var(--shadow-lg);
-  backdrop-filter: blur(12px);
   overflow: hidden;
 }
 

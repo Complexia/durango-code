@@ -132,6 +132,9 @@ export const compareRecentThreadOrder = (a: Thread, b: Thread) => {
 
 const isThreadDrag = (event: React.DragEvent) => Array.from(event.dataTransfer.types).includes(THREAD_DRAG_MIME);
 
+const supportsFieldSizing = () =>
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+
 // A stable function that always calls the latest `callback`, so App can hand
 // the composer handlers without changing their identity on every App render.
 export const useLatestCallback = <Args extends unknown[], Result>(
@@ -367,10 +370,12 @@ export const Composer = React.memo(function Composer({
 
   const [scrolling, setScrolling] = useState(false);
   const scrollTimerRef = useRef<number | null>(null);
+  const pinScrollFrameRef = useRef<number | null>(null);
   const atBottomRef = useRef(true);
   useEffect(
     () => () => {
       if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
+      if (pinScrollFrameRef.current !== null) cancelAnimationFrame(pinScrollFrameRef.current);
     },
     []
   );
@@ -385,20 +390,51 @@ export const Composer = React.memo(function Composer({
     }, 900);
   }, []);
 
-  // Autosize the composer to its content. The height lives as an inline style
-  // on the textarea, so it is lost with the DOM node on every unmount.
+  // Autosize the composer to its content. On modern Chromium (Electron 45+),
+  // CSS `field-sizing: content` on `.chat-input` sizes the textarea natively
+  // during layout without per-keystroke JS height resets or forced reflows.
+  // Keep a single-pass JS fallback for engines without `field-sizing`.
   const resizeChatInput = useCallback((el: HTMLTextAreaElement | null) => {
-    if (!el) return;
-    const prevScrollTop = el.scrollTop;
+    if (!el) {
+      if (pinScrollFrameRef.current !== null) {
+        cancelAnimationFrame(pinScrollFrameRef.current);
+        pinScrollFrameRef.current = null;
+      }
+      return;
+    }
     const stickToBottom =
       atBottomRef.current &&
       (document.activeElement !== el || el.selectionEnd === el.value.length);
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
-    if (el.scrollHeight > el.clientHeight) {
-      el.scrollTop = stickToBottom ? el.scrollHeight : prevScrollTop;
+    if (supportsFieldSizing()) {
+      if (pinScrollFrameRef.current !== null) {
+        cancelAnimationFrame(pinScrollFrameRef.current);
+        pinScrollFrameRef.current = null;
+      }
+      if (!el.value) {
+        atBottomRef.current = true;
+        return;
+      }
+      if (!stickToBottom) return;
+      pinScrollFrameRef.current = requestAnimationFrame(() => {
+        pinScrollFrameRef.current = null;
+        if (chatInputRef.current !== el || !atBottomRef.current) return;
+        const scrollHeight = el.scrollHeight;
+        if (scrollHeight > el.clientHeight) {
+          el.scrollTop = scrollHeight;
+          atBottomRef.current = true;
+        }
+      });
+      return;
     }
-    atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    const prevScrollTop = el.scrollTop;
+    el.style.height = 'auto';
+    const scrollHeight = el.scrollHeight;
+    el.style.height = `${scrollHeight}px`;
+    const clientHeight = el.clientHeight;
+    if (scrollHeight > clientHeight) {
+      el.scrollTop = stickToBottom ? scrollHeight : prevScrollTop;
+    }
+    atBottomRef.current = scrollHeight - el.scrollTop - clientHeight < 2;
   }, []);
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
   // The composer unmounts whenever the shell swaps views — Settings, the Code

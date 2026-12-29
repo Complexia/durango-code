@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Maximize2, MessageCircleQuestion, X } from 'lucide-react';
 import type { Project, Thread } from '../store';
+import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, GrokBrandIcon } from '../providerIcons';
 import { ProjectIcon } from './ProjectIcon';
 import ThemeSlot from './themes/ThemeSlot';
 
@@ -62,6 +63,59 @@ export type ThreadPaneProps = {
   children: React.ReactNode;
 };
 
+export const ThreadStatusDot = React.memo(function ThreadStatusDot({
+  status,
+  importedUnseen,
+  importedFromProviderId,
+  finishedUnseen,
+}: {
+  status: Thread['status'];
+  importedUnseen?: boolean;
+  importedFromProviderId?: NonNullable<Thread['importedFrom']>['providerId'];
+  finishedUnseen: boolean;
+}) {
+  if (status === 'running') {
+    return <span className="thread-working-dot" title="Working" />;
+  }
+  // Imported from Claude Code / Codex / Antigravity / Grok and not opened yet:
+  // the source provider's mark takes the unseen dot's place until the thread is opened.
+  if (importedUnseen && importedFromProviderId) {
+    const source =
+      importedFromProviderId === 'claude'
+        ? 'Claude Code'
+        : importedFromProviderId === 'antigravity'
+          ? 'Antigravity'
+          : importedFromProviderId === 'grok'
+            ? 'Grok'
+            : 'Codex';
+    const Icon =
+      importedFromProviderId === 'claude'
+        ? ClaudeBrandIcon
+        : importedFromProviderId === 'antigravity'
+          ? AntigravityBrandIcon
+          : importedFromProviderId === 'grok'
+            ? GrokBrandIcon
+            : CodexBrandIcon;
+    return (
+      <span
+        className={`thread-import-badge ${importedFromProviderId}`}
+        title={`Imported from ${source} — not opened yet`}
+        aria-label={`Imported from ${source}`}
+      >
+        <Icon size={10} />
+      </span>
+    );
+  }
+  if (!finishedUnseen) return null;
+  const failed = status === 'error';
+  return (
+    <span
+      className={`thread-finished-dot ${failed ? 'error' : ''}`}
+      title={failed ? 'Failed — not opened yet' : 'Finished — not opened yet'}
+    />
+  );
+});
+
 /**
  * One thread in the split view: chrome around a transcript (or terminal) plus
  * attention cards and the composer, which only the focused pane renders. Focus
@@ -111,7 +165,16 @@ export const ThreadPane = React.memo(function ThreadPane({
     >
       {split && (
         <header className="thread-pane-header">
-          {statusDot}
+          {statusDot !== undefined ? (
+            statusDot
+          ) : (
+            <ThreadStatusDot
+              status={thread.status}
+              importedUnseen={thread.importedUnseen}
+              importedFromProviderId={thread.importedFrom?.providerId}
+              finishedUnseen={Boolean(thread.finishedUnseenAt)}
+            />
+          )}
           <span className="thread-pane-title" title={thread.title}>
             {thread.title}
           </span>

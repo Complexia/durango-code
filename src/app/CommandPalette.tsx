@@ -127,7 +127,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(({
   const restoreFocusRef = useRef<HTMLElement | null>(null);
 
   const threads = useOrionStore((state) => (open ? state.threads : EMPTY_THREADS));
-  const transcripts = useOrionStore((state) => (open ? state.transcripts : EMPTY_TRANSCRIPTS));
+  // Snapshot loaded transcripts when opening (and read on demand as the query
+  // changes via getThreadSearchEntry) instead of subscribing to `state.transcripts`,
+  // so 60ms streaming updates never re-render the palette while typing.
+  const openTranscripts = useMemo(
+    () => (open ? useOrionStore.getState().transcripts : EMPTY_TRANSCRIPTS),
+    [open]
+  );
 
   const parsedQuery = useMemo(() => parseSearchQuery(deferredQuery), [deferredQuery]);
   const hasQuery = parsedQuery.tokens.length > 0;
@@ -352,8 +358,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(({
       ...projectMatches.slice(0, 6),
       ...threadMatches.slice(0, THREAD_RESULT_LIMIT),
     ];
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- remoteRevision + transcripts trigger re-score
-  }, [open, hasQuery, actions, parsedQuery, projects, projectById, threadCountByProject, threads, transcripts, remoteRevision]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- remoteRevision + openTranscripts trigger re-score
+  }, [open, hasQuery, actions, parsedQuery, projects, projectById, threadCountByProject, threads, openTranscripts, remoteRevision]);
 
   useEffect(() => {
     if (!open || !hasQuery) return;

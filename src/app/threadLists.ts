@@ -9,19 +9,41 @@ export type SidebarV2View = 'pinned' | 'working' | 'recent' | 'snoozed' | 'settl
 export type SidebarV2ViewsSettings = Record<SidebarV2View, boolean>;
 export type SidebarDateGroup = 'Today' | 'Yesterday' | 'Past 7 days' | 'Earlier';
 
+export type SidebarDateBounds = {
+  todayStartMs: number;
+  yesterdayStartMs: number;
+  weekStartMs: number;
+};
+
+/**
+ * Precompute local calendar-day cutoffs once per render / `now` so bucketing
+ * every visible sidebar row needs only timestamp comparisons instead of
+ * allocating `Date` objects per row.
+ */
+export const createSidebarDateBounds = (now = Date.now()): SidebarDateBounds => {
+  const today = new Date(now);
+  const year = today.getFullYear();
+  const month = today.getMonth();
+  const date = today.getDate();
+  return {
+    todayStartMs: new Date(year, month, date).getTime(),
+    yesterdayStartMs: new Date(year, month, date - 1).getTime(),
+    weekStartMs: new Date(year, month, date - 6).getTime(),
+  };
+};
+
 /**
  * The sidebar's recency bucket for a thread, by local calendar day.
  */
-export const sidebarDateGroup = (timestampMs: number, now = Date.now()): SidebarDateGroup => {
+export const sidebarDateGroup = (
+  timestampMs: number,
+  nowOrBounds: number | SidebarDateBounds = Date.now()
+): SidebarDateGroup => {
   if (!Number.isFinite(timestampMs)) return 'Earlier';
-  const today = new Date(now);
-  today.setHours(0, 0, 0, 0);
-  const day = new Date(timestampMs);
-  day.setHours(0, 0, 0, 0);
-  const age = Math.round((today.getTime() - day.getTime()) / 86_400_000);
-  if (age <= 0) return 'Today';
-  if (age === 1) return 'Yesterday';
-  if (age < 7) return 'Past 7 days';
+  const bounds = typeof nowOrBounds === 'number' ? createSidebarDateBounds(nowOrBounds) : nowOrBounds;
+  if (timestampMs >= bounds.todayStartMs) return 'Today';
+  if (timestampMs >= bounds.yesterdayStartMs) return 'Yesterday';
+  if (timestampMs >= bounds.weekStartMs) return 'Past 7 days';
   return 'Earlier';
 };
 
@@ -34,12 +56,15 @@ export const sidebarThreadDateGroup = (
   view: SidebarV2View,
   thread: Thread,
   attentionSince?: number,
-  now = Date.now()
+  nowOrBounds: number | SidebarDateBounds = Date.now()
 ): SidebarDateGroup | null => {
-  if (view === 'recent') return sidebarDateGroup(sidebarV2PlacedRank(thread, attentionSince), now);
+  if (view === 'recent') return sidebarDateGroup(sidebarV2PlacedRank(thread, attentionSince), nowOrBounds);
   if (view === 'settled') {
     const settledMs = thread.settledAt ? Date.parse(thread.settledAt) : NaN;
-    return sidebarDateGroup(Number.isFinite(settledMs) ? settledMs : getThreadActivityTime(thread).getTime(), now);
+    return sidebarDateGroup(
+      Number.isFinite(settledMs) ? settledMs : getThreadActivityTime(thread).getTime(),
+      nowOrBounds
+    );
   }
   return null;
 };
@@ -204,8 +229,9 @@ export const planSidebarMove = (
   const moved = list[from];
   const rankOf = (thread: Thread) =>
     pinned ? pinnedRank(thread) : sidebarV2PlacedRank(thread, attentionSince.get(thread.id));
+  const dateBounds = view === 'recent' ? createSidebarDateBounds(now) : null;
   const groupOf = (thread: Thread) =>
-    view === 'recent' ? sidebarThreadDateGroup(view, thread, attentionSince.get(thread.id), now) : null;
+    dateBounds ? sidebarThreadDateGroup(view, thread, attentionSince.get(thread.id), dateBounds) : null;
 
   const group = groupOf(targetThread);
   const rest = list.filter((thread) => thread.id !== movedId);

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from '../src/main/claude-input.js';
 import {
   CLAUDE_SESSION_IDLE_EVICT_MS,
+  MAX_IDLE_CLAUDE_SESSIONS,
   applyClaudeLiveTurnSettings,
   buildClaudeSessionOptionsKey,
   claudeAutoApprovesOrionMcpTool,
@@ -18,6 +19,7 @@ import {
   createClaudeTurnState,
   endClaudeSession,
   evictIdleClaudeSdkSessions,
+  finalizeClaudeTurn,
   finalizeClaudeTurnInner,
   handleClaudeSessionMessage,
   hasIdleEvictionTimer,
@@ -258,8 +260,9 @@ try {
   assert.equal(withClaudeEnv({ [CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV]: 'true' })[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV], 'true');
   assert.equal(withClaudeEnv()[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV], process.env[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV] ?? 'false');
 
-  // --- Idle eviction routes through disposeClaudeSdkSession & stops lazy timer ---
+  // --- Idle eviction routes through disposeClaudeSdkSession, enforces TTL + LRU cap, and respects guards ---
   {
+    assert.equal(MAX_IDLE_CLAUDE_SESSIONS, 3, 'MAX_IDLE_CLAUDE_SESSIONS matches Antigravity and Grok session managers');
     assert.equal(hasIdleEvictionTimer(), false, 'idle eviction timer does not run when no sessions exist');
     const idleSession = createClaudeSdkSession({ sender, threadId: 'idle-evict-thread', projectPath: dir, model, input: {} });
     idleSession.lastActivityAt = Date.now() - CLAUDE_SESSION_IDLE_EVICT_MS - 10_000;
@@ -268,6 +271,90 @@ try {
     assert.equal(claudeSdkSessions.has('idle-evict-thread'), false, 'evictIdleClaudeSdkSessions removes evicted session via disposeClaudeSdkSession');
     assert.equal(idleSession.disposed, true, 'evicted session is disposed');
     assert.equal(hasIdleEvictionTimer(), false, 'idle eviction timer stops when sessions map is empty');
+
+    // LRU count-cap eviction: oldest eligible idle sessions beyond maxIdle are evicted even within TTL.
+    const now = 1_000_000_000;
+    const makeSession = (threadId, lastActivityAt) => {
+      const s = createClaudeSdkSession({ sender, threadId, projectPath: dir, model, input: {} });
+      s.lastActivityAt = lastActivityAt;
+      claudeSdkSessions.set(threadId, s);
+      return s;
+    };
+    const s1 = makeSession('lru-1', now - 5_000);
+    const s2 = makeSession('lru-2', now - 4_000);
+    const s3 = makeSession('lru-3', now - 3_000);
+    const s4 = makeSession('lru-4', now - 2_000);
+    const s5 = makeSession('lru-5', now - 1_000);
+    evictIdleClaudeSdkSessions(now, { maxIdle: 2 });
+    assert.deepEqual(
+      [s1, s2, s3, s4, s5].map((s) => s.disposed),
+      [true, true, true, false, false],
+      'LRU cap disposes oldest excess idle sessions first'
+    );
+    assert.deepEqual([...claudeSdkSessions.keys()], ['lru-4', 'lru-5']);
+    claudeSdkSessions.clear();
+
+    // Default MAX_IDLE_CLAUDE_SESSIONS cap and eviction guards: active, owed,
+    // background-task, detached-report, starting, and finalizing sessions are
+    // never evicted and do not consume idle slots.
+    const idleA = makeSession('cap-idle-a', now - 6_000);
+    const idleB = makeSession('cap-idle-b', now - 5_000);
+    const idleC = makeSession('cap-idle-c', now - 4_000);
+    const idleD = makeSession('cap-idle-d', now - 3_000);
+    const expired = makeSession('cap-expired', now - CLAUDE_SESSION_IDLE_EVICT_MS - 1);
+
+    const active = makeSession('guard-active', now - 100_000);
+    active.activeTurns.push(createClaudeTurnState('run-guard-active', null));
+    const owed = makeSession('guard-owed', now - 100_000);
+    owed.resultsOwed = 1;
+    const bgTask = makeSession('guard-bg-task', now - 100_000);
+    bgTask.backgroundTasks.set('agent-1', { taskType: 'local_agent', description: 'subagent' });
+    const detached = makeSession('guard-detached', now - 100_000);
+    detached.detachedReportsDue = 1;
+    const starting = makeSession('guard-starting', now - 100_000);
+    starting.startingTurns = 1;
+    const finalizing = makeSession('guard-finalizing', now - 100_000);
+    finalizing.finalizingTurns = 1;
+
+    evictIdleClaudeSdkSessions(now);
+    assert.equal(expired.disposed, true, 'TTL-expired session is evicted');
+    assert.equal(idleA.disposed, true, 'oldest non-expired idle session beyond MAX_IDLE_CLAUDE_SESSIONS is evicted');
+    assert.deepEqual(
+      [idleB, idleC, idleD].map((s) => s.disposed),
+      [false, false, false],
+      'MAX_IDLE_CLAUDE_SESSIONS most recent idle sessions remain warm'
+    );
+    assert.deepEqual(
+      [active, owed, bgTask, detached, starting, finalizing].map((s) => s.disposed),
+      [false, false, false, false, false, false],
+      'guarded sessions are never evicted by TTL or LRU cap'
+    );
+
+    // maxIdle: 0 evicts all remaining eligible idle sessions while still sparing guarded ones.
+    evictIdleClaudeSdkSessions(now, { maxIdle: 0 });
+    assert.deepEqual([idleB, idleC, idleD].map((s) => s.disposed), [true, true, true]);
+    assert.deepEqual(
+      [active, owed, bgTask, detached, starting, finalizing].map((s) => s.disposed),
+      [false, false, false, false, false, false]
+    );
+    claudeSdkSessions.clear();
+
+    // Prompt LRU eviction when a turn finishes via finalizeClaudeTurn.
+    const base = Date.now();
+    const old1 = makeSession('turn-lru-1', base - 30_000);
+    const old2 = makeSession('turn-lru-2', base - 20_000);
+    const old3 = makeSession('turn-lru-3', base - 10_000);
+    const finishing = makeSession('turn-lru-finishing', base - 50_000);
+    finishing.activeTurns.push(createClaudeTurnState('run-turn-lru', null));
+    await finalizeClaudeTurn(finishing, { type: 'result', subtype: 'success', is_error: false });
+    assert.equal(old1.disposed, true, 'finalizeClaudeTurn promptly evicts oldest excess idle session');
+    assert.equal(claudeSdkSessions.has('turn-lru-1'), false);
+    assert.deepEqual(
+      [old2, old3, finishing].map((s) => s.disposed),
+      [false, false, false],
+      'newer idle sessions and the just-finished session remain warm'
+    );
+    claudeSdkSessions.clear();
   }
 
   // --- interruptClaudeSdkRun catches teardown timeout instead of rejecting ---

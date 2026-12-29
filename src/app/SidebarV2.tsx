@@ -38,6 +38,7 @@ import { useThreadRowReorder } from './useThreadRowReorder';
 import { THREAD_DRAG_MIME } from './SavedViewsSection';
 import {
   countSidebarThreadsStatus,
+  createSidebarDateBounds,
   filterSidebarThreads,
   formatWorkedDuration,
   sidebarThreadDateGroup,
@@ -217,7 +218,7 @@ const ViewsMenu = React.memo(function ViewsMenu({
       {open && (
         <div
           role="menu"
-          className="absolute right-0 top-[calc(100%+6px)] z-50 max-h-[min(70vh,420px)] w-[224px] overflow-y-auto animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)] backdrop-blur-md"
+          className="absolute right-0 top-[calc(100%+6px)] z-50 max-h-[min(70vh,420px)] w-[224px] overflow-y-auto animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)]"
         >
           <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium text-neutral-500">Show in sidebar</div>
           {TOGGLEABLE_VIEWS.map((view) => (
@@ -423,7 +424,7 @@ const ThreadRowMenu: React.FC<{
             ref={menuRef}
             role="menu"
             style={position ?? { left: -9999, top: -9999, visibility: 'hidden' }}
-            className="fixed z-[1060] w-[186px] animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)] backdrop-blur-md"
+            className="fixed z-[1060] w-[186px] animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)]"
           >
             {actions.map((action) => (
               <button
@@ -495,7 +496,7 @@ const ThreadHoverCard: React.FC<{
     <div
       ref={cardRef}
       role="tooltip"
-      className="pointer-events-none fixed z-[1050] w-[300px] max-w-[calc(100vw-16px)] animate-[sidebar-menu-in_140ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(20_20_22_/_0.98)] px-3.5 py-3 text-neutral-200 shadow-[0_16px_48px_rgb(0_0_0_/_0.55)] backdrop-blur-md"
+      className="pointer-events-none fixed z-[1050] w-[300px] max-w-[calc(100vw-16px)] animate-[sidebar-menu-in_140ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(20_20_22_/_0.98)] px-3.5 py-3 text-neutral-200 shadow-[0_16px_48px_rgb(0_0_0_/_0.55)]"
       style={position}
     >
       <div className="text-[13px] font-semibold leading-snug text-neutral-100">{thread.title}</div>
@@ -1118,6 +1119,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
   const pendingScrollThreadIdRef = useRef<string | null>(null);
   const [scrollTick, setScrollTick] = useState(0);
   const dayNow = useLocalDayNow();
+  const dateBounds = useMemo(() => createSidebarDateBounds(dayNow), [dayNow]);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [projectFilterId, setProjectFilterId] = useState<string | null>(null);
@@ -1382,7 +1384,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
               ) : (
                 <div className="flex flex-col gap-px">
                   {visibleThreads.map((thread, index) => {
-                    const dateGroup = sidebarThreadDateGroup(view, thread, attentionThreadIds.get(thread.id), dayNow);
+                    const dateGroup = sidebarThreadDateGroup(view, thread, attentionThreadIds.get(thread.id), dateBounds);
                     const showDateHeader = dateGroup !== null && dateGroup !== previousDateGroup;
                     previousDateGroup = dateGroup;
                     return (

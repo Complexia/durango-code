@@ -88,6 +88,21 @@ export const CopyMessageButton: React.FC<{ text: string; className?: string }> =
 
 const AGENT_SWITCHER_VISIBLE_LIMIT = 5;
 
+// Isolated 1 Hz duration leaf for a single subagent switcher row, so ticking
+// elapsed time never re-renders the whole subagent list.
+const AgentSwitcherDuration = React.memo(function AgentSwitcherDuration({
+  startedAt,
+  completedAt,
+  running,
+}: {
+  startedAt?: string;
+  completedAt?: string;
+  running: boolean;
+}) {
+  useRunTicker(running);
+  return <>{formatRunDuration(startedAt, completedAt)}</>;
+});
+
 // Claude Code-style agents switcher. When the current thread's family (the
 // main run plus every subagent it spawned — provider-native or Orion-spawned)
 // has members, a strip above the composer lists them with live status, so the
@@ -104,7 +119,7 @@ export const AgentFamilySwitcher: React.FC<{
       so the strip starts collapsed and the open list overlays the transcript
       (positioned by the pane CSS) rather than taking composer space. */
   split?: boolean;
-}> = ({ currentThread, threads, onSelect, onOpenInSplit, split = false }) => {
+}> = React.memo(function AgentFamilySwitcher({ currentThread, threads, onSelect, onOpenInSplit, split = false }) {
   const [expandedRootId, setExpandedRootId] = useState<string | null>(null);
   // Whole strip open/closed. Closing it also resets the "show N more" truncation.
   // null = untouched by the user: open in the full view, closed in a split pane.
@@ -192,18 +207,10 @@ export const AgentFamilySwitcher: React.FC<{
   }, [currentThread.id, isExpanded, subagents]);
   const canToggleExpanded = subagents.length > AGENT_SWITCHER_VISIBLE_LIMIT;
 
-  const anyRunning =
-    root.status === 'running' || subagents.some(({ thread }) => thread.status === 'running');
-  // Elapsed times only tick while rows are on screen.
-  useRunTicker(anyRunning && sectionOpen && subagents.length > 0);
-
   if (subagents.length === 0) return null;
 
   const renderRow = (thread: Thread, isMain: boolean, depth: number) => {
     const lastRun = thread.summary.lastAgentRun;
-    const duration = lastRun
-      ? formatRunDuration(lastRun.startedAt, lastRun.completedAt)
-      : '';
     const tokens = lastRun?.totalTokens;
     const active = thread.id === currentThread.id;
     const modelName = thread.modelId.split(':')[1] ?? 'agent';
@@ -236,7 +243,13 @@ export const AgentFamilySwitcher: React.FC<{
         <span className="agent-switcher-name">{name}</span>
         {!isMain && <span className="agent-switcher-title">{detail}</span>}
         <span className="agent-switcher-meta">
-          {duration}
+          {lastRun && (
+            <AgentSwitcherDuration
+              startedAt={lastRun.startedAt}
+              completedAt={lastRun.completedAt}
+              running={thread.status === 'running' && !lastRun.completedAt}
+            />
+          )}
           {typeof tokens === 'number' && tokens > 0 && (
             <> · ↓ {formatTokenCount(tokens)} tokens</>
           )}
@@ -290,7 +303,7 @@ export const AgentFamilySwitcher: React.FC<{
       )}
     </div>
   );
-};
+});
 
 // Failure text that means the provider CLI is logged out rather than that the
 // turn itself went wrong. Matched against the terminal error text (plus the

@@ -43,17 +43,28 @@ export const threadFamilyRoot = (threadId: string, parentOf: Map<string, string>
   return current;
 };
 
+const sameStringRecord = (a: Record<string, string>, b: Record<string, string>) => {
+  const keysA = Object.keys(a);
+  if (keysA.length !== Object.keys(b).length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+};
+
 /** child -> parent for every subagent thread, kept in step with main for its access checks. */
 export const useThreadParents = (threads: Thread[]) => {
+  const prevRef = useRef<Record<string, string>>({});
   const parents = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const thread of threads) if (thread.parentThreadId) map[thread.id] = thread.parentThreadId;
-    return map;
+    const next: Record<string, string> = {};
+    for (const thread of threads) if (thread.parentThreadId) next[thread.id] = thread.parentThreadId;
+    if (sameStringRecord(prevRef.current, next)) return prevRef.current;
+    prevRef.current = next;
+    return next;
   }, [threads]);
-  const key = useMemo(() => JSON.stringify(parents), [parents]);
   useEffect(() => {
-    void window.orion?.browser?.setThreadParents(JSON.parse(key) as Record<string, string>);
-  }, [key]);
+    void window.orion?.browser?.setThreadParents(parents);
+  }, [parents]);
   return parents;
 };
 

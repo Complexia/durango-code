@@ -148,7 +148,7 @@ export const AppUpdateHoverCard: React.FC<{
           <div
             role="tooltip"
             data-testid="app-update-hover-card"
-            className="fixed z-[1050] flex max-h-[min(560px,calc(100vh-96px))] w-[360px] max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-lg border border-white/10 bg-[rgb(20_20_22_/_0.98)] text-neutral-200 shadow-2xl backdrop-blur-md"
+            className="fixed z-[1050] flex max-h-[min(560px,calc(100vh-96px))] w-[360px] max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-lg border border-white/10 bg-[rgb(20_20_22_/_0.98)] text-neutral-200 shadow-2xl"
             style={{ left: anchor.left, bottom: anchor.bottom }}
             onMouseEnter={() => schedule(true)}
             onMouseLeave={() => schedule(false)}
@@ -216,7 +216,7 @@ export const WhatsNewNotice: React.FC<{
     role="dialog"
     aria-labelledby="whats-new-title"
     data-testid="whats-new-notice"
-    className="fixed bottom-14 left-3 z-[80] flex max-h-[min(520px,calc(100vh-96px))] w-[360px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-lg border border-white/10 bg-[rgb(20_20_22_/_0.97)] text-neutral-200 shadow-2xl backdrop-blur-md"
+    className="fixed bottom-14 left-3 z-[80] flex max-h-[min(520px,calc(100vh-96px))] w-[360px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-lg border border-white/10 bg-[rgb(20_20_22_/_0.97)] text-neutral-200 shadow-2xl"
   >
     <div className="flex items-start gap-3 px-4 pb-3 pt-4">
       <Sparkles size={16} className="mt-0.5 shrink-0 text-[rgb(139_130_255)]" aria-hidden />
