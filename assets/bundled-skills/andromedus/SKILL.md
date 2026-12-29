@@ -10,7 +10,7 @@ description: Build, run and verify local Andromedus apps. Use when the user requ
 Inspect the repository and its AGENTS.md first. Use a trusted directory. Check
 for an existing andromedus.json, package scripts and backend before scaffolding.
 Respect the project's package manager, framework, database and identity provider.
-Check the installed CLI version. Commands marked 0.12+ depend on that version.
+Check the installed CLI version. Check the minimum version before using newer commands.
 
 - New full-stack app with Bun and Node 22.13+ available? Run
   `bunx andromedus@latest create taskboard --start --json` in its parent. Pick an
@@ -60,6 +60,24 @@ Report the working URL, checks and restart command. Ctrl+C stops both servers.
 
 Only publish on explicit request. Use `andromedus production-check` (0.12+)
 and review actual sign-in, permissions and recovery before launch.
+
+For managed hosting with 0.13+, run `andromedus launch --plan --json` inside
+the installed app. Review access, providers and intended audience. For a
+temporary private deployment use `andromedus preview --private`. For a new
+production project use `andromedus launch`. Ask the owner to review the page
+on andromedus.dev and enter the CLI code personally. With --device the browser
+stays closed. The URL and code appear on stderr even with --json. Use
+`andromedus link <project-slug>` for an existing project. Check the linked
+project before an approved `andromedus deploy`. Local data stays local.
+
+Check `andromedus verify --production --json` or `verify --private`. Report
+failed checks and outstanding pending steps. Verify actual sign-in, permissions
+between two accounts and realtime updates separately. Inspect `andromedus releases`
+before retrying an interrupted release. Ask the owner to manage grants directly
+and never request a server key or CI token. See the
+[launch guide](https://andromedus.dev/docs/launch) for browser approval,
+optional production MCP tools, data import and rollback.
+
 A guest preview cannot open a private board. For an intentionally shared demo,
 create a separate project with --auth guest. Its `bun run preview` uploads a
 publicly editable demo that expires after 72 hours if unclaimed. Use synthetic data. The owner
