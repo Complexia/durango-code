@@ -106,19 +106,25 @@ const putPendingLiveBlob = (dirKey, directory, hash, html) => {
     const existing = pendingLiveBlobs.get(dirKey);
     pendingLiveBlobs.delete(dirKey);
     pendingLiveBlobs.set(dirKey, existing);
-    return;
+    return true;
   }
   const bytes = Buffer.byteLength(html, 'utf8');
-  if (bytes > MAX_PENDING_LIVE_BLOB_BYTES) return;
+  if (bytes > MAX_PENDING_LIVE_BLOB_BYTES) {
+    writeBlobFileSync(hash, html, directory, { live: true });
+    return false;
+  }
   while (
     pendingLiveBlobs.size > 0 &&
     (pendingLiveBlobs.size >= MAX_PENDING_LIVE_BLOBS || pendingLiveBlobBytes + bytes > MAX_PENDING_LIVE_BLOB_BYTES)
   ) {
     const oldestKey = pendingLiveBlobs.keys().next().value;
+    const oldest = pendingLiveBlobs.get(oldestKey);
+    writeBlobFileSync(oldest.hash, oldest.html, oldest.directory, { live: true });
     evictPendingLiveBlob(oldestKey);
   }
   pendingLiveBlobs.set(dirKey, { directory, hash, html, bytes });
   pendingLiveBlobBytes += bytes;
+  return true;
 };
 const flushPendingLiveBlobsSync = (directory = getThreadsDirectoryPath()) => {
   for (const [dirKey, entry] of [...pendingLiveBlobs]) {
@@ -126,6 +132,40 @@ const flushPendingLiveBlobsSync = (directory = getThreadsDirectoryPath()) => {
     writeBlobFileSync(entry.hash, entry.html, directory, { live: true });
     evictPendingLiveBlob(dirKey);
   }
+};
+const flushLiveBlobsForDirectory = async (directory = null, { requiredHashes = null } = {}) => {
+  for (;;) {
+    const inFlight = [];
+    for (const [dirKey, promise] of inFlightLiveBlobWrites) {
+      if (directory === null || dirKey.startsWith(`${directory}\u0000`)) {
+        inFlight.push(promise);
+      }
+    }
+    if (inFlight.length === 0) break;
+    await Promise.allSettled(inFlight);
+  }
+  let firstError = null;
+  for (const [dirKey, entry] of [...pendingLiveBlobs]) {
+    if (directory !== null && entry.directory !== directory) continue;
+    const active = inFlightLiveBlobWrites.get(dirKey);
+    if (active) {
+      await active.catch(() => {});
+      if (!pendingLiveBlobs.has(dirKey)) continue;
+    }
+    try {
+      await writeBlobFile(entry.hash, entry.html, entry.directory, { live: true });
+      evictPendingLiveBlob(dirKey);
+    } catch (error) {
+      if (!requiredHashes || requiredHashes.has(entry.hash)) {
+        firstError ??= error;
+      }
+    }
+  }
+  if (firstError) throw firstError;
+};
+/** Awaits in-flight live HTML blob writes and retries any remaining unpersisted entries. */
+export const flushPendingLiveBlobsAsync = async () => {
+  await flushLiveBlobsForDirectory(null);
 };
 // Blobs recently handed out via live events or direct blob writes before the
 // referencing thread's debounced autosave commits: kept off version cleanup
@@ -370,7 +410,8 @@ export const writeThreadBlobAsync = (html) => {
   const hash = sha256(html);
   const dirKey = `${directory}\u0000${hash}`;
   touchRecentLiveBlob(dirKey);
-  putPendingLiveBlob(dirKey, directory, hash, html);
+  const staged = putPendingLiveBlob(dirKey, directory, hash, html);
+  if (!staged) return hash;
   if (!inFlightLiveBlobWrites.has(dirKey)) {
     const writePromise = writeBlobFile(hash, html, directory, { live: true })
       .then(() => {
@@ -839,6 +880,7 @@ let manifestCache = null;
 const statKey = (stat) => `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 const remember = (filePath, manifest, stat) => {
   manifestCache = { path: filePath, key: statKey(stat), manifest };
+  shellsIndexCache = null;
   return manifest;
 };
 
@@ -2499,24 +2541,6 @@ const keepRootAsPrevious = () => {
     } catch {}
   }
 };
-const preparePreviousLinkAsync = async (linkPath, currentManifestPath) => {
-  try {
-    await fs.rm(linkPath, { force: true });
-    try {
-      await fs.link(currentManifestPath, linkPath);
-    } catch (error) {
-      if (error?.code === 'ENOENT') return false;
-      const sourceStat = await fs.stat(currentManifestPath);
-      await fs.copyFile(currentManifestPath, linkPath);
-      await fs.utimes(linkPath, sourceStat.atime, sourceStat.mtime).catch(() => {});
-    }
-    return true;
-  } catch (error) {
-    if (error?.code !== 'ENOENT') console.warn('Could not prepare the previous Orion threads manifest', error);
-    await fs.rm(linkPath, { force: true }).catch(() => {});
-    return false;
-  }
-};
 const touchedIdsOf = (normalized) => {
   const ids = new Set(normalized.deletes);
   for (const thread of normalized.upserts) ids.add(thread.id);
@@ -2531,120 +2555,55 @@ const commitManifestSync = (updated, previous, touchedIds) => {
   return result;
 };
 
-// Tracks the latest synchronous manifest commit while any async write is
-// outstanding so `commitManifestAsync` can reinstall it if an async `fs.rename`
-// overlapped a quit-time `writeThreadsPatchSync`.
-let latestSyncCommit = null; // { seq, directory, manifest, shards, root }
-let syncCommitSeq = 0;
-
 // Whether `manifest` is still the committed one (a synchronous save — quit,
 // window reload — may have committed since it was read).
-const isCommittedManifestAsync = async (manifest) => {
+const isCommittedManifest = (manifest) => {
   try {
-    return (await readManifestFile()) === manifest;
+    return readManifestFileSync() === manifest;
   } catch (error) {
     if (error?.code === 'ENOENT') return manifest.entries.length === 0 && !manifestShards.has(manifest);
     throw error;
   }
 };
 
-// Stages all changed manifest shards, the new root temp file, and the
-// previous-root hardlink asynchronously via fs.promises so normal 5s saves
-// do not run synchronous filesystem calls on the main event loop. If a
-// concurrent synchronous quit-time commit overlaps the final async rename,
-// `latestSyncCommit` is atomically reinstalled before rebasing.
+// Stages all changed manifest shards and the new root temp file asynchronously
+// via fs.promises so normal 5s saves avoid blocking the main event loop. The
+// tiny final root-commit critical section runs synchronously (no `await`
+// between verifying `isCommittedManifest`, keeping the previous root, renaming
+// `tempRootPath` into place, updating `manifestCache`, and scheduling version
+// cleanup), so it cannot interleave with `writeThreadsPatchSync` or immediate
+// reload reads.
 const commitManifestAsync = async (updated, previous, touchedIds, pending) => {
   const directory = getThreadsDirectoryPath();
   const filePath = manifestPath(directory);
   const { shards, files, root } = manifestWrite(updated, previous);
   const tempRootPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.manifest.tmp`;
-  const shouldKeepPrevious = Boolean(manifestShards.get(previous) && previous.version === MANIFEST_VERSION);
-  const tempPrevPath = shouldKeepPrevious
-    ? `${previousManifestPath(directory)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.link.tmp`
-    : null;
-  let prevPrepared = false;
+  let renamed = false;
   try {
     await Promise.all([
       ...files.map((file) => writeAtomic(inDirectory(file.name, directory), file.raw, 'shard.tmp')),
       fs.writeFile(tempRootPath, root, 'utf8'),
-      ...(tempPrevPath
-        ? [
-            preparePreviousLinkAsync(tempPrevPath, filePath).then((ok) => {
-              prevPrepared = ok;
-            }),
-          ]
-        : []),
     ]);
-    const stillCommitted = !pending.syncCommitted && (await isCommittedManifestAsync(previous));
-    if (pending.syncCommitted || !stillCommitted) {
-      await Promise.all([
-        fs.rm(tempRootPath, { force: true }).catch(() => {}),
-        ...(tempPrevPath ? [fs.rm(tempPrevPath, { force: true }).catch(() => {})] : []),
-      ]);
+    if (pending.syncCommitted || !isCommittedManifest(previous)) {
+      await fs.rm(tempRootPath, { force: true }).catch(() => {});
       return false;
     }
-    if (prevPrepared && tempPrevPath) {
-      try {
-        await fs.rename(tempPrevPath, previousManifestPath(directory));
-      } catch (error) {
-        if (error?.code !== 'ENOENT') console.warn('Could not keep the previous Orion threads manifest', error);
-        await fs.rm(tempPrevPath, { force: true }).catch(() => {});
-      }
-      if (pending.syncCommitted) {
-        await fs.rm(tempRootPath, { force: true }).catch(() => {});
-        return false;
-      }
+    if (manifestShards.get(previous) && previous.version === MANIFEST_VERSION) {
+      keepRootAsPrevious();
     }
-    await fs.rename(tempRootPath, filePath);
-    if (pending.syncCommitted) {
-      // A synchronous save committed while our async rename was in flight and
-      // may have been overwritten by it. Reinstall the latest sync root so the
-      // caller rebases onto the newer sync state.
-      let installedSeq = 0;
-      while (latestSyncCommit && latestSyncCommit.directory === directory && latestSyncCommit.seq > installedSeq) {
-        const snap = latestSyncCommit;
-        await writeAtomic(filePath, snap.root, 'manifest.tmp');
-        const snapStat = await fs.stat(filePath).catch(() => null);
-        if (latestSyncCommit === snap) {
-          committed(
-            filePath,
-            snap.manifest,
-            snap.shards,
-            () => {
-              if (!snapStat) throw new Error('Manifest vanished.');
-              return snapStat;
-            },
-            snap.root
-          );
-        }
-        installedSeq = snap.seq;
-      }
-      return false;
-    }
-    const stat = await fs.stat(filePath).catch(() => null);
-    if (!pending.syncCommitted) {
-      committed(
-        filePath,
-        updated,
-        shards,
-        () => {
-          if (!stat) throw new Error('Manifest vanished.');
-          return stat;
-        },
-        root
-      );
-      scheduleShellsIndexWrite(updated, manifestRootHash.get(updated), {
-        delayMs: SHELLS_INDEX_SAVE_DEBOUNCE_MS,
-      });
-    }
+    renameSync(tempRootPath, filePath);
+    renamed = true;
+    committed(filePath, updated, shards, () => statSync(filePath), root);
+    scheduleShellsIndexWrite(updated, manifestRootHash.get(updated), {
+      delayMs: SHELLS_INDEX_SAVE_DEBOUNCE_MS,
+    });
     initializingStorage = false;
     scheduleVersionCleanup(previous, updated, touchedIds);
     return true;
   } catch (error) {
-    await Promise.all([
-      fs.rm(tempRootPath, { force: true }).catch(() => {}),
-      ...(tempPrevPath ? [fs.rm(tempPrevPath, { force: true }).catch(() => {})] : []),
-    ]);
+    if (!renamed) {
+      await fs.rm(tempRootPath, { force: true }).catch(() => {});
+    }
     throw error;
   }
 };
@@ -2701,7 +2660,6 @@ export const writeThreadsPatch = (patch) => {
   outstandingWrites.add(pending);
   return serialized(() => writeThreadsPatchNow(patch, pending)).finally(() => {
     outstandingWrites.delete(pending);
-    if (outstandingWrites.size === 0) latestSyncCommit = null;
   });
 };
 
@@ -2740,6 +2698,7 @@ const writeThreadsPatchNow = async (patch, pending) => {
       pending.syncCommitted = false;
     }
     const metadata = [];
+    const referencedBlobHashes = new Set();
     const directory = getThreadsDirectoryPath();
     for await (const write of patchWrites(normalized, manifest)) {
       if (write.blobsToWrite?.size) {
@@ -2747,17 +2706,21 @@ const writeThreadsPatchNow = async (patch, pending) => {
       }
       for (const file of write.files) await writeVersionFile(file.path, file.raw, file.suffix);
       metadata.push(write.entry);
+      if (Array.isArray(write.entry?.blobs)) {
+        for (const hash of write.entry.blobs) referencedBlobHashes.add(hash);
+      }
     }
     // Ensure any live-externalized blobs referenced by this patch have finished
-    // landing on disk before the manifest commits pointers to them.
-    if (inFlightLiveBlobWrites.size > 0) {
-      await Promise.allSettled([...inFlightLiveBlobWrites.values()]);
+    // landing on disk (retrying any prior transient async write failures)
+    // before the manifest commits pointers to them.
+    if (inFlightLiveBlobWrites.size > 0 || pendingLiveBlobs.size > 0) {
+      await flushLiveBlobsForDirectory(directory, { requiredHashes: referencedBlobHashes });
     }
     // Only commit on top of the manifest the entries were computed from. If a
     // synchronous save committed while files or staged manifest shards were
     // written, rebase: its threads keep its (newer) state, and the rest of
     // this patch is computed again on top of it.
-    if (pending.syncCommitted || !(await isCommittedManifestAsync(manifest))) {
+    if (pending.syncCommitted || !isCommittedManifest(manifest)) {
       if (attempt >= REBASE_ATTEMPTS) throw new Error('Orion thread storage kept changing during a save.');
       normalized = rebasePatch(normalized, manifest, await readManifestFile());
       continue;
@@ -2790,9 +2753,7 @@ export const writeThreadsPatchSync = (patch) => {
   }
   const updated = nextManifest(manifest, normalized, metadata);
   const touched = touchedIdsOf(normalized);
-  const { shards, root } = commitManifestSync(updated, manifest, touched);
-  const syncSeq = ++syncCommitSeq;
-  latestSyncCommit = outstandingWrites.size > 0 ? { seq: syncSeq, directory, manifest: updated, shards, root } : null;
+  commitManifestSync(updated, manifest, touched);
   for (const pending of outstandingWrites) {
     pending.syncCommitted = true;
     for (const id of touched) pending.superseded.add(id);
@@ -3310,7 +3271,6 @@ export const clearThreadsStorage = async () => {
   manifestCache = null;
   shardCache = new Map();
   retainedPrevious = null;
-  latestSyncCommit = null;
   damagedVersionFiles.clear();
   knownBlobs.clear();
   damagedBlobs.clear();
@@ -3346,7 +3306,6 @@ export const resetThreadStorageStateForTests = () => {
   migratedThisLaunch = false;
   reportedDamage = false;
   retainedPrevious = null;
-  latestSyncCommit = null;
   damagedVersionFiles.clear();
   knownBlobs.clear();
   damagedBlobs.clear();

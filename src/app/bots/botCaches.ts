@@ -125,12 +125,11 @@ class BoundedLruMap<K, V> extends Map<K, V> {
 }
 
 const BOT_THREAD_CACHE_MAX = 30;
-const BOT_THREAD_EPOCHS_MAX = 200;
 const BOT_PROJECT_CACHE_MAX = 50;
 const BOT_REPLY_TARGETS_MAX = 100;
 
 export const botThreadCache: Map<string, DesktopBotThread> = new BoundedLruMap<string, DesktopBotThread>(BOT_THREAD_CACHE_MAX);
-export const botThreadEpochs: Map<string, number> = new BoundedLruMap<string, number>(BOT_THREAD_EPOCHS_MAX);
+export const botThreadEpochs = new Map<string, number>();
 export const botProjectCache: Map<string, BotProject | null> = new BoundedLruMap<string, BotProject | null>(BOT_PROJECT_CACHE_MAX);
 /** The message each bot's next message replies to (Reply on a message), while the app runs. */
 export const botReplyTargets: Map<string, BotReplyTarget> = new BoundedLruMap<string, BotReplyTarget>(BOT_REPLY_TARGETS_MAX);

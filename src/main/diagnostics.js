@@ -53,6 +53,8 @@ export const createDiagnosticsLog = ({
   let timer = null;
   let ready = false;
   let inFlightFlush = null;
+  let inFlightText = '';
+  let syncFlushGeneration = 0;
 
   const takePending = () => {
     if (timer) clearTimeout(timer);
@@ -65,10 +67,14 @@ export const createDiagnosticsLog = ({
   };
 
   // Synchronous flush reserved for `process.on('exit')` (where async I/O
-  // cannot complete) and explicit synchronous callers.
+  // cannot complete) and explicit synchronous callers. Includes any
+  // `inFlightText` whose async write has not yet completed so shutdown never
+  // drops entries in flight.
   const flush = () => {
-    const text = takePending();
+    const text = `${inFlightText}${takePending()}`;
     if (!text) return;
+    inFlightText = '';
+    syncFlushGeneration += 1;
     try {
       if (!ready) {
         mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -97,23 +103,30 @@ export const createDiagnosticsLog = ({
       while (pending) {
         const text = takePending();
         if (!text) break;
+        const gen = syncFlushGeneration;
+        inFlightText = text;
         try {
           if (!ready) {
             await fs.mkdir(directory, { recursive: true, mode: 0o700 });
             ready = true;
           }
+          if (syncFlushGeneration !== gen) continue;
           let size = 0;
           try {
             size = (await fs.stat(file)).size;
           } catch {}
+          if (syncFlushGeneration !== gen) continue;
           if (size > 0 && size + text.length > maxBytes) {
             await fs.rename(file, previous).catch((error) => {
               if (error?.code !== 'ENOENT') throw error;
             });
           }
+          if (syncFlushGeneration !== gen) continue;
           await fs.appendFile(file, text, { mode: 0o600 });
         } catch {
           // A full or read-only disk must not turn logging into another failure.
+        } finally {
+          if (syncFlushGeneration === gen) inFlightText = '';
         }
       }
     })().finally(() => {
@@ -147,7 +160,9 @@ export const createDiagnosticsLog = ({
   };
 
   const read = async () => {
-    await flushAsync();
+    while (pending || inFlightFlush) {
+      await flushAsync();
+    }
     const parts = await Promise.all([previous, file].map((name) => fs.readFile(name, 'utf8').catch(() => '')));
     return parts.join('');
   };

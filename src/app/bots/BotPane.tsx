@@ -1689,6 +1689,9 @@ const personFiles = (
 /** Always open: messages queue while the bot works, like texting a person. */
 const BOT_ATTACHMENTS_MAX = 10;
 
+const supportsFieldSizing = () =>
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+
 /** A file from the clipboard or a transient drop with no lasting path on disk: saved to a temp file first (bots:saveAttachment). */
 const PREVIEW_TYPES = /^image\/(png|jpeg|gif|webp)$/;
 
@@ -1731,7 +1734,17 @@ const BotComposer: React.FC<{
   const [attachError, setAttachError] = useState<string | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   const scrollTimerRef = useRef<number | null>(null);
+  const pinScrollFrameRef = useRef<number | null>(null);
+  const pinToBottomPendingRef = useRef(false);
   const atBottomRef = useRef(true);
+  const mountedSyncPinRef = useRef(true);
+  const cancelPendingPin = () => {
+    pinToBottomPendingRef.current = false;
+    if (pinScrollFrameRef.current !== null) {
+      cancelAnimationFrame(pinScrollFrameRef.current);
+      pinScrollFrameRef.current = null;
+    }
+  };
   // Reply picked on a message: type the answer straight away.
   const replyKey = replyTo ? `${replyTo.id}:${replyTo.seq}` : '';
   useEffect(() => {
@@ -1745,12 +1758,15 @@ const BotComposer: React.FC<{
   useEffect(
     () => () => {
       if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
+      cancelPendingPin();
     },
     []
   );
   const handleScroll = (event: React.UIEvent<HTMLTextAreaElement>) => {
     const element = event.currentTarget;
-    atBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 2;
+    if (!pinToBottomPendingRef.current) {
+      atBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 2;
+    }
     setScrolling(true);
     if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
     scrollTimerRef.current = window.setTimeout(() => {
@@ -1761,10 +1777,41 @@ const BotComposer: React.FC<{
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const prevScrollTop = element.scrollTop;
+    const immediate = mountedSyncPinRef.current;
+    mountedSyncPinRef.current = false;
     const stickToBottom =
       atBottomRef.current &&
-      (document.activeElement !== element || element.selectionEnd === element.value.length);
+      (immediate || document.activeElement !== element || element.selectionEnd === element.value.length);
+    if (supportsFieldSizing()) {
+      cancelPendingPin();
+      if (!element.value) {
+        atBottomRef.current = true;
+        return;
+      }
+      if (!stickToBottom) return;
+      if (immediate) {
+        const scrollHeight = element.scrollHeight;
+        if (scrollHeight > element.clientHeight) {
+          element.scrollTop = scrollHeight;
+        }
+        atBottomRef.current = true;
+        return;
+      }
+      pinToBottomPendingRef.current = true;
+      pinScrollFrameRef.current = requestAnimationFrame(() => {
+        pinScrollFrameRef.current = null;
+        const pending = pinToBottomPendingRef.current;
+        pinToBottomPendingRef.current = false;
+        if (ref.current !== element || (!atBottomRef.current && !pending)) return;
+        const scrollHeight = element.scrollHeight;
+        if (scrollHeight > element.clientHeight) {
+          element.scrollTop = scrollHeight;
+          atBottomRef.current = true;
+        }
+      });
+      return;
+    }
+    const prevScrollTop = element.scrollTop;
     element.style.height = 'auto';
     element.style.height = `${element.scrollHeight}px`;
     if (element.scrollHeight > element.clientHeight) {
@@ -1972,12 +2019,19 @@ const BotComposer: React.FC<{
             placeholder={replyTo ? `Reply to ${replyTo.author === 'my message' ? 'your message' : replyTo.author}` : `Message ${botName}`}
             onChange={(event) => setText(event.target.value)}
             onScroll={handleScroll}
+            onWheel={(event) => {
+              if (event.deltaY < 0) cancelPendingPin();
+            }}
+            onPointerDown={cancelPendingPin}
             onPaste={(event) => {
               if (!event.clipboardData.files.length) return;
               event.preventDefault();
               void addFiles(event.clipboardData.files);
             }}
             onKeyDown={(event) => {
+              if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') {
+                cancelPendingPin();
+              }
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 submit();

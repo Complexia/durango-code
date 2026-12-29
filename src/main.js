@@ -72,7 +72,7 @@ import { attachTextContextMenu } from './main/text-context-menu.js';
 import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBridge, invalidateMcpBridgeExtraTools, listMcpToolsFromBridgeSession, mcpBridgeSessions, readMcpResourceFromBridgeSession, startLegacyMcpCleanup } from './main/mcp-bridge.js';
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
-import { externalizeActivityHtmlBlobs, readThreadBlob, readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
+import { externalizeActivityHtmlBlobs, flushPendingLiveBlobsAsync, readThreadBlob, readThreadRecovery, saveThreadRecoverySync, clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, reconcileInterruptedThreadsOnDisk, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
@@ -1542,27 +1542,64 @@ const getCachedAppIcon = () => {
 let browserMainWindow = null;
 let browserManager = null;
 let browserManagerPromise = null;
+let browserDisposeGeneration = 0;
+let pendingBrowserThreadParents = null;
 const getBrowserManagerInstance = async () => {
+  if (appShutdownRequested) throw new Error(appShutdownError());
   if (browserManager) return browserManager;
-  browserManagerPromise ??= import('./main/browser/manager.js')
-    .then(({ createBrowserManager }) => {
-      if (!browserManager) {
-        browserManager = createBrowserManager({
-          getWindow: () =>
-            browserMainWindow && !browserMainWindow.isDestroyed()
-              ? browserMainWindow
-              : getAppWindows()[0] ?? null,
-          emit: (channel, payload) => sendToAllWindows(channel, payload),
-        });
-        setBrowserManager(browserManager, { screenshotsDirectory: browserScreenshotsDirectory() });
-      }
-      return browserManager;
-    })
-    .catch((error) => {
-      browserManagerPromise = null;
-      throw error;
-    });
+  if (!browserManagerPromise) {
+    const generation = browserDisposeGeneration;
+    const promise = import('./main/browser/manager.js')
+      .then(({ createBrowserManager }) => {
+        if (appShutdownRequested || generation !== browserDisposeGeneration) {
+          throw new Error(appShutdownRequested ? appShutdownError() : 'Browser manager was disposed.');
+        }
+        if (!browserManager) {
+          const created = createBrowserManager({
+            getWindow: () =>
+              browserMainWindow && !browserMainWindow.isDestroyed()
+                ? browserMainWindow
+                : getAppWindows()[0] ?? null,
+            emit: (channel, payload) => sendToAllWindows(channel, payload),
+          });
+          if (pendingBrowserThreadParents) {
+            created.userActions.setThreadParents(pendingBrowserThreadParents);
+            pendingBrowserThreadParents = null;
+          }
+          browserManager = created;
+          setBrowserManager(browserManager, { screenshotsDirectory: browserScreenshotsDirectory() });
+        }
+        return browserManager;
+      })
+      .finally(() => {
+        if (browserManagerPromise === promise) browserManagerPromise = null;
+      });
+    browserManagerPromise = promise;
+  }
   return browserManagerPromise;
+};
+const disposeBrowserManager = ({ forQuit = false } = {}) => {
+  browserDisposeGeneration += 1;
+  const current = browserManager;
+  const pending = browserManagerPromise;
+  browserManager = null;
+  browserManagerPromise = null;
+  if (forQuit) {
+    pendingBrowserThreadParents = null;
+    setBrowserManager(null);
+  } else if (current || pending) {
+    setBrowserManager(() => getBrowserManagerInstance(), {
+      screenshotsDirectory: browserScreenshotsDirectory(),
+    });
+  }
+  current?.closeAll();
+  if (pending) {
+    void pending
+      .then((mgr) => {
+        if (mgr && mgr !== current) mgr.closeAll();
+      })
+      .catch(() => {});
+  }
 };
 let browserReplWorkerSourcePromise = null;
 const loadBrowserReplWorkerSource = () => {
@@ -1586,7 +1623,16 @@ const handleBrowserIpc = (channel, action) => {
     }
   });
 };
-handleBrowserIpc('browser:list', 'list');
+ipcMain.handle('browser:list', async () => {
+  if (!browserManager && !browserManagerPromise) {
+    return { tabs: [], visibleTabId: null };
+  }
+  try {
+    return await (await getBrowserManagerInstance()).userActions.list();
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+});
 handleBrowserIpc('browser:create', 'create');
 handleBrowserIpc('browser:navigate', 'navigate');
 handleBrowserIpc('browser:back', 'back');
@@ -1613,6 +1659,7 @@ ipcMain.handle('browser:closeThreadTabs', async (_event, input) => {
       }
     }
     chromeBridge?.closeThreadTabs?.(input ?? {});
+    if (!browserManager && !browserManagerPromise) return { ok: true };
     return await (await getBrowserManagerInstance()).userActions.closeThreadTabs(input ?? {});
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
@@ -1620,16 +1667,25 @@ ipcMain.handle('browser:closeThreadTabs', async (_event, input) => {
 });
 ipcMain.handle('browser:setThreadParents', async (_event, input) => {
   try {
-    chromeBridge?.setThreadParents?.(input ?? {});
-    return await (await getBrowserManagerInstance()).userActions.setThreadParents(input ?? {});
+    const parents = input ?? {};
+    chromeBridge?.setThreadParents?.(parents);
+    if (!browserManager && !browserManagerPromise) {
+      pendingBrowserThreadParents = parents;
+      return { ok: true };
+    }
+    return await (await getBrowserManagerInstance()).userActions.setThreadParents(parents);
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
   }
 });
 handleBrowserIpc('browser:clearData', 'clearData');
 ipcMain.handle('browser:setVisible', async (_event, visible) => {
-  if (visible !== true && !browserManager) return { ok: true };
-  return (await getBrowserManagerInstance()).userActions.setVisible(visible === true);
+  if (visible !== true && !browserManager && !browserManagerPromise) return { ok: true };
+  try {
+    return await (await getBrowserManagerInstance()).userActions.setVisible(visible === true);
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
 });
 
 // -------------------- Durango Chrome Extension Bridge --------------------
@@ -2653,7 +2709,7 @@ const reapActiveAgentRuns = () => {
 // keep working invisibly: a fresh renderer cannot reattach to these runs.
 const disposeRendererBoundWork = () => {
   computerManager.abortActiveRuns('Application window closed.');
-  browserManager?.closeAll();
+  disposeBrowserManager();
   unwatchUserActions();
   cancelPendingSubagentRequests();
   disposeAllClaudeSdkSessions();
@@ -2681,7 +2737,7 @@ const disposeForQuit = (reason = 'quit') => {
   startupGate?.dispose?.();
   providerSignInWatch?.close?.();
   providerSignInWatch = null;
-  browserManager?.closeAll();
+  disposeBrowserManager({ forQuit: true });
   unwatchUserActions();
   cancelPendingSubagentRequests();
   disposeAllClaudeSdkSessions();
@@ -2730,7 +2786,9 @@ const waitForPendingQuitWork = () =>
       Promise.all([
         storageSaveQueue.catch(() => {}),
         threadsSaveQueue.catch(() => {}),
+        flushPendingLiveBlobsAsync().catch(() => {}),
         flushThemeStore().catch(() => {}),
+        diagnosticsLog.flushAsync().catch(() => {}),
       ])
     );
 

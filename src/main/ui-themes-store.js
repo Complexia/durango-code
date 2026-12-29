@@ -51,11 +51,15 @@ let animateStored = false;
 let writeChain = Promise.resolve();
 let valuesPersistDebounceMs = DEFAULT_VALUES_PERSIST_DEBOUNCE_MS;
 let persistStateTimer = null;
-let persistStateDirty = false;
+let persistStateDirtyGen = 0;
+let persistStateFlushedGen = 0;
+let storeEpoch = 0;
 let pendingSetValuesCount = 0;
 let notifyPending = false;
 let notifyScheduled = false;
 let quitHookRegistered = false;
+
+const isStateDirty = () => persistStateDirtyGen > persistStateFlushedGen;
 
 const clearPersistStateTimer = () => {
   if (persistStateTimer !== null) {
@@ -81,7 +85,9 @@ const registerElectronQuitFlush = () => {
 /** Wire the store (main.js): where themes live and how to tell the renderer. */
 export const configureThemeStore = ({ dir, send, valuesPersistDebounceMs: debounceMs }) => {
   clearPersistStateTimer();
-  persistStateDirty = false;
+  storeEpoch += 1;
+  persistStateDirtyGen = 0;
+  persistStateFlushedGen = 0;
   pendingSetValuesCount = 0;
   notifyPending = false;
   notifyScheduled = false;
@@ -139,8 +145,13 @@ const queueWrite = (task) => {
 const writeJson = async (file, value) => {
   await fs.mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.${crypto.randomUUID().slice(0, 6)}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(value, null, 2));
-  await fs.rename(temp, file);
+  try {
+    await fs.writeFile(temp, JSON.stringify(value, null, 2));
+    await fs.rename(temp, file);
+  } catch (error) {
+    await fs.rm(temp, { force: true }).catch(() => {});
+    throw error;
+  }
 };
 
 const readJson = async (file) => {
@@ -255,40 +266,63 @@ export const getActiveThemeId = async () => {
 export const themeAssetPath = (id, asset) =>
   isThemeId(id) && isThemeAssetName(asset) ? path.join(themeDir(id), asset) : null;
 
-const persistState = () => {
+const snapshotStateForDisk = () => {
+  const targetDir = themesDir;
+  if (!targetDir) return null;
   const values = {};
   for (const [id, entry] of Object.entries(storedValues)) {
-    if ((themes.has(id) || builtInById.has(id)) && Object.keys(entry).length) values[id] = entry;
+    if ((themes.has(id) || builtInById.has(id)) && Object.keys(entry).length) {
+      values[id] = { ...entry };
+    }
   }
-  const targetDir = themesDir;
-  if (!targetDir) return Promise.resolve();
-  return queueWrite(() => writeJson(path.join(targetDir, STATE_FILE), { activeId, animate, ...(Object.keys(values).length ? { values } : {}) }));
+  return {
+    targetDir,
+    payload: {
+      activeId,
+      animate,
+      ...(Object.keys(values).length ? { values } : {}),
+    },
+  };
+};
+
+const persistState = (targetGen = persistStateDirtyGen) => {
+  const snap = snapshotStateForDisk();
+  if (!snap) return Promise.resolve();
+  const epoch = storeEpoch;
+  return queueWrite(async () => {
+    await writeJson(path.join(snap.targetDir, STATE_FILE), snap.payload);
+    if (storeEpoch === epoch && targetGen > persistStateFlushedGen) {
+      persistStateFlushedGen = targetGen;
+    }
+  });
 };
 
 const persistStateNow = () => {
   clearPersistStateTimer();
-  persistStateDirty = false;
-  return persistState();
+  persistStateDirtyGen += 1;
+  return persistState(persistStateDirtyGen);
 };
 
 const flushPendingState = async () => {
-  if (!persistStateDirty || !themesDir) return;
+  if (!isStateDirty() || !themesDir) return;
   clearPersistStateTimer();
-  persistStateDirty = false;
-  await persistState();
+  await persistState(persistStateDirtyGen);
 };
 
 const schedulePersistState = () => {
-  persistStateDirty = true;
   if (valuesPersistDebounceMs <= 0) {
     return persistStateNow();
   }
+  persistStateDirtyGen += 1;
   clearPersistStateTimer();
+  const epoch = storeEpoch;
   persistStateTimer = setTimeout(() => {
     persistStateTimer = null;
-    if (!persistStateDirty || !themesDir) return;
-    persistStateDirty = false;
-    void persistState().catch(() => {});
+    if (storeEpoch !== epoch || !isStateDirty() || !themesDir) return;
+    void exclusive(async () => {
+      if (storeEpoch !== epoch || !isStateDirty() || !themesDir) return;
+      await persistState(persistStateDirtyGen);
+    }).catch(() => {});
   }, valuesPersistDebounceMs);
   persistStateTimer.unref?.();
   return Promise.resolve();

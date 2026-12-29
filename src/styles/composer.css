@@ -242,7 +242,6 @@
   display: block;
   width: 100%;
   min-width: 0;
-  field-sizing: content;
   background: transparent;
   border: 0;
   color: var(--text-primary);
@@ -258,6 +257,13 @@
   max-height: calc(66vh - 90px);
   overflow-y: auto;
   scrollbar-gutter: stable;
+}
+
+/* Scope field-sizing: content to non-empty textareas (or empty ones with no
+   placeholder) so long wrapped placeholders in narrow panes never expand an
+   empty composer vertically. */
+.chat-input:not(:placeholder-shown) {
+  field-sizing: content;
 }
 
 .chat-input::-webkit-scrollbar {

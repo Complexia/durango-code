@@ -91,6 +91,7 @@ import {
   botCacheState,
   botProjectCache,
   botThreadCache,
+  botThreadEpochs,
   bumpBotThreadEpoch,
   clearBotCaches,
   isMac,
@@ -921,8 +922,8 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
         setActionError(result?.error ?? 'Couldn’t delete bot.');
         return;
       }
-      bumpBotThreadEpoch(bot.id);
       botThreadCache.delete(bot.id);
+      botThreadEpochs.delete(bot.id);
       botProjectCache.delete(bot.id);
       useOrionStore.getState().setBotDraft(botDraftKey(bot.id), { text: '', files: [] });
       setBotModal((current) => (current?.mode === 'edit' && current.bot.id === bot.id ? null : current));

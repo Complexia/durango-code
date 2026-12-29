@@ -645,11 +645,22 @@ export const runShellCommand = async (command, timeout = 30000, env = {}, option
 
 export const COMMAND_PATH_CACHE_TTL_MS = 5 * 60 * 1000;
 export const COMMAND_PATH_MISS_CACHE_TTL_MS = 5 * 1000;
-export const SYNC_COMMAND_PATH_CACHE_TTL_MS = 30 * 1000;
+export const SYNC_COMMAND_PATH_CACHE_TTL_MS = 5 * 1000;
 export const SYNC_COMMAND_PATH_CACHE_MAX_SIZE = 256;
 export const commandPathCache = new Map();
 export const commandPathPromises = new Map();
 export const syncCommandPathCache = new Map();
+
+export const invalidateSyncCommandPathCache = (command) => {
+  if (typeof command !== 'string' || !command.trim()) {
+    syncCommandPathCache.clear();
+    return;
+  }
+  const prefix = `${command.trim()}\0`;
+  for (const key of syncCommandPathCache.keys()) {
+    if (key.startsWith(prefix)) syncCommandPathCache.delete(key);
+  }
+};
 
 const setBoundedSyncCommandPathCache = (key, resolvedPath, now) => {
   const ttl = resolvedPath ? SYNC_COMMAND_PATH_CACHE_TTL_MS : COMMAND_PATH_MISS_CACHE_TTL_MS;

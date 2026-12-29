@@ -1135,42 +1135,64 @@ export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
   }
 };
 
-export const getBrowserManager = () => {
-  if (!manager && managerFactory) {
-    const result = managerFactory();
-    if (result && typeof result.then === 'function') {
-      managerPromise ??= result
-        .then((resolved) => {
+const startBrowserManagerLoad = () => {
+  if (manager) return Promise.resolve(manager);
+  if (!managerFactory) return Promise.resolve(null);
+  if (!managerPromise) {
+    const factory = managerFactory;
+    const promise = Promise.resolve()
+      .then(() => factory())
+      .then((resolved) => {
+        if (managerPromise === promise) {
           manager = resolved;
-          return resolved;
-        })
-        .catch((error) => {
           managerPromise = null;
-          throw error;
-        });
-      return manager;
-    }
-    manager = result;
+        }
+        return resolved;
+      })
+      .catch((error) => {
+        if (managerPromise === promise) {
+          managerPromise = null;
+        }
+        throw error;
+      });
+    managerPromise = promise;
   }
+  return managerPromise;
+};
+
+export const getBrowserManager = () => {
+  if (manager) return manager;
+  if (!managerFactory || managerPromise) return null;
+  const result = managerFactory();
+  if (result && typeof result.then === 'function') {
+    const promise = result
+      .then((resolved) => {
+        if (managerPromise === promise) {
+          manager = resolved;
+          managerPromise = null;
+        }
+        return resolved;
+      })
+      .catch((error) => {
+        if (managerPromise === promise) {
+          managerPromise = null;
+        }
+        throw error;
+      });
+    managerPromise = promise;
+    // Sync callers cannot await this load; attach a no-op rejection branch so
+    // an unawaited rejection never triggers unhandledRejection while async
+    // `ensureBrowserManager()` callers awaiting `managerPromise` still see it.
+    promise.catch(() => {});
+    return null;
+  }
+  manager = result;
   return manager;
 };
 
 const ensureBrowserManager = async () => {
   if (manager) return manager;
-  if (!managerFactory) return null;
-  if (!managerPromise) {
-    managerPromise = Promise.resolve()
-      .then(() => managerFactory())
-      .then((resolved) => {
-        manager = resolved;
-        return resolved;
-      })
-      .catch((error) => {
-        managerPromise = null;
-        throw error;
-      });
-  }
-  return managerPromise;
+  return startBrowserManagerLoad();
 };
 
 export const setChromeBridge = (value) => {
@@ -1243,8 +1265,11 @@ const chromePermissionError = (browserMode, accessMode) =>
       ? 'The browser is turned off for this provider in Durango Code settings.'
       : 'Signed-in Chrome access via the Durango Chrome Extension is disabled for this session (current mode is built-in only). Enable "Your Chrome (Durango Extension) + Built-in" in Settings → Computer Use → Browser use.';
 
-const statusText = async (caller, { browserMode, chromeAllowed = false, includeUserTabs = false } = {}) => {
-  const mgr = await ensureBrowserManager();
+const statusText = async (
+  caller,
+  { browserMode, chromeAllowed = false, includeUserTabs = false, mgr: providedMgr = undefined } = {}
+) => {
+  const mgr = providedMgr !== undefined ? providedMgr : await ensureBrowserManager();
   const chrome = getChromeBridge();
   const builtinTabs = mgr ? mgr.tabsVisibleTo(caller) : [];
   let chromeTabs = [];
@@ -1343,8 +1368,12 @@ const statusText = async (caller, { browserMode, chromeAllowed = false, includeU
 
 const NO_TAB = /You have no (?:browser|Chrome) tab yet/;
 
-const resolveBackendTab = (tabArg, caller, { mutating, chromeAllowed = false, browserMode = null } = {}) => {
-  const mgr = getBrowserManager();
+const resolveBackendTab = (
+  tabArg,
+  caller,
+  { mutating, chromeAllowed = false, browserMode = null, mgr: providedMgr = undefined } = {}
+) => {
+  const mgr = providedMgr !== undefined ? providedMgr : getBrowserManager();
   const chrome = getChromeBridge();
   const raw = tabArg !== undefined && tabArg !== null ? String(tabArg).trim() : '';
 
@@ -1675,7 +1704,12 @@ const runBrowserToolUnscrubbed = async (
   if (browserMode === 'off') {
     return fail('The built-in browser is turned off for this provider in Durango Code settings.');
   }
-  const mgr = await ensureBrowserManager();
+  let mgr = null;
+  try {
+    mgr = await ensureBrowserManager();
+  } catch (error) {
+    return fail(error?.message ?? String(error));
+  }
   const chrome = getChromeBridge();
   if (!mgr && !chrome) return fail('The built-in browser is not available in this Durango Code window.');
   if (!threadId) return fail('This agent run has no Durango Code thread, so it cannot use the built-in browser.');
@@ -1691,7 +1725,7 @@ const runBrowserToolUnscrubbed = async (
     (typeof allowChrome === 'boolean'
       ? allowChrome
       : isChromeExtensionAllowed({ browserMode, accessMode }));
-  const resolveOpts = (mutating) => ({ mutating, chromeAllowed, browserMode });
+  const resolveOpts = (mutating) => ({ mutating, chromeAllowed, browserMode, mgr });
 
   try {
     switch (name) {
@@ -1702,6 +1736,7 @@ const runBrowserToolUnscrubbed = async (
             browserMode,
             chromeAllowed,
             includeUserTabs: args.include_user_tabs === true,
+            mgr,
           }),
         };
 

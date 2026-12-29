@@ -3997,15 +3997,24 @@ export const steerClaudeSdkRun = async (
   }
   if (!targetSession) return false;
 
-  const content = await claudeUserContent(text, attachments, { validatedImages });
+  // Guard the session against concurrent idle/LRU eviction (especially for
+  // retained shell-only background runs) while async attachment/image prep runs.
+  targetSession.startingTurns = (targetSession.startingTurns ?? 0) + 1;
+  targetSession.lastActivityAt = Date.now();
+  let content;
+  try {
+    content = await claudeUserContent(text, attachments, { validatedImages });
+  } finally {
+    targetSession.startingTurns = Math.max(0, (targetSession.startingTurns ?? 1) - 1);
+  }
   // Re-verify ownership and liveness after awaiting content preparation.
   if (targetSession.ended || targetSession.disposed || !targetSession.query) return false;
   const activeOwner = targetSession.activeTurns.find((turn) => turn.runId === runId);
   const retainedOwner = targetSession.backgroundRunId === runId;
   if (!activeOwner && !retainedOwner) return false;
+  targetSession.lastActivityAt = Date.now();
 
   if (activeOwner) {
-    targetSession.lastActivityAt = Date.now();
     // Waiting on the user: the message is the answer, delivered now.
     if (activeOwner === targetSession.activeTurns[0] && targetSession.userInputs?.declineMainLoop?.(claudeSteerText([{ text, content }]))) {
       emitAgentEvent(targetSession.sender, {
@@ -4293,22 +4302,36 @@ export const evictIdleClaudeSdkSessions = (
     if (session.activeTurns.length > 0 || session.resultsOwed > 0) continue;
     if (session.startingTurns > 0 || session.finalizingTurns > 0) continue;
     if (pendingClaudeBackgroundTasks(session).length > 0) continue;
+    // Do not evict a session waiting in the post-subagent settle window (no live
+    // background tasks left, waiting for a final task_notification) or holding
+    // queued task notifications before its follow-up synthesis turn fires.
+    if (session.backgroundSettleTimer && liveClaudeBackgroundTasks(session).length === 0) continue;
+    if (session.pendingTaskNotifications?.length > 0) continue;
     // A subagent a steer stopped the wait on still owes this session its report.
     if (session.detachedReportsDue > 0) continue;
-    if (now - session.lastActivityAt >= CLAUDE_SESSION_IDLE_EVICT_MS) {
+    const lastActivityAt = Number.isFinite(session.lastActivityAt) ? session.lastActivityAt : 0;
+    if (now - lastActivityAt >= CLAUDE_SESSION_IDLE_EVICT_MS) {
       // Route through disposeClaudeSdkSession so the session is removed from
       // claudeSdkSessions, tracked in terminatingClaudeSdkSessions, and cancels
       // any pending secret requests before unwinding.
       disposeClaudeSdkSession(session.threadId);
       continue;
     }
-    idleSessions.push(session);
+    idleSessions.push({
+      session,
+      hasLiveShellTasks: liveClaudeBackgroundTasks(session).length > 0 ? 1 : 0,
+      lastActivityAt,
+    });
   }
   if (Number.isFinite(maxIdle) && maxIdle >= 0 && idleSessions.length > maxIdle) {
-    idleSessions.sort((a, b) => (a.lastActivityAt ?? 0) - (b.lastActivityAt ?? 0));
+    // Evict truly idle sessions first and sessions with live shell-only
+    // background tasks last (oldest first within each tier).
+    idleSessions.sort(
+      (a, b) => a.hasLiveShellTasks - b.hasLiveShellTasks || a.lastActivityAt - b.lastActivityAt
+    );
     const excess = idleSessions.length - maxIdle;
     for (let i = 0; i < excess; i += 1) {
-      disposeClaudeSdkSession(idleSessions[i].threadId);
+      disposeClaudeSdkSession(idleSessions[i].session.threadId);
     }
   }
   if (claudeSdkSessions.size === 0) stopIdleEvictionTimer();

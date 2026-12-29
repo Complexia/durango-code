@@ -1,6 +1,35 @@
 import { create } from 'zustand';
 import type { ThemeSnapshot, ThemeValue, ThemeValueSpec, UiTheme } from '../../ui-themes.js';
 
+export type UiThemesModule = typeof import('../../ui-themes.js');
+
+// Loaded only when a non-stock theme is active (keeps 60 KB+ ui-themes.js and
+// t3-theme-format.js out of the stock-theme startup graph).
+let cachedUiThemes: UiThemesModule | null = null;
+let uiThemesPromise: Promise<UiThemesModule> | null = null;
+
+export const getCachedUiThemes = (): UiThemesModule | null => cachedUiThemes;
+
+export const loadUiThemes = (): Promise<UiThemesModule> => {
+  if (cachedUiThemes) return Promise.resolve(cachedUiThemes);
+  if (!uiThemesPromise) {
+    uiThemesPromise = import('../../ui-themes.js')
+      .then((mod) => {
+        cachedUiThemes = mod;
+        return mod;
+      })
+      .catch((error) => {
+        uiThemesPromise = null;
+        throw error;
+      });
+  }
+  return uiThemesPromise;
+};
+
+export const preloadUiThemes = (): void => {
+  void loadUiThemes().catch(() => {});
+};
+
 // Mirrors ui-themes.js themeValueSpec/coerceThemeValue so themeState stays
 // free of the 60 KB+ theme engine on the stock-theme startup path.
 const valueSpecFor = (theme: UiTheme, name: string): ThemeValueSpec | undefined =>
@@ -64,8 +93,10 @@ export const useThemeState = create<ThemeState>((set) => ({
   },
 }));
 
-const applySnapshot = (snapshot: ThemeSnapshot) =>
+const applySnapshot = (snapshot: ThemeSnapshot) => {
+  if (snapshot.activeId) preloadUiThemes();
   useThemeState.setState({ snapshot, animate: snapshot.animate !== false });
+};
 
 let started = false;
 
@@ -78,6 +109,7 @@ export const startThemeSync = () => {
   void api.list().then(async (result) => {
     if (!result.ok) return;
     let snapshot = result.value;
+    if (snapshot.activeId) preloadUiThemes();
     try {
       if (window.localStorage.getItem(LEGACY_ANIMATE_KEY) !== null) {
         // Main keeps it only if state.json has no setting yet, so it never overrides a newer one.

@@ -15,6 +15,7 @@ try {
     clearThreadsStorage,
     externalizeActivityHtmlBlobs,
     externalizeActivityHtmlBlobsSync,
+    flushPendingLiveBlobsAsync,
     getShellsIndexCacheStatsForTests,
     readAllThreads,
     readThreadBlob,
@@ -35,6 +36,7 @@ try {
     sweepUnreferencedFilesNow,
     waitForPendingLiveBlobsForTests,
     waitForPendingShellsIndexForTests,
+    writeThreadBlobAsync,
     writeThreadsPatch,
     writeThreadsPatchSync,
   } = await import('../src/main/thread-storage.js');
@@ -1339,6 +1341,89 @@ try {
     externalizeActivityHtmlBlobsSync(reusedLiveEvent);
     await sweepUnreferencedFilesNow();
     assert.equal(await readThreadBlob(reusedHash), updatedVisualHtml, 'recently live-externalized blob survives cleanup and sweep');
+
+    // Live HTML blob retry before manifest commit, flushPendingLiveBlobsAsync(),
+    // and synchronous persistence before cache eviction (> 64 pending blobs).
+    await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+    const threadsDir = getThreadsDirectoryPath();
+    const blobsDirPath = path.join(threadsDir, 'blobs');
+    await fs.mkdir(threadsDir, { recursive: true });
+    // Block <threadsDir>/blobs with a regular file so initial async write fails transiently.
+    await fs.writeFile(blobsDirPath, 'blocking-file', 'utf8');
+    const retryHtml = `<section><h1>Retry Blob</h1><p>${'R'.repeat(BLOB_EXTERNALIZE_MIN_CHARS + 256)}</p></section>`;
+    const retryHash = writeThreadBlobAsync(retryHtml);
+    assert.equal(await readThreadBlob(retryHash), retryHtml, 'failed-write live blob remains readable from pendingLiveBlobs');
+    await waitForPendingLiveBlobsForTests();
+    assert.equal(await readThreadBlob(retryHash), retryHtml, 'blob stays in pendingLiveBlobs after transient async write failure');
+
+    const retryThread = {
+      ...first,
+      id: 'thread-retry-blob',
+      title: 'Retry Blob Thread',
+      messages: [
+        {
+          id: 'retry-m1',
+          role: 'agent',
+          kind: 'agent-run',
+          content: 'Visual',
+          status: 'done',
+          ts: '2026-08-04T00:00:05.000Z',
+          activities: [
+            {
+              id: 'act-retry-vis',
+              type: 'tool',
+              kind: 'visual',
+              title: 'Retry Chart',
+              status: 'done',
+              ts: '2026-08-04T00:00:05.000Z',
+              visual: { htmlBlob: retryHash, title: 'Retry Chart' },
+            },
+          ],
+        },
+      ],
+    };
+    // While blobs dir is still blocked, writeThreadsPatch MUST abort and NOT commit a dangling pointer.
+    await assert.rejects(
+      () => writeThreadsPatch({ version: 2, upserts: [retryThread], deletes: [] }),
+      'writeThreadsPatch aborts manifest commit when a referenced live blob fails to persist'
+    );
+    assert.equal(await entryOf(retryThread.id), undefined, 'dangling blob thread must not be committed to manifest');
+
+    // Removing the blocker allows writeThreadsPatch to retry persisting the blob and commit cleanly.
+    await fs.rm(blobsDirPath, { force: true });
+    await writeThreadsPatch({ version: 2, upserts: [retryThread], deletes: [] });
+    assert.ok(await entryOf(retryThread.id), 'manifest commits once retried live blob persists');
+    resetThreadStorageStateForTests();
+    assert.equal(await readThreadBlob(retryHash), retryHtml, 'retried live blob reads back from disk after cache reset');
+
+    // flushPendingLiveBlobsAsync() retries unpersisted blobs left behind by transient async failures.
+    await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+    await fs.mkdir(threadsDir, { recursive: true });
+    await fs.writeFile(blobsDirPath, 'blocking-file', 'utf8');
+    const quitHtml = `<section><h1>Quit Flush</h1><p>${'Q'.repeat(BLOB_EXTERNALIZE_MIN_CHARS + 256)}</p></section>`;
+    const quitHash = writeThreadBlobAsync(quitHtml);
+    await waitForPendingLiveBlobsForTests();
+    await assert.rejects(() => flushPendingLiveBlobsAsync(), 'flushPendingLiveBlobsAsync rejects while disk is blocked');
+    assert.equal(await readThreadBlob(quitHash), quitHtml, 'blob remains retained in memory after failed flush');
+    await fs.rm(blobsDirPath, { force: true });
+    await flushPendingLiveBlobsAsync();
+    resetThreadStorageStateForTests();
+    assert.equal(await readThreadBlob(quitHash), quitHtml, 'flushPendingLiveBlobsAsync persists retried blob to disk');
+
+    // Exceeding MAX_PENDING_LIVE_BLOBS (64) synchronously persists the oldest entry before evicting it.
+    await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+    const firstEvictedHtml = `<article>evict-0-${'E'.repeat(BLOB_EXTERNALIZE_MIN_CHARS)}</article>`;
+    const firstEvictedHash = writeThreadBlobAsync(firstEvictedHtml);
+    for (let i = 1; i <= 64; i += 1) {
+      writeThreadBlobAsync(`<article>evict-${i}-${'E'.repeat(BLOB_EXTERNALIZE_MIN_CHARS)}</article>`);
+    }
+    // Immediately on disk before awaiting any async writes!
+    const evictedDiskPath = path.join(blobsDirPath, `${firstEvictedHash}.html`);
+    assert.equal(await fs.readFile(evictedDiskPath, 'utf8'), firstEvictedHtml, 'oldest blob is persisted synchronously before eviction');
+    await flushPendingLiveBlobsAsync();
 
     await clearThreadsStorage();
     resetThreadStorageStateForTests();

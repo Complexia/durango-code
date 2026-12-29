@@ -4,14 +4,20 @@ import { useOrionStore } from '../../store';
 import type { ThemeBackdrop, ThemeSnapshot, UiTheme } from '../../ui-themes.js';
 import {
   broadcastScene,
+  getCachedUiThemes,
+  loadUiThemes,
+  preloadUiThemes,
   startThemeSync,
   themeAssetUrl,
   useActiveTheme,
   useThemeState,
   useThemeValues,
+  type UiThemesModule,
 } from './themeState';
 import { useThemeMotion } from './motionPolicy';
 import { useVideoPoster } from './videoPoster';
+
+export { preloadUiThemes };
 
 /**
  * Applies the active theme (Settings → Themes) to the whole window:
@@ -22,29 +28,6 @@ import { useVideoPoster } from './videoPoster';
  * are reflected as `data-tv-<name>` on <html> and `--tv-<name>` custom
  * properties, so its CSS can follow them, and pick the backdrop variant.
  */
-
-type UiThemesModule = typeof import('../../ui-themes.js');
-
-// Loaded only when a non-stock theme is active (keeps 60 KB+ ui-themes.js and
-// t3-theme-format.js out of the stock-theme startup graph).
-let cachedUiThemes: UiThemesModule | null = null;
-let uiThemesPromise: Promise<UiThemesModule> | null = null;
-
-const loadUiThemes = (): Promise<UiThemesModule> => {
-  if (cachedUiThemes) return Promise.resolve(cachedUiThemes);
-  if (!uiThemesPromise) {
-    uiThemesPromise = import('../../ui-themes.js')
-      .then((mod) => {
-        cachedUiThemes = mod;
-        return mod;
-      })
-      .catch((error) => {
-        uiThemesPromise = null;
-        throw error;
-      });
-  }
-  return uiThemesPromise;
-};
 
 // Loaded only for a theme with controls (it brings the Lucide icon index).
 const ThemeControls = lazy(() => import('./ThemeControls'));
@@ -569,7 +552,8 @@ const ActiveThemeLayer: React.FC<{ theme: UiTheme; uiThemes: UiThemesModule }> =
 
 const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
   const theme = useActiveTheme();
-  const [uiThemes, setUiThemes] = useState<UiThemesModule | null>(() => cachedUiThemes);
+  const [uiThemes, setUiThemes] = useState<UiThemesModule | null>(() => getCachedUiThemes());
+  const activeUiThemes = uiThemes ?? getCachedUiThemes();
 
   useEffect(() => {
     startThemeSync();
@@ -582,7 +566,10 @@ const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
       clearThemeFromDocument();
       return undefined;
     }
-    if (uiThemes) return undefined;
+    if (activeUiThemes) {
+      if (uiThemes !== activeUiThemes) setUiThemes(activeUiThemes);
+      return undefined;
+    }
     let cancelled = false;
     void loadUiThemes()
       .then((mod) => {
@@ -592,10 +579,10 @@ const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
     return () => {
       cancelled = true;
     };
-  }, [theme, uiThemes]);
+  }, [theme, activeUiThemes, uiThemes]);
 
-  if (!theme || !uiThemes) return null;
-  return <ActiveThemeLayer theme={theme} uiThemes={uiThemes} />;
+  if (!theme || !activeUiThemes) return null;
+  return <ActiveThemeLayer theme={theme} uiThemes={activeUiThemes} />;
 });
 
 export default ThemeLayer;

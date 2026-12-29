@@ -779,6 +779,53 @@ await test('store: setThemeValues debounces disk writes, coalesces burst broadca
   }
 });
 
+await test('store: persistState snapshots atomically before queueWrite and retries after transient write error', async () => {
+  const snapDirA = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-themes-snap-a-'));
+  const snapDirB = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-themes-snap-b-'));
+  try {
+    // 1. Atomic snapshot: reconfiguring the store while a queued state write is pending
+    //    must not mix the reset state (activeId: null, animate: true) into dirA's state.json.
+    store.configureThemeStore({ dir: snapDirA, send: () => {}, valuesPersistDebounceMs: 0 });
+    const { theme } = await store.updateTheme({ patch: { name: 'Snap Theme', ...SNOW }, threadId: 'thread-snap' });
+    await store.setThemesAnimate(false);
+    const pendingSave = store.setThemeValues(theme.id, { glow: 0.25, time: 'night' });
+    // Let exclusive() enter setThemeValues and enqueue writeJson on writeChain,
+    // then immediately reconfigure to snapDirB before writeChain runs writeJson.
+    await Promise.resolve();
+    store.configureThemeStore({ dir: snapDirB, send: () => {}, valuesPersistDebounceMs: 0 });
+    await pendingSave;
+    const savedSnapA = JSON.parse(await fs.readFile(path.join(snapDirA, 'state.json'), 'utf8'));
+    assert.equal(savedSnapA.activeId, theme.id, 'queued write preserves snapshotted activeId despite concurrent reset');
+    assert.equal(savedSnapA.animate, false, 'queued write preserves snapshotted animate flag despite concurrent reset');
+    assert.deepEqual(savedSnapA.values[theme.id], { glow: 0.25, time: 'night' });
+
+    // 2. Transient write error during debounced flush leaves state dirty so
+    //    subsequent flushThemeStore() retries and persists cleanly.
+    store.configureThemeStore({ dir: snapDirB, send: () => {}, valuesPersistDebounceMs: 35 });
+    const { theme: retryTheme } = await store.updateTheme({ patch: { name: 'Retry Theme', ...SNOW }, threadId: 'thread-retry' });
+    const stateFileB = path.join(snapDirB, 'state.json');
+    // Replace state.json with a non-empty directory so atomic rename fails with EISDIR/ENOTEMPTY.
+    await fs.rm(stateFileB, { force: true });
+    await fs.mkdir(stateFileB, { recursive: true });
+    await fs.writeFile(path.join(stateFileB, 'blocker'), 'block', 'utf8');
+
+    await store.setThemeValues(retryTheme.id, { glow: 0.15, time: 'night' });
+    // Wait for the debounced timer to fire and hit the transient write failure.
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    // Clear the blocker and verify flushThemeStore() retries the still-dirty state.
+    await fs.rm(stateFileB, { recursive: true, force: true });
+    await store.flushThemeStore();
+    const recoveredStateB = JSON.parse(await fs.readFile(stateFileB, 'utf8'));
+    assert.equal(recoveredStateB.activeId, retryTheme.id);
+    assert.deepEqual(recoveredStateB.values[retryTheme.id], { glow: 0.15, time: 'night' });
+  } finally {
+    await store.flushThemeStore().catch(() => {});
+    await fs.rm(snapDirA, { recursive: true, force: true });
+    await fs.rm(snapDirB, { recursive: true, force: true });
+    store.configureThemeStore({ dir, send: (snapshot) => broadcasts.push(snapshot) });
+  }
+});
+
 await test('set_app_theme: values, controls, set_values and a variant from a file', async () => {
   const night = path.join(dir, 'night.png');
   await fs.writeFile(night, Buffer.from([137, 80, 78, 71, 1]));

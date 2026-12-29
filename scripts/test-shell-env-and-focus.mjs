@@ -14,6 +14,7 @@ import {
   findExecutableInPathSync,
   getActiveProbeCount,
   guardShellCommandForMise,
+  invalidateSyncCommandPathCache,
   isMiseLazyWrapper,
   isMisePathDir,
   isProcessGroupAlive,
@@ -30,6 +31,7 @@ import {
   spawnSpecForArgv,
   startShellPathSync,
   SYNC_COMMAND_PATH_CACHE_MAX_SIZE,
+  SYNC_COMMAND_PATH_CACHE_TTL_MS,
   syncCommandPathCache,
   waitForPendingProbeShutdowns,
   withLoginShellEnv,
@@ -911,6 +913,25 @@ process.exit(1);
       );
 
       // Bounded cache size never exceeds SYNC_COMMAND_PATH_CACHE_MAX_SIZE.
+      assert.equal(SYNC_COMMAND_PATH_CACHE_TTL_MS, 5_000, 'positive sync PATH cache TTL is 5 seconds');
+
+      // invalidateSyncCommandPathCache clears targeted command entries without touching others.
+      syncCommandPathCache.clear();
+      const otherTool = path.join(cacheBinB, 'other-sync-tool');
+      await writeFile(otherTool, '#!/bin/sh\necho other\n', 'utf8');
+      await chmod(otherTool, 0o755);
+      await writeFile(cachedTool, '#!/bin/sh\necho ok\n', 'utf8');
+      await chmod(cachedTool, 0o755);
+      assert.equal(findExecutableInPathSync('cached-sync-tool', envA, 'linux'), cachedTool);
+      assert.equal(findExecutableInPathSync('other-sync-tool', envA, 'linux'), otherTool);
+      await rm(cachedTool, { force: true });
+      await rm(otherTool, { force: true });
+      invalidateSyncCommandPathCache('cached-sync-tool');
+      assert.equal(findExecutableInPathSync('cached-sync-tool', envA, 'linux'), null, 'targeted invalidation drops stale command entry');
+      assert.equal(findExecutableInPathSync('other-sync-tool', envA, 'linux'), otherTool, 'targeted invalidation preserves unrelated command entries');
+      invalidateSyncCommandPathCache();
+      assert.equal(syncCommandPathCache.size, 0, 'calling invalidateSyncCommandPathCache() with no arg clears entire cache');
+
       for (let i = 0; i < SYNC_COMMAND_PATH_CACHE_MAX_SIZE + 32; i += 1) {
         findExecutableInPathSync(`nonexistent-bounded-cmd-${i}`, { PATH: cacheBinB }, 'linux');
       }

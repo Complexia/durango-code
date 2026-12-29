@@ -355,6 +355,86 @@ try {
       'newer idle sessions and the just-finished session remain warm'
     );
     claudeSdkSessions.clear();
+
+    // Post-subagent settle window and queued task notifications guard against eviction.
+    const settleGuarded = makeSession('guard-settle-timer', now - CLAUDE_SESSION_IDLE_EVICT_MS - 1);
+    settleGuarded.backgroundSettleTimer = setTimeout(() => {}, 60_000);
+    const notifGuarded = makeSession('guard-pending-notif', now - CLAUDE_SESSION_IDLE_EVICT_MS - 1);
+    notifGuarded.pendingTaskNotifications.push({
+      key: 'notif-1',
+      type: 'result',
+      title: 'Subagent finished',
+      status: 'done',
+    });
+    try {
+      evictIdleClaudeSdkSessions(now, { maxIdle: 0 });
+      assert.equal(settleGuarded.disposed, false, 'backgroundSettleTimer blocks TTL and LRU eviction');
+      assert.equal(notifGuarded.disposed, false, 'pendingTaskNotifications blocks TTL and LRU eviction');
+      assert.equal(claudeSdkSessions.has('guard-settle-timer'), true);
+      assert.equal(claudeSdkSessions.has('guard-pending-notif'), true);
+    } finally {
+      clearTimeout(settleGuarded.backgroundSettleTimer);
+      settleGuarded.backgroundSettleTimer = null;
+      claudeSdkSessions.clear();
+    }
+
+    // Non-finite (NaN) lastActivityAt is normalized to 0 for both TTL and LRU sorting.
+    const nanTtl = makeSession('nan-ttl', Number.NaN);
+    evictIdleClaudeSdkSessions(now, { maxIdle: 5 });
+    assert.equal(nanTtl.disposed, true, 'NaN lastActivityAt normalizes to 0 and is reaped by TTL');
+    claudeSdkSessions.clear();
+
+    const smallNow = 10_000;
+    const finiteMid = makeSession('nan-lru-mid', smallNow - 2_000);
+    const nanLru = makeSession('nan-lru-bad', Number.NaN);
+    const finiteNew = makeSession('nan-lru-new', smallNow - 1_000);
+    evictIdleClaudeSdkSessions(smallNow, { maxIdle: 2 });
+    assert.deepEqual(
+      [nanLru, finiteMid, finiteNew].map((s) => s.disposed),
+      [true, false, false],
+      'NaN lastActivityAt sorts as oldest (0) during LRU eviction without poisoning sort order'
+    );
+    claudeSdkSessions.clear();
+
+    // LRU eviction prefers truly idle sessions first and shell-only background monitors last.
+    const shellOld = makeSession('lru-shell-old', now - 60_000);
+    shellOld.backgroundTasks.set('bash-old', { taskType: 'local_bash', description: 'old dev server' });
+    const shellNew = makeSession('lru-shell-new', now - 30_000);
+    shellNew.backgroundTasks.set('bash-new', { taskType: 'local_bash', description: 'new dev server' });
+    const trulyIdleOld = makeSession('lru-idle-old', now - 5_000);
+    const trulyIdleNew = makeSession('lru-idle-new', now - 1_000);
+    evictIdleClaudeSdkSessions(now, { maxIdle: 2 });
+    assert.deepEqual(
+      [trulyIdleOld, trulyIdleNew, shellOld, shellNew].map((s) => s.disposed),
+      [true, true, false, false],
+      'LRU sweep evicts newer truly idle sessions before older shell-only monitor sessions'
+    );
+    evictIdleClaudeSdkSessions(now, { maxIdle: 1 });
+    assert.deepEqual(
+      [shellOld, shellNew].map((s) => s.disposed),
+      [true, false],
+      'when only shell-monitor sessions remain, LRU evicts the oldest shell-monitor first'
+    );
+    evictIdleClaudeSdkSessions(now, { maxIdle: 0 });
+    assert.equal(shellNew.disposed, true, 'shell-monitor sessions are still evictable when maxIdle is 0');
+    claudeSdkSessions.clear();
+
+    // steerClaudeSdkRun protects a retained shell-only session from concurrent eviction during async prep.
+    const steeredShell = makeSession('steer-evict-guard', 0);
+    steeredShell.query = {};
+    steeredShell.backgroundRunId = 'bg-steer-evict-guard';
+    steeredShell.backgroundTasks.set('bash-steer', { taskType: 'local_bash', description: 'dev server' });
+    try {
+      const steerPromise = steerClaudeSdkRun('bg-steer-evict-guard', 'check server logs');
+      assert.equal(steeredShell.startingTurns, 1, 'steerClaudeSdkRun marks startingTurns while preparing content');
+      evictIdleClaudeSdkSessions(Date.now(), { maxIdle: 0 });
+      assert.equal(steeredShell.disposed, false, 'concurrent eviction sweep cannot dispose session mid-steer');
+      assert.equal(await steerPromise, true);
+      assert.equal(steeredShell.startingTurns, 0, 'startingTurns is released after steer content prep');
+      assert.ok(steeredShell.lastActivityAt > 0, 'steerClaudeSdkRun refreshes lastActivityAt');
+    } finally {
+      claudeSdkSessions.clear();
+    }
   }
 
   // --- interruptClaudeSdkRun catches teardown timeout instead of rejecting ---

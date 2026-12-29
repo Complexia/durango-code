@@ -83,6 +83,7 @@ try {
   assert.match(timerWritten, /ERROR second async entry/);
 
   // Overlapping flushAsync + concurrent writes drain cleanly without losing entries.
+  assert.equal(typeof asyncLog.flushAsync, 'function', 'flushAsync is exposed on diagnostics logger');
   asyncLog.write('WARN', 'burst-1');
   const firstFlush = asyncLog.flushAsync();
   asyncLog.write('WARN', 'burst-2');
@@ -92,6 +93,42 @@ try {
   const afterBurst = await fs.readFile(path.join(asyncDir, 'durango-code.log'), 'utf8');
   assert.match(afterBurst, /WARN burst-1/);
   assert.match(afterBurst, /WARN burst-2/);
+
+  // Sync flush() during an in-flight flushAsync() persists inFlightText + pending
+  // immediately (simulating process.on('exit')) and guards rotation against stale
+  // async rename overwriting durango-code.previous.log.
+  const raceDir = path.join(root, 'sync-async-race');
+  const raceLog = createDiagnosticsLog({ directory: raceDir, maxBytes: 120, flushMs: 10_000 });
+  raceLog.write('INFO', `seed-entry-${'a'.repeat(80)}`);
+  raceLog.flush();
+  raceLog.write('WARN', `inflight-entry-${'b'.repeat(80)}`);
+  const pendingAsync = raceLog.flushAsync();
+  raceLog.write('ERROR', `exit-entry-${'c'.repeat(20)}`);
+  // Synchronous flush fires while flushAsync() is awaiting fs I/O.
+  raceLog.flush();
+  const immediateDisk =
+    (await fs.readFile(path.join(raceDir, 'durango-code.previous.log'), 'utf8').catch(() => '')) +
+    (await fs.readFile(path.join(raceDir, 'durango-code.log'), 'utf8').catch(() => ''));
+  assert.match(immediateDisk, /seed-entry-/, 'previous log preserved immediately after sync flush');
+  assert.match(immediateDisk, /inflight-entry-/, 'in-flight async entry persisted synchronously by flush()');
+  assert.match(immediateDisk, /exit-entry-/, 'pending exit entry persisted synchronously by flush()');
+  // Letting the superseded flushAsync() finish must not clobber previous.log or duplicate entries.
+  await pendingAsync;
+  const prevAfterAsync = await fs.readFile(path.join(raceDir, 'durango-code.previous.log'), 'utf8');
+  const currAfterAsync = await fs.readFile(path.join(raceDir, 'durango-code.log'), 'utf8');
+  assert.match(prevAfterAsync, /seed-entry-/, 'stale async flush must not overwrite freshly rotated previous log');
+  assert.equal((currAfterAsync.match(/inflight-entry-/g) || []).length, 1, 'superseded async flush does not duplicate in-flight entry');
+
+  // read() drains entries written right as an in-flight flushAsync() settles.
+  raceLog.write('WARN', 'tail-before-settle');
+  const settling = raceLog.flushAsync();
+  settling.then(() => {
+    raceLog.write('WARN', 'tail-in-microtask');
+  });
+  const readPromise = raceLog.read();
+  const fullRaceLog = await readPromise;
+  assert.match(fullRaceLog, /tail-before-settle/);
+  assert.match(fullRaceLog, /tail-in-microtask/, 'read() loops until entries added during flushAsync settlement are flushed');
 
   // An unwritable folder is not an error.
   await fs.writeFile(path.join(root, 'blocked'), '');

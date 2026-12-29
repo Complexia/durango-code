@@ -1471,3 +1471,8 @@
 @media (prefers-reduced-motion: reduce) {
   .picker-backdrop-in, .picker-backdrop-out, .picker-panel-in, .picker-panel-out { animation-duration: 1ms; }
 }
+
+/* Monaco overrides (kept eager so conflict DiffEditor modals get the dark background before Code tab opens) */
+.monaco-editor {
+  background: #1e1e1e !important;
+}

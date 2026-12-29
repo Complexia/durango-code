@@ -344,6 +344,7 @@ export const Composer = React.memo(function Composer({
   // A different thread's draft: its dismissed slash menu isn't this one's.
   const draftKey = draft.key;
   const previousDraftKeyRef = useRef(draftKey);
+  const pendingSyncPinRef = useRef(false);
   useLayoutEffect(() => {
     if (previousDraftKeyRef.current === draftKey) return;
     previousDraftKeyRef.current = draftKey;
@@ -354,6 +355,7 @@ export const Composer = React.memo(function Composer({
     setReviewDismissedDraft(null);
     promptHistoryIndexRef.current = null;
     atBottomRef.current = true;
+    pendingSyncPinRef.current = true;
   }, [draftKey]);
 
   const canMentionFilesFromComposer = Boolean(workspaceRoot) && !isTerminalThread;
@@ -371,17 +373,27 @@ export const Composer = React.memo(function Composer({
   const [scrolling, setScrolling] = useState(false);
   const scrollTimerRef = useRef<number | null>(null);
   const pinScrollFrameRef = useRef<number | null>(null);
+  const pinToBottomPendingRef = useRef(false);
   const atBottomRef = useRef(true);
+  const cancelPendingPin = useCallback(() => {
+    pinToBottomPendingRef.current = false;
+    if (pinScrollFrameRef.current !== null) {
+      cancelAnimationFrame(pinScrollFrameRef.current);
+      pinScrollFrameRef.current = null;
+    }
+  }, []);
   useEffect(
     () => () => {
       if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
-      if (pinScrollFrameRef.current !== null) cancelAnimationFrame(pinScrollFrameRef.current);
+      cancelPendingPin();
     },
-    []
+    [cancelPendingPin]
   );
   const handleChatScroll = useCallback((event: React.UIEvent<HTMLTextAreaElement>) => {
     const el = event.currentTarget;
-    atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    if (!pinToBottomPendingRef.current) {
+      atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    }
     setScrolling(true);
     if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
     scrollTimerRef.current = window.setTimeout(() => {
@@ -391,68 +403,78 @@ export const Composer = React.memo(function Composer({
   }, []);
 
   // Autosize the composer to its content. On modern Chromium (Electron 45+),
-  // CSS `field-sizing: content` on `.chat-input` sizes the textarea natively
-  // during layout without per-keystroke JS height resets or forced reflows.
-  // Keep a single-pass JS fallback for engines without `field-sizing`.
-  const resizeChatInput = useCallback((el: HTMLTextAreaElement | null) => {
-    if (!el) {
-      if (pinScrollFrameRef.current !== null) {
-        cancelAnimationFrame(pinScrollFrameRef.current);
-        pinScrollFrameRef.current = null;
-      }
-      return;
-    }
-    const stickToBottom =
-      atBottomRef.current &&
-      (document.activeElement !== el || el.selectionEnd === el.value.length);
-    if (supportsFieldSizing()) {
-      if (pinScrollFrameRef.current !== null) {
-        cancelAnimationFrame(pinScrollFrameRef.current);
-        pinScrollFrameRef.current = null;
-      }
-      if (!el.value) {
-        atBottomRef.current = true;
+  // CSS `field-sizing: content` on `.chat-input:not(:placeholder-shown)` sizes
+  // the textarea natively during layout without per-keystroke JS height resets
+  // or forced reflows. Keep a single-pass JS fallback for engines without `field-sizing`.
+  const resizeChatInput = useCallback(
+    (el: HTMLTextAreaElement | null, immediate = false) => {
+      if (!el) {
+        cancelPendingPin();
         return;
       }
-      if (!stickToBottom) return;
-      pinScrollFrameRef.current = requestAnimationFrame(() => {
-        pinScrollFrameRef.current = null;
-        if (chatInputRef.current !== el || !atBottomRef.current) return;
-        const scrollHeight = el.scrollHeight;
-        if (scrollHeight > el.clientHeight) {
-          el.scrollTop = scrollHeight;
+      const stickToBottom =
+        atBottomRef.current &&
+        (immediate || document.activeElement !== el || el.selectionEnd === el.value.length);
+      if (supportsFieldSizing()) {
+        cancelPendingPin();
+        if (!el.value) {
           atBottomRef.current = true;
+          return;
         }
-      });
-      return;
-    }
-    const prevScrollTop = el.scrollTop;
-    el.style.height = 'auto';
-    const scrollHeight = el.scrollHeight;
-    el.style.height = `${scrollHeight}px`;
-    const clientHeight = el.clientHeight;
-    if (scrollHeight > clientHeight) {
-      el.scrollTop = stickToBottom ? scrollHeight : prevScrollTop;
-    }
-    atBottomRef.current = scrollHeight - el.scrollTop - clientHeight < 2;
-  }, []);
+        if (!stickToBottom) return;
+        if (immediate) {
+          const scrollHeight = el.scrollHeight;
+          if (scrollHeight > el.clientHeight) {
+            el.scrollTop = scrollHeight;
+          }
+          atBottomRef.current = true;
+          return;
+        }
+        pinToBottomPendingRef.current = true;
+        pinScrollFrameRef.current = requestAnimationFrame(() => {
+          pinScrollFrameRef.current = null;
+          const pending = pinToBottomPendingRef.current;
+          pinToBottomPendingRef.current = false;
+          if (chatInputRef.current !== el || (!atBottomRef.current && !pending)) return;
+          const scrollHeight = el.scrollHeight;
+          if (scrollHeight > el.clientHeight) {
+            el.scrollTop = scrollHeight;
+            atBottomRef.current = true;
+          }
+        });
+        return;
+      }
+      const prevScrollTop = el.scrollTop;
+      el.style.height = 'auto';
+      const scrollHeight = el.scrollHeight;
+      el.style.height = `${scrollHeight}px`;
+      const clientHeight = el.clientHeight;
+      if (scrollHeight > clientHeight) {
+        el.scrollTop = stickToBottom ? scrollHeight : prevScrollTop;
+      }
+      atBottomRef.current = scrollHeight - el.scrollTop - clientHeight < 2;
+    },
+    [cancelPendingPin]
+  );
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
   // The composer unmounts whenever the shell swaps views — Settings, the Code
   // tab — and remounts with a fresh node that has no height style, collapsing a
   // long draft back to one line. Measuring from the ref callback re-applies the
-  // height during the same commit that mounts the node, so the draft keeps the
-  // size its text earns no matter what caused the remount.
+  // height (and synchronously pins scrollTop) during the same commit that mounts
+  // the node, so the draft keeps the size its text earns without a 1-frame jump.
   const setChatInputRef = useCallback(
     (el: HTMLTextAreaElement | null) => {
       chatInputRef.current = el;
       controller.setInput(el);
-      resizeChatInput(el);
+      resizeChatInput(el, true);
     },
     [controller, resizeChatInput]
   );
   useLayoutEffect(() => {
-    resizeChatInput(chatInputRef.current);
-  }, [chatInput, resizeChatInput]);
+    const immediate = pendingSyncPinRef.current;
+    pendingSyncPinRef.current = false;
+    resizeChatInput(chatInputRef.current, immediate);
+  }, [chatInput, draftKey, resizeChatInput]);
 
   const focusAt = useCallback((caret: number) => {
     requestAnimationFrame(() => {
@@ -977,6 +999,9 @@ export const Composer = React.memo(function Composer({
     // Guard against IME composition (CJK, dead-key accents, etc.) so Enter /
     // Arrow / Escape act on the IME candidate window instead of submitting.
     if (isImeComposingEvent(e)) return;
+    if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {
+      cancelPendingPin();
+    }
 
     // The suggestion only shows in an empty composer, where neither menu can
     // be open. Tab fills it in for editing; Escape hides it so Tab moves focus
@@ -1598,14 +1623,17 @@ export const Composer = React.memo(function Composer({
       )}
       <textarea
         ref={setChatInputRef}
-        className={`chat-input min-h-[52px]${
-          offeredPromptSuggestion ? ' placeholder:!text-transparent' : ''
-        }${scrolling ? ' is-scrolling' : ''}`}
+        className={`chat-input min-h-[52px]${scrolling ? ' is-scrolling' : ''}`}
         onScroll={handleChatScroll}
+        onWheel={(e) => {
+          if (e.deltaY < 0) cancelPendingPin();
+        }}
+        onPointerDown={cancelPendingPin}
         disabled={isNativeSubagentThread || workspaceUnavailable}
+        aria-label={offeredPromptSuggestion ? `${offeredPromptSuggestion} (Tab to use)` : undefined}
         placeholder={
           offeredPromptSuggestion
-            ? `${offeredPromptSuggestion} (Tab to use)`
+            ? ''
             : isNativeSubagentThread
             ? 'Read-only subagent transcript — steer from the parent thread.'
             : workspaceUnavailable
