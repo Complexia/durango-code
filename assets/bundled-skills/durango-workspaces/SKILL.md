@@ -52,6 +52,6 @@ For a completed implementation, run `durango-code change create --title "<title>
 
 ## Deployment and cleanup
 
-Landing on a secondary Source branch does not publish or deploy. Only the default branch follows the repository’s deployment settings. Check each target's `deploy_gate`. Automatic deployment may start after landing (`none`) or verification (`green`). Manual targets wait for promotion. Landing a Durango Build app publishes it. Check `durango-code deploys --changes` for pending changes. Promote, hotfix or trigger a manual release only when requested. Verify live status separately from the merge.
+Landing on a secondary Source branch does not publish or deploy. Only the default branch follows the repository’s deployment settings. Check each target's `deploy_gate`. Automatic deployment may start after landing (`none`) or verification (`green`). Manual targets wait for promotion. Landing a Durango Build app publishes it. `durango-code change show <id>` says whether a merged change is already live, even when another session released it. Check `durango-code deploys --changes` for pending changes. Promote, hotfix or trigger a manual release only when requested. Verify live status separately from the merge.
 
 Keep workspaces with open or unfinished work. Landing can remove a clean workspace automatically. If needed, remove only the completed workspace with `durango-code ws rm <name>` after its change is merged or abandoned.

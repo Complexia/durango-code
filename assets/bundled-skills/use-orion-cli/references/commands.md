@@ -83,7 +83,7 @@ durango-code change create --title <title> --description-file <path|-> [--public
 durango-code change create --title <title> --description <text> --json   # a one-line description instead of a file
 durango-code change create --snapshot --json
 durango-code change amend [changeId] [--title <title>] [--description-file <path|->] [--public-description <text>] --json   # .publicDescriptionReminder: new edits touch a public prefix, public description left as is
-durango-code change show [changeId] --json
+durango-code change show [changeId] --json        # merged: .releases[] says whether it is live, since when and with which changes
 durango-code change attach <image…> --json        # screenshots for the description: .attachments[].markdown
 durango-code change list --status open|queued|landed|abandoned [--kind change|snapshot] [--limit 50] --json
 durango-code change revert <changeId> --json       # opens a revert change
