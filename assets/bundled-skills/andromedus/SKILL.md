@@ -89,6 +89,12 @@ stays closed. The URL and code appear on stderr even with --json. Use
 `andromedus link <project-slug>` for an existing project. Check the linked
 project before an approved `andromedus deploy`. Local data stays local.
 
+When asked to delete a private preview and its data, check the URL with
+`andromedus inspect --private` and run `andromedus preview delete --private --json`
+from the linked checkout. For older versions or grants, use **Kill preview**
+at https://andromedus.dev/console/previews. Verify the URL no longer serves
+the app. Logging out or publishing a blank page leaves the address live.
+
 Check `andromedus verify --production --json` or `verify --private`. Report
 failed checks and outstanding pending steps. Verify actual sign-in, permissions
 between two accounts and realtime updates separately. Inspect `andromedus releases`
