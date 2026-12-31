@@ -16,7 +16,7 @@
         "@xterm/addon-webgl": "0.19.0",
         "@xterm/xterm": "^6.0.0",
         "andromedus-sdk": "npm:andromedus@0.10.5",
-        "durango-code": "0.17.17",
+        "durango-code": "0.17.19",
         "electron-updater": "^6.8.11",
         "koffi": "3.5.1",
         "libheif-js": "^1.23.7",
@@ -794,7 +794,7 @@
 
     "dunder-proto": ["dunder-proto@1.0.1", "", { "dependencies": { "call-bind-apply-helpers": "^1.0.1", "es-errors": "^1.3.0", "gopd": "^1.2.0" } }, "sha512-KIN/nDJBQRcXw0MLVhZE9iQHmG68qAVIBg9CqmUYjmQIhgij9U5MFvrqkUL5FbtyyzZuOeOt0zdeRe4UY7ct+A=="],
 
-    "durango-code": ["durango-code@0.17.17", "", { "bin": { "ds": "dist/index.js", "orion-cli": "dist/index.js", "orion-cloud": "dist/index.js", "durango-code": "dist/index.js", "durango-source": "dist/index.js" } }, "sha512-SAWzqzEp5M5wewd8s3bJz7FNWp/8jwW7UxsYqpP1DlfYIIQ5VveNq5ldZ7shk2Dxhd5J0Jqm8NxTsoOPoc6o0A=="],
+    "durango-code": ["durango-code@0.17.19", "", { "bin": { "ds": "dist/index.js", "orion-cli": "dist/index.js", "orion-cloud": "dist/index.js", "durango-code": "dist/index.js", "durango-source": "dist/index.js" } }, "sha512-m00g4NwaVs0b/uYyA+yf9fX7RLzG1I1rCJXmtco3tRJ48B9UzolNQ1LZg6e6if4iywwPtTimBUQLYqVSJh4vOg=="],
 
     "eastasianwidth": ["eastasianwidth@0.2.0", "", {}, "sha512-I88TYZWc9XiYHRQ4/3c5rjjfgkjhLyW2luGIheGERbNQ6OY7yTybanSpDXZa8y7VUP9YmDcYa+eyq4ca7iLqWA=="],
 
