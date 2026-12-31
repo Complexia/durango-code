@@ -89,6 +89,11 @@ module.exports = {
   // Linux has no prebuild and is compiled.
   rebuildConfig: process.platform === 'win32' ? { ignoreModules: ['node-pty'] } : {},
   hooks: {
+    // src/main/dev-launcher-watch.js quits the dev app when this process or the
+    // `electron-forge` command that started it is stopped.
+    preStart: async () => {
+      process.env.ORION_DEV_LAUNCHER_PIDS = `${process.pid},${process.ppid}`;
+    },
     // The app's own skills plus those from the pinned CLI package.
     generateAssets: async () => {
       const { buildBundledSkills } = await import('./scripts/bundled-skills.mjs');

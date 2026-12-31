@@ -17,6 +17,7 @@ import { BROWSER_DISK_CACHE_BYTES, removeLegacyThreadsTempFiles, trimBrowserCode
 import { createDiagnosticsLog, diagnosticsReport, recordConsole, recordPageErrors, recordProcessFailures } from './main/diagnostics.js';
 import { redactSecrets as redactSecretPatterns } from './main/approval-explainer.js';
 import { installProcessErrorHandlers } from './main/process-error-handlers.js';
+import { quitWithDevLauncher } from './main/dev-launcher-watch.js';
 import { writeFileAtomic, writeFileAtomicSync } from './main/atomic-write.js';
 import { INTERNAL_APP_NAME, PRODUCT_DISPLAY_NAME, devUserDataPath } from './main/app-identity.js';
 import { DEFAULT_DEV_WEB_URL, DEFAULT_PACKAGED_WEB_URL, resolveDurangoWebUrl } from './main/web-origin.js';
@@ -1332,6 +1333,7 @@ if (gotSingleInstanceLock) {
 if (!gotSingleInstanceLock) {
   app.quit();
 }
+quitWithDevLauncher({ app });
 
 // An isolated verification profile must leave the installed app's URL handler alone.
 if (app.isPackaged || !process.env.ORION_DEV_USER_DATA) {

@@ -25,6 +25,7 @@
     "test:release-git": "node scripts/test-release-git.mjs",
     "test:app-identity": "node --no-warnings scripts/test-app-identity.mjs",
     "test:cli-from-argv": "node --no-warnings scripts/test-cli-from-argv.mjs",
+    "test:dev-launcher-watch": "node --no-warnings scripts/test-dev-launcher-watch.mjs",
     "test:dev-servers": "node scripts/test-dev-servers.mjs",
     "test:main-perf": "node --no-warnings scripts/test-main-perf.mjs",
     "test:usage-stats": "node --no-warnings scripts/test-usage-stats.mjs",

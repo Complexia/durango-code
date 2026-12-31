@@ -26,5 +26,5 @@ Use the loopback port from the `DevTools listening on` line in that run's log. I
 
 - Inspect `http://127.0.0.1:<port>/json` and connect to the app page's `webSocketDebuggerUrl`. Use CDP input events for interactions, `Runtime.evaluate` for state and `Page.captureScreenshot` for visual checks.
 - Wait for the expected UI change. Check visible content, focus and error toasts. Restart the dev instance after main-process edits.
-- Send `Browser.close` to this run's browser endpoint and verify the process exits. If cleanup is needed, identify the exact process from this launch. Stopping Forge alone can leave Electron running. Avoid broad process matches.
+- Stop the run with `kill "$forge_pid"`. The app and its helpers quit with Forge, usually within a few seconds and at most about ten. Wait until the app is gone before relaunching, or the new build exits because the old one still holds the profile. If cleanup is needed, identify the exact process from this launch. Avoid broad process matches.
 - Preserve evidence outside the scratch profile before removing only that run's temporary files.
