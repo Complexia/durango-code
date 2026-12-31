@@ -75,6 +75,17 @@ assert.ok(!/orion/i.test(forgeConfig.packagerConfig.extendInfo.NSAppleEventsUsag
 const dmg = forgeConfig.makers.find((maker) => maker.name === '@electron-forge/maker-dmg');
 assert.equal(dmg.config.title, 'Durango Code Installer');
 
+// Linux: the menu entry and orion:// links start the app's own launcher, not
+// whichever durango-code comes first on PATH.
+{
+  const { options } = forgeConfig.makers.find((maker) => maker.name === '@electron-forge/maker-deb').config;
+  const { generateTemplate } = require('electron-installer-common/src/template');
+  const entry = await generateTemplate(options.desktopTemplate, { ...options, description: 'Agentic IDE' });
+  assert.match(entry, /^Exec=\/usr\/lib\/durango-code\/durango-code-launcher %U$/m);
+  assert.match(entry, /^Name=Durango Code\nStartupWMClass=Durango Code$/m);
+  assert.match(entry, /^MimeType=x-scheme-handler\/orion;$/m);
+}
+
 // The pin must be the first module main-boot.js and main.js evaluate so no
 // other module's top-level code can resolve userData (or touch safeStorage) before it.
 const mainBootSource = read('src/main-boot.js');

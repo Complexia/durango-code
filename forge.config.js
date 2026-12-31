@@ -268,6 +268,9 @@ module.exports = {
           homepage: 'https://durango.sh/code',
           icon: path.join(__dirname, 'assets', 'icon.png'),
           categories: ['Development'],
+          // Starts the app by full path: a CLI installed on its own is also
+          // called durango-code and may come first on PATH.
+          desktopTemplate: path.join(__dirname, 'build', 'linux', 'desktop.ejs'),
           // Desktop sign-in returns through orion://auth/callback.
           mimeType: ['x-scheme-handler/orion'],
         },

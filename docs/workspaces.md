@@ -187,7 +187,9 @@ For CLI calls such as `--json ws list` or `--version`, the launcher uses `exec`
 to run `resources/cli-launcher.mjs` with `ELECTRON_RUN_AS_NODE=1`. This skips
 Electron's GUI startup and delivers terminal signals directly to the CLI.
 For desktop launches, including an `orion://` callback, the launcher uses
-`exec` to start the Electron binary with the original arguments.
+`exec` to start the Electron binary with the original arguments. The menu entry
+(`build/linux/desktop.ejs`) names the launcher by full path, so a separately
+installed `durango-code` that comes first on `PATH` never replaces the app.
 `src/main/run-cli-from-argv.js` still handles development launches such as
 `electron . ws list` and direct calls to `/usr/lib/durango-code/durango-code`.
 
@@ -200,8 +202,7 @@ token, so `durango-code logout` revokes it. An existing CLI sign-in is never
 replaced, and development builds pointed at another origin never write one.
 
 Update the bundled CLI by publishing a new `durango-code` release, then bumping
-the exact pin in `package.json` (`bun add durango-code@<version> --exact`) and
-the `package-lock.json` entry.
+the exact pin with `bun add durango-code@<version> --exact`.
 
 ## Implementation
 
