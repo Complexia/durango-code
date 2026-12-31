@@ -671,6 +671,7 @@ export function registerAgentTurnIpc({
       if (model.providerId === 'fx') {
         try {
           fxLaunch = await prepareFxLaunch({
+            interactive: input.humanOrigin === true && !input.aside && !input.spawnedSubagent,
             slug: model.slug,
             providerOptions: input.providerOptions,
             accessMode: input.accessMode || 'full-access',
@@ -1859,6 +1860,7 @@ export function registerAgentTurnIpc({
               resumeSessionId,
               accessMode: input.accessMode || 'full-access',
               routes: fxLaunch?.routes ?? [],
+              budget: fxLaunch?.budget,
               mcpServers: orionAcpMcpServers(orionMcp),
               callbacks: {
                 ...sharedDriverCallbacks,

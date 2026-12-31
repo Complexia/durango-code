@@ -1120,6 +1120,8 @@ const rawFallbackAgentModels: AgentModel[] = [
     ['moonshotai/kimi-k3', 'Kimi K3'],
     ['openai/gpt-6-luna', 'GPT-6 Luna'],
     ['anthropic/claude-haiku-5.5', 'Claude Haiku 5.5'],
+    ['venice/text/deepseek-v4-1-flash-1214-unrestricted', 'DeepSeek V4.1 Flash · Uncensored'],
+    ['venice/text/obliteratus-kimi-k3-1-pro', 'Kimi K3.1 Pro · Uncensored'],
   ] as const).map(
     ([slug, label], index): AgentModel => ({
       id: `fx:${slug}`,
@@ -1127,7 +1129,7 @@ const rawFallbackAgentModels: AgentModel[] = [
       providerLabel: 'fx',
       label,
       slug,
-      shortcut: `⌘${index + 1}`,
+      ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
       ...(index < 5 ? { favorite: true } : {}),
     })
   ),

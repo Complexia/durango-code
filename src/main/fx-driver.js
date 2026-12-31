@@ -82,6 +82,7 @@ export const fxStatsFromPromptResult = (result) => {
 // failures a Durango route can produce into something actionable.
 const fxFailureMessage = (stopReason, errorText) => {
   const text = String(errorText || '');
+  if (/turn_limit/.test(text)) return "Turn spending limit reached. Send a new message to continue.";
   if (/insufficient_credits|free_usage_limit_reached/.test(text)) {
     return 'Out of Durango credits. Add credits at durango.sh, connect a subscription, or switch fx to your Vercel AI Gateway in Settings → Providers → fx.';
   }
@@ -117,6 +118,7 @@ export const createFxAcpDriver = ({
   resumeSessionId,
   accessMode,
   routes,
+  budget,
   mcpServers = [],
   callbacks,
 }) => {
@@ -483,6 +485,11 @@ export const createFxAcpDriver = ({
     const response = await request('session/prompt', { sessionId, prompt });
     turnActive = false;
     if (disposed) return;
+    if (budget) {
+      const receipt = await budget.receipt().catch(() => 'Check Usage for final Durango credits');
+      if (disposed) return;
+      callbacks.onNotice?.('\n\n_' + receipt + '._\n');
+    }
     if (response.error) return fail(response.error);
     const stopReason = response.result?.stopReason;
     if (stopReason && stopReason !== 'end_turn') {

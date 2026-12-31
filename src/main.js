@@ -900,6 +900,11 @@ const writeFxGatewayApiKey = async (key) => {
   }
 };
 configureFxProvider({
+  coding: {
+    session: () => readAccountSession(),
+    confirm: (options) => dialog.showMessageBox(options),
+    topUp: () => shell.openExternal('https://durango.sh/?settings=usage&section=buy-credits'),
+  },
   getDurangoCredentials: () => durangoCredentials.get(),
   isDurangoSignedIn: async () => !durangoMock && Boolean(await readAccountSession()),
   readGatewayApiKey: readFxGatewayApiKey,

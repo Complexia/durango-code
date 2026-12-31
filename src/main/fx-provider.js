@@ -1,3 +1,4 @@
+import { authorizeCodingTurn, codingModels } from './fx-coding.js';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
@@ -133,6 +134,10 @@ export const resolveFxRoutes = (slug, options = {}, connections = {}) => {
   const separator = slug.indexOf('/');
   const vendor = separator > 0 ? slug.slice(0, separator) : '';
   const bareModel = separator > 0 ? slug.slice(separator + 1) : slug;
+  if (slug.startsWith('venice/')) {
+    return options.fxDurangoInference !== false && connections.durango
+      ? [{ provider: FX_DURANGO_CONNECTION, model: slug, label: fxRouteLabels.durango }] : [];
+  }
   const routes = [];
   if (OPENAI_VENDORS.has(vendor) && connections.codex) {
     routes.push({ provider: 'codex', model: bareModel });
@@ -226,7 +231,7 @@ export class FxConnectionError extends Error {}
 // Everything one `fx acp` process needs: its environment (startup provider,
 // model, permission mode and credentials) and the ordered route candidates
 // the driver pins over ACP.
-export const prepareFxLaunch = async ({ slug, providerOptions, accessMode }) => {
+export const prepareFxLaunch = async ({ slug, providerOptions, accessMode, interactive = false }) => {
   const options = providerOptions && typeof providerOptions === 'object' ? providerOptions : {};
   const connections = await readFxConnections();
   let durangoCredentials = null;
@@ -248,10 +253,18 @@ export const prepareFxLaunch = async ({ slug, providerOptions, accessMode }) => 
     throw new FxConnectionError(
       durangoProblem
         ? `fx couldn't use Durango credits: ${durangoProblem}`
+        : slug.startsWith('venice/')
+          ? 'Uncensored uses Durango credits. Sign in and enable Durango inference in Settings → Providers → fx.'
         : 'fx has no model provider for this model. In Settings → Providers → fx, sign in to Durango, connect a ChatGPT or Grok subscription, or add a Vercel AI Gateway key.'
     );
   }
 
+  let budget;
+  if (slug.startsWith('venice/')) {
+    if (!interactive) throw new FxConnectionError('Start Uncensored manually from the desktop composer.');
+    budget = await authorizeCodingTurn(slug, durangoCredentials, sources.coding);
+    routes[0].model = budget.id;
+  }
   const env = fxEnv({
     // fx's ACP initialize already requires credentials for its startup
     // provider, so start on the first candidate.
@@ -265,7 +278,7 @@ export const prepareFxLaunch = async ({ slug, providerOptions, accessMode }) => 
     const key = await sources.readGatewayApiKey().catch(() => null);
     if (key) env.AI_GATEWAY_API_KEY = key;
   }
-  return { env, routes, accessMode };
+  return { env, routes, accessMode, budget };
 };
 
 // --- Install -----------------------------------------------------------------
@@ -387,7 +400,7 @@ export const listFxModels = async ({ fetchImpl = fetch } = {}) => {
       const rank = fxPinnedModelIds.indexOf(id);
       return rank === -1 ? fxPinnedModelIds.length : rank;
     };
-    return catalog
+    return [...catalog
       .map((model, order) => ({ model, order }))
       .sort((a, b) => pinRank(a.model.id) - pinRank(b.model.id) || a.order - b.order)
       .map(({ model }, index) =>
@@ -400,7 +413,7 @@ export const listFxModels = async ({ fetchImpl = fetch } = {}) => {
           },
           index
         )
-      );
+      ), ...codingModels.map((model, i) => fxModelRow(model, catalog.length + i))];
   } catch {
     return [];
   }
@@ -416,4 +429,5 @@ export const fxFallbackModels = [
   { id: 'moonshotai/kimi-k3', label: 'Kimi K3' },
   { id: 'openai/gpt-6-luna', label: 'GPT-6 Luna' },
   { id: 'anthropic/claude-haiku-5.5', label: 'Claude Haiku 5.5' },
+  ...codingModels,
 ].map((model, index) => fxModelRow({ ...model, favorite: index < 5 }, index));

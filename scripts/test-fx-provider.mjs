@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
 
+import { authorizeCodingTurn } from '../src/main/fx-coding.js';
 import { createPromptSuggestionStream } from '../src/main/prompt-suggestions.js';
 import { commandForModel } from '../src/main/command-for-model.js';
 import { createFxAcpDriver, fxStatsFromPromptResult } from '../src/main/fx-driver.js';
@@ -16,6 +17,46 @@ import {
 
 const providers = (routes) => routes.map((route) => `${route.provider}:${route.model}`);
 const everything = { codex: true, grok: true, durango: true, gateway: true };
+
+const privateSlug = 'venice/text/deepseek-v4-1-flash-1214-unrestricted';
+assert.deepEqual(providers(resolveFxRoutes(privateSlug, { fxBilledProvider: 'gateway' }, everything)), ['durango:' + privateSlug]);
+assert.deepEqual(resolveFxRoutes(privateSlug, { fxDurangoInference: false }, everything), []);
+assert.deepEqual(resolveFxRoutes(privateSlug, {}, { gateway: true }), []);
+
+// The device key may quote and read receipts. Only an approved desktop
+// session may create a turn, and cancellation must not mint a grant.
+{
+  const original = globalThis.fetch;
+  const credentials = { keyId: 'key-id', key: 'device-token', baseUrl: 'https://local.invalid' };
+  const id = 'fx-00000000-0000-4000-8000-000000000000';
+  const rates = [0.15, 0.6, 0.0075];
+  let grants = 0;
+  globalThis.fetch = async (url, init) => {
+    if (init.method === 'POST') {
+      grants++;
+      assert.equal(url.pathname, '/api/desktop-auth/coding-run');
+      assert.equal(init.headers.authorization, 'Bearer desktop-token');
+      assert.deepEqual(JSON.parse(init.body), { model: privateSlug, keyId: 'key-id', adult: true, limit: 25, rates });
+      return Response.json({ id });
+    }
+    assert.equal(init.headers.authorization, 'Bearer device-token');
+    assert.equal(url.pathname, '/api/v1/coding-run');
+    return Response.json(url.searchParams.get('id') === id ? { used: 2.5 } : { eligible: true, balance: 500, rates });
+  };
+  const start = (response) => authorizeCodingTurn(privateSlug, credentials, {
+    session: async () => ({ token: 'desktop-token' }), confirm: async () => ({ response }),
+  });
+  try {
+    await assert.rejects(start(0), /cancelled/);
+    assert.equal(grants, 0);
+    const run = await start(1);
+    assert.equal(grants, 1);
+    assert.equal(run.id, id);
+    assert.equal(await run.receipt(), '2.5000 of 25 Durango credits used');
+  } finally {
+    globalThis.fetch = original;
+  }
+}
 
 // --- Routing ---------------------------------------------------------------
 

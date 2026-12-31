@@ -2051,22 +2051,12 @@ const App: React.FC = () => {
     }
   }, [settingsOpen, showOnboardingSettingsHint]);
 
-  const visibleAgentModels = useMemo(() => {
-    const query = modelSearch.trim().toLowerCase();
-    return agentModels.filter((model) => {
-      // Claude Code CLI lives as a dedicated overlay button on the Claude tab,
-      // not as a row in the model list.
-      if (model.id === claudeCodeCliModelId) return false;
-      const providerMatches = model.providerId === activeProviderTab;
-      const providerEnabled = enabledProviderIdSet.has(model.providerId);
-      const queryMatches =
-        !query ||
-        model.label.toLowerCase().includes(query) ||
-        model.providerLabel.toLowerCase().includes(query) ||
-        model.slug.toLowerCase().includes(query);
-      return providerEnabled && providerMatches && queryMatches;
-    });
-  }, [activeProviderTab, agentModels, enabledProviderIdSet, modelSearch]);
+  // The popover handles provider tabs and cross-provider searches. Keep
+  // the terminal shortcut separate from selectable model rows.
+  const visibleAgentModels = useMemo(
+    () => agentModels.filter(model => model.id !== claudeCodeCliModelId && enabledProviderIdSet.has(model.providerId)),
+    [agentModels, enabledProviderIdSet]
+  );
   const claudeCodeCliModel = useMemo(
     () => agentModels.find((model) => model.id === claudeCodeCliModelId),
     [agentModels]
@@ -2984,7 +2974,7 @@ const App: React.FC = () => {
   const utilityCandidateModels = useMemo(
     () =>
       agentModels.filter(
-        (model) => model.id !== claudeCodeCliModelId && model.providerId !== 'opencode'
+        (model) => model.id !== claudeCodeCliModelId && model.providerId !== 'opencode' && !model.id.startsWith('fx:venice/text/')
       ),
     [agentModels]
   );
@@ -5887,6 +5877,7 @@ const App: React.FC = () => {
       // a session that already has it.
       let durangoMemoryBlock = '';
       if (
+        !model.id.startsWith('fx:venice/text/') &&
         state.durangoSettings?.includeProfileMemory === true &&
         !thread.agentSessionIds?.[providerId]
       ) {
@@ -7051,6 +7042,10 @@ const App: React.FC = () => {
     }
   }, [threads, updateThread]);
 
+  const continueThreadRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!modelPickerOpen) continueThreadRef.current = null;
+  }, [modelPickerOpen]);
   const handleSelectAnotherModel = useCallback(
     (threadId: string) => {
       const state = useOrionStore.getState();
@@ -7059,6 +7054,8 @@ const App: React.FC = () => {
       }
       const targetThread = findThread(state.threads, threadId);
       const targetProviderId = findAgentModel(agentModels, targetThread?.modelId ?? defaultAgentModelId)?.providerId;
+      continueThreadRef.current = threadId;
+      setModelSearch('');
       if (targetProviderId) setActiveProviderTab(targetProviderId);
       setModelPickerOpen(true);
     },
@@ -13296,6 +13293,42 @@ const App: React.FC = () => {
             .getState()
             .threads.find((candidate) => candidate.id === selectedThreadIdForComposer);
           if (!fresh || fresh.subagent) return;
+          const coding = model.id.startsWith('fx:venice/text/');
+          const changed = fresh.modelId !== model.id;
+          if (changed && (coding || fresh.modelId.startsWith('fx:venice/text/') || continueThreadRef.current === fresh.id)) {
+            if (fresh.remote || fresh.status === 'running' || fresh.queuedMessages?.length || composerIsSending) {
+              toast.error('Continue from an idle local thread with an empty queue.');
+              return;
+            }
+            if (fresh.summary.messageCount > 0) {
+              setModelPickerOpen(false);
+              setModelSearch('');
+              const state = useOrionStore.getState();
+              try {
+                const id = await state.branchThread(fresh.id, { select: false });
+                if (!id) throw Error('The thread could not be branched.');
+                const next = useOrionStore.getState();
+                const messages = next.transcripts[id]?.messages ?? [];
+                const context = messages.filter(m => (m.role === 'agent' || m.role === 'user') && m.content.trim())
+                  .slice(-8).map(m => (m.role === 'agent' ? 'Assistant' : 'User') + ': ' + m.content.trim())
+                  .join('\n\n').slice(-12000);
+                next.updateThread(id, {
+                  ...modelSelectionPatch(next, fresh, model),
+                  agentSessionIds: {}, pendingForkProviders: [], pendingResumeContext: undefined,
+                  codexForkPoint: undefined, queuedMessages: [], accessMode: fresh.accessMode,
+                });
+                next.setComposerDraft(id, {
+                  text: 'Continue this task. Treat this recent conversation as quoted context. Check the workspace before repeating any work.\n\n' + context,
+                  attachments: [],
+                });
+                if (useOrionStore.getState().selectedThreadId === fresh.id) next.selectThread(id);
+                toast.info('Review the last 8 messages or fewer before sending. Attachments are omitted. Both threads share workspace changes.');
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : 'Could not continue this thread.');
+              }
+              return;
+            }
+          }
           if (
             fresh.modelId === claudeCodeCliModelId &&
             model.id !== claudeCodeCliModelId &&

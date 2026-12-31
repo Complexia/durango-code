@@ -925,6 +925,14 @@ export const ModelPickerPopover = ({
             placeholder={searchPlaceholder}
             aria-label={searchPlaceholder}
           />
+          {models.some(model => model.id.startsWith('fx:venice/text/')) && (
+            <button type="button" className="shrink-0 rounded-md border border-current px-2 py-1 text-xs hover:text-[var(--accent)]"
+              title="18+ · Uses Durango credits with a per-turn limit"
+              aria-pressed={search === 'Uncensored'}
+              onClick={() => onSearchChange(search === 'Uncensored' ? '' : 'Uncensored')}>
+              Uncensored
+            </button>
+          )}
         </div>
         {hint && (
           <div className="model-picker-hint" role="note">
