@@ -2656,13 +2656,6 @@ export const ChatTranscript = React.memo(function ChatTranscript({
               );
             })}
 
-            {onSelectAnotherModel && !isSending && !shell?.remote && !shell?.subagent &&
-              !thread.queuedMessages?.length && messages.at(-1)?.role === 'agent' && (
-                <button type="button" className="queued-message-action" onClick={handleSelectAnotherModel}>
-                  Continue with another model
-                </button>
-              )}
-
             {isSending &&
               !awaitingRemoteCopy &&
               messages.at(-1)?.role !== 'agent' &&
