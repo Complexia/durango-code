@@ -250,6 +250,7 @@ const orionApi: OrionBridgeApi = {
   getCodexQuestions: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.agent.getCodexQuestions, threadId),
   answerCodexQuestions: (runId, requestId, answers, text) =>
     ipcRenderer.invoke(IPC_CHANNELS.agent.answerCodexQuestions, runId, requestId, answers, text),
+  dismissQuestion: (runId, requestId) => ipcRenderer.invoke(IPC_CHANNELS.agent.dismissQuestion, runId, requestId),
   discardClaudeBackgroundShellTasks: (runId) =>
     ipcRenderer.invoke(IPC_CHANNELS.agent.discardClaudeBackgroundShellTasks, runId),
   stopAgentTurn: (runId, options) => ipcRenderer.invoke(IPC_CHANNELS.agent.stopTurn, runId, options),

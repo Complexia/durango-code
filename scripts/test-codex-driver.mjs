@@ -928,7 +928,17 @@ const ask = (id, threadId = 'astra-native') => astraDriver.handleMessage({
     questions: [{ id: 'choice', header: 'Design', question: 'Which design?', options: [{ label: 'A', description: 'First design' }] }],
   },
 });
+ask('dismiss-blocking');
 ask('question-1');
+astraDriver.handleMessage({ method: 'item/completed', params: { threadId: 'astra-native', item: { ...asyncItem, id: 'dismiss-live' } } });
+const beforeDismiss = astraWire.length;
+assert.equal(astraDriver.dismissUserInput('async:dismiss-live'), true);
+assert.equal(astraWire.length, beforeDismiss, 'an async dismissal must not send a steer or protocol reply');
+assert.equal(astraDriver.dismissUserInput('dismiss-blocking'), true);
+assert.deepEqual(astraWire.at(-1), { jsonrpc: '2.0', id: 'dismiss-blocking', result: { answers: {} } });
+assert.equal(astraDriver.dismissUserInput('dismiss-blocking'), false);
+assert.deepEqual(astraDriver.getUserInputs().map((entry) => entry.requestId), ['question-1']);
+assert.ok(!astraActivities.some((entry) => entry.key === 'question:dismiss-blocking'));
 assert.equal(astraDriver.getUserInputs()[0].threadId, 'orion-astra');
 assert.equal(astraDriver.answerUserInput('question-1', { choice: [] }), false);
 assert.equal(astraDriver.answerUserInput('question-1', { choice: ['B'] }), true);
@@ -976,6 +986,7 @@ assert.match(sitePrompt.detail, /example.org/);
 assert.match(sitePrompt.questions[0].question, /chrome/);
 assert.doesNotMatch(JSON.stringify(sitePrompt), /not-for-renderer/);
 assert.equal(elicitationResult('site-consent'), undefined);
+assert.equal(astraDriver.dismissUserInput('site-consent'), false, 'MCP consent uses its own cancellation decision');
 assert.equal(astraDriver.answerUserInput('site-consent', {}), false);
 assert.equal(astraDriver.answerUserInput('site-consent', approvePrompt), true);
 assert.deepEqual(elicitationResult('site-consent'), { action: 'accept', content: {}, _meta: null });
@@ -1111,15 +1122,24 @@ assert.equal(completedQuestions.list('orion-astra').length, 0, 'a finished spawn
 
 // Exercise the actual IPC routing with only a goal driver registered. The
 // ordinary-steer map intentionally has no entry for this run.
-let answerGoalQuestion;
+const questionHandlers = new Map();
 const goalDrivers = new Map();
 const questionEvents = [];
 const handlerStart = mainSource.indexOf("ipcMain.handle('agent:answerCodexQuestions'");
 const handlerEnd = mainSource.indexOf("ipcMain.handle('agent:getClaudeQuestions'", handlerStart);
-new Function('ipcMain', 'codexSteerableRunDrivers', 'codexGoalRunDrivers', 'completedCodexQuestions', 'emitAgentEvent', mainSource.slice(handlerStart, handlerEnd))(
-  { handle: (_name, handler) => { answerGoalQuestion = handler; } }, new Map(), goalDrivers,
+new Function('ipcMain', 'codexSteerableRunDrivers', 'codexGoalRunDrivers', 'antigravityRunDrivers', 'claudeSdkSessions', 'completedCodexQuestions', 'emitAgentEvent', mainSource.slice(handlerStart, handlerEnd))(
+  { handle: (name, handler) => questionHandlers.set(name, handler) }, new Map(), goalDrivers, new Map(), new Map(),
   completedQuestions, (_sender, event) => questionEvents.push(event),
 );
+const answerGoalQuestion = questionHandlers.get('agent:answerCodexQuestions');
+const dismissQuestion = questionHandlers.get('agent:dismissQuestion');
+completedQuestions.retain('astra-run', [retained[0], { ...retained[0], requestId: 'other' }]);
+assert.equal(dismissQuestion({ sender: {} }, 'wrong-run', retained[0].requestId), false);
+assert.equal(dismissQuestion({ sender: {} }, 'astra-run', retained[0].requestId), true);
+assert.deepEqual(questionEvents.pop(), { runId: 'astra-run', threadId: 'orion-astra', type: 'user-input' });
+assert.deepEqual(completedQuestions.list().map((q) => q.requestId), ['other']);
+assert.equal(dismissQuestion({ sender: {} }, 'astra-run', 'other'), true);
+assert.deepEqual(completedQuestions.list(), []);
 for (const outcome of ['accepted', 'completed-before-ack', 'completed-before-rejection', 'stopped']) {
   astraDriver = makeAstraDriver({ action: 'resume' });
   await astraDriver.start();
@@ -1137,6 +1157,8 @@ for (const outcome of ['accepted', 'completed-before-ack', 'completed-before-rej
   assert.equal(await rejected, false);
   assert.equal(astraDriver.getUserInputs().length, 1, 'rejected delivery leaves the card answerable');
   const accepted = answer();
+  const dismiss = () => dismissQuestion({ sender: {} }, 'astra-run', 'async:async-message');
+  assert.equal(dismiss(), false, 'dismiss cannot race an in-flight steer');
   assert.equal(await answer(), false, 'concurrent submissions cannot duplicate delivery');
   assert.equal(steerRequest.params.expectedTurnId, 'goal-turn');
   assert.deepEqual(steerRequest.params.input, [{ type: 'text', text: 'Which design?\nB' }]);
@@ -1144,6 +1166,7 @@ for (const outcome of ['accepted', 'completed-before-ack', 'completed-before-rej
     astraDriver.handleMessage({ method: 'turn/completed', params: { threadId: 'astra-native', turn: { id: 'goal-turn', status: 'completed' } } });
     astraDriver.handleMessage({ method: 'thread/goal/updated', params: { threadId: 'astra-native', goal: { status: 'complete' } } });
     assert.equal(completedQuestions.list('orion-astra').length, 1);
+    assert.equal(dismiss(), false, 'completion must not allow dismissing the retained copy during a steer');
     assert.equal(await answer(), false, 'completion must not unlock an in-flight answer');
   }
   if (outcome === 'stopped') {
@@ -1753,6 +1776,8 @@ await astraDriver.dispose();
         let jsonMode = false;
         let jsonBuffer = '';
         let useCodexGoal = false;
+        const persistentGrok = false;
+        const grokRunDrivers = new Map();
         let persistentAntigravity = false;
         let antigravityLease = null;
         let acpDriver = null;

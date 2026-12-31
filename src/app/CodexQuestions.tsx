@@ -70,6 +70,23 @@ export type CodexQuestionRequest = {
 
 type AsyncAnswerHandler = (request: CodexQuestionRequest, answers: Record<string, string[]>) => Promise<boolean>;
 
+export type QuestionResponse = { op: 'dismiss' } | { answers: Record<string, string[]> };
+
+export const canDismissQuestion = (request: CodexQuestionRequest) => !request.approval && !request.elicitation;
+
+export const resolveLocalQuestion = async (
+  request: CodexQuestionRequest,
+  response: QuestionResponse,
+  onAsyncAnswer?: AsyncAnswerHandler,
+) => {
+  if ('op' in response) {
+    return canDismissQuestion(request) && window.orion?.dismissQuestion?.(request.runId, request.requestId);
+  }
+  if (request.async) return onAsyncAnswer?.(request, response.answers);
+  const send = request.providerId === 'claude' ? window.orion?.answerClaudeQuestions : window.orion?.answerCodexQuestions;
+  return send?.(request.runId, request.requestId, response.answers);
+};
+
 export const questionAnswersComplete = (request: CodexQuestionRequest, answerFor: (id: string) => string[]) =>
   (request.elicitation && ['Decline', 'Cancel'].includes(answerFor('mcp_decision')[0])) ||
   request.questions.every((question) => question.required === false || answerFor(question.id).some((value) => value.trim()));
@@ -165,7 +182,8 @@ const QuestionCard = ({
   const [answers, setAnswers] = useState<Record<string, string[]>>({});
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const answerFor = (id: string) => [...(answers[id] ?? []), ...(customAnswers[id]?.trim() ? [customAnswers[id]] : [])];
-  const [sending, setSending] = useState(false);
+  const [pendingAction, setPendingAction] = useState<'answer' | 'dismiss' | null>(null);
+  const sending = pendingAction !== null;
   const [error, setError] = useState('');
   const [collapsed, setCollapsed] = useState(false);
   const questionCount = request.questions.length;
@@ -175,31 +193,30 @@ const QuestionCard = ({
   const complete = questionAnswersComplete(request, answerFor);
 
   const [approvalAnswer, setApprovalAnswer] = useState<ApprovalAnswer | null>(null);
-  const submit = async (override?: Record<string, string[]>) => {
+  const submit = async (override?: QuestionResponse) => {
     if (sending || (!override && !complete)) return;
-    setSending(true);
+    const dismissing = override && 'op' in override;
+    setPendingAction(dismissing ? 'dismiss' : 'answer');
     setError('');
     try {
-      const answers = override ?? Object.fromEntries(request.questions.map((question) => [question.id, answerFor(question.id)]));
+      const response = override ?? {
+        answers: Object.fromEntries(request.questions.map((question) => [question.id, answerFor(question.id)])),
+      };
       if (remote) {
         const result = await window.orion?.remoteAnswerQuestion?.({
           machineId: remote.machineId,
           threadId: remote.threadId,
           runId: request.runId,
           requestId: request.requestId,
-          answers,
+          ...response,
         });
         if (!result?.ok) setError(result?.error ?? `Could not reach ${remote.machineName}. Try again.`);
         refresh();
         return;
       }
-      if (request.async && !onAsyncAnswer) throw new Error('No async answer handler');
-      const send = request.providerId === 'claude' ? window.orion?.answerClaudeQuestions : window.orion?.answerCodexQuestions;
-      // The owner captures cancellation before any async submission work.
-      const accepted = request.async
-        ? await onAsyncAnswer?.(request, answers)
-        : await send?.(request.runId, request.requestId, answers);
-      if (!accepted) setError(request.elicitation ? 'Check the required fields and limits, then try again.' :
+      const accepted = await resolveLocalQuestion(request, response, onAsyncAnswer);
+      if (!accepted) setError(dismissing ? 'Could not dismiss this question. Try again.' :
+        request.elicitation ? 'Check the required fields and limits, then try again.' :
         request.async ? 'Could not send your answers. Try again.' : 'This question is no longer waiting for an answer.');
       else if (!request.async) {
         const recorded = recordBotThreadRequestResolution(useOrionStore.getState().threads, {
@@ -207,7 +224,7 @@ const QuestionCard = ({
           requestId: String(request.requestId),
           kind: 'input',
           text: pendingInputCardText(request),
-          op: 'answered',
+          op: dismissing ? 'dismiss' : 'answered',
           by: 'person',
         });
         if (recorded?.owner.mode === 'local' && recorded.owner.botId) {
@@ -224,9 +241,9 @@ const QuestionCard = ({
       }
       refresh();
     } catch {
-      setError('Could not send your answers. Try again.');
+      setError(dismissing ? 'Could not dismiss this question. Try again.' : 'Could not send your answers. Try again.');
     } finally {
-      setSending(false);
+      setPendingAction(null);
       setApprovalAnswer(null);
     }
   };
@@ -243,7 +260,7 @@ const QuestionCard = ({
         onAnswer={(answer) => {
           if (sending) return;
           setApprovalAnswer(answer);
-          void submit({ [approvalQuestion.id]: [answer] });
+          void submit({ answers: { [approvalQuestion.id]: [answer] } });
         }}
       />
     );
@@ -363,8 +380,19 @@ const QuestionCard = ({
           </div>
           <div className="codex-question-footer">
             {error && <p role="alert">{error}</p>}
+            {canDismissQuestion(request) && (
+              <button
+                type="button"
+                className="btn secondary codex-question-dismiss"
+                disabled={sending}
+                title={singleQuestion ? 'Dismiss without answering' : 'Dismiss all questions on this card without answering'}
+                onClick={() => void submit({ op: 'dismiss' })}
+              >
+                {pendingAction === 'dismiss' ? 'Dismissing…' : 'Dismiss'}
+              </button>
+            )}
             <button type="button" className="codex-question-submit" disabled={sending || !complete} onClick={() => void submit()}>
-              {sending ? 'Sending…' : request.questions.length > 1 ? 'Send answers' : 'Send answer'}
+              {pendingAction === 'answer' ? 'Sending…' : request.questions.length > 1 ? 'Send answers' : 'Send answer'}
             </button>
           </div>
         </>

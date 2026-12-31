@@ -452,6 +452,9 @@ if (role) {
       requestId: 7,
       answers: { q1: ['Yes'] },
     });
+    results.dismiss = await engine.answerRemoteQuestion({
+      machineId, threadId: 't1', runId: 'run-1', requestId: 'async:2', op: 'dismiss',
+    });
     const replyFile0 = path.join(process.env.ORION_TEST_USERDATA, 'refused.txt');
     fs.writeFileSync(replyFile0, 'refused');
     const replyFile = path.join(process.env.ORION_TEST_USERDATA, 'where-i-am-stuck.txt');
@@ -1467,7 +1470,8 @@ if (role) {
       ORION_RELAY_TEST_CODE: ready.code,
     });
     const commandSeen = host.waitFor('commandSeen');
-    const answerSeen = host.waitFor('commandSeen', 60_000, (message) => message.command.kind === 'answerQuestion');
+    const answerSeen = host.waitFor('commandSeen', 60_000, (message) => message.command.kind === 'answerQuestion' && !message.command.op);
+    const dismissSeen = host.waitFor('commandSeen', 60_000, (message) => message.command.kind === 'answerQuestion' && message.command.op === 'dismiss');
     const actionSeen = host.waitFor('commandSeen', 60_000, (message) => message.command.kind === 'userAction' && message.command.actionId === 'ua1');
     const { results } = await controller.waitFor('results', 45_000);
 
@@ -1524,6 +1528,10 @@ if (role) {
     assert.equal(results.questions.questions[0].requestId, 7);
     assert.equal(results.answer.ok, true, `answer failed: ${results.answer.error}`);
     assert.equal(results.userAction.ok, true, `user action failed: ${results.userAction.error}`);
+    assert.equal(results.dismiss.ok, true);
+    const dismissed = await dismissSeen;
+    assert.equal(dismissed.command.requestId, 'async:2');
+    assert.equal(dismissed.command.answers, undefined);
     const answered = await answerSeen;
     assert.deepEqual(
       { kind: answered.command.kind, runId: answered.command.runId, requestId: answered.command.requestId, answers: answered.command.answers },

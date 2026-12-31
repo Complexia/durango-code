@@ -1084,6 +1084,18 @@ await check('fake: interactive interaction_* question and generalized elicitatio
   });
   void agent.driver.start();
   await tick(20);
+  agent.ask('dismiss-choice', 'session/request_permission', {
+    toolCall: { toolCallId: 'interaction_discard', title: 'Pick one' },
+    options: [{ optionId: 'opt_a', name: 'Option A', kind: 'allow_once' }],
+  });
+  agent.ask('dismiss-form', 'elicitation/create', {
+    mode: 'form', message: 'Details',
+    requestedSchema: { type: 'object', properties: { note: { type: 'string' } } },
+  });
+  assert.equal(agent.driver.dismissUserInput('dismiss-choice'), true);
+  assert.equal(agent.driver.dismissUserInput('dismiss-form'), true);
+  assert.deepEqual(agent.answers.find((a) => a.id === 'dismiss-choice')?.result, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(agent.answers.find((a) => a.id === 'dismiss-form')?.result, { action: 'cancel' });
   agent.ask('iq1', 'session/request_permission', {
     toolCall: { toolCallId: 'interaction_1', title: 'Pick one' },
     options: [
@@ -1133,7 +1145,10 @@ await check('fake: native auto mode and interactive approval card with agy.secur
     onUserInput: (driver) => {
       for (const req of driver.getUserInputs()) {
         capturedApprovals.push(req);
-        if (req.requestId === 'ap1') driver.answerUserInput('ap1', { permission: ['Allow for this thread'] });
+        if (req.requestId === 'ap1') {
+          assert.equal(driver.dismissUserInput('ap1'), false);
+          driver.answerUserInput('ap1', { permission: ['Allow for this thread'] });
+        }
         if (req.requestId === 'ap2') driver.answerUserInput('ap2', { permission: ['Deny'] });
       }
     },

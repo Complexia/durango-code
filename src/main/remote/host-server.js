@@ -2039,8 +2039,9 @@ const handleHostRequest = async (session, message) => {
       }
       case 'answerQuestion': {
         // Answered here exactly as this machine's own question card would.
+        const dismissing = message?.op === 'dismiss';
         const answers = message?.answers;
-        if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+        if (!dismissing && (!answers || typeof answers !== 'object' || Array.isArray(answers))) {
           respond({ ok: false, error: 'Invalid answers.' });
           return;
         }
@@ -2051,14 +2052,16 @@ const handleHostRequest = async (session, message) => {
             runId: String(message?.runId ?? ''),
             requestId:
               typeof message?.requestId === 'number' ? message.requestId : String(message?.requestId ?? ''),
-            answers: Object.fromEntries(
-              Object.entries(answers)
-                .slice(0, 50)
-                .map(([key, values]) => [
-                  String(key).slice(0, 200),
-                  (Array.isArray(values) ? values : []).slice(0, 50).map((value) => String(value).slice(0, 20_000)),
-                ])
-            ),
+            ...(dismissing ? { op: 'dismiss' } : {
+              answers: Object.fromEntries(
+                Object.entries(answers)
+                  .slice(0, 50)
+                  .map(([key, values]) => [
+                    String(key).slice(0, 200),
+                    (Array.isArray(values) ? values : []).slice(0, 50).map((value) => String(value).slice(0, 20_000)),
+                  ])
+              ),
+            }),
             source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
           },
           Number.isFinite(remoteState.deps?.requestTimeoutMs)

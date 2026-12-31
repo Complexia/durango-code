@@ -1133,18 +1133,22 @@
   padding: 10px 14px 12px;
 }
 .codex-question-footer p { margin: 0 auto 0 0; font-size: 12px; color: var(--danger); }
+.codex-question-dismiss,
 .codex-question-submit {
   height: 30px;
   padding: 0 14px;
-  border: none;
   border-radius: var(--radius-md);
-  background: var(--accent);
-  color: var(--on-accent);
   font-size: 12.5px;
   font-weight: 500;
   transition: filter var(--transition-fast), opacity var(--transition-fast);
 }
+.codex-question-submit {
+  border: none;
+  background: var(--accent);
+  color: var(--on-accent);
+}
 .codex-question-submit:hover:not(:disabled) { filter: brightness(1.1); }
+.codex-question-dismiss:disabled,
 .codex-question-submit:disabled { opacity: .45; cursor: not-allowed; }
 
 .agent-request-detail { margin: 0 0 12px; padding: 8px 10px; border-radius: var(--radius-md); background: var(--bg-surface); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; font-size: 12px; }

@@ -2731,6 +2731,21 @@ export function registerAgentTurnIpc({
     return driver?.answerUserInput?.(requestId, answers) ?? false;
   });
 
+  ipcMain.handle('agent:dismissQuestion', (event, runId, requestId) => {
+    const retained = completedCodexQuestions.dismiss(runId, requestId);
+    if (retained) {
+      emitAgentEvent(event.sender, { runId, threadId: retained.threadId, type: 'user-input' });
+      return true;
+    }
+    const driver =
+      codexSteerableRunDrivers.get(runId) ?? codexGoalRunDrivers.get(runId) ?? antigravityRunDrivers.get(runId);
+    if (driver) return driver.dismissUserInput?.(requestId) ?? false;
+    for (const session of claudeSdkSessions.values()) {
+      if (session.userInputs?.dismiss(runId, requestId)) return true;
+    }
+    return false;
+  });
+
   ipcMain.handle('agent:getClaudeQuestions', (_event, threadId) => listClaudeQuestions(threadId));
   ipcMain.handle('agent:answerClaudeQuestions', (_event, runId, requestId, answers) => {
     for (const session of claudeSdkSessions.values()) {

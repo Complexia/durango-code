@@ -171,6 +171,12 @@ export const createClaudeInputRequests = (session) => {
   };
   return {
     list: () => [...pending.values()].map(({ view }) => view),
+    dismiss(runId, requestId) {
+      const entry = pending.get(requestId);
+      if (!entry || entry.view.runId !== runId || entry.view.approval || session.disposed || session.ended) return false;
+      entry.abort();
+      return true;
+    },
     answer(runId, requestId, answers) {
       const entry = pending.get(requestId);
       if (!entry || entry.view.runId !== runId || session.disposed || session.ended) return false;

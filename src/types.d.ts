@@ -1341,7 +1341,7 @@ export type RemoteCommandRequest = {
     sidebarState?: import('./store').ThreadSidebarState;
     /** renameThread: new title for the thread. */
     title?: string;
-    /** answerQuestion: which question, and the answers per question id. */
+    /** answerQuestion: which question, and the answers per question id or op 'dismiss'. */
     runId?: string;
     requestId?: string | number;
     answers?: Record<string, string[]>;
@@ -3318,6 +3318,7 @@ type OrionCodexBrowserIntegrationStatus = {
         options?: { clientUserMessageId?: string; rawText?: string; sameTurnOnly?: boolean; humanOrigin?: boolean }
       ) => Promise<boolean | { ok: false; validationError: true; error: string } | { ok: false; deliveryUnconfirmed: true }>;
       getClaudeQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
+      dismissQuestion: (runId: string, requestId: string | number) => Promise<boolean>;
       answerClaudeQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;
       getCodexQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
       answerCodexQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>, text?: string) => Promise<boolean | 'delivered' | 'unconfirmed'>;
@@ -4093,8 +4094,7 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
         runId: string;
         requestId: string | number;
-        answers: Record<string, string[]>;
-      }) => Promise<{ ok: boolean; error?: string }>;
+      } & import('./app/CodexQuestions').QuestionResponse) => Promise<{ ok: boolean; error?: string }>;
       /** Done / Reply / Dismiss / Watch on an action a paired machine's thread asked for. */
       remoteUserAction: (input: {
         machineId: string;

@@ -9,7 +9,7 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { CodexQuestions, asyncAnswerText, questionAnswersComplete, type CodexQuestionRequest } from './app/CodexQuestions';
+import { CodexQuestions, asyncAnswerText, canDismissQuestion, questionAnswersComplete, resolveLocalQuestion, type CodexQuestionRequest } from './app/CodexQuestions';
 import type { ExplainApproval } from './app/ApprovalCard';
 import { localCodexSessionId } from './shared/codex-thread.js';
 import { isRestartInterruptedMessage, restartResumePromptForMessage } from './restart-recovery.js';
@@ -11122,24 +11122,22 @@ const App: React.FC = () => {
         ) as CodexQuestionRequest | undefined;
         if (!request) return { ok: false, error: 'This question is no longer waiting for an answer.' };
         const answers = command.answers ?? {};
-        if (!questionAnswersComplete(request, (id) => answers[id] ?? [])) {
+        const dismissing = command.op === 'dismiss';
+        if (dismissing && !canDismissQuestion(request)) return { ok: false, error: 'This request cannot be dismissed.' };
+        if (!dismissing && !questionAnswersComplete(request, (id) => answers[id] ?? [])) {
           return { ok: false, error: 'Complete all required fields.' };
         }
         if (!(await claimRemoteSideEffect(canPrepare, claimStart))) {
           return { ok: false, error: 'The answer expired or was cancelled.' };
         }
-        const accepted = request.async
-          ? await answerAsyncQuestion(request, answers)
-          : request.providerId === 'claude'
-            ? await window.orion?.answerClaudeQuestions?.(request.runId, request.requestId, answers)
-            : await window.orion?.answerCodexQuestions?.(request.runId, request.requestId, answers);
+        const accepted = await resolveLocalQuestion(request, dismissing ? { op: 'dismiss' } : { answers }, answerAsyncQuestion);
         if (accepted && !request.async) {
           recordBotRequestResolution(state.threads, {
             threadId: request.threadId,
             requestId: String(request.requestId),
             kind: 'input',
             text: pendingInputCardText(request),
-            op: 'answered',
+            op: dismissing ? 'dismiss' : 'answered',
             by: 'person',
           });
         }

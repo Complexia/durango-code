@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { asyncAnswerText, questionAnswersComplete, type CodexQuestionRequest } from '../src/app/CodexQuestions';
+import { asyncAnswerText, questionAnswersComplete, resolveLocalQuestion, type CodexQuestionRequest } from '../src/app/CodexQuestions';
 import { createThreadSteeringCoordinator } from '../src/app/thread-steering.js';
 import {
   createAnswerAsyncQuestion,
@@ -27,6 +27,24 @@ for (const decision of ['Decline', 'Cancel', 'Approve']) {
 }
 assert.equal(questionAnswersComplete(mcpRequest, (id) => id === 'mcp_decision' ? ['Approve'] : id === 'field0' ? ['once'] : []), true);
 assert.equal(questionAnswersComplete({ ...mcpRequest, elicitation: false }, (id) => id === 'mcp_decision' ? ['Decline'] : []), false);
+
+// A dismissal identifies just the card. Never steer the agent, send a draft,
+// or resolve a consent prompt through the ordinary question action.
+{
+  const calls: unknown[][] = [];
+  const bridge = { dismissQuestion: async (...args: unknown[]) => { calls.push(args); return true; } };
+  Object.assign(globalThis, { window: { orion: bridge } });
+  try {
+    const dismiss = (card: CodexQuestionRequest) =>
+      resolveLocalQuestion(card, { op: 'dismiss' }, () => assert.fail('dismissal steered the agent'));
+    assert.equal(await dismiss(request('Which layout?')), true);
+    assert.equal(await dismiss(mcpRequest), false);
+    assert.equal(await dismiss({ ...request('Run?'), async: false, approval: { toolName: 'Bash', title: 'Run?' } }), false);
+    assert.deepEqual(calls, [['run', 'Which layout?']]);
+  } finally {
+    Reflect.deleteProperty(globalThis, 'window');
+  }
+}
 
 // Identical answers to separate outstanding cards must stay distinguishable.
 assert.equal(asyncAnswerText(request('Update the dependency?'), { 0: ['Yes'] }), 'Update the dependency?\nYes');

@@ -208,6 +208,7 @@ export const IPC_CHANNELS = {
     answerClaudeQuestions: 'agent:answerClaudeQuestions',
     getCodexQuestions: 'agent:getCodexQuestions',
     answerCodexQuestions: 'agent:answerCodexQuestions',
+    dismissQuestion: 'agent:dismissQuestion',
     discardClaudeBackgroundShellTasks: 'agent:discardClaudeBackgroundShellTasks',
     stopTurn: 'agent:stopTurn',
     codexGoal: 'agent:codexGoal',

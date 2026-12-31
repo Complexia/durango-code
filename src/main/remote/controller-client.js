@@ -2162,11 +2162,15 @@ export const listRemoteQuestions = async ({ machineId, threadId } = {}) => {
 };
 
 /** Answer one of them there. */
-export const answerRemoteQuestion = async ({ machineId, threadId, runId, requestId, answers } = {}) => {
+export const answerRemoteQuestion = async ({ machineId, threadId, runId, requestId, answers, op } = {}) => {
   try {
     const response = await clientRequest(
       String(machineId ?? ''),
-      { t: 'answerQuestion', threadId: String(threadId ?? ''), runId: String(runId ?? ''), requestId, answers },
+      {
+        t: 'answerQuestion', threadId: String(threadId ?? ''), runId: String(runId ?? ''), requestId,
+        // Omit answers so older hosts reject a dismissal instead of submitting an empty form.
+        ...(op === 'dismiss' ? { op } : { answers }),
+      },
       (Number.isFinite(remoteState.deps?.requestTimeoutMs)
         ? Math.max(1, remoteState.deps.requestTimeoutMs)
         : REQUEST_TIMEOUT_MS) +

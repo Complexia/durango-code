@@ -590,6 +590,17 @@ export const createCodexAppServerDriver = ({
     ...(async ? { async: true } : {}),
   }));
 
+  const dismissUserInput = (id) => {
+    const pending = pendingUserInputs.get(id);
+    if (ended || !pending || pending.sending || pending.approval || pending.elicitation) return false;
+    // Blocking requests need a protocol cancellation. Async cards have no
+    // waiting RPC and must disappear without steering the turn.
+    if (!pending.async && !write({ jsonrpc: '2.0', id, result: { answers: {} } })) return false;
+    pendingUserInputs.delete(id);
+    callbacks.onUserInput?.();
+    return true;
+  };
+
   const answerUserInput = (id, answers) => {
     const pending = pendingUserInputs.get(id);
     if (ended || !pending || pending.sending) return false;
@@ -2022,7 +2033,7 @@ export const createCodexAppServerDriver = ({
     return { ok: true };
   };
 
-  return { start, pendingDelivery: () => pendingDelivery, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, steer, stopGoalRun, dispose, getUserInputs, answerUserInput, answerAsyncUserInput };
+  return { start, pendingDelivery: () => pendingDelivery, handleMessage, threadCommand, changeStepSettings, ownsBrowserTurn, steer, stopGoalRun, dispose, getUserInputs, dismissUserInput, answerUserInput, answerAsyncUserInput };
 };
 
 // Non-goal Codex app-server turns addressable by the renderer run id.

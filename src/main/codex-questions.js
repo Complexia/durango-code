@@ -26,6 +26,18 @@ export const createCompletedCodexQuestions = () => {
       retainedAt.delete(oldest);
     }
   };
+  const take = (runId, requestId, accept) => {
+    const requests = runs.get(runId);
+    const request = requests?.find((entry) => entry.requestId === requestId);
+    if (!request || !accept(request)) return null;
+    const remaining = requests.filter((entry) => entry !== request);
+    if (remaining.length) runs.set(runId, remaining);
+    else {
+      runs.delete(runId);
+      retainedAt.delete(runId);
+    }
+    return request;
+  };
   return {
     retain(runId, requests) {
       const pending = requests.filter((request) => request.async);
@@ -40,17 +52,13 @@ export const createCompletedCodexQuestions = () => {
       prune();
       return [...runs.values()].flat().filter((request) => threadId === undefined || request.threadId === threadId);
     },
+    dismiss(runId, requestId) {
+      // Completion can retain a copy while a steer is awaiting its receipt.
+      if (sending.has(JSON.stringify([runId, requestId]))) return null;
+      return take(runId, requestId, () => true);
+    },
     answer(runId, requestId, answers) {
-      const requests = runs.get(runId);
-      const request = requests?.find((entry) => entry.requestId === requestId);
-      if (!request || !validQuestionAnswers(request.questions, answers)) return null;
-      const remaining = requests.filter((entry) => entry !== request);
-      if (remaining.length) runs.set(runId, remaining);
-      else {
-        runs.delete(runId);
-        retainedAt.delete(runId);
-      }
-      return request;
+      return take(runId, requestId, (request) => validQuestionAnswers(request.questions, answers));
     },
     async deliver(runId, requestId, answers, text, driver) {
       const key = JSON.stringify([runId, requestId]);

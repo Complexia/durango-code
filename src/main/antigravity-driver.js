@@ -553,7 +553,10 @@ export const createAntigravityAcpDriver = ({
   const write = (message) => {
     try {
       child.stdin.write(`${JSON.stringify(message)}\n`);
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const request = (method, params, { timeoutMs = 0 } = {}) =>
@@ -1260,6 +1263,27 @@ export const createAntigravityAcpDriver = ({
     });
   };
 
+  const resumeAfterInput = () => {
+    lastUpdateAt = Date.now();
+    callbacks.onUserInput?.();
+    if (turnActive && !settling && !ended) {
+      armInactivityTimer();
+      armStaleCommandTimer();
+    }
+  };
+
+  const cancellationResult = (pending) =>
+    pending.kind === 'elicitation' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } };
+
+  const dismissUserInput = (id) => {
+    const pending = pendingUserInputs.get(id);
+    if (!pending || ended || pending.approval) return false;
+    if (!write({ jsonrpc: '2.0', id, result: cancellationResult(pending) })) return false;
+    pendingUserInputs.delete(id);
+    resumeAfterInput();
+    return true;
+  };
+
   // `answers`: per question id, the picked labels and/or typed text.
   const answerUserInput = (requestId, answers) => {
     const pending = pendingUserInputs.get(requestId);
@@ -1282,12 +1306,7 @@ export const createAntigravityAcpDriver = ({
       });
       pendingUserInputs.delete(requestId);
       recordAnsweredQuestion(requestId, pending.questions, { [pending.questionId]: [option.label] }, pending.questionId);
-      lastUpdateAt = Date.now();
-      callbacks.onUserInput?.();
-      if (turnActive && !settling && !ended) {
-        armInactivityTimer();
-        armStaleCommandTimer();
-      }
+      resumeAfterInput();
       return true;
     }
 
@@ -1325,12 +1344,7 @@ export const createAntigravityAcpDriver = ({
         syncRunningToolTracking(pending.toolState);
         emitToolActivity(pending.toolState, true);
       }
-      lastUpdateAt = Date.now();
-      callbacks.onUserInput?.();
-      if (turnActive && !settling && !ended) {
-        armInactivityTimer();
-        armStaleCommandTimer();
-      }
+      resumeAfterInput();
       return true;
     }
 
@@ -1414,23 +1428,14 @@ export const createAntigravityAcpDriver = ({
     pendingUserInputs.delete(requestId);
     recordAnsweredQuestion(requestId, pending.questions, displayAnswers);
     // The turn continues inside the same prompt.
-    lastUpdateAt = Date.now();
-    callbacks.onUserInput?.();
-    if (turnActive && !settling && !ended) {
-      armInactivityTimer();
-      armStaleCommandTimer();
-    }
+    resumeAfterInput();
     return true;
   };
 
   const cancelUserInputs = () => {
     if (!pendingUserInputs.size) return;
     for (const [id, pending] of pendingUserInputs.entries()) {
-      if (pending.kind === 'elicitation') {
-        write({ jsonrpc: '2.0', id, result: { action: 'cancel' } });
-      } else {
-        write({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'cancelled' } } });
-      }
+      write({ jsonrpc: '2.0', id, result: cancellationResult(pending) });
     }
     pendingUserInputs.clear();
     callbacks.onUserInput?.();
@@ -3069,5 +3074,5 @@ export const createAntigravityAcpDriver = ({
     }
   };
 
-  return { start, handleMessage, steer, cancel, closeSession, getUserInputs, answerUserInput, dispose };
+  return { start, handleMessage, steer, cancel, closeSession, getUserInputs, dismissUserInput, answerUserInput, dispose };
 };

@@ -187,6 +187,13 @@ try {
   assert.deepEqual(requests.list(), []);
   const permission = requests.canUseTool('Bash', { command: 'echo test' }, { title: 'Run this command?' });
   const approval = requests.list()[0];
+  const dismissed = requests.canUseTool('AskUserQuestion', input);
+  const dismissId = requests.list()[1].requestId;
+  assert.equal(requests.dismiss('run', approval.requestId), false);
+  assert.equal(requests.dismiss('other-run', dismissId), false);
+  assert.equal(requests.dismiss('run', dismissId), true);
+  assert.equal((await dismissed).behavior, 'deny');
+  assert.deepEqual(requests.list(), [approval]);
   assert.match(approval.detail, /echo test/);
   assert.equal(approval.questions[0].allowCustom, false);
   assert.equal(requests.answer('run', approval.requestId, { permission: ['invented approval'] }), false);
