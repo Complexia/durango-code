@@ -65,45 +65,70 @@ durango-code pr reopen <number> --json
 `pr update-branch` may intentionally leave a conflicted merge in progress.
 Resolve and test the merge. Commit and use `pr push` only when authorized, then recheck mergeability.
 
+## Durango Source branches
+
+```sh
+durango-code branch capabilities --json
+durango-code branch list --json
+durango-code branch create <name> [--from <source>] --json
+durango-code branch compare <source> [--into <target>] --json
+durango-code branch sync <target> [--from <source>] [--check] --json
+durango-code branch merge <source> [--into <target>] [--check] --json
+durango-code branch check <change-id> [--prepare <command>] --json
+```
+
+`capabilities` is an offline CLI probe. A supporting CLI returns
+`{"ok":true,"targetBranch":true,"branchIntegrations":true,"workspaceTargetBase":true}`. Use `branch list`
+to verify server support. Omitted source or destination options use the
+repository default. Sync and merge open reviewable changes with pinned tips.
+Both accept `--title`, `--description` or `--description-file`, and
+`--public-description`. They never auto-land. If the destination moves,
+open a new proposal. Only run `branch check` or `--check` for trusted
+code. They run the default branch's affected fast commands in a disposable
+checkout, with optional `--prepare` for dependency setup. `branch check`
+also accepts an ordinary open Source change, including browser edits.
+
 ## Parallel workspaces, changes, and landing (Durango Source)
 
 ```sh
-durango-code ws new <name> [--target <target>…] [--from <rev>] [--repo <dir>] [--copy-env | --no-copy-env] --json   # starts from main on Source and copies ignored local env files by default
+durango-code ws new <name> [--target <target>…] [--from <rev> | --target-branch <name> [--base <full-oid>]] [--branch [local-name]] [--repo <dir>] [--copy-env | --no-copy-env] --json   # starts on the default branch and copies local env files by default
 durango-code ws new <name> --change <changeId> --json   # pick up an open change
 durango-code ws list --json
 durango-code ws path <name>
 durango-code ws deps --target <target>
 durango-code ws check [name] [--verify | --full] [--target <target>…]
-durango-code ws sync [name]
+durango-code ws sync [name] [--target-branch <expected>]
 durango-code ws serve <name>
 durango-code ws stop <name>
 durango-code ws run <name> -- <command…>
 durango-code ws rm <name> [--force] --json
-durango-code change create --title <title> --description-file <path|-> [--public-description <text>] [--base <rev>] --json
+durango-code change create [--target-branch <name>] --title <title> --description-file <path|-> [--public-description <text>] [--base <rev>] --json
 durango-code change create --title <title> --description <text> --json   # a one-line description instead of a file
 durango-code change create --snapshot --json
-durango-code change amend [changeId] [--title <title>] [--description-file <path|->] [--public-description <text>] --json   # .publicDescriptionReminder: new edits touch a public prefix, public description left as is
+durango-code change amend [changeId] [--base <rev>] [--title <title>] [--description-file <path|->] [--public-description <text>] --json   # .publicDescriptionReminder: new edits touch a public prefix, public description left as is
 durango-code change show [changeId] --json        # merged: .releases[] says whether it is live, since when and with which changes
 durango-code change attach <image…> --json        # screenshots for the description: .attachments[].markdown
-durango-code change list --status open|queued|landed|abandoned [--kind change|snapshot] [--limit 50] --json
+durango-code change list [--branch <name>] --status open|queued|landed|abandoned [--kind change|snapshot] [--limit 50] --json
+durango-code change undo <changeId> --json         # trusted checkout, checks and auto-lands when eligible
+durango-code change undo <openRevertId> --oid <full-oid> --json  # resume an unmodified undo
 durango-code change revert <changeId> --json       # opens a revert change
 durango-code change log [changeId] --json          # .revisions[]: rev, op, oid, baseOid, actor, checks, title
 durango-code change diff [changeId] [--from N] [--to M] --json   # interdiff: .files, .diff, .baseChanged
 durango-code change restore [changeId] --rev N --json            # rev N's content again, as a new revision
 durango-code log [--branch <b>] [-n 20] --json     # landed commits: .commits[].seq (r<seq>), oid, changeId, title
-durango-code show <r123|oid|chg_…> --json          # .commit, .change, .deploys[].live, .files, .diff
+durango-code show <r123|oid|chg_…> [--branch <b>] --json          # .commit, .change, .deploys[].live, .files, .diff
 durango-code history <path> [--branch <b>] [-n 30] --json       # .entries[], .backfilling
-durango-code blame <path> [--rev <branch|oid|r123>] --json      # .ranges[]: start, count, seq, changeId
-durango-code revert <r123|oid|chg_…> --json        # change revert, by commit
+durango-code blame <path> [--branch <b>] [--rev <branch|oid|r123>] --json      # .ranges[]: start, count, seq, changeId
+durango-code revert <r123|oid|chg_…> [--branch <b>] --json        # change revert, by commit
 durango-code commit -m "<subject>" [-m "<body>"] [--amend] --json   # local commit + private draft change (stacks)
 durango-code sl [--all] --json                     # .main, .base, .commits[] (bottom up): changeId, kind, status, rev, inSync
 durango-code change create --stack [--description-file <path|->] [--title <t>] --json   # .changes[] bottom up
-durango-code change approve [changeId] --json      # alias: durango-code approve <changeId>
+durango-code change approve [changeId] [--oid <full-commit-oid>] --json      # alias: durango-code approve <changeId>
 durango-code change unqueue <changeId> --json      # alias: durango-code land --cancel <changeId>
 durango-code change abandon [changeId] --json
-durango-code land [changeIds…] [--no-wait] [--title <title>] --json
+durango-code land [changeIds…] [--base <rev>] [--no-wait] [--title <title>] --json
 durango-code land --cancel <changeId> --json
-durango-code train status --json
+durango-code train status [--branch <name>] --json
 durango-code train --once [--dry-run] --json
 durango-code train [--interval 30]
 durango-code run [--environment development] [--allow-production] -- <command…>
@@ -116,10 +141,21 @@ durango-code projection sync [<prefix>|--all] --json
 
 See `durango-workspaces` for setup, approval and landing rules. A change
 uses the working tree relative to its base commit. Check the change status
-after creation because eligible changes can auto-land.
+after creation because eligible changes can auto-land. The workspace remembers
+its Source target for future changes, stack drafts, sync and branch history.
+In a workspace, passing a newer `--base` to `change create`, `change amend`
+or `land` merges local edits onto that commit before checks run. Resolve any
+conflicts (exit 3) and retry. Use `ws sync` to update to the latest branch tip.
+Each branch has its own `r<seq>` numbers. A non-default branch always merges on
+the server and never triggers production deploys or app publishing.
 
 - `deploys --changes` shows what is ahead of production.
 - `deploys --watch` follows deployments and reports each target's live commit.
+- `deploys skip <target…>` stops counting verified changes that ship nothing as
+  ahead of a manual-gated target, without deploying. Read `deploys diff <target>`
+  first and skip only comment, doc or test changes. The next promote still
+  carries them. A new deploy, hotfix or rollback cancels the skip; `--undo`
+  removes it.
 - `deploys retry [target…]` retries failed targets. Omitting targets selects
   all failed deployments, so name the intended ones.
 
