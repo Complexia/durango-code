@@ -818,7 +818,10 @@ assert.deepEqual(
   const cachedCodex = { id: 'codex:gpt-cached', providerId: 'codex', providerLabel: 'Codex', label: 'Cached', slug: 'gpt-cached', command: 'rm' };
   await writeFile(cacheFile, JSON.stringify({
     version: 1, savedAt: Date.now(), providerSavedAt: { codex: Date.now() - 600_000 },
-    providers: { codex: [cachedCodex], bogus: [cachedCodex] },
+    providers: {
+      codex: [cachedCodex], bogus: [cachedCodex],
+      fx: [{ id: 'fx:stale', providerId: 'fx', label: 'Stale', slug: 'stale' }],
+    },
   }));
 
   let discoveries = 0;
@@ -845,6 +848,10 @@ assert.deepEqual(
   });
 
   const fromDisk = await getAgentModels();
+  const fxIds = fromDisk.filter(m => m.providerId === 'fx').map(m => m.id);
+  assert.equal(fxIds[0], 'fx:openai/gpt-6.3-astra');
+  assert.equal(fxIds.filter(id => id.startsWith('fx:venice/text/')).length, 2);
+  assert.ok(!fxIds.includes('fx:stale'), 'old fx ordering must not replace the updated fallback');
   assert.deepEqual(
     fromDisk.filter((model) => model.providerId === 'codex').map(({ id, command }) => ({ id, command })),
     [{ id: 'codex:gpt-cached', command: 'codex' }],

@@ -1,10 +1,7 @@
+import { codingModels } from '../shared/fx-catalog.js';
+
 // Only the desktop holds the session credential that can authorize a turn.
 // A model alias binds every fx request in the turn to the same budget.
-export const codingModels = [
-  { id: 'venice/text/deepseek-v4-1-flash-1214-unrestricted', label: 'DeepSeek V4.1 Flash · Uncensored' },
-  { id: 'venice/text/obliteratus-kimi-k3-1-pro', label: 'Kimi K3.1 Pro · Uncensored' },
-];
-
 export async function authorizeCodingTurn(slug, credentials, { session, confirm, topUp }) {
   const model = codingModels.find(item => item.id === slug);
   if (!model || !credentials?.keyId) throw Error('Sign in to Durango Code to use Uncensored.');

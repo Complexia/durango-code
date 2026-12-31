@@ -13,6 +13,7 @@ import {
 import { createPortal } from 'react-dom';
 import { Check, Download, Info, Loader2, Play, Search } from 'lucide-react';
 import {
+  pickerProvider,
   resolveModelDescription,
   type AgentModel,
   type AgentProvider,
@@ -322,6 +323,7 @@ export const ModelPickerRow = ({
   onHighlight,
   onTooltipAction,
 }: ModelPickerRowProps) => {
+  const providerLabel = model.providerId === 'fx' ? 'Durango · fx' : model.providerLabel;
   const displayShortcut = shortcutLabel ?? formatPlatformShortcutBadge(model.shortcut);
   return (
     <div
@@ -336,7 +338,7 @@ export const ModelPickerRow = ({
         disabled={disabled}
         title={installable ? 'Install fx and use this model' : model.unavailableReason ?? model.slug}
       >
-        <ProviderIcon size={18} />
+        <ProviderIcon size={model.providerId === 'fx' ? 21 : 18} />
         <span className="model-row-text">
           <span className="model-row-label">
             <span className="min-w-0 truncate">{model.label}</span>
@@ -352,11 +354,7 @@ export const ModelPickerRow = ({
             {marked && <MarkDot title={markTitle} />}
           </span>
           <span className="model-row-provider">
-            {showProviderBadge ? (
-              <span className="model-provider-badge">{model.providerLabel}</span>
-            ) : (
-              model.providerLabel
-            )}
+            {showProviderBadge ? <span className="model-provider-badge">{providerLabel}</span> : providerLabel}
           </span>
         </span>
         {displayShortcut && <span className="model-shortcut">{displayShortcut}</span>}
@@ -407,7 +405,7 @@ export const ModelPickerRow = ({
  * never disturbs the other.
  */
 export const ModelPickerPopover = ({
-  providers,
+  providers: availableProviders,
   models,
   activeProviderId,
   onActiveProviderChange,
@@ -426,6 +424,9 @@ export const ModelPickerPopover = ({
   hint,
   durangoCreditsHint,
 }: ModelPickerPopoverProps) => {
+  const providers = useMemo(() => availableProviders.map(pickerProvider), [availableProviders]);
+  const uncensoredCount = useMemo(() => models.filter(model => model.id.startsWith('fx:venice/text/')).length, [models]);
+  const uncensoredActive = search.trim().toLowerCase() === 'uncensored';
   const { models: visibleModels, crossProvider } = useMemo(
     () => filterAndOrderPickerModels(models, providers, activeProviderId, search),
     [activeProviderId, models, providers, search]
@@ -437,7 +438,7 @@ export const ModelPickerPopover = ({
   const fxMissing =
     models.some((model) => model.providerId === 'fx') &&
     models.every((model) => model.providerId !== 'fx' || model.available === false);
-  const showFxMissingBanner = fxMissing && !crossProvider && activeProviderId === 'fx';
+  const showFxMissingBanner = fxMissing && (!crossProvider || uncensoredActive) && activeProviderId === 'fx';
   const showDurangoCreditsHint =
     Boolean(durangoCreditsHint) && !crossProvider && activeProviderId === 'fx';
   const isModelInstallable = useCallback(
@@ -708,15 +709,11 @@ export const ModelPickerPopover = ({
   useEffect(() => {
     const list = listRef.current;
     const row = selectedRowRef.current;
-    if (!list || !row) return;
-    const rowTop = row.offsetTop;
-    const rowBottom = rowTop + row.offsetHeight;
-    if (rowTop < list.scrollTop) list.scrollTop = rowTop;
-    else if (rowBottom > list.scrollTop + list.clientHeight) {
-      list.scrollTop = rowBottom - list.clientHeight;
-    }
+    if (!list) return;
+    if (row) scrollRowIntoListView(row);
+    else list.scrollTop = 0;
     // Only on mount / tab change: scrolling on every keystroke fights the user.
-  }, [activeProviderId]);
+  }, [activeProviderId, scrollRowIntoListView]);
 
   // A popover that unfolds downward hangs off a scrolling pane (Settings), so
   // it can run past the window. Flip it above the trigger when the room is
@@ -903,10 +900,13 @@ export const ModelPickerPopover = ({
               aria-selected={active}
               aria-label={provider.label}
               className={`provider-rail-button relative ${active ? 'active' : ''}`}
-              onClick={() => onActiveProviderChange(provider.id)}
+              onClick={() => {
+                if (uncensoredActive) onSearchChange('');
+                onActiveProviderChange(provider.id);
+              }}
               title={provider.label}
             >
-              <Icon size={19} aria-hidden="true" />
+              <Icon size={provider.id === 'fx' ? 24 : 19} aria-hidden="true" />
               {markedProviderIds?.has(provider.id) && (
                 <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" title={markTitle} />
               )}
@@ -925,12 +925,18 @@ export const ModelPickerPopover = ({
             placeholder={searchPlaceholder}
             aria-label={searchPlaceholder}
           />
-          {models.some(model => model.id.startsWith('fx:venice/text/')) && (
-            <button type="button" className="shrink-0 rounded-md border border-current px-2 py-1 text-xs hover:text-[var(--accent)]"
+          {uncensoredCount > 0 && (
+            <button
+              type="button"
+              className="model-uncensored-filter"
               title="18+ · Uses Durango credits with a per-turn limit"
-              aria-pressed={search === 'Uncensored'}
-              onClick={() => onSearchChange(search === 'Uncensored' ? '' : 'Uncensored')}>
-              Uncensored
+              aria-pressed={uncensoredActive}
+              onClick={() => {
+                if (!uncensoredActive) onActiveProviderChange('fx');
+                onSearchChange(uncensoredActive ? '' : 'Uncensored');
+              }}
+            >
+              Uncensored <span>{uncensoredCount}</span>
             </button>
           )}
         </div>
@@ -984,7 +990,10 @@ export const ModelPickerPopover = ({
             return (
               <div key={model.id}>
                 {showGroupHeader && (
-                  <div className="model-provider-group-header">{model.providerLabel}</div>
+                  <div className="model-provider-group-header">
+                    {model.providerId !== 'fx' ? model.providerLabel
+                      : uncensoredActive ? '18+ · Durango credits · Per-turn spending limit' : 'Durango · fx'}
+                  </div>
                 )}
                 <ModelPickerRow
                   model={model}

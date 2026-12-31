@@ -900,6 +900,7 @@ const writeFxGatewayApiKey = async (key) => {
   }
 };
 configureFxProvider({
+  webOrigin: () => getDurangoWebUrl().origin,
   coding: {
     session: () => readAccountSession(),
     confirm: (options) => dialog.showMessageBox(options),

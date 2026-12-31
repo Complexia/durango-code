@@ -137,6 +137,7 @@ import { pendingTurns, type PendingTurn } from './app/pendingTurns';
 import { pendingRemoteSteers, queueAfterSteer, remoteSteerContent, steeredMessageIds } from './app/pendingRemoteSteers';
 import {
   agentProviders,
+  pickerProvider,
   antigravityReasoningOptionsForModel,
   claudeCodeCliModelId,
   claudeContextWindowOptions,
@@ -3879,6 +3880,16 @@ const App: React.FC = () => {
       }
     }
   }, [remoteControlSettings.enabled, remoteEngineReady, remoteMachines, storeHydrated, threads]);
+
+  // A long-lived renderer may outlast the main process catalog TTL.
+  // A normal read serves cached rows and refreshes expired providers in the background.
+  const lastPickerModelRead = useRef(0);
+  useEffect(() => {
+    if (!modelPickerOpen || activeProviderTab !== 'fx') return;
+    if (Date.now() - lastPickerModelRead.current < 5 * 60_000) return;
+    lastPickerModelRead.current = Date.now();
+    void refreshAgentModels();
+  }, [activeProviderTab, modelPickerOpen, refreshAgentModels]);
 
   useEffect(() => {
     if (!modelPickerOpen) return undefined;
@@ -13521,9 +13532,8 @@ const App: React.FC = () => {
           >
             {selectedAgentModel &&
               (() => {
-                const ProviderIcon =
-                  agentProviders.find((provider) => provider.id === selectedAgentModel.providerId)
-                    ?.icon ?? Play;
+                const provider = agentProviders.find(item => item.id === selectedAgentModel.providerId);
+                const ProviderIcon = provider ? pickerProvider(provider).icon : Play;
                 return <ProviderIcon size={15} />;
               })()}
             <span>{selectedAgentModel?.label ?? 'Select model'}</span>

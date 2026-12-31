@@ -264,7 +264,7 @@ assert.equal(
 
 // 6. Value-model recommendation logic.
 const liveCatalogWithValueModels: AgentModel[] = [
-  ...fallbackAgentModels,
+  ...fallbackAgentModels.filter(model => model.id !== 'fx:deepseek/deepseek-v4.1-flash-1214'),
   {
     id: 'fx:deepseek/deepseek-chat',
     providerId: 'fx',
@@ -290,11 +290,11 @@ const liveCatalogWithValueModels: AgentModel[] = [
     available: true,
   },
   {
-    id: 'fx:moonshotai/kimi-k3.1-pro',
+    id: 'fx:moonshotai/kimi-k3.1-pro-highspeed',
     providerId: 'fx',
     providerLabel: 'fx',
     label: 'Kimi K3.1 Pro',
-    slug: 'moonshotai/kimi-k3.1-pro',
+    slug: 'moonshotai/kimi-k3.1-pro-highspeed',
     available: true,
   },
 ];
@@ -382,8 +382,8 @@ assert.deepEqual(
   [
     'fx:anthropic/claude-haiku-5.5',
     'fx:openai/gpt-6-luna',
+    'fx:deepseek/deepseek-v4.1-flash-1214',
     'fx:google/gemini-3.8-flash',
-    'fx:moonshotai/kimi-k3',
   ]
 );
 
@@ -407,7 +407,7 @@ assert.equal(
     ],
     models: fallbackAgentModels,
   }),
-  'fx:anthropic/claude-sonnet-5.5',
+  'fx:openai/gpt-6.3-astra',
   'fx user with an external subscription keeps standard favorite ordering'
 );
 
@@ -526,7 +526,7 @@ const welcomeSignedOutFallback = renderToStaticMarkup(
 );
 assert.match(
   welcomeSignedOutFallback,
-  /Claude Haiku 5\.5, GPT-6 Luna, Gemini 3\.8 Flash, or Kimi K3/,
+  /Claude Haiku 5\.5, GPT-6 Luna, DeepSeek V4\.1 Flash 1214, or Gemini 3\.8 Flash/,
   'banner copy must stay in sync with the fallback pills rendered right below it'
 );
 
@@ -589,6 +589,9 @@ const pickerWithHint = renderToStaticMarkup(
     }}
   />
 );
+assert.match(pickerWithHint, /aria-label="Durango \(fx\)"/);
+assert.ok((pickerWithHint.match(/href="\.\/icon.png"/g) ?? []).length >= fxModels.length + 1);
+assert.match(pickerWithHint, /Uncensored <span>2<\/span>/);
 assert.match(pickerWithHint, /data-testid="model-picker-durango-credits-hint"/);
 assert.match(pickerWithHint, /data-testid="model-value-badge-anthropic\/claude-haiku-5\.5"/);
 assert.match(
@@ -599,11 +602,11 @@ assert.match(
 assert.match(pickerWithHint, /data-testid="model-value-badge-openai\/gpt-6-luna"/);
 assert.match(pickerWithHint, /data-testid="model-value-badge-deepseek\/deepseek-chat"/);
 assert.match(pickerWithHint, /data-testid="model-value-badge-z-ai\/glm-5"/);
-assert.doesNotMatch(pickerWithHint, /data-testid="model-value-badge-anthropic\/claude-opus-5\.5"/);
-assert.match(pickerWithHint, /Claude Opus 5\.5/, 'frontier models remain present and selectable');
+assert.doesNotMatch(pickerWithHint, /data-testid="model-value-badge-anthropic\/claude-opus-5\.6"/);
+assert.match(pickerWithHint, /Claude Opus 5\.6/, 'frontier models remain present and selectable');
 assert.doesNotMatch(
   pickerWithHint,
-  /is-disabled[^>]*>[\s\S]*?Claude Opus 5\.5/,
+  /is-disabled[^>]*>[\s\S]*?Claude Opus 5\.6/,
   'frontier models are never locked or disabled'
 );
 
@@ -615,7 +618,7 @@ const pickerWithoutHint = renderToStaticMarkup(
     onActiveProviderChange={noop}
     search=""
     onSearchChange={noop}
-    selectedModelId="fx:anthropic/claude-sonnet-5.5"
+    selectedModelId="fx:anthropic/claude-sonnet-5.6"
     onSelect={noop}
   />
 );

@@ -1891,6 +1891,10 @@ const loadAgentModelsDiskCache = async (filePath) => {
     // A discovery that finished first is newer than anything on disk.
     if (parsed?.version !== AGENT_MODELS_DISK_CACHE_VERSION || cachedAgentModels) return;
     const loadedProviders = sanitizeProviderBlocks(parsed.providers);
+    // Older versions stored hard-pinned fx ordering and could omit the
+    // adult-only rows entirely. Rebuild only that provider on upgrade.
+    const staleFx = loadedProviders.fx && parsed.fxCatalogVersion !== 2;
+    if (staleFx) delete loadedProviders.fx;
     for (const providerId of clearedProvidersSinceBoot) delete loadedProviders[providerId];
     discoveredProviderModels = loadedProviders;
     cachedAgentModels = buildAgentModels(discoveredProviderModels);
@@ -1911,6 +1915,10 @@ const loadAgentModelsDiskCache = async (filePath) => {
     // Codex catalog looking fresh for a full TTL after relaunch.
     if (!loadedProviders.codex?.length) delete loadedProviderAt.codex;
     cachedAgentModelsAt = Math.min(cachedAgentModelsAt, loadedProviderAt.codex ?? 0);
+    if (staleFx) {
+      delete loadedProviderAt.fx;
+      cachedAgentModelsAt = 0;
+    }
     discoveredProviderModelsAt = loadedProviderAt;
     const knownCommands = new Set(Object.values(providerCommands));
     for (const [command, available] of Object.entries(
@@ -1931,6 +1939,7 @@ const saveAgentModelsDiskCache = (providers) => {
   const targetFile = agentModelsCacheFile;
   const payload = JSON.stringify({
     version: AGENT_MODELS_DISK_CACHE_VERSION,
+    fxCatalogVersion: 2,
     savedAt: Date.now(),
     providers,
     providerSavedAt: discoveredProviderModelsAt,

@@ -1,3 +1,4 @@
+import { fxFallbackRows } from './shared/fx-catalog.js';
 import { codexFallbackDefault, codexFallbackEfforts, codexFallbackModels, gpt56CodexModelSlugs } from './shared/codex-catalog.js';
 import {
   AntigravityBrandIcon,
@@ -5,6 +6,7 @@ import {
   CodexBrandIcon,
   CursorBrandIcon,
   FxBrandIcon,
+  OrionBrandIcon,
   GrokBrandIcon,
   KimiBrandIcon,
   MuseBrandIcon,
@@ -739,6 +741,10 @@ export const agentProviders: AgentProvider[] = [
   { id: 'opencode', label: 'OpenCode', icon: OpenCodeBrandIcon },
 ];
 
+// Settings still configure the fx runtime. The picker represents the catalog.
+export const pickerProvider = (provider: AgentProvider): AgentProvider =>
+  provider.id === 'fx' ? { ...provider, label: 'Durango (fx)', icon: OrionBrandIcon } : provider;
+
 export const normalizeModelDescription = (value: unknown): string | undefined => {
   if (typeof value !== 'string') return undefined;
   const cleaned = value
@@ -1106,33 +1112,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     defaultReasoningEffort: 'high',
     shortcut: '⌘8',
   },
-  // fx models are Durango catalog ids; each turn routes to a connected
-  // subscription first, then Durango credits or Vercel AI Gateway. Mirrors
-  // fxFallbackModels in src/main/fx-provider.js; Durango's live catalog
-  // replaces this block when signed in.
-  ...([
-    ['anthropic/claude-sonnet-5.5', 'Claude Sonnet 5.5'],
-    ['openai/gpt-6-astra', 'GPT-6 Astra'],
-    ['anthropic/claude-opus-5.5', 'Claude Opus 5.5'],
-    ['openai/gpt-6.1-sol', 'GPT-6.1 Sol'],
-    ['x-ai/grok-4.7', 'Grok 4.7'],
-    ['google/gemini-3.8-flash', 'Gemini 3.8 Flash'],
-    ['moonshotai/kimi-k3', 'Kimi K3'],
-    ['openai/gpt-6-luna', 'GPT-6 Luna'],
-    ['anthropic/claude-haiku-5.5', 'Claude Haiku 5.5'],
-    ['venice/text/deepseek-v4-1-flash-1214-unrestricted', 'DeepSeek V4.1 Flash · Uncensored'],
-    ['venice/text/obliteratus-kimi-k3-1-pro', 'Kimi K3.1 Pro · Uncensored'],
-  ] as const).map(
-    ([slug, label], index): AgentModel => ({
-      id: `fx:${slug}`,
-      providerId: 'fx',
-      providerLabel: 'fx',
-      label,
-      slug,
-      ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
-      ...(index < 5 ? { favorite: true } : {}),
-    })
-  ),
+  ...fxFallbackRows,
   // Muse Wonder (Full is subscription-only), then Muse Spark, which ships in
   // two tiers per generation: standard, and a discounted "contributor" tier
   // whose sessions Meta may use for product improvement. Mirrors

@@ -9,6 +9,8 @@ import { createPromptSuggestionStream } from '../src/main/prompt-suggestions.js'
 import { commandForModel } from '../src/main/command-for-model.js';
 import { createFxAcpDriver, fxStatsFromPromptResult } from '../src/main/fx-driver.js';
 import {
+  configureFxProvider,
+  listFxModels,
   ensureFxDurangoConnection,
   fxGatewayModelId,
   fxSettingsPath,
@@ -56,6 +58,43 @@ assert.deepEqual(resolveFxRoutes(privateSlug, {}, { gateway: true }), []);
   } finally {
     globalThis.fetch = original;
   }
+}
+
+// Discovery must respect live ordering, account scopes and the separate
+// approved coding catalog even when the gateway contains duplicate ids.
+{
+  const data = [
+    { id: 'example/latest', name: 'Latest', category: 'favorites', contextLength: 32000 },
+    { id: 'openai/gpt-6-astra' },
+    { id: 'example/latest' },
+    { id: 'old/model', category: 'legacy' },
+    { id: privateSlug },
+    { id: 'venice/text/unapproved' },
+  ].map(row => ({ ...row, capabilities: { toolUse: true } }));
+  data.push({ id: 'unsupported', capabilities: { toolUse: false } });
+  const requests = [];
+  const fetchImpl = async (url, options) => {
+    requests.push([url, options.headers.Authorization]);
+    return Response.json({ data });
+  };
+  configureFxProvider({ webOrigin: () => 'https://public.invalid' });
+  const rows = await listFxModels({ fetchImpl });
+  assert.deepEqual(rows.map(m => m.slug), [
+    'example/latest', 'openai/gpt-6-astra', privateSlug, 'venice/text/obliteratus-kimi-k3-1-pro',
+  ]);
+  assert.equal(rows[0].shortcut, '⌘1');
+  assert.equal(rows[2].shortcut, undefined);
+  configureFxProvider({
+    isDurangoSignedIn: async () => true,
+    getDurangoCredentials: async () => ({ key: 'fixture', baseUrl: 'https://account.invalid' }),
+  });
+  assert.deepEqual(await listFxModels({ fetchImpl }), rows);
+  assert.deepEqual(requests, [
+    ['https://public.invalid/api/v1/models?type=chat', undefined],
+    ['https://account.invalid/api/v1/models?type=chat', 'Bearer fixture'],
+  ]);
+  assert.deepEqual(await listFxModels({ fetchImpl: async () => Response.json({ data: [] }) }), []);
+  assert.deepEqual(await listFxModels({ fetchImpl: async () => new Response(null, { status: 403 }) }), []);
 }
 
 // --- Routing ---------------------------------------------------------------
@@ -124,6 +163,10 @@ try {
     base_url: 'https://durango.sh/api/v1',
     auth: { type: 'bearer', env: 'DURANGO_API_KEY' },
     tool_choice_mode: 'send',
+    model_metadata: {
+      'example/latest': { supports_tool_use: true, context_window: 32000 },
+      'openai/gpt-6-astra': { supports_tool_use: true },
+    },
   });
   assert.ok(!JSON.stringify(settings).includes('dgo_'), 'the Durango key is never written to disk');
 

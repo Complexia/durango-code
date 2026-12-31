@@ -1,4 +1,5 @@
-import { authorizeCodingTurn, codingModels } from './fx-coding.js';
+import { fxFallbackRows, fxRows } from '../shared/fx-catalog.js';
+import { authorizeCodingTurn } from './fx-coding.js';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
@@ -332,18 +333,6 @@ export const installFx = () => {
 
 // --- Models ------------------------------------------------------------------
 
-export const fxPinnedModelIds = [
-  'anthropic/claude-sonnet-5.5',
-  'openai/gpt-6-astra',
-  'anthropic/claude-opus-5.5',
-  'openai/gpt-6.1-sol',
-  'x-ai/grok-4.7',
-  'google/gemini-3.8-flash',
-  'moonshotai/kimi-k3',
-  'openai/gpt-6-luna',
-  'anthropic/claude-haiku-5.5',
-];
-
 const normalizeModelDescription = (value) => {
   if (typeof value !== 'string') return undefined;
   const cleaned = value
@@ -353,81 +342,50 @@ const normalizeModelDescription = (value) => {
   return cleaned || undefined;
 };
 
-const fxModelRow = ({ id, label, favorite, description }, index) => {
-  const cleanDescription = normalizeModelDescription(description);
-  return {
-    id: `fx:${id}`,
-    providerId: 'fx',
-    providerLabel: 'fx',
-    label,
-    slug: id,
-    command: FX_COMMAND,
-    ...(cleanDescription ? { description: cleanDescription } : {}),
-    ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
-    favorite,
-  };
-};
+const withFxCommand = (model) => ({ ...model, command: FX_COMMAND });
+export const fxFallbackModels = fxFallbackRows.map(withFxCommand);
 
-// fx models are Durango's live chat catalog: every current model with tool
-// use (fx is an agent; models without function calling can't drive it).
-// Without a Durango account the static fallback block stays in place.
+// Discovery is public even before installing fx. Keep account-specific
+// filtering when signed in, and preserve the last good list on failure.
 export const listFxModels = async ({ fetchImpl = fetch } = {}) => {
-  if (!(await resolveCommandPath(FX_COMMAND))) return [];
-  if (!sources.getDurangoCredentials || !(await sources.isDurangoSignedIn().catch(() => false))) return [];
   try {
-    const { key, baseUrl } = await sources.getDurangoCredentials();
-    const response = await fetchImpl(`${String(baseUrl).replace(/\/+$/, '')}/api/v1/models?type=chat`, {
-      headers: { Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(10_000),
+    const signedIn = await sources.isDurangoSignedIn();
+    const { key, baseUrl } = signedIn
+      ? await sources.getDurangoCredentials()
+      : { baseUrl: sources.webOrigin?.() };
+    if (!baseUrl || (signedIn && !key)) return [];
+    const response = await fetchImpl(new URL('/api/v1/models?type=chat', baseUrl).href, {
+      headers: key ? { Authorization: `Bearer ${key}` } : {},
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) return [];
-    const payload = await response.json();
-    const catalog = (Array.isArray(payload?.data) ? payload.data : []).filter(
-      (model) =>
-        typeof model?.id === 'string' &&
-        model.capabilities?.toolUse === true &&
-        model.category !== 'legacy'
-    );
-    for (const model of catalog) {
-      const metadata = { supports_tool_use: true };
-      if (Number.isFinite(model.context_length) && model.context_length > 0) {
-        metadata.context_window = model.context_length;
-      }
-      if (model.capabilities?.vision === true) metadata.supports_vision = true;
-      fxModelMetadata.set(model.id, metadata);
+    const { data } = await response.json();
+    if (!Array.isArray(data)) return [];
+    const metadata = new Map();
+    const catalog = [];
+    for (const model of data) {
+      const id = model?.id;
+      if (typeof id !== 'string' || !id.trim() || id.startsWith('venice/') || metadata.has(id) ||
+          model.category === 'legacy' || model.capabilities?.toolUse !== true) continue;
+      const context = model.contextLength ?? model.context_length;
+      metadata.set(id, {
+        supports_tool_use: true,
+        ...(Number.isFinite(context) && context > 0 ? { context_window: context } : {}),
+        ...(model.capabilities.vision === true ? { supports_vision: true } : {}),
+      });
+      catalog.push({
+        id,
+        label: normalizeModelDescription(model.name) || id,
+        description: normalizeModelDescription(model.description),
+        favorite: model.category === 'favorites' || model.isFeatured === true,
+      });
     }
-    const pinRank = (id) => {
-      const rank = fxPinnedModelIds.indexOf(id);
-      return rank === -1 ? fxPinnedModelIds.length : rank;
-    };
-    return [...catalog
-      .map((model, order) => ({ model, order }))
-      .sort((a, b) => pinRank(a.model.id) - pinRank(b.model.id) || a.order - b.order)
-      .map(({ model }, index) =>
-        fxModelRow(
-          {
-            id: model.id,
-            label: typeof model.name === 'string' && model.name ? model.name : model.id,
-            description: model.description,
-            favorite: fxPinnedModelIds.includes(model.id),
-          },
-          index
-        )
-      ), ...codingModels.map((model, i) => fxModelRow(model, catalog.length + i))];
+    if (!catalog.length) return [];
+    fxModelMetadata.clear();
+    for (const [id, entry] of metadata) fxModelMetadata.set(id, entry);
+    return fxRows(catalog).map(withFxCommand);
   } catch {
     return [];
   }
 };
-
-export const fxFallbackModels = [
-  { id: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
-  { id: 'openai/gpt-6-astra', label: 'GPT-6 Astra' },
-  { id: 'anthropic/claude-opus-5.5', label: 'Claude Opus 5.5' },
-  { id: 'openai/gpt-6.1-sol', label: 'GPT-6.1 Sol' },
-  { id: 'x-ai/grok-4.7', label: 'Grok 4.7' },
-  { id: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
-  { id: 'moonshotai/kimi-k3', label: 'Kimi K3' },
-  { id: 'openai/gpt-6-luna', label: 'GPT-6 Luna' },
-  { id: 'anthropic/claude-haiku-5.5', label: 'Claude Haiku 5.5' },
-  ...codingModels,
-].map((model, index) => fxModelRow({ ...model, favorite: index < 5 }, index));

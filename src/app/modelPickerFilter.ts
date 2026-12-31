@@ -33,7 +33,8 @@ export const filterAndOrderPickerModels = (
   });
 
   const matched = models.filter((model) => {
-    const haystack = `${model.label} ${model.providerLabel} ${model.slug} ${model.providerId} ${model.id}`.toLowerCase();
+    const provider = model.providerId === 'fx' ? 'Durango fx' : model.providerLabel;
+    const haystack = `${model.label} ${provider} ${model.slug} ${model.providerId} ${model.id}`.toLowerCase();
     return tokens.every((token) => haystack.includes(token));
   });
 
