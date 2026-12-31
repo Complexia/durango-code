@@ -82,6 +82,8 @@ export const IPC_CHANNELS = {
     setWatchedFiles: 'fs:setWatchedFiles',
     fileChanged: 'fs:fileChanged',
     openLinkedFile: 'fs:openLinkedFile',
+    previewLinkedFile: 'fs:previewLinkedFile',
+    previewWebLink: 'app:previewWebLink',
     writeFile: 'fs:writeFile',
     loadEditorDrafts: 'fs:loadEditorDrafts',
     saveEditorDrafts: 'fs:saveEditorDrafts',

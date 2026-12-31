@@ -18,6 +18,7 @@ import { convertHeicToJpeg, isHeicInput, jpegNameForHeic } from '../heic.js';
 import { getAttachmentDirectoryPath, getNoProjectDirectoryPath } from '../paths.js';
 import { execFileAsync, launchPathInTerminal } from '../shell-env.js';
 import { linkedFileCandidates } from '../linked-navigation.js';
+import { previewLinkedFile, previewWebLink } from '../link-preview.js';
 import { describeGitPushFailure, gitPushWasAlreadyUpToDate } from '../source-control.js';
 
 export function registerFsIpc({
@@ -502,6 +503,15 @@ export function registerFsIpc({
     }
     return { ok: false, error: 'The linked file could not be found.' };
   });
+
+  ipcMain.handle('fs:previewLinkedFile', (_event, input) =>
+    previewLinkedFile({
+      href: input?.href,
+      baseDirs: Array.isArray(input?.baseDirs) ? input.baseDirs.slice(0, 16) : [],
+      homeDir: os.homedir(),
+    })
+  );
+  ipcMain.handle('app:previewWebLink', (_event, url) => previewWebLink(url));
 
   ipcMain.handle('fs:writeFile', async (_event, filePath, content, expected) => {
     const result = await writeEditorFile(filePath, content, expected);

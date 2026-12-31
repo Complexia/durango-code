@@ -129,6 +129,7 @@
     "test:theme-community": "node --no-warnings scripts/test-theme-community.mjs",
     "test:t3-themes": "node --no-warnings scripts/test-t3-themes.mjs",
     "test:link-navigation": "bun scripts/test-link-navigation.mjs",
+    "test:link-preview": "bun scripts/test-link-preview.ts",
     "test:preload-ipc": "node --no-warnings --experimental-strip-types scripts/test-preload-ipc.mjs",
     "test:renderer-security": "node --no-warnings scripts/test-renderer-security.mjs",
     "test:renderer-csp-electron": "node scripts/run-electron-test.mjs scripts/test-renderer-csp-electron.mjs",

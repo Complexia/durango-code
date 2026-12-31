@@ -1440,6 +1440,23 @@ export type RemoteCommandRequest = {
   };
 };
 
+export type WebLinkPreview = {
+  ok: true;
+  title: string;
+  description: string;
+  image: string | null;
+  icon: string | null;
+};
+export type LinkedFilePreview = {
+  ok: true;
+  kind: 'text' | 'image' | 'video' | 'file';
+  path: string;
+  /** Relative to the project, else to the home folder (`~/…`). */
+  displayPath: string;
+  size: number;
+  excerpt?: { startLine: number; lines: string[]; focus: { from: number; to: number } | null };
+};
+
 declare global {
 type OrionCloudSyncStatus = 'synced' | 'ahead' | 'behind' | 'diverged' | 'unknown';
 
@@ -2271,6 +2288,10 @@ type OrionCodexBrowserIntegrationStatus = {
         href: string;
         baseDirs: string[];
       }) => Promise<{ ok: boolean; path?: string; content?: string; preview?: 'large' | 'binary'; error?: string }>;
+      /** The file a link in a reply opens, with a few lines around the ones it points at. */
+      previewLinkedFile: (input: { href: string; baseDirs: string[] }) => Promise<LinkedFilePreview | { ok: false }>;
+      /** What a web page says about itself. Not ok when it can't or shouldn't be loaded by hovering. */
+      previewWebLink: (url: string) => Promise<WebLinkPreview | { ok: false; icon?: string | null }>;
       writeFile: (filePath: string, content: string, expected: string | null) => Promise<
         { ok: true } | { ok: false; error: string; conflict?: string | null }
       >;

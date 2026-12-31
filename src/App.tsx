@@ -210,6 +210,7 @@ import { PaneErrorBoundary } from './app/PaneErrorBoundary';
 import { tabsForThread, useBrowserTabs, useCloseTabsOfFinishedThreads, useThreadParents, type BrowserTab } from './app/useBrowserTabs';
 import { DeviceCard } from './app/DeviceCard';
 import { ImageLightbox } from './app/imageLightbox';
+import { LinkPreviewHost } from './app/LinkPreviewCard';
 import { ProjectBadge } from './app/ProjectBadge';
 import { SourceTargetControl } from './app/SourceTarget';
 import DurangoWorkspaceControl from './app/DurangoWorkspaceControl';
@@ -14354,6 +14355,7 @@ const App: React.FC = () => {
         </React.Suspense>
       )}
       <ImageLightbox />
+      <LinkPreviewHost />
       <ConfirmDialogHost />
       {draggingFiles && rootFileDropLabel && (
         <div className="file-drop-overlay" data-drop-target={rootFileDropTarget}>

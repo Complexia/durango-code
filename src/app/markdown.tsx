@@ -21,6 +21,7 @@ import { fenceLanguage } from './codeHighlight';
 import { MermaidBlock } from './MermaidBlock';
 import { chatIdFromReference, chatReferencePattern, knownDurangoChat, knownDurangoChats, knownDurangoChatUrl } from './durangoChats';
 import { BotRefLink, BotRefsContext, parseBotRefHref, remarkBotRefs } from './botRefs';
+import { focusLinkPreview, hoverLinkPreview, leaveLinkPreview, type LinkPreviewTarget } from './linkPreview';
 import { openRemoteLinkedFileInCode, type RemoteLinkedFileTarget } from './remoteLinkedFiles';
 import { measureDesktop, perfStart } from './desktopPerformance';
 
@@ -418,6 +419,7 @@ export const MarkdownLink: React.FC<React.ComponentPropsWithoutRef<'a'> & ExtraP
   href,
   children,
   node: _node,
+  title,
   ...props
 }) => {
   const baseDirs = useContext(MarkdownBaseDirContext);
@@ -444,9 +446,7 @@ export const MarkdownLink: React.FC<React.ComponentPropsWithoutRef<'a'> & ExtraP
     );
   }
 
-  const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
-    event.preventDefault();
-    event.stopPropagation();
+  const open = () => {
     if (!href || href.startsWith('#') || !window.orion) return;
 
     void (async () => {
@@ -492,8 +492,38 @@ export const MarkdownLink: React.FC<React.ComponentPropsWithoutRef<'a'> & ExtraP
     })();
   };
 
+  const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    open();
+  };
+
+  if (!href || href.startsWith('#') || /^(?:mailto|tel):/i.test(href)) {
+    return (
+      <a {...props} href={href} title={title} onClick={handleClick}>
+        {children}
+      </a>
+    );
+  }
+
+  // The card (LinkPreviewHost) shows the link's own title, so no native tooltip on top of it.
+  const previewTarget = (): LinkPreviewTarget =>
+    /^(?:https?:)?\/\//i.test(href)
+      ? { kind: 'web', url: href.startsWith('//') ? `https:${href}` : href, hint: title, open }
+      : { kind: 'file', href, baseDirs, machineName: remoteTarget?.machineName, hint: title, open };
+  const handleHover = (event: React.PointerEvent<HTMLAnchorElement>) => hoverLinkPreview(event, previewTarget);
+
   return (
-    <a {...props} href={href} onClick={handleClick}>
+    <a
+      {...props}
+      href={href}
+      onClick={handleClick}
+      onPointerEnter={handleHover}
+      onPointerMove={handleHover}
+      onPointerLeave={leaveLinkPreview}
+      onFocus={(event) => focusLinkPreview(event.currentTarget, previewTarget)}
+      onBlur={leaveLinkPreview}
+    >
       {children}
     </a>
   );
