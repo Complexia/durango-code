@@ -915,7 +915,7 @@ export const BotPane = React.memo(function BotPane({
         ? `Working on ${live.length} replies…`
         : localActiveLanes.length > 0 && localActiveLanes[0].harness
           ? `Working via ${formatBotProviderLabel(localActiveLanes[0].harness)}…`
-          : 'Working…'
+          : bot.waiting && !live.length ? 'Queued…' : 'Working…'
       : bot.needsYou
         ? 'Waiting on you'
         : modelChoices?.length

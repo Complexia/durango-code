@@ -11,9 +11,9 @@ import type { BotReplyTarget } from '../botReplyQuote';
 import { botResolvedRequests, botSentAnswers } from '../botThreadRequests';
 import type { CommandCenterProject } from '../commandCenter';
 
-export const LIST_POLL_MS = 5_000;
+export const LIST_POLL_MS = 15_000;
 export const THREAD_POLL_ACTIVE_MS = 1_200;
-export const THREAD_POLL_IDLE_MS = 4_000;
+export const THREAD_POLL_IDLE_MS = 12_000;
 
 export type Outgoing = {
   id: string;

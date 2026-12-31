@@ -768,9 +768,8 @@ export function registerBotsIpc({
       const machineId = await getDurangoDeviceId().catch(() => null);
       // Stage files locally and send the message immediately without blocking on
       // cloud upload; upload in the background for phone/web/other machines/history.
-      // Falls back to upload-before-send only if an older Durango server explicitly
-      // did not advertise `pendingAttachments` in GET /api/v1/bots.
-      if (files.length && durangoClient.supportsPendingBotAttachments() !== false) {
+      // Falls back to upload-before-send only unless the server advertised `pendingAttachments` in GET /api/v1/bots.
+      if (files.length && durangoClient.supportsPendingBotAttachments() === true) {
         const staged = await botAttachments.stageFiles({ botId, messageId, files });
         const pendingAttachments = staged.map((item) => ({
           id: item.pendingId,

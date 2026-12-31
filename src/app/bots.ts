@@ -55,6 +55,7 @@ export type DesktopBot = {
   lastPreview: string | null;
   unread: number;
   /** It asked the person something (ask_user), or a thread it started waits on them ("Needs you"). */
+  waiting?: boolean;
   needsYou: boolean;
   /** Just the ask_user part of `needsYou` (absent from older Durango servers). */
   asked?: boolean;
@@ -562,8 +563,8 @@ export const botInboxSource = (authorLabel: string | null | undefined): 'person'
 export const newBotMessageId = () =>
   `bm${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 
-export const botIsWorking = (bot: Pick<DesktopBot, 'status' | 'replies' | 'paused'>) =>
-  !bot.paused && (bot.status !== 'idle' || bot.replies.length > 0);
+export const botIsWorking = (bot: Pick<DesktopBot, 'status' | 'replies' | 'paused' | 'waiting'>) =>
+  !bot.paused && (bot.waiting || bot.status !== 'idle' || bot.replies.length > 0);
 
 export const relativeBotTime = (ms: number, now = Date.now()) => {
   const minutes = Math.round((now - ms) / 60_000);
@@ -726,6 +727,7 @@ export const sameDesktopBot = (a: DesktopBot, b: DesktopBot): boolean => {
     a.lastActivityAt !== b.lastActivityAt ||
     a.lastPreview !== b.lastPreview ||
     a.unread !== b.unread ||
+    a.waiting !== b.waiting ||
     a.needsYou !== b.needsYou ||
     a.asked !== b.asked ||
     a.createdAt !== b.createdAt
