@@ -634,11 +634,11 @@ export const replaceSymlinkInPlace = async (linkPath, newTarget, { forceBackupSw
  *
  * Returns `{ status: 'created' | 'exists' | 'collision' | 'redirected' | 'error', error? }`.
  */
-const ensureAgentsSymlink = async (id, canonicalTarget, roots = managedSkillRoots(), disabled = false) => {
+const ensureAgentsSymlink = async (id, canonicalTarget, roots = managedSkillRoots()) => {
   if (!isSafeSkillId(id)) return { status: 'error', error: 'Invalid skill name.' };
   const agentsRoot = roots.find((root) => root.key === 'agents');
   if (!agentsRoot) return { status: 'error', error: 'No .agents/skills root configured.' };
-  const linkDir = disabled ? agentsRoot.disabledDir : agentsRoot.activeDir;
+  const linkDir = agentsRoot.activeDir;
   if (await isRootRedirected(linkDir, agentsRoot.baseDir)) return { status: 'redirected' };
   const linkPath = path.join(linkDir, id);
   const existing = await safeLstat(linkPath);
@@ -738,10 +738,12 @@ const restoreCompanionDisabledSymlinks = async (enabledTarget, previousTargets =
   return warnings;
 };
 
+// Assembled by scripts/bundled-skills.mjs from assets/bundled-skills and the
+// durango-code CLI package.
 export const bundledSkillsSourceRoot = () =>
   app?.isPackaged
     ? path.join(process.resourcesPath, 'bundled-skills')
-    : path.join(app.getAppPath(), 'assets', 'bundled-skills');
+    : path.join(app.getAppPath(), 'build', 'generated', 'bundled-skills');
 
 const safeBundledSkillsSourceRoot = () => {
   try {
@@ -798,9 +800,35 @@ const findExistingCanonicalForId = (id, userGroups) => {
   return preferred.canonicalEntry;
 };
 
-// Optional bundles start in Settings only. Never stage them in an active
-// root, even briefly, or extend an existing user install to another provider.
-const optInBundles = new Set(['andromedus']);
+// Skills the app no longer ships. They were installed switched off.
+const retiredBundles = ['andromedus'];
+
+/**
+ * Remove a retired skill's leftover copy when it is still switched off and
+ * unedited. A copy that is enabled, edited or was never ours stays. Either way
+ * its receipts go, so this runs once and the copy that stays is the user's own.
+ */
+const retireBundledSkill = async (id, receipts, userGroups) => {
+  const recordedHash = receipts.hashes[id];
+  const enabled = userGroups.some((group) => group.enabled && group.entries.some((entry) => entry.id === id));
+  const canonical = findExistingCanonicalForId(id, userGroups);
+  if (recordedHash && !enabled && canonical && canonical.id === id) {
+    const group = userGroups.find((candidate) => candidate.canonicalEntry === canonical);
+    let redirected = false;
+    for (const entry of group.entries) {
+      if (await isRootRedirected(path.dirname(entry.path), entry.root.baseDir)) redirected = true;
+    }
+    if (!redirected && (await hashSkillTree(canonical.path)) === recordedHash) {
+      for (const entry of group.entries) {
+        if (entry.isSymlink) await removeSymlinkEntry(entry.path);
+      }
+      await fs.rm(canonical.path, { recursive: true, force: true });
+    }
+  }
+  receipts.installed.delete(id);
+  receipts.mirrored.delete(id);
+  delete receipts.hashes[id];
+};
 
 const computeBundledSkillsStamp = async (sourceRoot) => {
   const entries = await fs.readdir(sourceRoot, { withFileTypes: true });
@@ -889,15 +917,17 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
     const roots = managedSkillRoots();
 
     // Fast path: when the bundled source stamp matches and every bundled skill
-    // is already recorded as installed + mirrored (or opt-in) with an existing
+    // is already recorded as installed + mirrored with an existing
     // target directory on disk, skip full root scanning, tree hashing, and
     // redundant receipt rewrites.
+    const retired = retiredBundles.filter(
+      (id) => receipts.installed.has(id) && !skillEntries.some(({ name }) => name === id)
+    );
     if (
       receipts.hasFile &&
+      retired.length === 0 &&
       receipts.stamp === sourceStamp &&
-      skillEntries.every(
-        ({ name }) => receipts.installed.has(name) && (optInBundles.has(name) || receipts.mirrored.has(name))
-      )
+      skillEntries.every(({ name }) => receipts.installed.has(name) && receipts.mirrored.has(name))
     ) {
       const targetsExist = await Promise.all(
         skillEntries.map(({ name }) => hasAnyManagedSkillTarget(name, roots))
@@ -934,8 +964,16 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
       }
     };
 
+    for (const id of retired) {
+      try {
+        await retireBundledSkill(id, receipts, userGroups);
+        receiptsDirty = true;
+      } catch (error) {
+        console.error('[skills] failed to retire bundled skill:', id, error?.message || error);
+      }
+    }
+
     for (const { name: skillId, source } of skillEntries) {
-      const optIn = optInBundles.has(skillId);
       const sourceHash = await hashSkillTree(source);
       const active = path.join(skillsDirectory(), skillId);
       const inactive = path.join(disabledSkillsDirectory(), skillId);
@@ -945,17 +983,12 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
       const existingCanonical = findExistingCanonicalForId(skillId, userGroups);
 
       if (receipts.installed.has(skillId) || hasActiveEntry || hasInactiveEntry || existingCanonical) {
-        if (optIn && !receipts.hashes[skillId]) {
-          // A pre-existing copy is user-owned, even if it matches this release.
-          skipped.push(skillId);
-          continue;
-        }
         markInstalled(skillId);
         // Existing active bundled installs that predate Antigravity/Codex linking
         // get a one-time managed `~/.agents/skills/<id>` link when both the active
         // and disabled slots in `~/.agents` are free. Parked or deliberately
         // deleted bundles stay untouched.
-        if (!optIn && !receipts.mirrored.has(skillId)) {
+        if (!receipts.mirrored.has(skillId)) {
           if (
             hasActiveDir &&
             !(await lstatExists(path.join(agentsSkillsDirectory(), skillId))) &&
@@ -1007,7 +1040,7 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
         continue;
       }
 
-      const installDir = optIn ? disabledSkillsDirectory() : skillsDirectory();
+      const installDir = skillsDirectory();
       if (await isRootRedirected(installDir)) {
         skipped.push(skillId);
         continue;
@@ -1018,9 +1051,8 @@ export const installBundledSkillsFrom = async (sourceRoot) =>
       try {
         const staged = path.join(staging, skillId);
         await fs.cp(source, staged, { recursive: true, dereference: true });
-        const destination = optIn ? inactive : active;
-        await fs.rename(staged, destination);
-        const mirrorOutcome = await ensureAgentsSymlink(skillId, destination, undefined, optIn);
+        await fs.rename(staged, active);
+        const mirrorOutcome = await ensureAgentsSymlink(skillId, active);
         if (mirrorOutcome.status === 'created') mirroredAny = true;
         markInstalled(skillId);
         if (mirrorOutcome.status !== 'error') {
@@ -1084,8 +1116,7 @@ export const updateBundledSkill = async ({ id, sourceRoot } = {}) => {
         return { ok: true, id };
       }
 
-      const optIn = optInBundles.has(id);
-      const installDir = optIn ? disabledSkillsDirectory() : skillsDirectory();
+      const installDir = skillsDirectory();
       if (await isRootRedirected(installDir)) {
         return { ok: false, error: 'Target skills directory is symlinked outside its allowed root.' };
       }
@@ -1097,7 +1128,7 @@ export const updateBundledSkill = async ({ id, sourceRoot } = {}) => {
         };
       }
       await replaceSkillDirectoryAtomically(source, destination);
-      const mirrorOutcome = await ensureAgentsSymlink(id, destination, undefined, optIn);
+      const mirrorOutcome = await ensureAgentsSymlink(id, destination);
       receipts.installed.add(id);
       if (mirrorOutcome.status !== 'error') {
         receipts.mirrored.add(id);

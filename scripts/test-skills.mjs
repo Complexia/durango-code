@@ -179,42 +179,58 @@ try {
   assert.deepEqual(bundledAgain.installed, []);
   assert.equal(await lstatOrNull(bundledAgentsLink), null, 're-running bundled install must not re-enable disabled link');
 
-  // Optional first-party skills are available in Settings without being
-  // discoverable in any active harness directory, including after upgrades.
+  // The retired andromedus skill: a switched-off, unedited copy is cleaned up
+  // once. Enabled, edited and user-installed copies stay.
   {
     const id = 'andromedus';
-    const source = path.join(bundledRoot, id);
-    await fs.cp(new URL('../assets/bundled-skills/andromedus/', import.meta.url), source, { recursive: true });
-    const claudePath = path.join(skillsDirectory(), id);
-    await writeSkill(claudePath, id, 'user installation');
-    await installBundledSkillsFrom(bundledRoot);
-    assert.match(await fs.readFile(path.join(claudePath, 'SKILL.md'), 'utf8'), /user installation/);
-    assert.equal(await lstatOrNull(path.join(agentsSkillsDirectory(), id)), null);
-    await fs.rm(claudePath, {recursive: true});
-    const inactive = async () => {
-      for (const root of managedSkillRoots()) assert.equal(await lstatOrNull(path.join(root.activeDir, id)), null);
-      const rows = (await listSkills({ bundledSourceRoot: bundledRoot })).skills.filter(s => s.id === id);
-      assert.equal(rows.length, 1);
-      assert.equal(rows[0].enabled, false);
-      assert.equal(rows[0].isBundled, true);
-      assert.deepEqual(rows[0].providers, ['claude', 'antigravity', 'codex']);
+    const receiptFile = path.join(testHome, '.claude', '.orion-bundled-skills.json');
+    const parked = path.join(disabledSkillsDirectory(), id);
+    const parkedLink = path.join(agentsDisabledSkillsDirectory(), id);
+    const active = path.join(skillsDirectory(), id);
+    const seed = async (directory, { recorded = true } = {}) => {
+      for (const target of [parked, active]) await fs.rm(target, { recursive: true, force: true });
+      await fs.rm(parkedLink, { force: true });
+      await writeSkill(directory, id, 'shipped');
+      if (directory === parked) {
+        await fs.mkdir(path.dirname(parkedLink), { recursive: true });
+        await fs.symlink(parked, parkedLink, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      const receipt = JSON.parse(await fs.readFile(receiptFile, 'utf8'));
+      receipt.installed.push(id);
+      receipt.mirrored.push(id);
+      if (recorded) receipt.hashes[id] = await hashSkillTree(directory);
+      await fs.writeFile(receiptFile, JSON.stringify(receipt));
     };
+    const receiptsForgotten = async () => {
+      const receipt = JSON.parse(await fs.readFile(receiptFile, 'utf8'));
+      assert.ok(!receipt.installed.includes(id) && !receipt.mirrored.includes(id) && !receipt.hashes[id]);
+    };
+
+    await seed(parked);
     await installBundledSkillsFrom(bundledRoot);
-    await inactive();
-    await writeSkill(source, id, 'updated skill');
+    assert.equal(await lstatOrNull(parked), null, 'switched-off, unedited copy is removed');
+    assert.equal(await lstatOrNull(parkedLink), null, 'its parked link is removed');
+    await receiptsForgotten();
+
+    await seed(active);
     await installBundledSkillsFrom(bundledRoot);
-    await inactive();
-    assert.match(await fs.readFile(path.join(disabledSkillsDirectory(), id, 'SKILL.md'), 'utf8'), /updated skill/);
-    assert.deepEqual(await setSkillEnabled({id, enabled:true, provider:'claude'}), {ok:true});
+    assert.ok(await lstatOrNull(active), 'an enabled copy stays');
+    await receiptsForgotten();
+
+    await seed(parked);
+    await fs.appendFile(path.join(parked, 'SKILL.md'), 'my edit');
     await installBundledSkillsFrom(bundledRoot);
-    assert.ok(await lstatOrNull(claudePath));
-    assert.equal(await lstatOrNull(path.join(agentsSkillsDirectory(), id)), null);
-    assert.deepEqual(await setSkillEnabled({id, enabled:false}), {ok:true});
-    await inactive();
-    assert.equal((await deleteSkill({ id, skillPath: path.join(disabledSkillsDirectory(), id), confirmHandler: () => true })).ok, true);
+    assert.match(await fs.readFile(path.join(parked, 'SKILL.md'), 'utf8'), /my edit/, 'an edited copy stays');
+    await receiptsForgotten();
+
+    await seed(parked, { recorded: false });
     await installBundledSkillsFrom(bundledRoot);
-    assert.equal((await listSkills()).skills.some(s => s.id === id), false);
-    await fs.rm(source, {recursive:true});
+    assert.ok(await lstatOrNull(parked), 'a copy the app never recorded stays');
+    await receiptsForgotten();
+    await installBundledSkillsFrom(bundledRoot);
+    assert.ok(await lstatOrNull(parked), 'later launches leave it alone');
+    await fs.rm(parkedLink, { force: true });
+    await fs.rm(parked, { recursive: true, force: true });
   }
 
   // 2. Import + staged failure + replacement + disabled replacement.

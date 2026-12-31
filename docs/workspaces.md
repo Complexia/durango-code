@@ -21,7 +21,7 @@ untouched.
 ## When a thread gets one
 
 **The agent creates it** when the task starts changing things, following the
-bundled `durango-workspaces` skill (`assets/bundled-skills/durango-workspaces`,
+bundled `durango-workspaces` skill (from the pinned `durango-code` package,
 installed into the agent's skills on first launch). A question or a quick
 look-up is answered straight away from the project directory; only work that
 edits, installs, runs dev servers or opens a change makes a workspace first.

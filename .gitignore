@@ -96,3 +96,6 @@ out/
 
 # SnapShot helper build output (scripts/build-snapshot-helper.mjs)
 native/snapshot-helper/build/
+
+# Skills assembled for the app (scripts/bundled-skills.mjs)
+build/generated/

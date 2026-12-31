@@ -46,7 +46,7 @@ module.exports = {
     ...(isLinuxBuild ? { executableName: linuxExecutableName } : {}),
     extraResource: [
       path.join(__dirname, '.vite', 'build', 'asset-library.cjs'),
-      path.join(__dirname, 'assets', 'bundled-skills'),
+      path.join(__dirname, 'build', 'generated', 'bundled-skills'),
       path.join(__dirname, 'extensions', 'chrome'),
       // Tells electron-updater to update Linux installs through the .deb.
       ...(isLinuxBuild ? [path.join(__dirname, 'build', 'linux', 'package-type')] : []),
@@ -89,6 +89,11 @@ module.exports = {
   // Linux has no prebuild and is compiled.
   rebuildConfig: process.platform === 'win32' ? { ignoreModules: ['node-pty'] } : {},
   hooks: {
+    // The app's own skills plus those from the pinned CLI package.
+    generateAssets: async () => {
+      const { buildBundledSkills } = await import('./scripts/bundled-skills.mjs');
+      buildBundledSkills();
+    },
     // A universal (arm64 + x86_64) SnapShot helper for every macOS package;
     // osxSign then signs it with the app's identity and hardened runtime.
     prePackage: async (_forgeConfig, platform) => {
