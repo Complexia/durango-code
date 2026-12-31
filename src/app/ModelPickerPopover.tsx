@@ -424,7 +424,11 @@ export const ModelPickerPopover = ({
   hint,
   durangoCreditsHint,
 }: ModelPickerPopoverProps) => {
-  const providers = useMemo(() => availableProviders.map(pickerProvider), [availableProviders]);
+  // Pin Durango in the picker without changing provider defaults.
+  const providers = useMemo(
+    () => availableProviders.map(pickerProvider).sort((a, b) => Number(b.id === 'fx') - Number(a.id === 'fx')),
+    [availableProviders]
+  );
   const uncensoredCount = useMemo(() => models.filter(model => model.id.startsWith('fx:venice/text/')).length, [models]);
   const uncensoredActive = search.trim().toLowerCase() === 'uncensored';
   const { models: visibleModels, crossProvider } = useMemo(

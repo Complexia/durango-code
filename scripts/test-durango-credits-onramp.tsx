@@ -589,7 +589,9 @@ const pickerWithHint = renderToStaticMarkup(
     }}
   />
 );
-assert.match(pickerWithHint, /aria-label="Durango \(fx\)"/);
+const tabs = Array.from(pickerWithHint.matchAll(/role="tab"[^>]*aria-label="([^"]+)"/g), match => match[1]);
+assert.deepEqual(tabs.slice(0, 2), ['Durango (fx)', 'Grok']);
+assert.equal(agentProviders[0].id, 'grok', 'the picker preserves the shared provider order');
 assert.ok((pickerWithHint.match(/href="\.\/icon.png"/g) ?? []).length >= fxModels.length + 1);
 assert.match(pickerWithHint, /Uncensored <span>2<\/span>/);
 assert.match(pickerWithHint, /data-testid="model-picker-durango-credits-hint"/);
