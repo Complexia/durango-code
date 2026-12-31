@@ -50,7 +50,7 @@ ORION_MAC_NOTARY_PROFILE="orion-notary"
 
 ## Release
 
-Create `.env.release.local` from `.env.release.example`, then run:
+Create `.env.release.local` from `.env.release.example`. In a linked Git worktree without its own copy, the deploy command uses the main worktree's file. Then run:
 
 ```bash
 bun run deploy

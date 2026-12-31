@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { assertReleaseSourceCommitted, ciWorkflowUrl, pushReleaseTag } from './release-git.mjs';
+import { assertReleaseSourceCommitted, ciWorkflowUrl, pushReleaseTag, resolveReleaseEnvFile } from './release-git.mjs';
 
 const git = (cwd, ...args) => {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
@@ -56,6 +56,23 @@ try {
   assert.throws(() => pushReleaseTag(work, '1.0.1'), /already points at/);
   git(work, 'tag', '-d', 'v1.0.1');
   assert.throws(() => pushReleaseTag(work, '1.0.1'), /on origin points at/);
+
+  // A linked worktree uses its own env file, else the main worktree's copy.
+  const linked = path.join(root, 'linked');
+  fs.mkdirSync(path.join(work, 'app'));
+  fs.writeFileSync(path.join(work, 'app', 'index.js'), '');
+  git(work, 'add', 'app');
+  git(work, 'commit', '-q', '-m', 'app');
+  git(work, 'worktree', 'add', '-q', '--detach', linked);
+  const mainApp = path.join(work, 'app');
+  const linkedApp = path.join(linked, 'app');
+  assert.equal(resolveReleaseEnvFile(linkedApp), null);
+  fs.writeFileSync(path.join(mainApp, '.env.release.local'), 'A=main\n');
+  assert.equal(resolveReleaseEnvFile(mainApp), path.join(mainApp, '.env.release.local'));
+  assert.equal(fs.readFileSync(resolveReleaseEnvFile(linkedApp), 'utf8'), 'A=main\n');
+  fs.writeFileSync(path.join(linkedApp, '.env.release.local'), 'A=linked\n');
+  assert.equal(resolveReleaseEnvFile(linkedApp), path.join(linkedApp, '.env.release.local'));
+  assert.equal(resolveReleaseEnvFile(root), null);
 
   git(work, 'remote', 'set-url', 'origin', 'https://github.com/Complexia/durango-code.git');
   assert.equal(ciWorkflowUrl(work), 'https://github.com/Complexia/durango-code/actions/workflows/release.yml');

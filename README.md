@@ -61,15 +61,16 @@ npm run make   # produces distributables
 
 ## Release
 
-Release tooling is pinned to Node.js 24.18.1. Run `nvm use` after entering the
-repository so native packaging dependencies and the deploy process use the same
-Node ABI. The deploy command checks both the Node major and the macOS DMG native
-dependency before changing the package version.
+Release tooling is pinned to the Node.js version in [`.nvmrc`](.nvmrc). Run
+`nvm use` after entering the repository so native packaging dependencies and the
+deploy process use the same Node ABI. The deploy command checks both the Node
+major and the macOS DMG native dependency before changing the package version.
 
 To verify the pinned Node runtime and native DMG dependency without building,
 bumping, or publishing a release, run `bun run deploy -- --check-runtime`.
 
-Create `.env.release.local` from `.env.release.example`, then run:
+Create `.env.release.local` from `.env.release.example`. In a linked Git worktree
+without its own copy, the deploy command uses the main worktree's file. Then run:
 
 ```bash
 bun run deploy

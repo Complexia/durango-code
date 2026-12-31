@@ -14,7 +14,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { relaunchWithPinnedNode, verifyReleaseRuntime } from './check-release-runtime.mjs';
-import { assertReleaseSourceCommitted, pushReleaseTag, watchCiRelease } from './release-git.mjs';
+import { assertReleaseSourceCommitted, pushReleaseTag, resolveReleaseEnvFile, watchCiRelease } from './release-git.mjs';
 import { collectReleaseNotes } from './release-notes.mjs';
 import {
   buildLegacyMacManifest,
@@ -61,7 +61,11 @@ if (args.checkRuntime) {
   process.exit(0);
 }
 
-await loadEnvFile(path.join(rootDir, '.env.release.local'));
+const releaseEnvFile = resolveReleaseEnvFile(rootDir);
+if (releaseEnvFile) {
+  console.log(`Using release settings from ${releaseEnvFile}`);
+  await loadEnvFile(releaseEnvFile);
+}
 
 const isResume = Boolean(args.resumeNotaryId || args.resumeUpload);
 const bump = args.bump ?? (isResume ? 'none' : 'patch');
@@ -489,14 +493,7 @@ async function repackMacUpdateZips(appPath, zipPaths) {
 }
 
 async function loadEnvFile(filePath) {
-  let contents;
-  try {
-    contents = await fs.readFile(filePath, 'utf8');
-  } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-
+  const contents = await fs.readFile(filePath, 'utf8');
   for (const line of contents.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;

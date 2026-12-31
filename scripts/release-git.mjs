@@ -3,7 +3,7 @@
 // tag, so the tag must point at exactly the source the Mac builds.
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { productName, releaseTag } from './release-manifest.mjs';
 
@@ -63,6 +63,20 @@ export function assertReleaseSourceCommitted(rootDir) {
       + '\nPass --no-ci to build and publish macOS only.',
     );
   }
+}
+
+// The gitignored release env file is missing from linked worktrees, so a release
+// started in one reads the main worktree's copy instead of duplicating secrets.
+export function resolveReleaseEnvFile(rootDir, fileName = '.env.release.local') {
+  const local = path.join(rootDir, fileName);
+  if (existsSync(local)) return local;
+  const prefix = tryCapture(rootDir, 'git', ['rev-parse', '--show-prefix']);
+  // Git always lists the main worktree first.
+  const mainWorktree = tryCapture(rootDir, 'git', ['worktree', 'list', '--porcelain'])
+    ?.match(/^worktree (.+)$/m)?.[1];
+  if (prefix === null || !mainWorktree) return null;
+  const shared = path.join(mainWorktree, prefix, fileName);
+  return existsSync(shared) ? shared : null;
 }
 
 function remoteTagCommit(rootDir, tag) {
