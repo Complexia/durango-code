@@ -12,24 +12,21 @@ Electron desktop app (Electron Forge + Vite, React 19, Tailwind CSS, Zustand). U
 - **Preload bridge:** `src/preload.ts` exposes the typed `window.orion` API (`OrionBridgeApi` + `IPC_CHANNELS` in `src/shared/ipc-contracts.ts`) via `contextBridge` (do not expose raw `ipcRenderer`).
 - **Renderer:** `src/App.tsx` (top-level shell, pane layout, turn coordination) + feature components/helpers/hooks in `src/app/*` (`threadHelpers.ts`, `modelReasoning.ts`, `turnController.ts`, `hooks/*`), `src/app/bots/*`, and `src/app/themes/*`.
 - **State & shared contracts:** `src/store.ts` (Zustand store composed from `src/store/*`: `types.ts`, `defaults.ts`, `persistence.ts`, `settingsSlice.ts`, `projectsSlice.ts`, `threadsSlice.ts`, `transcriptSlice.ts`, `remoteMirrorsSlice.ts`, `uiLayoutSlice.ts`), `src/types.d.ts` (IPC & renderer types), `src/agentCatalog.ts` (built-in provider/model definitions), `src/index.css` (ordered `@import` manifest for `src/styles/*`: `tokens.css`, `shell.css`, `settings.css`, `sidebar.css`, `thread.css`, `markdown.css`, `composer.css`, `code-workspace.css`, `modals.css`, `bots.css`).
-- **Large-file hygiene:** `src/main.js` and `src/App.tsx` are multi-thousand-line hubs. Read targeted sections or jump straight to the domain modules below; put new logic in focused modules under `src/main/` or `src/app/`.
+- **Large-file hygiene:** `src/main.js` and `src/App.tsx` are multi-thousand-line hubs. Read targeted sections or jump straight to the domain modules; put new logic in focused modules under `src/main/` or `src/app/`.
 
-## Domain Lookup
+## Where to look
 
-| Domain | Main process (`src/main/*` unless noted) | Renderer & shared (`src/app/*` unless noted) |
-|---|---|---|
-| **Providers & drivers** | `claude-driver.js`, `claude-runtime.js`, `codex-driver.js`, `codex-app-server-manager.js`, `codex-config.js`, `antigravity-driver.js`, `antigravity-*.js`, `grok-driver.js`, `kimi-driver.js`, `fx-driver.js`, `command-for-model.js`, `models.js`, `provider-updates.js`, `stream-adapters.js` | `src/agentCatalog.ts`, `ModelPickerPopover.tsx`, `modelPrefs.ts`, `AntigravityProviderPanel.tsx`, `FxConnectionsPanel.tsx` |
-| **MCP bridge & Orion tools** | `mcp-bridge.js`, `src/mcp-bridge-shim.cjs`, `mcps.js`, `orion-mcps.js`, `provider-mcps.js`, `mcp-apps.js`, `durango-tools.js`, `app-tools.js`, `visual-tools.js`, `user-actions.js`, `secret-requests.js`, `project-notes-tool.js` | `McpsSettings.tsx`, `orionMcps.ts`, `McpAppVisual.tsx`, `HtmlVisual.tsx`, `UserActions.tsx` |
-| **Threads, transcripts & storage** | `thread-storage.js`, `thread-reader.js`, `thread-reader-routing.js`, `thread-links.js`, `paths.js`, `session-fork.js`, `session-import.js`, `run-registry.js`, `events.js`, `turn-changes.js`, `turn-diffs.js` | `src/store.ts`, `src/thread-shell.js`, `src/thread-branching.ts`, `ThreadPane.tsx`, `SidebarV2.tsx`, `chat.tsx`, `Composer.tsx`, `ChangedFiles.tsx`, `FilePatch.tsx`, `threadLists.ts`, `threadSearch.tsx` |
-| **Subagents & instructions** | `subagent-trackers.js`, `background-subagents.js`, `antigravity-child-work.js`, `skills.js` | `activity.tsx`, `InstructionsSetting.tsx`, `SkillsSettings.tsx`, `slashCommands.ts` |
-| **Bots & command center** | `bot-replies.js`, `local-bots.js`, `bot-harness-lanes.js`, `bot-harness-models.js`, `bot-models.js`, `bot-sessions.js`, `bot-thread-tools.js`, `bot-thread-requests.js`, `bot-attachments.js`, `bot-memory.js`, `durango-dispatch.js` | `BotsWorkspace.tsx`, `bots/*` (`botCaches.ts`, `BotFormModal.tsx`, `BotProjectPage.tsx`, `BotSidebarItems.tsx`, `BotPane.tsx`, `BotLibraryPanel.tsx`), `bots.ts`, `BotReplyCards.tsx`, `BotNeedsYou.tsx`, `botThreadWindow.ts`, `botThreadRequests.ts`, `DurangoBotsSetting.tsx`, `DurangoDispatchSettings.tsx` |
-| **Remote control & machines** | `remote-control.js` (barrel → `remote/*`: `state.js`, `host-server.js`, `host-uploads.js`, `controller-client.js`, `controller-uploads.js`, `index.js`), `remote-transport.js`, `remote-crypto.js`, `remote-api.js`, `remote-exec.js`, `machine-tools.js`, `workspace-sync.js` | `useRemoteThreadSync.ts`, `remoteThreads.ts`, `remote-control-policy.ts`, `RemoteControlSettings.tsx`, `MachinePicker.tsx`, `pendingRemoteSteers.ts` |
-| **IPC registrars & PTY** | `ipc/*` (`agent-turns.js`, `bots-ipc.js`, `cloud-ipc.js`, `durango-ipc.js`, `fs-ipc.js`, `remote-ipc.js`, `workspaces-ipc.js`), `terminal-manager.js` | `src/preload.ts`, `src/types.d.ts` |
-| **Shared main utilities** | `lib/*` (`strings.js`, `fs-json.js`, `async.js`, `tool-result.js`), `atomic-write.js` | — |
-| **Workspaces & source control** | `durango-workspaces.js`, `source-control.js`, `source-checkout.js`, `git-utils.js`, `git-credential-helper.js`, `repository-credentials.js`, `bundled-cli.js`, `durango-deploy-watcher.js`, `src/cloud-sync.js` | `DurangoWorkspaceControl.tsx`, `WorkspacesSettings.tsx`, `durangoWorkspaceCommand.ts`, `CodeWorkspace.tsx`, `DeploymentsSettings.tsx` |
-| **Themes** | `ui-themes-store.js`, `theme-tools.js`, `theme-community.js`, `theme-t3.js`, `src/ui-themes.js`, `src/ui-themes-builtin.js`, `src/t3-themes.js` | `themes/*` (`ThemeLayer.tsx`, `ThemeControls.tsx`, `CommunityThemes.tsx`, `CustomizationsSettings.tsx`, `themeState.ts`) |
-| **Browser & devices** | `browser/*` (`manager.js`, `actions.js`, `cdp.js`, `snapshot.js`, `security.js`, `policy.js`), `browser-tools.js`, `devices/*` (`device-ipc.js`, `device-toolchain.js`, `agent-device-launcher.js`), `device-tools.js` | `BrowserPanel.tsx`, `BrowserSettings.tsx`, `useBrowserTabs.ts`, `DeviceCard.tsx`, `DevicesSettings.tsx` |
-| **Updater, releases & usage** | `app-updater.js`, `whats-new.js`, `app-identity.js`, `linux-relaunch.js`, `usage-stats.js`, `usage-pricing.js`, `usage-limits.js`, `provider-usage-limits.js`, `scripts/deploy.mjs` | `AppUpdateUi.tsx`, `UsageSettings.tsx`, `SettingsPage.tsx` |
+Most modules are named after what they do, so search `src/main/` and `src/app/` first. [docs/](docs/) covers the larger subsystems. These are the ones whose names mislead or that work as a set (`src/main/` unless noted):
+
+- **Built-in `orion` MCP server:** `mcp-bridge.js` and the stdio shim `src/mcp-bridge-shim.cjs`. Tool groups have their own modules, such as `durango-tools.js` (Durango Chat search and memory), `app-tools.js` (agents driving Durango Code itself), `visual-tools.js` and `user-actions.js`.
+- **User MCP servers:** `orion-mcps.js` holds servers connected to Durango Code and shared with every provider. `provider-mcps.js` holds servers connected to one provider. `mcps.js` is the Codex-configured list.
+- **`thread-reader-routing.js`** bridges providers that defer MCP tool definitions. Reading threads is `thread-reader.js`.
+- **`workspace-sync.js`** shares projects and transcripts with Durango Code web. Durango workspaces (worktrees) are `durango-workspaces.js`.
+- **Runs started from Durango Chat, Tasks or the API:** `durango-dispatch.js`, with `source-checkout.js` cloning missing Source repositories.
+- **Bot replies:** `bot-replies.js` runs Claude models and `bot-harness-lanes.js` runs every other provider.
+- **Subagents:** `subagent-trackers.js` follows native provider subagents. `background-subagents.js` and `antigravity-child-work.js` handle Antigravity's limits.
+- **Turn edits:** `turn-changes.js` finds which files a turn changed. `turn-diffs.js` stores the line diffs.
+- **Remote control:** `remote-control.js` only re-exports `remote/*`.
 
 ## Typechecking & Testing
 
