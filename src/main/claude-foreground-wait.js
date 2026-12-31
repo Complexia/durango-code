@@ -14,13 +14,36 @@ export const FOREGROUND_BASH_MAX_TIMEOUT_MS = 300_000;
 // A loop that sleeps is a wait by construction, so it gets only the default.
 export const FOREGROUND_POLL_MAX_TIMEOUT_MS = 120_000;
 
-const POLLING_LOOP = /\b(?:for|while|until)\b[\s\S]*\bsleep\b/;
+// A heredoc body is text for another program, such as a file being written, so
+// it is not part of the command unless a shell runs it.
+const HEREDOC = /^(.*?)(?<!<)<<-?[ \t]*(['"]?)([\w-]+)\2(.*)\n(?:[\s\S]*?\n)??[ \t]*\3[ \t]*$/gm;
+const SHELL_INPUT = /\b(?:ba|z|da)?sh\b[^;&|]*$|\bssh\b[^;&|]*$/;
+const withoutHeredocText = (command) =>
+  command.replace(HEREDOC, (whole, before, _quote, _tag, after) =>
+    SHELL_INPUT.test(before) ? whole : `${before} ${after}`);
+
+// Loop starts, loop ends and sleeps, only where a shell would run them. Words
+// inside arguments, or `sleep(…)` in another language, do not count.
+const LOOP_TOKENS =
+  /(?<=^\s*|[;&|(){}`'"\n!]\s*|\b(?:do|then|else|time|if|while|until)\s+)(?:(for|while|until)(?=\s)|(?<!['"])(done)(?=[\s;&|)<>'"]|$)|(?:command\s+|[\w./-]*\/)?(sleep)(?=\s))/g;
+
+/** Whether a shell command sleeps inside a loop. */
+const isPollingLoop = (command) => {
+  const text = withoutHeredocText(command);
+  let depth = 0;
+  for (const { 1: loop, 2: done, 3: sleep, index } of text.matchAll(LOOP_TOKENS)) {
+    if (loop && /[;\n]\s*do\s/.test(text.slice(index))) depth += 1;
+    else if (done && depth > 0) depth -= 1;
+    else if (sleep && depth > 0) return true;
+  }
+  return false;
+};
 
 export const foregroundWaitRefusal = (toolInput) => {
   if (!toolInput || toolInput.run_in_background === true) return null;
   const timeout = Number(toolInput.timeout) || 0;
   const command = String(toolInput.command ?? '');
-  const polls = POLLING_LOOP.test(command);
+  const polls = isPollingLoop(command);
   const limit = polls ? FOREGROUND_POLL_MAX_TIMEOUT_MS : FOREGROUND_BASH_MAX_TIMEOUT_MS;
   if (timeout <= limit) return null;
   const what = polls

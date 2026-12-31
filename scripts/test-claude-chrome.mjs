@@ -178,6 +178,26 @@ resetClaudeChromeLeaseForTests();
   );
   assert.equal(foregroundWaitRefusal(undefined), null);
 
+  // Only a sleep the shell runs inside a loop counts as polling.
+  const refused = (command) => foregroundWaitRefusal({ command, timeout: 200_000 }) !== null;
+  for (const command of [
+    'while ! curl -sf localhost:3000 && sleep 2; do :; done',
+    'for i in 1 2; do for j in 1 2; do check $j; done; sleep 5; done',
+    'while true\ndo\n  check && break\n  /bin/sleep 5\ndone',
+    'while :; do case "$(status)" in done*) break;; esac; sleep 5; done',
+    "while :; do S=$(python3 -c \"\nprint('done' if ok() else 'wait')\"); sleep 20; done",
+    "bash -c 'until test -f out; do sleep 1; done'",
+    "bash <<'E'\nuntil test -f out; do sleep 1; done\nE",
+    "cat > notes <<E\ntext\nE\nuntil test -f out; do sleep 1; done",
+  ]) assert.equal(refused(command), true, command);
+  for (const command of [
+    // Writes a test and edits a script, then runs quick checks.
+    "cat > test.mjs <<'E'\nfor (const app of apps) {\n  await sleep(80);\n}\nE\npython3 - <<'E'\nr('until x; do sleep 1; done')\nE\nnode test.mjs && sed -i '' 's/a) kill $A;;/b) sleep 15; kill $B;;/' run.sh",
+    'for f in *.log; do tail -1 $f; done; sleep 2; bun run typecheck',
+    'echo "wait for the sleep fix" && bun test',
+    'node -e "for (const x of y) { await sleep (5) }"',
+  ]) assert.equal(refused(command), false, command);
+
   // The reason tells the agent how to rerun it.
   const reason = foregroundWaitRefusal(deployWait);
   assert.match(reason, /run_in_background: true/);
