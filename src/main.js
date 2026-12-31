@@ -903,7 +903,10 @@ configureFxProvider({
   coding: {
     session: () => readAccountSession(),
     confirm: (options) => dialog.showMessageBox(options),
-    topUp: () => shell.openExternal('https://durango.sh/?settings=usage&section=buy-credits'),
+    topUp: () => openExternalWebUrl(
+      new URL('/?settings=usage&section=buy-credits', getDurangoWebUrl()),
+      (target) => shell.openExternal(target)
+    ),
   },
   getDurangoCredentials: () => durangoCredentials.get(),
   isDurangoSignedIn: async () => !durangoMock && Boolean(await readAccountSession()),

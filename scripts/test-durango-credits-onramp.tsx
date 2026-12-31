@@ -346,6 +346,11 @@ for (const slug of [
   );
 }
 
+// Adult-only variants must never displace regular models in the starter list.
+for (const slug of ['venice/text/deepseek-v4-1-flash-1214-unrestricted', 'venice/text/obliteratus-kimi-k3-1-pro']) {
+  assert.equal(isDurangoValueModel({ providerId: 'fx', slug, label: slug }), false);
+}
+
 // Non-fx models are not Durango Credits inference routes.
 assert.equal(
   isDurangoValueModel({ providerId: 'claude', slug: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' }),

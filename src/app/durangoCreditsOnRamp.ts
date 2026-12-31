@@ -194,6 +194,8 @@ const findValueFamilyIndex = (
 ): number => {
   if (model.providerId !== 'fx') return -1;
   const slug = model.slug ?? '';
+  // Adult-only routes require a deliberate pick and their own turn approval.
+  if (slug.startsWith('venice/')) return -1;
   const label = model.label ?? '';
   if (
     FRONTIER_EXPENSIVE_PATTERN.test(slug) ||
