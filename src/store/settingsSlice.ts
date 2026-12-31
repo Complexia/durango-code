@@ -41,6 +41,8 @@ export type SettingsSlice = Pick<
   | 'appearanceSettings'
   | 'providerSettings'
   | 'instructionsSettings'
+  | 'instructionOwner'
+  | 'instructionProfiles'
   | 'notificationSettings'
   | 'textGenerationSettings'
   | 'workSummarySettings'
@@ -93,6 +95,8 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   appearanceSettings: defaultAppearanceSettings,
   providerSettings: defaultProviderSettings,
   instructionsSettings: defaultInstructionsSettings,
+  instructionOwner: '',
+  instructionProfiles: {},
   notificationSettings: defaultNotificationSettings,
   textGenerationSettings: defaultTextGenerationSettings,
   workSummarySettings: defaultWorkSummarySettings,

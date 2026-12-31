@@ -496,6 +496,7 @@ export const IPC_CHANNELS = {
     state: 'computer:state',
   },
   sync: {
+    instructions: 'sync:instructions',
     configure: 'sync:configure',
     now: 'sync:now',
     state: 'sync:state',

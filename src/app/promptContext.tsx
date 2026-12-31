@@ -236,6 +236,7 @@ export type ScopedInstructionsTarget = {
 
 export type ResolvedScopedInstructions = {
   global: string;
+  machine?: string;
   provider: string;
   providerLabel: string | null;
   model: string;
@@ -244,11 +245,11 @@ export type ResolvedScopedInstructions = {
 
 /**
  * Resolves the standing instructions that apply to a given model run:
- * global (all models) → provider (all models of this provider) → model (this model only).
+ * global (all models) → machine → provider (all models of this provider) → model (this model only).
  */
 export const resolveScopedInstructions = (
   settings:
-    | Pick<InstructionsSettings, 'generalInstructions' | 'providerInstructions' | 'modelInstructions'>
+    | Pick<InstructionsSettings, 'machineInstructions' | 'generalInstructions' | 'providerInstructions' | 'modelInstructions'>
     | undefined,
   target?: ScopedInstructionsTarget | null
 ): ResolvedScopedInstructions => {
@@ -265,6 +266,7 @@ export const resolveScopedInstructions = (
       : '';
   return {
     global,
+    machine: settings?.machineInstructions?.trim(),
     provider,
     providerLabel: target?.providerLabel || providerId || null,
     model,
@@ -273,12 +275,13 @@ export const resolveScopedInstructions = (
 };
 
 /**
- * Formats resolved global + provider + model instructions into a single body
+ * Formats resolved global + machine + provider + model instructions into a single body
  * string. When only global instructions are set, returns them verbatim.
  */
 export const formatScopedInstructionsBody = (resolved: ResolvedScopedInstructions): string => {
   const sections: string[] = [];
   if (resolved.global) sections.push(resolved.global);
+  if (resolved.machine) sections.push(`[Machine instructions]\n${resolved.machine}`);
   if (resolved.provider) {
     const header = resolved.providerLabel
       ? `[Provider instructions — ${resolved.providerLabel}]`

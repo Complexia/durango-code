@@ -612,6 +612,8 @@ const PERSISTED_SOURCE_KEYS = [
   'expandedProjects',
   'hideAccountDetails',
   'instructionsSettings',
+  'instructionOwner',
+  'instructionProfiles',
   'noProject',
   'notificationSettings',
   'onboardingCompleted',
@@ -693,16 +695,14 @@ const buildPersistedSettings = (state: OrionState) => ({
     ...defaultProviderSettings,
     ...state.providerSettings,
   },
-  instructionsSettings: {
-    ...defaultInstructionsSettings,
-    ...state.instructionsSettings,
-    providerInstructions: {
-      ...state.instructionsSettings?.providerInstructions,
-    },
-    modelInstructions: {
-      ...state.instructionsSettings?.modelInstructions,
-    },
-  },
+  // Boot signed out until the current account is known. Cache pending edits
+  // with their owner, even if the app quits while offline.
+  instructionsSettings: state.instructionOwner
+    ? state.instructionProfiles[''] ?? defaultInstructionsSettings
+    : state.instructionsSettings,
+  instructionProfiles: state.instructionOwner
+    ? { ...state.instructionProfiles, [state.instructionOwner]: state.instructionsSettings }
+    : state.instructionProfiles,
   notificationSettings: {
     ...defaultNotificationSettings,
     ...state.notificationSettings,
@@ -851,7 +851,10 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
       }
     }
   }
+  merged.instructionOwner = '';
   merged.instructionsSettings = {
+    machineInstructions: typeof persistedInstructions?.machineInstructions === 'string'
+      ? persistedInstructions.machineInstructions : '',
     generalInstructions:
       typeof rawInstructions?.generalInstructions === 'string'
         ? rawInstructions.generalInstructions

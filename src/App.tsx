@@ -501,6 +501,7 @@ import {
   createStampBotThreadTurn,
   createSteerHelpers,
 } from './app/turnController';
+import { useInstructionSync } from './app/hooks/useInstructionSync';
 import { providerLabel, useAppLifecycleAndAuth } from './app/hooks/useAppLifecycleAndAuth';
 import { useRootFileDrop } from './app/hooks/useRootFileDrop';
 import { useSourceAndCloudActions } from './app/hooks/useSourceAndCloudActions';
@@ -1942,6 +1943,12 @@ const App: React.FC = () => {
   }, [storeHydrated]);
 
   const storageStartupBlocked = useStorageStartupBlocked();
+  const instructionSyncError = useInstructionSync(
+    storeHydrated && !storageStartupBlocked && !accountLoading
+      ? (accountState.authenticated ? accountState.user?.id ?? null : '')
+      : null,
+    settingsOpen && settingsTab === 'instructions'
+  );
   const showOnboardingModal = storeHydrated && !storageStartupBlocked && !onboardingCompleted;
   const [showOnboardingSettingsHint, setShowOnboardingSettingsHint] = useState(false);
   const startedFreshRef = useRef(false);
@@ -11960,6 +11967,7 @@ const App: React.FC = () => {
   const hasThread = (threadId: string) => useOrionStore.getState().threads.some((thread) => thread.id === threadId);
 
   const settingsPageModel: SettingsPageProps | null = settingsOpen ? {
+    instructionSyncError,
     onDraftSkillWithAgent: handleDraftSkillWithAgent,
     handleCustomizeWithAgent,
     handleOpenThreadFromSettings,

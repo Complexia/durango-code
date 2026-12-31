@@ -3838,6 +3838,8 @@ type OrionCodexBrowserIntegrationStatus = {
       workspaceSyncConfigure: (
         settings: OrionWorkspaceSyncSettings
       ) => Promise<OrionWorkspaceSyncStatus>;
+      syncInstructions: (owner: string, request: { revision: number; fields?: Record<string, string> }) =>
+        Promise<{ revision: number; fields?: Record<string, string>; saved?: boolean }>;
       workspaceSyncNow: () => Promise<OrionWorkspaceSyncStatus>;
       onWorkspaceSyncState: (cb: (state: OrionWorkspaceSyncStatus) => void) => () => void;
       dictation: {

@@ -1235,7 +1235,11 @@ export type ProviderSettings = Record<
   { enabled: boolean; options?: ProviderRuntimeOptions }
 >;
 
+export type InstructionSnapshot = { revision: number; fields: Record<string, string> };
+
 export type InstructionsSettings = {
+  machineInstructions?: string;
+  sync?: InstructionSnapshot & { conflicts: string[]; pending?: string[] };
   /** Standing instructions injected into every agent run started from Durango Code. */
   generalInstructions: string;
   /** Standing instructions layered onto every model of a provider (keyed by ProviderId). */
@@ -1357,6 +1361,8 @@ export interface OrionState {
   expandedProjects: string[];
   providerSettings: ProviderSettings;
   instructionsSettings: InstructionsSettings;
+  instructionOwner: string;
+  instructionProfiles: Record<string, InstructionsSettings>;
   notificationSettings: NotificationSettings;
   textGenerationSettings: TextGenerationSettings;
   workSummarySettings: WorkSummarySettings;

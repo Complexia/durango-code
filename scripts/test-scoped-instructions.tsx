@@ -18,7 +18,10 @@ import {
 } from '../src/app/promptContext';
 import { InstructionsSetting } from '../src/app/InstructionsSetting';
 import { defaultInstructionsSettings, useOrionStore, type InstructionsSettings } from '../src/store';
-import { mergePersistedState } from '../src/store/persistence';
+import {
+  instructionRequest, mergeInstructions, resolveInstructionConflict, selectInstructionProfile, sharedFields, stageInstructionWrite,
+} from '../src/app/instructionSync';
+import { mergePersistedState, persistedSettingsOf } from '../src/store/persistence';
 
 const neon: AgentModel = {
   id: 'antigravity:gemini-4-neon',
@@ -153,6 +156,8 @@ const markup = renderToStaticMarkup(
   <InstructionsSetting
     settings={layered}
     modelGroups={modelGroups}
+    onChangeMachine={() => {}}
+    onResolve={() => {}}
     onChangeGlobal={() => {}}
     onChangeProvider={() => {}}
     onChangeModel={() => {}}
@@ -178,6 +183,8 @@ const cliMarkup = renderToStaticMarkup(
   <InstructionsSetting
     settings={withCli}
     modelGroups={modelGroups}
+    onChangeMachine={() => {}}
+    onResolve={() => {}}
     onChangeGlobal={() => {}}
     onChangeProvider={() => {}}
     onChangeModel={() => {}}
@@ -344,5 +351,60 @@ assert.equal(
   'orion:orchestrator is removed from the fallback catalog'
 );
 assert.equal(findAgentModel(fallbackAgentModels, 'orion:orchestrator')?.id, defaultAgentModelId);
+
+// Cached accounts and machine-only rules never travel with shared settings.
+const local = { ...layered, machineInstructions: 'Use pacman.' };
+const body = formatScopedInstructionsBody(resolveScopedInstructions(local, neon));
+assert.ok(body.indexOf('Use bun.') < body.indexOf('Use pacman.'));
+assert.ok(body.indexOf('Use pacman.') < body.indexOf('[Provider instructions'));
+assert.ok(body.includes('Use pacman.'));
+const upload = instructionRequest(local);
+assert.equal(upload.revision, 0);
+assert.ok(upload.fields);
+assert.equal(JSON.stringify(upload).includes('pacman'), false);
+const initial = { revision: 1, fields: upload.fields };
+const second = mergeInstructions({ ...defaultInstructionsSettings, machineInstructions: 'Use brew.' }, initial);
+assert.deepEqual(sharedFields(second), upload.fields);
+assert.equal(second.machineInstructions, 'Use brew.');
+assert.deepEqual(instructionRequest(second), { revision: 1 });
+const fromRemote = { revision: 2, fields: { ...initial.fields, global: 'Use pnpm.' } };
+const edited = { ...second, providerInstructions: { ...second.providerInstructions, codex: 'Test.' } };
+const combined = mergeInstructions(edited, fromRemote);
+assert.equal(combined.generalInstructions, 'Use pnpm.');
+assert.equal(instructionRequest(combined).fields?.['provider:codex'], 'Test.');
+const conflict = mergeInstructions({ ...edited, generalInstructions: 'Offline edit' }, fromRemote);
+assert.deepEqual(conflict.sync?.conflicts, ['global']);
+assert.equal(conflict.generalInstructions, 'Offline edit');
+assert.equal(instructionRequest(conflict).fields?.global, 'Use pnpm.');
+assert.equal(resolveInstructionConflict(conflict, 'global', true).generalInstructions, 'Use pnpm.');
+assert.equal(instructionRequest(resolveInstructionConflict(conflict, 'global', false)).fields?.global, 'Offline edit');
+assert.deepEqual(instructionRequest(mergeInstructions(second, { revision: 2, fields: {} })), { revision: 2 });
+assert.deepEqual(instructionRequest({ ...second, generalInstructions: '', providerInstructions: {}, modelInstructions: {} }),
+  { revision: 1, fields: {} });
+const first = selectInstructionProfile({ ...baseState, instructionsSettings: local }, 'A');
+assert.equal(first.instructionsSettings.machineInstructions, 'Use pacman.');
+const restarted = mergePersistedState(persistedSettingsOf({ ...baseState, ...first, instructionsSettings: conflict }), baseState);
+assert.equal(restarted.instructionsSettings.generalInstructions, '');
+const other = selectInstructionProfile(restarted, 'B');
+assert.deepEqual(instructionRequest(other.instructionsSettings), { revision: 0 });
+assert.equal(other.instructionsSettings.machineInstructions, undefined);
+assert.deepEqual(selectInstructionProfile(other, 'A').instructionsSettings, conflict);
+assert.equal(selectInstructionProfile(first, '').instructionsSettings.generalInstructions, '');
+
+// The server committed a new rule, but this machine cleared it and quit
+// before seeing the acknowledgement. A retry must not silently revive it.
+const added = { ...defaultInstructionsSettings, generalInstructions: 'Temporary' };
+const submitted = stageInstructionWrite(added, sharedFields(added));
+const cleared = { ...submitted, generalInstructions: '' };
+const afterQuit = mergePersistedState(persistedSettingsOf({
+  ...baseState, ...first, instructionsSettings: cleared,
+}), baseState);
+const retry = selectInstructionProfile(afterQuit, 'A').instructionsSettings;
+assert.deepEqual(instructionRequest(retry), { revision: 0, fields: {} });
+const recovered = mergeInstructions(retry, { revision: 1, fields: sharedFields(added) });
+assert.equal(recovered.generalInstructions, '');
+assert.deepEqual(recovered.sync?.conflicts, ['global']);
+assert.deepEqual(instructionRequest(resolveInstructionConflict(recovered, 'global', false)), { revision: 1, fields: {} });
+assert.equal(resolveInstructionConflict(recovered, 'global', true).generalInstructions, 'Temporary');
 
 console.log('scoped instructions tests passed');

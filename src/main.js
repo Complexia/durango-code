@@ -666,6 +666,22 @@ const readAccountSession = async () => {
   }
 };
 
+ipcMain.handle('sync:instructions', async (_event, owner, request) => {
+  const session = await readAccountSession();
+  if (!owner || session?.user?.id !== owner) throw new Error('Account changed');
+  const response = await fetch(new URL('/api/sync/instructions', getDurangoWebUrl()), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok || (await readAccountSession())?.user?.id !== owner) {
+    throw new Error(`Instruction sync unavailable (${response.status})`);
+  }
+  return response.json();
+});
+
 const writeAccountSession = async (session) => {
   if (inMemoryAccountSession?.user?.id !== session?.user?.id) { companion.reset(); cancelDictation(); }
   inMemoryAccountSession = session;

@@ -1,3 +1,4 @@
+import { resolveInstructionConflict } from './instructionSync';
 import { DictationSettings } from './VoiceDictation';
 import React from 'react';
 import '../styles/settings-extras.css';
@@ -285,7 +286,7 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
         id: 'instructions',
         label: 'Instructions',
         Icon: FileText,
-        keywords: ['instructions', 'system prompt', 'global', 'provider', 'model', 'standing instructions'],
+        keywords: ['instructions', 'system prompt', 'global', 'machine', 'provider', 'model', 'standing instructions'],
       },
       {
         id: 'skills',
@@ -477,6 +478,7 @@ export type SettingsPageProps = {
   setExpandedProviderOptions: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   utilityModelPickerRef: React.RefObject<HTMLDivElement | null>;
   normalizedProviderSettings: ProviderSettings;
+  instructionSyncError: boolean;
   normalizedInstructionsSettings: InstructionsSettings;
   agentModelGroups: Array<{ provider: AgentProvider; models: AgentModel[] }>;
   instructionModelGroups: Array<{ provider: AgentProvider; models: AgentModel[] }>;
@@ -576,6 +578,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     setExpandedProviderOptions,
     utilityModelPickerRef,
     normalizedProviderSettings,
+    instructionSyncError,
     normalizedInstructionsSettings,
     agentModelGroups,
     instructionModelGroups,
@@ -2066,27 +2069,23 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
           )}
 
           {settingsTab === 'instructions' && (
-            <>
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="settings-panel-title">Instructions</div>
-                  <div className="settings-muted">
-                    Standing guidance applied to turns run through Durango Code — global instructions apply to all
-                    models, while provider and model instructions layer on top.
-                  </div>
-                </div>
-              </div>
-
-              <React.Suspense fallback={null}>
-                <InstructionsSetting
-                  settings={normalizedInstructionsSettings}
-                  modelGroups={instructionModelGroups}
-                  onChangeGlobal={setGeneralInstructions}
-                  onChangeProvider={setProviderInstructions}
-                  onChangeModel={setModelInstructions}
-                />
-              </React.Suspense>
-            </>
+            <React.Suspense fallback={null}>
+              <InstructionsSetting
+                settings={normalizedInstructionsSettings}
+                authenticated={accountState.authenticated}
+                syncError={instructionSyncError}
+                modelGroups={instructionModelGroups}
+                onChangeGlobal={setGeneralInstructions}
+                onChangeMachine={machineInstructions => useOrionStore.setState(state => ({
+                  instructionsSettings: { ...state.instructionsSettings, machineInstructions },
+                }))}
+                onResolve={(key, useRemote) => useOrionStore.setState(state => ({
+                  instructionsSettings: resolveInstructionConflict(state.instructionsSettings, key, useRemote),
+                }))}
+                onChangeProvider={setProviderInstructions}
+                onChangeModel={setModelInstructions}
+              />
+            </React.Suspense>
           )}
 
           {settingsTab === 'skills' && (

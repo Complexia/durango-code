@@ -575,6 +575,7 @@ const orionApi: OrionBridgeApi = {
   onComputerState: (callback) => subscribe(IPC_CHANNELS.computer.state, callback),
 
   workspaceSyncConfigure: (settings) => ipcRenderer.invoke(IPC_CHANNELS.sync.configure, settings),
+  syncInstructions: (owner, request) => ipcRenderer.invoke(IPC_CHANNELS.sync.instructions, owner, request),
   workspaceSyncNow: () => ipcRenderer.invoke(IPC_CHANNELS.sync.now),
   onWorkspaceSyncState: (callback) => subscribe(IPC_CHANNELS.sync.state, callback),
 };

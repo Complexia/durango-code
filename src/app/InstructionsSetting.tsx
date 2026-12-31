@@ -1,5 +1,6 @@
+import { sharedFields } from './instructionSync';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Globe } from 'lucide-react';
+import { Check, ChevronDown, Globe, Monitor } from 'lucide-react';
 import { agentProviders, type AgentModel, type AgentProvider, type AgentProviderId } from '../agentCatalog';
 import type { InstructionsSettings, ProviderId } from '../store';
 import { ModelPickerPopover } from './ModelPickerPopover';
@@ -7,6 +8,7 @@ import { isInsideModelInfoTooltip } from './modelInfoTooltip';
 
 export type InstructionScope =
   | { kind: 'global' }
+  | { kind: 'machine' }
   | { kind: 'provider'; providerId: ProviderId }
   | { kind: 'model'; modelId: string };
 
@@ -14,6 +16,10 @@ export type InstructionsSettingProps = {
   settings: InstructionsSettings;
   /** Every model instructions can target, grouped by provider (includes the Claude Code CLI). */
   modelGroups: Array<{ provider: AgentProvider; models: AgentModel[] }>;
+  authenticated?: boolean;
+  syncError?: boolean;
+  onResolve: (key: string, useRemote: boolean) => void;
+  onChangeMachine: (text: string) => void;
   onChangeGlobal: (text: string) => void;
   onChangeProvider: (providerId: ProviderId, text: string) => void;
   onChangeModel: (modelId: string, text: string) => void;
@@ -23,10 +29,11 @@ type ScopeChip = {
   key: string;
   scope: InstructionScope;
   label: string;
-  icon?: AgentProvider['icon'];
+  icon?: AgentProvider['icon'] | typeof Monitor;
 };
 
 const scopeEquals = (a: InstructionScope, b: InstructionScope) => {
+  if (a.kind === 'machine' || b.kind === 'machine') return a.kind === b.kind;
   if (a.kind === 'global' || b.kind === 'global') return a.kind === b.kind;
   if (a.kind === 'provider' && b.kind === 'provider') return a.providerId === b.providerId;
   if (a.kind === 'model' && b.kind === 'model') return a.modelId === b.modelId;
@@ -48,6 +55,10 @@ const HAS_INSTRUCTIONS = 'Has instructions';
 export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
   settings,
   modelGroups,
+  authenticated,
+  syncError,
+  onResolve,
+  onChangeMachine,
   onChangeGlobal,
   onChangeProvider,
   onChangeModel,
@@ -91,7 +102,7 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
     for (const [id, text] of Object.entries(settings.providerInstructions ?? {})) {
       if (hasText(text)) withRows.add(id);
     }
-    return agentProviders.filter((provider) => withRows.has(provider.id));
+    return withRows.size ? agentProviders.filter((provider) => withRows.has(provider.id)) : agentProviders;
   }, [models, settings.providerInstructions]);
 
   const markedModelIds = useMemo(
@@ -152,34 +163,39 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
   };
 
   const scopeLabel = (target: InstructionScope) => {
+    if (target.kind === 'machine') return 'This machine';
     if (target.kind === 'global') return 'All models';
     if (target.kind === 'provider') return `All ${providerById.get(target.providerId)?.label ?? target.providerId}`;
     return modelById.get(target.modelId)?.label ?? target.modelId;
   };
 
   const activeProvider = scopeProviderId ? providerById.get(scopeProviderId) : undefined;
-  const activeValue =
-    scope.kind === 'global'
-      ? (settings.generalInstructions ?? '')
-      : scope.kind === 'provider'
-        ? (settings.providerInstructions?.[scope.providerId] ?? '')
-        : (settings.modelInstructions?.[scope.modelId] ?? '');
+  const textFor = (target: InstructionScope) => {
+    switch (target.kind) {
+      case 'global': return settings.generalInstructions;
+      case 'machine': return settings.machineInstructions;
+      case 'provider': return settings.providerInstructions?.[target.providerId];
+      case 'model': return settings.modelInstructions?.[target.modelId];
+    }
+  };
+  const activeValue = textFor(scope) ?? '';
   const activeLabel = scopeLabel(scope);
   const activeBadge =
+    scope.kind === 'machine' ? 'Local' :
     scope.kind === 'global' ? 'Global' : scope.kind === 'provider' ? 'Provider' : (activeProvider?.label ?? 'Model');
   const placeholder =
+    scope.kind === 'machine' ? 'e.g. Use pacman for packages on this machine.' :
     scope.kind === 'global'
       ? 'e.g. Always run the test suite before reporting a task as done.'
       : scope.kind === 'provider'
-        ? `Extra instructions for all ${activeProvider?.label ?? scope.providerId} models (added after Global)…`
-        : `Extra instructions only for ${activeLabel} (added after Global${
-            activeProvider ? ` and All ${activeProvider.label}` : ''
-          })…`;
+        ? `Extra instructions for all ${activeProvider?.label ?? scope.providerId} models…`
+        : `Extra instructions only for ${activeLabel}…`;
 
   // Broader scopes the active one builds on, split by whether they hold text.
   const parents: ScopeChip[] = [];
   if (scope.kind !== 'global') {
     parents.push({ key: 'global', scope: { kind: 'global' }, label: 'Global' });
+    if (scope.kind !== 'machine') parents.push({ key: 'machine', scope: { kind: 'machine' }, label: 'This machine' });
     if (scope.kind === 'model' && activeProvider) {
       parents.push({
         key: `provider:${activeProvider.id}`,
@@ -188,22 +204,19 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
       });
     }
   }
-  const parentText = (chip: ScopeChip) =>
-    chip.scope.kind === 'global'
-      ? settings.generalInstructions
-      : chip.scope.kind === 'provider'
-        ? settings.providerInstructions?.[chip.scope.providerId]
-        : undefined;
+  const parentText = (chip: ScopeChip) => textFor(chip.scope);
   const inheritedScopes = parents.filter((chip) => hasText(parentText(chip)));
   const unfilledParentNames = parents.filter((chip) => !hasText(parentText(chip))).map((chip) => chip.label);
 
-  // Quick-jump pills for every configured scope, once any provider- or
-  // model-level instruction exists.
+  // Show shortcuts once a narrower scope has instructions.
   const configuredChips = useMemo(() => {
     const chips: ScopeChip[] = [];
-    if (markedProviderIds.size === 0) return chips;
+    if (markedProviderIds.size === 0 && !hasText(settings.machineInstructions)) return chips;
     if (hasText(settings.generalInstructions)) {
       chips.push({ key: 'global', scope: { kind: 'global' }, label: 'Global' });
+    }
+    if (hasText(settings.machineInstructions)) {
+      chips.push({ key: 'machine', scope: { kind: 'machine' }, label: 'This machine', icon: Monitor });
     }
     for (const provider of providers) {
       const providerId = provider.id as ProviderId;
@@ -226,10 +239,11 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
       }
     }
     return chips;
-  }, [markedModelIds, markedProviderIds, models, providers, settings.generalInstructions, settings.providerInstructions]);
+  }, [markedModelIds, markedProviderIds, models, providers, settings.generalInstructions, settings.machineInstructions, settings.providerInstructions]);
 
   const handleTextChange = (nextText: string) => {
-    if (scope.kind === 'global') onChangeGlobal(nextText);
+    if (scope.kind === 'machine') onChangeMachine(nextText);
+    else if (scope.kind === 'global') onChangeGlobal(nextText);
     else if (scope.kind === 'provider') onChangeProvider(scope.providerId, nextText);
     else onChangeModel(scope.modelId, nextText);
   };
@@ -246,6 +260,15 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
       label: 'All models',
       sublabel: 'Global · every model',
       marked: hasText(settings.generalInstructions),
+    });
+  }
+  if (!query || 'this machine local device'.includes(query)) {
+    scopeRows.push({
+      key: 'machine',
+      scope: { kind: 'machine' },
+      label: 'This machine',
+      sublabel: 'Local · every model on this machine',
+      marked: hasText(settings.machineInstructions),
     });
   }
   if (
@@ -265,7 +288,7 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
       <>
         {scopeRows.map((row) => {
           const selected = scopeEquals(scope, row.scope);
-          const RowIcon = row.scope.kind === 'global' ? Globe : (tabProvider?.icon ?? Globe);
+          const RowIcon = row.scope.kind === 'machine' ? Monitor : row.scope.kind === 'global' ? Globe : (tabProvider?.icon ?? Globe);
           return (
             <button
               key={row.key}
@@ -294,7 +317,7 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
       </>
     ) : undefined;
 
-  const ActiveIcon = activeProvider?.icon;
+  const ActiveIcon = scope.kind === 'machine' ? Monitor : activeProvider?.icon;
 
   return (
     <div className="setting-row setting-row-stacked">
@@ -302,8 +325,10 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
         <div className="setting-label min-w-0 flex-1">
           <div className="setting-label-title">Instructions</div>
           <div className="setting-label-desc">
-            Free-form guidance models follow in Durango Code — global applies to all models, while provider and model
-            instructions are added after it, without affecting these CLIs outside Durango Code.
+            {authenticated
+              ? 'Global, provider and model instructions sync across your machines.'
+              : 'Sign in to sync global, provider and model instructions.'}
+            {' '}Choose <strong>This machine</strong> for guidance that only applies to runs here.
           </div>
         </div>
 
@@ -369,6 +394,28 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
           })}
         </div>
       )}
+
+      {syncError && <div role="status" className="settings-muted">
+        Sync unavailable. Edits are saved locally and will retry automatically.
+      </div>}
+      {settings.sync?.conflicts.map(key => (
+        <div key={key} className="rounded-lg border border-[var(--border-strong)] p-3 text-xs">
+          <strong>Choose which version to sync · {key}</strong>
+          {[
+            ['Local', sharedFields(settings)[key]],
+            ['Synced', settings.sync?.fields[key]],
+          ].map(([label, value]) => (
+            <div key={label} className="my-2">
+              <span className="text-[var(--text-secondary)]">{label}</span>
+              <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words">{value || '(cleared)'}</pre>
+            </div>
+          ))}
+          <div className="flex gap-4">
+            <button type="button" className="underline" onClick={() => onResolve(key, false)}>Keep local version</button>
+            <button type="button" className="underline" onClick={() => onResolve(key, true)}>Use synced version</button>
+          </div>
+        </div>
+      ))}
 
       <textarea
         className="setting-textarea"
