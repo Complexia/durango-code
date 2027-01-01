@@ -3600,7 +3600,7 @@ type OrionCodexBrowserIntegrationStatus = {
             | { type: 'resolve'; threadId: string; id?: string; source?: 'secret' }
             | { type: 'detected'; threadId: string; id: string }
             | { type: 'watch-stopped'; threadId: string; id: string }
-            | { type: 'undelivered'; threadId: string; texts: string[] }
+            | { type: 'undelivered'; threadId: string; texts: string[]; completions?: import('./store').ActionCompletion[] }
         ) => void
       ) => () => void;
       notifyAgentTurn: (input: {
@@ -3608,7 +3608,7 @@ type OrionCodexBrowserIntegrationStatus = {
         runId?: string;
         providerId?: string;
         text: string;
-        notice?: { title: string; detail?: string };
+        notice?: { title: string; detail?: string; kind?: 'completion' };
       }) => Promise<boolean>;
       watchUserAction: (input: { threadId: string; id: string; check: string; cwd?: string }) => Promise<boolean>;
       unwatchUserAction: (input: { threadId: string; id: string }) => Promise<boolean>;

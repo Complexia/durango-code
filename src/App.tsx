@@ -203,6 +203,7 @@ import {
   useThreadsNeedingInput,
   type PendingUserAction,
 } from './app/threadLists';
+import { actionCompletionTurn, appendActionCompletions, deliverActionCompletions } from './app/actionCompletions';
 import { UserActionCards } from './app/UserActions';
 import { perfStart, traceDispatch, traceFirstText } from './app/desktopPerformance';
 import { SplitPanesGrid, ThreadPane } from './app/ThreadPane';
@@ -1218,6 +1219,7 @@ const App: React.FC = () => {
           humanInput?: boolean;
           initialActivities?: InitialAgentActivity[];
           initialStatusText?: string;
+          actionCompletions?: Message['actionCompletions'];
           subagentReports?: BackgroundSubagentReport[];
           shouldCancel?: () => boolean;
           hopDepth?: number;
@@ -1309,8 +1311,15 @@ const App: React.FC = () => {
   // transcript saves yield. This preserves submission order and prevents two
   // steers from consuming the same uninjected Board context.
   const steeringCoordinatorRef = useRef(createThreadSteeringCoordinator());
-  const cancelPendingSteers = useCallback((threadIds: Iterable<string>) => {
-    steeringCoordinatorRef.current.cancel(threadIds);
+  const cancelPendingSteersAndCompletions = useCallback((threadIds: Iterable<string>) => {
+    const state = useOrionStore.getState();
+    const ids = [...threadIds];
+    steeringCoordinatorRef.current.cancel(ids);
+    for (const id of ids) {
+      if (findThread(state.threads, id)?.pendingActionCompletions?.length) {
+        state.updateThread(id, { pendingActionCompletions: undefined });
+      }
+    }
   }, []);
   // Each pane scrolls its own transcript, so the DOM refs and the pinned/offset
   // bookkeeping are per thread rather than per shell. Entries are plain objects
@@ -2330,9 +2339,8 @@ const App: React.FC = () => {
 
   // Done, Reply, or a `check` seeing it done: clears the action and tells the
   // agent that asked without interrupting it (agent:notifyTurn): at its next
-  // tool call while it works, or in a turn of its own once it is idle. Only
-  // when no live run or session takes it does it go as an ordinary message,
-  // queued behind the running turn or sent at once.
+  // tool call while it works, or in a turn of its own once it is idle.
+  // Only explicit replies can fall back to an editable follow-up.
   const answerUserAction = useCallback(
     (
       threadId: string,
@@ -2413,12 +2421,17 @@ const App: React.FC = () => {
               runId: activeRunsByThreadRef.current[targetId],
               providerId,
               text,
-              notice,
+              notice: reply === undefined ? { ...notice, kind: 'completion' } : notice,
             })) === true;
         } catch {
           accepted = false;
         }
         if (accepted || cancelled()) return;
+        if (reply === undefined) {
+          const host = findThread(useOrionStore.getState().threads, targetId);
+          if (host) updateThread(targetId, appendActionCompletions(host, [{ text, title: notice.title }]));
+          return;
+        }
         pinThreadToBottom(targetId);
         // The answer continues the agent's work: a bot that started the
         // thread hears how the turn it starts ends.
@@ -2572,6 +2585,9 @@ const App: React.FC = () => {
       }
       if (request.type === 'undelivered') {
         // The agent's session ended before it saw these answers: continue its active run chain.
+        if (request.completions?.length) {
+          updateThread(thread.id, appendActionCompletions(thread, request.completions));
+        }
         for (const text of request.texts) queueMessageToThread(thread.id, { text, continuation: true });
         return;
       }
@@ -5763,6 +5779,7 @@ const App: React.FC = () => {
         humanInput?: boolean;
         initialActivities?: InitialAgentActivity[];
         initialStatusText?: string;
+        actionCompletions?: Message['actionCompletions'];
         subagentReports?: BackgroundSubagentReport[];
         shouldCancel?: () => boolean;
         hopDepth?: number;
@@ -6083,6 +6100,7 @@ const App: React.FC = () => {
         modelId: model.id,
         // A queued answer to the agent's own request or a background subagent report.
         ...(isContinuation ? { continuation: true } : {}),
+        ...(turnOptions?.actionCompletions ? { actionCompletions: turnOptions.actionCompletions } : {}),
         ...(subagentReportRefs ? { subagentReports: subagentReportRefs } : {}),
       });
       if (turnOptions?.subagentReports?.length) {
@@ -6328,7 +6346,7 @@ const App: React.FC = () => {
             completedAt: new Date().toISOString(),
             statusText: 'The agent failed to start.',
             error: result.error,
-            ...(subagentReportRefs ? { retryable: true, resumeWith: 'retry' as const } : {}),
+            ...(subagentReportRefs || turnOptions?.actionCompletions ? { retryable: true, resumeWith: 'retry' as const } : {}),
           });
           updateThread(threadId, { status: 'error' });
         }
@@ -6392,6 +6410,7 @@ const App: React.FC = () => {
         humanInput?: boolean;
         initialActivities?: InitialAgentActivity[];
         initialStatusText?: string;
+        actionCompletions?: Message['actionCompletions'];
         subagentReports?: BackgroundSubagentReport[];
         shouldCancel?: () => boolean;
         hopDepth?: number;
@@ -6519,11 +6538,16 @@ const App: React.FC = () => {
             continuation?: boolean;
             initialActivities?: InitialAgentActivity[];
             initialStatusText?: string;
+            actionCompletions?: Message['actionCompletions'];
             subagentReports?: BackgroundSubagentReport[];
           }
         | undefined;
       if (mode === 'retry') {
-        if (reportRefs?.length) {
+        if (failedMessage.actionCompletions?.length) {
+          const turn = actionCompletionTurn(failedMessage.actionCompletions);
+          promptText = turn.prompt;
+          retryTurnOptions = turn.options;
+        } else if (reportRefs?.length) {
           // Recover full untruncated reports: in-memory cache first, then each
           // child subthread's persisted transcript on disk (sliced to the
           // snapshot length captured when the subagent finished), falling back
@@ -6584,8 +6608,8 @@ const App: React.FC = () => {
             }
           }
         }
-      } else if (reportRefs?.length) {
-        // Continuing a subagent-report turn after partial output still belongs
+      } else if (reportRefs?.length || failedMessage.actionCompletions?.length) {
+        // Continuing a background turn after partial output still belongs
         // to the active continuation chain.
         retryTurnOptions = { continuation: true };
       }
@@ -6933,7 +6957,7 @@ const App: React.FC = () => {
 
       // Invalidate async steering preparation before releasing any run owner;
       // otherwise a late fallback can enqueue a fresh turn after this stop.
-      cancelPendingSteers(threadIds);
+      cancelPendingSteersAndCompletions(threadIds);
       clearPendingSubagentReports(threadIds);
       // Untrack and mark every run in the subtree stopped BEFORE the IPC
       // calls: interrupted result events can otherwise race in and mark them
@@ -6994,7 +7018,7 @@ const App: React.FC = () => {
       flushChunkBuffers,
       disposeThreadRuntime,
       markUntrackedRunStopped,
-      cancelPendingSteers,
+      cancelPendingSteersAndCompletions,
       clearPendingSubagentReports,
     ]
   );
@@ -7713,12 +7737,15 @@ const App: React.FC = () => {
   useEffect(() => {
     for (const thread of threads) {
       const next = thread.queuedMessages?.[0];
-      if (!next || thread.queuePaused || next.deliveryUnconfirmed) continue;
+      // Explicit follow-ups take priority. Completions wait for the host to be idle
+      // and share the same start reservation and retry delay.
+      const completions = !thread.remote && !next ? thread.pendingActionCompletions : undefined;
+      if ((!next && !completions?.length) || thread.queuePaused || next?.deliveryUnconfirmed) continue;
       // The queue may have been edited between rendering and this effect.
       const live = findThread(useOrionStore.getState().threads, thread.id);
-      if (live?.queuedMessages?.[0] !== next || live.queuePaused) continue;
+      if (!live || live.queuedMessages?.[0] !== next || live.queuePaused) continue;
       if (
-        thread.status === 'running' ||
+        live.status === 'running' ||
         activeRunsByThread[thread.id] ||
         pendingTurnStartsRef.current.has(thread.id) ||
         pendingRemoteSteersRef.current.has(thread.id)
@@ -7727,6 +7754,23 @@ const App: React.FC = () => {
       }
       if ((queueRetryAfterRef.current.get(thread.id) ?? 0) > Date.now()) continue;
       queueRetryAfterRef.current.delete(thread.id);
+      const retryLater = (message: string) => {
+        queueRetryAfterRef.current.set(thread.id, Date.now() + QUEUE_RETRY_DELAY_MS);
+        window.setTimeout(() => setQueueRetryTick((tick) => tick + 1), QUEUE_RETRY_DELAY_MS);
+        toast.error(message);
+      };
+      if (!next) {
+        if (!completions?.length) continue;
+        void deliverActionCompletions(
+          completions,
+          () => findThread(useOrionStore.getState().threads, thread.id)?.pendingActionCompletions,
+          (prompt, options) =>
+            startTurnForThread(thread.id, prompt, [], undefined, undefined, undefined, undefined, null, options),
+          (remaining) => updateThread(thread.id, { pendingActionCompletions: remaining }),
+          (error) => retryLater(`Could not deliver the completed action in "${thread.title}": ${error}`)
+        );
+        continue;
+      }
       removeQueuedThreadMessage(thread.id, next.id);
       const putBack = (error: string) => {
         const current = findThread(useOrionStore.getState().threads, thread.id);
@@ -7734,9 +7778,7 @@ const App: React.FC = () => {
         if (!current.queuedMessages?.some((queued) => queued.id === next.id)) {
           updateThread(thread.id, { queuedMessages: [next, ...(current.queuedMessages ?? [])] });
         }
-        queueRetryAfterRef.current.set(thread.id, Date.now() + QUEUE_RETRY_DELAY_MS);
-        window.setTimeout(() => setQueueRetryTick((tick) => tick + 1), QUEUE_RETRY_DELAY_MS);
-        toast.error(`Could not send the queued message in "${current.title}": ${error}`);
+        retryLater(`Could not send the queued message in "${current.title}": ${error}`);
       };
       const isLegacySubagentReport =
         next.continuation === true && !thread.remote && isLegacySubagentReportText(next.text);
@@ -7937,7 +7979,7 @@ const App: React.FC = () => {
   // failed transcript entry.
   const stopTrackedGoalRun = async (runId: string, statusText: string) => {
     const tracked = runOutputMessages.current.get(runId);
-    if (tracked) cancelPendingSteers([tracked.threadId]);
+    if (tracked) cancelPendingSteersAndCompletions([tracked.threadId]);
     runOutputMessages.current.delete(runId);
     clearActiveRun(runId);
     flushChunkBuffers();
@@ -9990,7 +10032,7 @@ const App: React.FC = () => {
       clearPendingSubagentReports(threadIds);
       if (runsToStop.length === 0) {
         if (hadPendingTurnStart) {
-          cancelPendingSteers(threadIds);
+          cancelPendingSteersAndCompletions(threadIds);
           const queued = rootThread.queuedMessages ?? [];
           if (queued.length > 0) {
             updateThread(rootThread.id, { queuedMessages: [], queuePaused: undefined });
@@ -10015,7 +10057,7 @@ const App: React.FC = () => {
       // Stop cancellation is synchronous with the user's action. Any steering
       // refresh/save/IPC completion carrying an older generation must now exit
       // without restoring its prompt to the queue.
-      cancelPendingSteers(threadIds);
+      cancelPendingSteersAndCompletions(threadIds);
       // Stop means "halt everything": clear every queued follow-up before any
       // active mapping is released, otherwise the queue-dispatch effect can
       // immediately start another turn. A local button restores only the root
@@ -10102,7 +10144,7 @@ const App: React.FC = () => {
     if (remote && selectedThreadId) {
       const stoppedThreadId = selectedThreadId;
       // Steers still on their way go back to the composer, not out to it.
-      cancelPendingSteers([stoppedThreadId]);
+      cancelPendingSteersAndCompletions([stoppedThreadId]);
       // Like a local Stop: the follow-ups waiting on this run go back to the
       // composer rather than out to that machine once it stops.
       const queued = selectedThread?.queuedMessages ?? [];

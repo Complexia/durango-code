@@ -2650,7 +2650,7 @@ export function registerAgentTurnIpc({
   // `runId` is the thread's running run, which must own the delivery; with
   // none, only a Claude thread (`providerId`) can be re-invoked from here.
   // `notice` becomes an activity on the run that receives it. False: nothing
-  // took it, and the renderer sends it as an ordinary message.
+  // took it, and the renderer handles the fallback.
   ipcMain.handle('agent:notifyTurn', async (event, { threadId, runId, providerId, text, notice } = {}) => {
     if (typeof threadId !== 'string' || typeof text !== 'string' || !text) return false;
     const activity = {
@@ -2660,6 +2660,7 @@ export function registerAgentTurnIpc({
       ...(typeof notice?.detail === 'string' ? { detail: notice.detail } : {}),
       status: 'done',
     };
+    const claudeNotice = { text, activity, kind: notice?.kind };
     if (typeof runId === 'string' && runId) {
       const codexResult = await steerCodexAppServerRun(runId, text, []);
       if (codexResult?.deliveryUnconfirmed) {
@@ -2677,9 +2678,9 @@ export function registerAgentTurnIpc({
         emitAgentEvent(event.sender, { runId, threadId, type: 'activity', activity });
         return true;
       }
-      return notifyClaudeSession(threadId, { text, activity }, { runId });
+      return notifyClaudeSession(threadId, claudeNotice, { runId });
     }
-    return providerId === 'claude' && notifyClaudeSession(threadId, { text, activity });
+    return providerId === 'claude' && notifyClaudeSession(threadId, claudeNotice);
   });
 
   // Watching a user action's `check` (user-actions.js). The renderer decides

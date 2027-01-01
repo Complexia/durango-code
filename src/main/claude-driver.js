@@ -2714,8 +2714,8 @@ export const endClaudeSession = (session, error) => {
   if (session.ended) return;
   session.ended = true;
   session.userInputs?.cancelAll();
-  // Answers the model never got go back to the renderer, which sends them as
-  // ordinary messages. Stop (disposed) drops them with the rest of the work.
+  // Preserve completion notices separately from editable replies and steers.
+  // Stop (disposed) drops them with the rest of the work.
   // Steers the model never read go back the same way (their attachments
   // are named in the text).
   // Passive reports (a subagent the user stopped) are dropped: handed back
@@ -2728,10 +2728,14 @@ export const endClaudeSession = (session, error) => {
   session.detachableCalls?.clear();
   if (undeliveredUserActions.length > 0 && !session.disposed && !session.sender?.isDestroyed?.()) {
     try {
+      const completions = undeliveredUserActions
+        .filter((notice) => notice.kind === 'completion')
+        .map(({ text, activity }) => ({ text, title: activity.title }));
       session.sender?.send('agent:userAction', {
         type: 'undelivered',
         threadId: session.threadId,
-        texts: undeliveredUserActions.map((notice) => notice.text),
+        texts: undeliveredUserActions.filter((notice) => notice.kind !== 'completion').map((notice) => notice.text),
+        ...(completions.length ? { completions } : {}),
       });
     } catch {}
   }
@@ -3753,8 +3757,7 @@ export const claudeUserActionHooks = (session) => {
  * Hands a user-action notice to the thread's live Claude session. With
  * `runId` (the renderer's running run) the session must own that run, so a
  * Claude session left from before the thread switched provider never takes
- * it. False when no session takes it: the renderer then sends it as an
- * ordinary message.
+ * it. False when no session takes it so the renderer can resume the agent.
  */
 export const notifyClaudeSession = (threadId, notice, { runId } = {}) => {
   const session = claudeSdkSessions.get(threadId);

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { actionCompletionTurn, appendActionCompletions, deliverActionCompletions } from '../src/app/actionCompletions';
 import { mergeShellWithStored, summarizeThreadMessages, threadShellOf } from '../src/thread-shell.js';
 
 // The store keeps every thread's shell and only some transcripts: the open
@@ -439,6 +440,46 @@ assert.equal(disk.has('interrupted'), false);
     untouched,
     'removeQueuedThreadMessage preserves unrelated thread references'
   );
+}
+
+// Action completions survive a save without becoming editable messages.
+{
+  const id = 'quit-mid-load';
+  const host = () => findThread(store().threads, id)!;
+  const current = () => host().pendingActionCompletions;
+  const manual = { text: 'Done: sign in', title: 'You marked it done' };
+  const detected = { text: 'Done: approve (check succeeded)', title: 'Check succeeded' };
+  const batch = actionCompletionTurn([manual, detected]);
+  assert.equal(batch.prompt, [manual.text, detected.text].join('\n\n'));
+  assert.equal(batch.options.initialActivities.length, 2);
+  store().updateThread(id, appendActionCompletions(host(), [manual]));
+  assert.ok(await flushOrionThreadsSave());
+  assert.deepEqual(disk.get(id)?.pendingActionCompletions, [manual]);
+  assert.deepEqual(host().queuedMessages, []);
+  const acknowledge = (pendingActionCompletions: ReturnType<typeof current>) =>
+    store().updateThread(id, { pendingActionCompletions });
+  const errors: string[] = [];
+  const retry = (error: string) => errors.push(error);
+  await deliverActionCompletions(current()!, current, async () => ({ ok: false, error: 'busy' }), acknowledge, retry);
+  assert.deepEqual(errors, ['busy']);
+  assert.deepEqual(current(), [manual]);
+  await deliverActionCompletions(current()!, current, async (prompt, options) => {
+    assert.equal(prompt, manual.text);
+    assert.ok(options.omitUserMessage && options.continuation && options.preserveRemoteHop);
+    assert.equal(options.initialActivities[0].title, manual.title);
+    assert.equal(actionCompletionTurn(options.actionCompletions).prompt, prompt, 'Retry retains the silent prompt');
+    store().updateThread(id, appendActionCompletions(host(), [detected]));
+    return { ok: true };
+  }, acknowledge, retry);
+  assert.deepEqual(current(), [detected], 'a later completion is still pending');
+  await deliverActionCompletions(current()!, current, async (_, options) => {
+    acknowledge(undefined); // Stop during preflight
+    assert.ok(options.shouldCancel());
+    return { ok: false, error: 'Cancelled.' };
+  }, acknowledge, retry);
+  assert.equal(current(), undefined);
+  assert.deepEqual(errors, ['busy']);
+  assert.deepEqual(host().queuedMessages, []);
 }
 
 // --- Single-IPC hydrateStore: mid-hydration removeItem cancels stale hydration and health updates.

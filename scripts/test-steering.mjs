@@ -1057,6 +1057,7 @@ claudeBackgroundRunSessions.delete('run-check-in');
 // A user action answered while the agent works reaches it at its next tool
 // call or once the turn ends, never through an interrupt.
 const doneNotice = (title) => ({
+  kind: 'completion',
   text: `Done: ${title}`,
   activity: { key: `ua-${title}`, type: 'result', title: 'You marked it done', detail: title, status: 'done' },
 });
@@ -1127,11 +1128,17 @@ const endedUserAction = createSession({ threadId: 'thread-user-action-ended', ru
 endedUserAction.session.userActionInbox = [];
 claudeSdkSessions.set(endedUserAction.session.threadId, endedUserAction.session);
 notifyClaudeSession('thread-user-action-ended', doneNotice('sign in'));
+notifyClaudeSession('thread-user-action-ended', { text: 'Not done: sign in' });
+endedUserAction.session.steerInbox = [{ text: 'Done: a typed steer' }];
 endClaudeSession(endedUserAction.session, new Error('crashed'));
 assert.deepEqual(
   endedUserAction.events.find((event) => event.type === 'undelivered'),
-  { type: 'undelivered', threadId: 'thread-user-action-ended', texts: ['Done: sign in'] },
-  'A session that dies before delivering hands the answer back to the renderer'
+  {
+    type: 'undelivered', threadId: 'thread-user-action-ended',
+    texts: ['Not done: sign in', 'Done: a typed steer'],
+    completions: [{ text: 'Done: sign in', title: 'You marked it done' }],
+  },
+  'Only the completion is silent when a session dies before delivery'
 );
 for (const { session } of [busyUserAction, idleUserAction, finishingUserAction]) {
   session.activeTurns.splice(0);

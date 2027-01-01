@@ -605,6 +605,8 @@ export type Message = {
    * transcript from the host without storing a duplicate user prompt bubble.
    */
   subagentReports?: import('../subagent-reports.js').SubagentReportRef[];
+  /** Retry a silent completion with its original context instead of the last human prompt. */
+  actionCompletions?: ActionCompletion[];
   /** Orion-authored prompt shown when a completed Claude turn is held open only by local shell tasks. */
   claudeBackgroundIntervention?: {
     runId: string;
@@ -623,6 +625,8 @@ export type Message = {
   /** Zero-based position in the source provider transcript at import/sync time. */
   sourceTurnIndex?: number;
 };
+
+export type ActionCompletion = { text: string; title: string };
 
 export type QueuedMessage = {
   /** A question answered after the original run ended, delivered as a follow-up. */
@@ -998,6 +1002,8 @@ export type Thread = {
   spawnId?: string;
   /** Follow-ups submitted while a run was in flight; dispatched in order when the run ends. */
   queuedMessages?: QueuedMessage[];
+  /** Action acknowledgements waiting for the host to resume the agent. */
+  pendingActionCompletions?: ActionCompletion[];
   queuePaused?: boolean;
   /**
    * Things the agent asked the user to do outside the chat (request_user_action),
