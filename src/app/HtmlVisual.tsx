@@ -196,18 +196,19 @@ const VisualFrame: React.FC<FrameProps> = ({
           </ToolButton>
         </div>
       ) : (
-        <div
-          className="absolute right-1 top-1 z-10 flex items-center gap-0.5 rounded-lg border border-white/10 bg-[#161619]/95 p-0.5 opacity-0 shadow-lg shadow-black/40 transition-opacity focus-within:opacity-100 group-hover/visual:opacity-100"
-        >
-          <ToolButton label="Reload" onClick={onReload}>
-            <RotateCw size={13} />
-          </ToolButton>
-          <ToolButton label={sourceOpen ? 'Hide source' : 'View source'} onClick={onToggleSource}>
-            <Code2 size={14} />
-          </ToolButton>
-          <ToolButton label="Fullscreen" onClick={onExpand}>
-            <Maximize2 size={13} />
-          </ToolButton>
+        // Padding keeps the gap hoverable on the way up from the frame.
+        <div className="pointer-events-none absolute bottom-full right-1 z-10 pb-1 opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover/visual:pointer-events-auto group-hover/visual:opacity-100">
+          <div className="flex items-center gap-0.5 rounded-lg border border-white/10 bg-[#161619]/95 p-0.5 shadow-lg shadow-black/40">
+            <ToolButton label="Reload" onClick={onReload}>
+              <RotateCw size={13} />
+            </ToolButton>
+            <ToolButton label={sourceOpen ? 'Hide source' : 'View source'} onClick={onToggleSource}>
+              <Code2 size={14} />
+            </ToolButton>
+            <ToolButton label="Fullscreen" onClick={onExpand}>
+              <Maximize2 size={13} />
+            </ToolButton>
+          </div>
         </div>
       )}
       <div
