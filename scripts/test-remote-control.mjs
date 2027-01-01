@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 const selfPath = fileURLToPath(import.meta.url);
 const role = process.env.ORION_REMOTE_TEST_ROLE;
+const candidatePort = () => crypto.randomInt(10_000, 30_000);
 
 // ---------------------------------------------------------------------------
 // Child roles
@@ -40,6 +41,21 @@ if (
   const { register } = await import('node:module');
   register('./remote-control-loader.mjs', import.meta.url);
   const engine = await import('../src/main/remote-control.js');
+  // The engine requires a nonzero port. Bind directly instead of probing
+  // and releasing a port that another process could take before configure.
+  const startTestHost = async () => {
+    let port = Number(process.env.ORION_REMOTE_TEST_PORT);
+    for (let attempt = 1; ; attempt++) {
+      await engine.configureRemoteControl({ enabled: true, allowIncoming: true, port });
+      const { host } = engine.getRemoteControlState();
+      if (host?.listening) return host.port;
+      if (attempt >= 8 || !host?.error?.includes('EADDRINUSE')) {
+        assert.fail(`host should be listening on ${port}: ${host?.error ?? 'unknown error'}`);
+      }
+      port = candidatePort();
+    }
+  };
+
   // remote:event broadcasts this process received (a controller's view).
   const remoteEventsSeen = [];
 
@@ -160,7 +176,6 @@ if (
 
     const userData = process.env.ORION_TEST_USERDATA;
     fs.mkdirSync(userData, { recursive: true });
-    const suitePort = Number(process.env.ORION_REMOTE_TEST_PORT);
     const verifyTokensSeen = [];
     const stopTurnCalls = [];
     const dispatchedCommands = [];
@@ -275,7 +290,7 @@ if (
       getAppVersion: () => '0.0.0-test',
     });
 
-    await engine.configureRemoteControl({ enabled: true, allowIncoming: true, port: suitePort });
+    const suitePort = await startTestHost();
 
     // A. MITM server-first confirm oracle check: fake MITM host sends wrong serverConfirm;
     // controller must abort WITHOUT sending any client confirm MAC!
@@ -2153,11 +2168,7 @@ if (
       ...remoteAccountProofDeps,
       getAppVersion: () => '0.0.0-test',
     });
-    await engine.configureRemoteControl({
-      enabled: true,
-      allowIncoming: true,
-      port: Number(process.env.ORION_REMOTE_TEST_PORT),
-    });
+    await startTestHost();
     const before = engine.getRemoteControlState();
     const deadline = Date.now() + 3000;
     let after = engine.getRemoteControlState();
@@ -2777,13 +2788,7 @@ if (
   });
 
   if (role === 'host') {
-    const port = Number(process.env.ORION_REMOTE_TEST_PORT);
-    await engine.configureRemoteControl({ enabled: true, allowIncoming: true, port });
-    const listenState = engine.getRemoteControlState();
-    assert.ok(
-      listenState.host?.listening,
-      `host should be listening on ${port}: ${listenState.host?.error ?? 'unknown error'}`
-    );
+    const port = await startTestHost();
     const pairing = engine.startRemotePairing();
     assert.equal(pairing.ok, true, `pairing should start: ${pairing.error}`);
     send({ kind: 'ready', code: pairing.code, port });
@@ -3043,7 +3048,6 @@ if (
   // Parent orchestrator
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-remote-test-'));
-  const port = 47_000 + crypto.randomInt(500);
 
   // A child that outlives a failed run keeps its port bound and breaks every
   // later run with a confusing "enable incoming control first".
@@ -3075,14 +3079,27 @@ if (
         ...process.env,
         ORION_REMOTE_TEST_ROLE: childRole,
         ORION_TEST_USERDATA: path.join(tmpRoot, childRole + (extraEnv?.ORION_REMOTE_TEST_USER ?? '')),
-        ORION_REMOTE_TEST_PORT: String(port),
+        ORION_REMOTE_TEST_PORT: String(candidatePort()),
         ...extraEnv,
       },
       stdio: ['pipe', 'pipe', 'inherit'],
     });
     children.add(child);
     child.on('exit', () => children.delete(child));
-    const listeners = new Set();
+    const name = path.basename(extraEnv?.ORION_TEST_USERDATA ?? childRole);
+    const waiters = new Set();
+    let failure;
+    const failWaiters = (reason) => {
+      failure ??= reason;
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(`${name} ${failure} while waiting for ${waiter.kind}`));
+      }
+      waiters.clear();
+    };
+    child.once('error', (error) => failWaiters(error.message));
+    // 'close' follows the last stdout data, even when 'exit' arrives first.
+    child.once('close', (code, signal) => failWaiters(`exited (${signal ?? code})`));
     let buffer = '';
     child.stdout.on('data', (chunk) => {
       buffer += String(chunk);
@@ -3092,19 +3109,23 @@ if (
         buffer = buffer.slice(index + 1);
         if (!line.trim()) continue;
         const message = JSON.parse(line);
-        for (const listener of [...listeners]) listener(message);
+        for (const waiter of waiters) {
+          if (message.kind !== waiter.kind) continue;
+          clearTimeout(waiter.timer);
+          waiters.delete(waiter);
+          waiter.resolve(message);
+        }
       }
     });
     const waitFor = (kind, timeoutMs = 15_000) =>
       new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${kind}`)), timeoutMs);
-        const listener = (message) => {
-          if (message.kind !== kind) return;
-          clearTimeout(timer);
-          listeners.delete(listener);
-          resolve(message);
-        };
-        listeners.add(listener);
+        if (failure) return reject(new Error(`${name} ${failure} while waiting for ${kind}`));
+        const waiter = { kind, resolve, reject };
+        waiter.timer = setTimeout(() => {
+          waiters.delete(waiter);
+          reject(new Error(`${name} timed out waiting for ${kind}`));
+        }, timeoutMs);
+        waiters.add(waiter);
       });
     return { child, waitFor, send: (line) => child.stdin.write(`${line}\n`) };
   };
@@ -3206,9 +3227,7 @@ if (
   // shutdown begins, that reconciliation must not start the listener after
   // its await resumes.
   async () => {
-    const shutdownRace = spawnRole('shutdown-race', {
-      ORION_REMOTE_TEST_PORT: String(port + 19),
-    });
+    const shutdownRace = spawnRole('shutdown-race');
     const result = await shutdownRace.waitFor('shutdownRace');
     assert.equal(result.state.host.listening, false);
     assert.equal(result.state.host.enabled, true, 'settings remain enabled while lifecycle is terminal');
@@ -3225,9 +3244,7 @@ if (
   // Remote authorization must end at the persisted account-session expiry,
   // even if no renderer asks the global account manager to verify it.
   async () => {
-    const expiring = spawnRole('account-expiry', {
-      ORION_REMOTE_TEST_PORT: String(port + 4),
-    });
+    const expiring = spawnRole('account-expiry');
     const result = await expiring.waitFor('accountExpiry');
     assert.equal(result.before.authenticated, true);
     assert.equal(result.before.host.listening, true);
@@ -3239,9 +3256,7 @@ if (
   // A renderer that finishes preparation after the host's startup deadline may
   // not claim the command and begin work after the controller saw a timeout.
   async () => {
-    const timeoutPort = port + 9;
     const timeoutHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(timeoutPort),
       ORION_REMOTE_TEST_DELAY_FIRST_RUN: '1',
       ORION_REMOTE_TEST_RUN_TIMEOUT_MS: '50',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'renderer-timeout-host'),
@@ -3249,7 +3264,7 @@ if (
     const timeoutReady = await timeoutHost.waitFor('ready');
     const delayedCommand = timeoutHost.waitFor('commandSeen');
     const timeoutController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(timeoutPort),
+      ORION_REMOTE_TEST_PORT: String(timeoutReady.port),
       ORION_REMOTE_TEST_CODE: timeoutReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'renderer-timeout-controller'),
     });
@@ -3268,9 +3283,7 @@ if (
   // A renderer reload/crash after delivery must release unclaimed controller
   // work immediately. The replacement renderer never receives the old event.
   async () => {
-    const lossPort = port + 14;
     const lossHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(lossPort),
       ORION_REMOTE_TEST_DELAY_FIRST_RUN: '1',
       ORION_REMOTE_TEST_RUN_TIMEOUT_MS: '5000',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'renderer-loss-host'),
@@ -3278,7 +3291,7 @@ if (
     const lossReady = await lossHost.waitFor('ready');
     const delayedCommand = lossHost.waitFor('commandSeen');
     const lossController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(lossPort),
+      ORION_REMOTE_TEST_PORT: String(lossReady.port),
       ORION_REMOTE_TEST_CODE: lossReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'renderer-loss-controller'),
     });
@@ -3302,7 +3315,6 @@ if (
   // bounded completion budget. The controller must observe that transition or
   // it can report failure while the host still applies the command.
   async () => {
-    const claimedPort = port + 13;
     const timingEnv = {
       ORION_REMOTE_TEST_REQUEST_TIMEOUT_MS: '350',
       ORION_REMOTE_TEST_COMPLETION_TIMEOUT_MS: '600',
@@ -3310,7 +3322,6 @@ if (
     };
     const claimedHost = spawnRole('host', {
       ...timingEnv,
-      ORION_REMOTE_TEST_PORT: String(claimedPort),
       ORION_REMOTE_TEST_DELAY_CLAIMED_STOP: '1',
       ORION_REMOTE_TEST_CLAIM_DELAY_MS: '200',
       ORION_REMOTE_TEST_COMPLETION_DELAY_MS: '400',
@@ -3319,7 +3330,7 @@ if (
     const claimedReady = await claimedHost.waitFor('ready');
     const claimedController = spawnRole('controller', {
       ...timingEnv,
-      ORION_REMOTE_TEST_PORT: String(claimedPort),
+      ORION_REMOTE_TEST_PORT: String(claimedReady.port),
       ORION_REMOTE_TEST_CODE: claimedReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'claimed-deadline-controller'),
     });
@@ -3335,16 +3346,14 @@ if (
   // source device before claim must cancel the queued command and make the
   // command id permanently unclaimable.
   async () => {
-    const revokePort = port + 10;
     const revokeHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(revokePort),
       ORION_REMOTE_TEST_DELAY_FIRST_RUN: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'queued-revoke-host'),
     });
     const revokeReady = await revokeHost.waitFor('ready');
     const delayedCommand = revokeHost.waitFor('commandSeen');
     const revokeController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(revokePort),
+      ORION_REMOTE_TEST_PORT: String(revokeReady.port),
       ORION_REMOTE_TEST_CODE: revokeReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'queued-revoke-controller'),
     });
@@ -3364,16 +3373,14 @@ if (
   // generation synchronously, before the account refresh inside configure can
   // complete.
   async () => {
-    const optOutPort = port + 11;
     const optOutHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(optOutPort),
       ORION_REMOTE_TEST_DELAY_FIRST_RUN: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'queued-opt-out-host'),
     });
     const optOutReady = await optOutHost.waitFor('ready');
     const delayedCommand = optOutHost.waitFor('commandSeen');
     const optOutController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(optOutPort),
+      ORION_REMOTE_TEST_PORT: String(optOutReady.port),
       ORION_REMOTE_TEST_CODE: optOutReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'queued-opt-out-controller'),
     });
@@ -3392,16 +3399,14 @@ if (
   // Stop is a mutating renderer command too. If account authorization ends
   // while its event is queued, main must reject the later atomic claim.
   async () => {
-    const stopPort = port + 12;
     const stopHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(stopPort),
       ORION_REMOTE_TEST_DELAY_STOP: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'queued-stop-host'),
     });
     const stopReady = await stopHost.waitFor('ready');
     const delayedStop = stopHost.waitFor('stopCommandSeen');
     const stopController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(stopPort),
+      ORION_REMOTE_TEST_PORT: String(stopReady.port),
       ORION_REMOTE_TEST_CODE: stopReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'queued-stop-controller'),
     });
@@ -3428,12 +3433,10 @@ if (
       createEphemeralKeyPair,
       createEphemeralPqKeyPair,
     } = await import('../src/main/remote-crypto.js');
-    const malformedPort = port + 3;
     const malformedHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(malformedPort),
       ORION_TEST_USERDATA: path.join(tmpRoot, 'malformed-host'),
     });
-    await malformedHost.waitFor('ready');
+    const { port: malformedPort } = await malformedHost.waitFor('ready');
     for (let index = 0; index < 10; index += 1) {
       const socket = net.connect(malformedPort, '127.0.0.1');
       socket.on('error', () => {});
@@ -3490,7 +3493,6 @@ if (
       macsEqual,
       mlKemEncapsulate,
     } = await import('../src/main/remote-crypto.js');
-    const fakePort = port + 2;
     const fakeHostId = 'slow-host';
     const secret = crypto.randomBytes(32);
     let releaseHost = null;
@@ -3559,10 +3561,10 @@ if (
     });
     await new Promise((resolve, reject) => {
       fakeServer.once('error', reject);
-      fakeServer.listen(fakePort, '127.0.0.1', resolve);
+      fakeServer.listen(0, '127.0.0.1', resolve);
     });
     const raceController = spawnRole('outbound-disable-race', {
-      ORION_REMOTE_TEST_PORT: String(fakePort),
+      ORION_REMOTE_TEST_PORT: String(fakeServer.address().port),
       ORION_REMOTE_TEST_HOST_ID: fakeHostId,
       ORION_REMOTE_TEST_SECRET: secret.toString('base64'),
     });
@@ -3598,7 +3600,6 @@ if (
       macsEqual,
       mlKemEncapsulate,
     } = await import('../src/main/remote-crypto.js');
-    const fakePort = port + 16;
     const fakeHostId = 'established-host';
     const secret = crypto.randomBytes(32);
     let markRequestSeen;
@@ -3670,10 +3671,10 @@ if (
     });
     await new Promise((resolve, reject) => {
       fakeServer.once('error', reject);
-      fakeServer.listen(fakePort, '127.0.0.1', resolve);
+      fakeServer.listen(0, '127.0.0.1', resolve);
     });
     const raceController = spawnRole('established-disable-race', {
-      ORION_REMOTE_TEST_PORT: String(fakePort),
+      ORION_REMOTE_TEST_PORT: String(fakeServer.address().port),
       ORION_REMOTE_TEST_HOST_ID: fakeHostId,
       ORION_REMOTE_TEST_SECRET: secret.toString('base64'),
     });
@@ -3703,14 +3704,12 @@ if (
   // while account reconciliation is blocked. A direct A -> B account change
   // also drops A's established controller before the listener is re-armed.
   async () => {
-    const lifecyclePort = port + 6;
     const lifecycleHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(lifecyclePort),
       ORION_TEST_USERDATA: path.join(tmpRoot, 'lifecycle-host'),
     });
     const lifecycleReady = await lifecycleHost.waitFor('ready');
     const lifecycleController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(lifecyclePort),
+      ORION_REMOTE_TEST_PORT: String(lifecycleReady.port),
       ORION_REMOTE_TEST_CODE: lifecycleReady.code,
       ORION_REMOTE_TEST_STAY_CONNECTED: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'lifecycle-controller'),
@@ -3787,15 +3786,13 @@ if (
   // Closing the authenticated channel while host-side proof verification is
   // pending must leave neither an authorized device nor a consumed code.
   async () => {
-    const closeRacePort = port + 7;
     const closeRaceHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(closeRacePort),
       ORION_REMOTE_TEST_BLOCK_HOST_PROOF: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pairing-close-host'),
     });
     const closeRaceReady = await closeRaceHost.waitFor('ready');
     const closeRaceController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(closeRacePort),
+      ORION_REMOTE_TEST_PORT: String(closeRaceReady.port),
       ORION_REMOTE_TEST_CODE: closeRaceReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pairing-close-controller'),
     });
@@ -3818,15 +3815,13 @@ if (
   // Replacing a live code owns the same host-side proof lifecycle even while
   // the authenticated controller remains connected.
   async () => {
-    const retryPort = port + 17;
     const retryHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(retryPort),
       ORION_REMOTE_TEST_BLOCK_HOST_PROOF: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pairing-retry-host'),
     });
     const retryReady = await retryHost.waitFor('ready');
     const retryController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(retryPort),
+      ORION_REMOTE_TEST_PORT: String(retryReady.port),
       ORION_REMOTE_TEST_CODE: retryReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pairing-retry-controller'),
     });
@@ -3851,14 +3846,12 @@ if (
   // A second controller submission supersedes an older POST immediately and
   // can use the still-live host code itself.
   async () => {
-    const retryPort = port + 18;
     const retryHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(retryPort),
       ORION_TEST_USERDATA: path.join(tmpRoot, 'controller-retry-host'),
     });
     const retryReady = await retryHost.waitFor('ready');
     const retryController = spawnRole('pairing-retry-race', {
-      ORION_REMOTE_TEST_PORT: String(retryPort),
+      ORION_REMOTE_TEST_PORT: String(retryReady.port),
       ORION_REMOTE_TEST_CODE: retryReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'controller-retry-controller'),
     });
@@ -3875,15 +3868,13 @@ if (
   // the channel closes while rename is pending, the just-written credential
   // must be removed again before the operation releases the persistence queue.
   async () => {
-    const saveRacePort = port + 8;
     const saveRaceHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(saveRacePort),
       ORION_REMOTE_TEST_BLOCK_HOST_SAVE: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pairing-save-host'),
     });
     const saveRaceReady = await saveRaceHost.waitFor('ready');
     const saveRaceController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(saveRacePort),
+      ORION_REMOTE_TEST_PORT: String(saveRaceReady.port),
       ORION_REMOTE_TEST_CODE: saveRaceReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pairing-save-controller'),
     });
@@ -3905,7 +3896,6 @@ if (
   // Remote Antigravity health travels in `welcome` and updates live via `hostHealth`
   // events, with extra/sensitive fields stripped before reaching the controller.
   async () => {
-    const healthPort = port + 23;
     const initialHealth = {
       installed: true,
       cliVersion: '1.5.12',
@@ -3922,13 +3912,12 @@ if (
       checkedAt: '2026-11-30T06:00:00.000Z',
     };
     const healthHost = spawnRole('host', {
-      ORION_REMOTE_TEST_PORT: String(healthPort),
       ORION_REMOTE_TEST_ANTIGRAVITY_HEALTH: JSON.stringify(initialHealth),
       ORION_TEST_USERDATA: path.join(tmpRoot, 'agy-health-host'),
     });
     const healthReady = await healthHost.waitFor('ready');
     const healthController = spawnRole('controller', {
-      ORION_REMOTE_TEST_PORT: String(healthPort),
+      ORION_REMOTE_TEST_PORT: String(healthReady.port),
       ORION_REMOTE_TEST_CODE: healthReady.code,
       ORION_REMOTE_TEST_STAY_CONNECTED: '1',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'agy-health-controller'),
@@ -3992,6 +3981,7 @@ if (
     ORION_REMOTE_TEST_MUTATE_LARGE_THREAD_DURING_FETCH: '1',
   });
   const ready = await host.waitFor('ready');
+  const { port } = ready;
   assert.match(ready.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
 
   // Pairing is not a reusable client session, but the master switch still
@@ -3999,6 +3989,7 @@ if (
   // channel closes without saving the host credential.
   {
     const pairingRace = spawnRole('pairing-disable-race', {
+      ORION_REMOTE_TEST_PORT: String(ready.port),
       ORION_REMOTE_TEST_CODE: ready.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pairing-disable-race'),
     });
@@ -4023,6 +4014,7 @@ if (
   {
     const wrongUser = spawnRole('controller', {
       ORION_REMOTE_TEST_USER: 'user_other',
+      ORION_REMOTE_TEST_PORT: String(ready.port),
       ORION_REMOTE_TEST_CODE: ready.code,
     });
     const { results } = await wrongUser.waitFor('results');
@@ -4041,6 +4033,7 @@ if (
   {
     const largeThreadMutated = host.waitFor('largeThreadMutated');
     const controller = spawnRole('controller', {
+      ORION_REMOTE_TEST_PORT: String(ready2.port),
       ORION_REMOTE_TEST_CODE: ready2.code,
       ORION_REMOTE_TEST_STAY_CONNECTED: '1',
       ORION_REMOTE_TEST_LARGE_THREAD: '1',
@@ -4181,6 +4174,7 @@ if (
     host.send('pair-again');
     const rotationReady = await host.waitFor('ready');
     const replacementController = spawnRole('controller', {
+      ORION_REMOTE_TEST_PORT: String(rotationReady.port),
       ORION_REMOTE_TEST_CODE: rotationReady.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'controller'),
     });
@@ -4391,6 +4385,7 @@ if (
     host.send('pair-again');
     const noRendererPairing = await host.waitFor('ready');
     const controller = spawnRole('controller', {
+      ORION_REMOTE_TEST_PORT: String(noRendererPairing.port),
       ORION_REMOTE_TEST_CODE: noRendererPairing.code,
       ORION_TEST_USERDATA: path.join(tmpRoot, 'controller-no-renderer'),
     });
@@ -4807,13 +4802,13 @@ if (
       pairingCodeToPskV2,
     } = await import('../src/main/remote-crypto.js');
 
-    const guessPort = port + 1;
     // 'guess-host' names the data directory only; the child runs as a host.
     const guessHost = spawnRole('guess-host', {
       ORION_REMOTE_TEST_ROLE: 'host',
-      ORION_REMOTE_TEST_PORT: String(guessPort),
+      ORION_REMOTE_TEST_PORT: String(port), // Exercise a collision with the still-running host.
     });
-    await guessHost.waitFor('ready');
+    const { port: guessPort } = await guessHost.waitFor('ready');
+    assert.notEqual(guessPort, port);
     const wrongPsk = pairingCodeToPskV2('WRON-GCOD-EWRO');
     for (let index = 0; index < 5; index += 1) {
       const socket = net.connect(guessPort, '127.0.0.1');
@@ -4858,7 +4853,10 @@ if (
     guessHost.send('state');
     const { state: burned } = await guessHost.waitFor('state');
     assert.equal(burned.host.pairing, null, 'repeated wrong guesses at the live code must retire it');
+    // A child that exits before the expected message must release its waiter.
+    const pendingReady = guessHost.waitFor('ready');
     guessHost.send('exit');
+    await assert.rejects(pendingReady, /guess-host exited \(0\) while waiting for ready/);
     console.log('ok  repeated wrong guesses still retire the live code');
   }
 
@@ -4970,7 +4968,6 @@ if (
     console.log('ok  packaged builds auto-migrate plaintext secrets with safeStorage and fail closed without it');
 
     const suite = spawnRole('pq-security-suite', {
-      ORION_REMOTE_TEST_PORT: String(port + 25),
       ORION_TEST_USERDATA: path.join(tmpRoot, 'pq-security-suite'),
     });
     const suiteRes = await suite.waitFor('pqSecuritySuiteOk', 30_000);
