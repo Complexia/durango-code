@@ -147,6 +147,9 @@ assert.equal(
   assert.equal(await readCodexLatestVersion({ ...withoutNpm, readManifest: readManifest(true) }), '0.177.4');
   assert.equal(await readCodexLatestVersion({ ...withoutNpm, readManifest: readManifest(false) }), null);
   assert.equal(await readCodexLatestVersion({ ...withoutNpm, readManifest: async () => null }), null);
+  assert.equal(await readCodexLatestVersion({
+    ...withoutNpm, run: async () => ({ stdout: 'invalid' }), readManifest: readManifest(true),
+  }), '0.177.4');
   const requested = [];
   const fetchImpl = async (url) => {
     requested.push(url);
@@ -415,6 +418,24 @@ exit 1
     null,
     'a crashing CLI must never be mistaken for an installed version via its Node.js stack trace'
   );
+
+  const npmRoot = path.join(fixtureDir, 'legacy-codex');
+  const npmBin = path.join(npmRoot, 'bin', 'codex.js');
+  await mkdir(path.dirname(npmBin), { recursive: true });
+  await writeFile(path.join(npmRoot, 'package.json'), JSON.stringify({ name: '@openai/codex', version: '0.100.0' }));
+  await writeFile(npmBin, '#!/bin/sh\nexit 126\n', { mode: 0o755 });
+  const blocked = await detectProvider({ ...codexConfig, command: npmBin });
+  assert.equal(blocked.updateRequired, true);
+  assert.equal(blocked.packageVersion, '0.100.0');
+  assert.equal(blocked.currentVersion, null, 'package metadata does not prove the binary runs');
+  assert.equal(blocked.auth.authenticated, null);
+
+  for (const config of [claudeConfig, codexConfig]) {
+    for (const output of [{ stdout: '' }, { stderr: 'temporarily unavailable', failed: true }]) {
+      assert.equal(parseProviderAuthStatusOutput(config, output).authenticated, null);
+    }
+    assert.equal(parseProviderAuthStatusOutput(config, { stdout: 'Not logged in', failed: true }).authenticated, false);
+  }
 
   const blockedRepair = await updateProviderTool({
     ...codexConfig,

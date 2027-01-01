@@ -18,6 +18,7 @@ export type OnboardingModalProps = {
   providers: DetectedProviderItem[] | null;
   checking: boolean;
   authenticatingProviderId: string | null;
+  verifyingProviderId?: string | null;
   /** Installed and latest versions, once checked. */
   providerVersions?: readonly ProviderUpdateItem[] | null;
   updatingProviderId?: string | null;
@@ -63,6 +64,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   providers,
   checking,
   authenticatingProviderId,
+  verifyingProviderId,
   providerVersions = null,
   updatingProviderId = null,
   updatesRunning = false,
@@ -216,10 +218,19 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               {detectedProviders.map((provider) => {
                 const Icon = providerIconById.get(provider.id as (typeof agentProviders)[number]['id']);
                 const authenticated = provider.auth?.authenticated === true;
-                const isAuthenticating = authenticatingProviderId === provider.id;
+                const isVerifying = verifyingProviderId === provider.id;
+                const isAuthenticating = authenticatingProviderId === provider.id || isVerifying;
                 const versions = providerVersions?.find((item) => item.id === provider.id);
-                const updateRequired = versions?.updateRequired === true;
-                const canUpdate = Boolean(onUpdateProvider) && (updateRequired || versions?.updateAvailable === true);
+                const version = versions?.currentVersion ?? provider.currentVersion ?? provider.packageVersion;
+                const updateRequired = versions?.updateRequired ?? provider.updateRequired ?? false;
+                const unreadable = provider.id === 'codex' && !versions?.currentVersion && provider.currentVersion === null;
+                const canUpdate = Boolean(onUpdateProvider) && (updateRequired || versions?.updateAvailable || unreadable);
+                const versionLabel = [
+                  version,
+                  updateRequired ? (unreadable || !version ? 'Needs an update' : 'Outdated') :
+                    unreadable ? (version ? 'Version check failed' : 'Version unavailable') :
+                    versions?.updateAvailable ? 'Update available' : null,
+                ].filter(Boolean).join(' · ');
                 const isUpdating = updatingProviderId === provider.id;
 
                 return (
@@ -241,13 +252,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                             <Loader2 size={12} className="animate-spin" aria-hidden />
                             {updateLabel(updateProgress)}
                           </span>
-                        ) : canUpdate && (
+                        ) : versionLabel && (
                           <span
                             data-testid={`onboarding-provider-version-${provider.id}`}
                             className={`truncate text-[11px] ${updateRequired ? 'text-[var(--warning)]' : 'text-[var(--text-muted)]'}`}
                           >
-                            {versions?.currentVersion ? `${versions.currentVersion} · ` : ''}
-                            {!updateRequired ? 'Update available' : versions?.currentVersion ? 'Outdated' : 'Needs an update'}
+                            {versionLabel}
                           </span>
                         )}
                       </span>
@@ -268,7 +278,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         <button
                           type="button"
                           data-testid={`onboarding-provider-update-${provider.id}`}
-                          disabled={updatesRunning || authenticatingProviderId !== null}
+                          disabled={updatesRunning || authenticatingProviderId !== null || isVerifying}
                           title={versions?.latestVersion ? `Update to ${versions.latestVersion}` : undefined}
                           className={rowButtonClass}
                           onClick={() => onUpdateProvider?.(provider.id)}
@@ -298,14 +308,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         <button
                           type="button"
                           data-testid={`onboarding-provider-auth-${provider.id}`}
-                          disabled={authenticatingProviderId !== null || isUpdating}
+                          disabled={authenticatingProviderId !== null || isUpdating || isVerifying}
                           className={rowButtonClass}
                           onClick={() => onAuthenticateProvider(provider.id)}
                         >
                           {isAuthenticating && (
                             <Loader2 size={12} className="animate-spin" aria-hidden />
                           )}
-                          {isAuthenticating ? 'Authenticating…' : 'Authenticate'}
+                          {isVerifying ? 'Checking sign-in…' : isAuthenticating ? 'Authenticating…' : 'Authenticate'}
                         </button>
                       )}
                     </div>

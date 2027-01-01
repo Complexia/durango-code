@@ -45,9 +45,10 @@ export const providerCommandSpec = async (argv, env) => {
     if (!binary) throw new Error(`${argv[0]} is not installed.`);
     return resolvedCliSpec(binary, argv.slice(1), { env });
   }
-  // Linux login shells can reset PATH and the mise release policy. Run
-  // the executable selected for agent turns with the same shell environment.
-  if (process.platform === 'linux') {
+  // Use the same binary for detection, status, login and updates. In
+  // particular, a fresh macOS -lc can lose an interactive shell's PATH
+  // or find an older copy than the one we detected.
+  if (process.platform === 'linux' || argv[0] === 'codex' || argv[0] === 'claude') {
     const binary = await resolveCommandPath(argv[0]);
     if (binary) return resolvedCliSpec(binary, argv.slice(1), { env: withLoginShellEnv(env) });
   }

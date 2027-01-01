@@ -1899,6 +1899,7 @@ const App: React.FC = () => {
     restartToUpdateConfirmOpen,
     whatsNew,
     authenticatingProviderId,
+    verifyingProviderId,
     providerAuthCodePrompt,
     setProviderAuthCodePrompt,
     providerSignIn,
@@ -14838,6 +14839,7 @@ const App: React.FC = () => {
             providers={detectedProvidersState?.providers ?? null}
             checking={detectingProviders}
             authenticatingProviderId={authenticatingProviderId}
+            verifyingProviderId={verifyingProviderId}
             providerVersions={providerUpdateState?.providers}
             updatingProviderId={updatingProviderId}
             updatesRunning={providerUpdatesRunning}
@@ -14903,6 +14905,14 @@ const App: React.FC = () => {
             signIn={providerSignIn}
             providerLabel={providerLabel(providerSignIn.providerId)}
             onCancel={cancelProviderSignIn}
+            onUpdate={providerSignIn.providerId === 'codex' && !providerUpdatesRunning &&
+              providerUpdateState?.providers.some((item) => item.id === 'codex' && item.installed &&
+                (item.updateAvailable || item.updateRequired || !item.currentVersion))
+              ? () => {
+                  cancelProviderSignIn();
+                  void handleUpdateProvider('codex');
+                }
+              : undefined}
             onRetry={() => {
               cancelProviderSignIn();
               void handleAuthenticateProvider(providerSignIn.providerId);

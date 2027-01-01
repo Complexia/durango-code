@@ -15,6 +15,7 @@ import {
   spawnInShell,
   terminateProcessGroup,
   trackActiveProbeChild,
+  withLoginShellEnv,
 } from './shell-env.js';
 import { providerCommandSpec, runProviderCommand } from './provider-cli.js';
 import { startProviderLogin } from './provider-login.js';
@@ -346,7 +347,11 @@ export const probeCliVersion = async (command, versionPattern, env, { run = runP
     // A crashed CLI often prints a runtime version in its stack trace
     // (e.g. `Node.js v22.23.2` when an optional platform binary is missing);
     // never mistake a non-zero exit for an installed CLI version.
-    return { version: null, blocked: error?.signal === 'SIGKILL' || error?.code === 137 || error?.code === 126 };
+    return {
+      version: null,
+      blocked: error?.signal === 'SIGKILL' || error?.code === 137 || error?.code === 126,
+      ...(error?.timedOut && { timedOut: true }),
+    };
   }
 };
 
@@ -395,32 +400,33 @@ export const readCodexLatestVersion = async ({
   platform = process.platform,
   arch = process.arch,
 } = {}) => {
-  let stdout;
+  let parsed;
   try {
-    ({ stdout } = await run(
+    const { stdout } = await run(
       ['npm', 'view', '@openai/codex@latest', 'version', 'optionalDependencies', '--json'],
-      20000
-    ));
-  } catch {
+      5000
+    );
+    parsed = parseJsonFromOutput(stdout);
+  } catch {}
+  // Older npm versions can return success without the requested JSON.
+  if (!parseVersion(parsed?.version)) {
     const latest = await readManifest('@openai/codex@latest');
     const version = parseVersion(latest?.version);
     if (!version) return null;
     const spec = codexPlatformPackageSpec(latest.optionalDependencies, platform, arch);
     return !spec || (await readManifest(spec)) ? version : null;
   }
+  const version = parseVersion(parsed.version);
+  const platformSpec = codexPlatformPackageSpec(parsed.optionalDependencies, platform, arch);
+  if (!platformSpec) return version;
   try {
-    const parsed = parseJsonFromOutput(stdout);
-    const version = parseVersion(parsed?.version);
-    if (!version) return null;
-    const platformSpec = codexPlatformPackageSpec(parsed?.optionalDependencies, platform, arch);
-    if (!platformSpec) return version;
     const { stdout: platformStdout } = await run(
       ['npm', 'view', platformSpec, 'version'],
-      20000
+      5000
     );
     return parseVersion(platformStdout) ? version : null;
-  } catch {
-    return null;
+  } catch (error) {
+    return error?.timedOut && (await readManifest(platformSpec)) ? version : null;
   }
 };
 
@@ -767,7 +773,7 @@ export const parseProviderAuthStatusOutput = (
     const explicitlyLoggedIn =
       !explicitlyLoggedOut &&
       /logged in|authenticated|"loggedIn"\s*:\s*true/i.test(output);
-    if (explicitlyLoggedIn || explicitlyLoggedOut || !failed) {
+    if (explicitlyLoggedIn || explicitlyLoggedOut) {
       return {
         authenticated: explicitlyLoggedIn,
         status: explicitlyLoggedIn ? 'authenticated' : 'unauthenticated',
@@ -791,8 +797,12 @@ export const parseProviderAuthStatusOutput = (
     };
   }
 
-  if (config.id === 'codex') {
-    const authenticated = /logged in/i.test(output) && !/not logged in/i.test(output);
+  if (config.id === 'claude' || config.id === 'codex') {
+    const signedOut = /not (?:logged|signed) in|signed out|unauthenticated/i.test(output);
+    if (!signedOut && !/logged in|signed in/i.test(output)) {
+      return { authenticated: null, status: 'unknown', label: 'Status unavailable' };
+    }
+    const authenticated = !signedOut;
     return {
       authenticated,
       status: authenticated ? 'authenticated' : 'unauthenticated',
@@ -972,9 +982,9 @@ export const getProviderAuthStatus = async (config, currentVersion) => {
         config.id === 'claude' && process.platform !== 'win32'
           ? await execFileAsync(commandPath, args, {
               timeout: 15000,
-              env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+              env: withLoginShellEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' }),
             })
-          : await runProviderCommand([config.command, ...args], 15000);
+          : await runProviderCommand([config.command, ...args], config.id === 'codex' ? 4000 : 15000);
       return { ok: true, stdout, stderr, errorMessage: '' };
     } catch (error) {
       return {
@@ -1158,10 +1168,10 @@ const readProviderUpdateState = async (config, enabledProviderIds = null, { back
     };
   }
   // Read first: every other command would hang on a CLI that can't run.
-  const { version: currentVersion, blocked } = commandPath
+  const { version: currentVersion, blocked, timedOut } = commandPath
     ? await probeCliVersion(config.command, config.versionPattern, config.versionEnv)
     : { version: null, blocked: false };
-  if (blocked) {
+  if (blocked || (config.id === 'codex' && timedOut)) {
     return {
       id: config.id,
       label: config.label,
@@ -1172,13 +1182,13 @@ const readProviderUpdateState = async (config, enabledProviderIds = null, { back
       currentVersion: null,
       latestVersion: await readLatestVersion(config, commandPath),
       updateAvailable: false,
-      updateRequired: true,
+      updateRequired: blocked,
       status: 'error',
       auth: {
-        authenticated: false,
+        authenticated: null,
         status: 'error',
-        label: 'Does not run',
-        detail: `The installed ${config.label} does not run on this computer.`,
+        label: blocked ? 'Does not run' : 'Version check timed out',
+        detail: blocked ? `The installed ${config.label} does not run on this computer.` : 'Codex did not respond.',
       },
     };
   }
@@ -1345,6 +1355,19 @@ export const checkProviderUpdates = (input = {}) => {
 
 export const getProviderStatuses = async () => checkProviderUpdates();
 
+// A blocked npm launcher can still identify its installed package. This
+// version is display-only, never evidence that the binary works.
+const codexPackageVersion = async (commandPath) => {
+  try {
+    const binary = await realpath(commandPath);
+    if (path.basename(binary) !== 'codex.js') return null;
+    const manifest = JSON.parse(await readFile(path.resolve(path.dirname(binary), '..', 'package.json'), 'utf8'));
+    return manifest.name === '@openai/codex' ? parseVersion(manifest.version) : null;
+  } catch {
+    return null;
+  }
+};
+
 export const detectProvider = async (config, enabledProviderIds = null) => {
   const commandPath = await resolveCommandPath(config.command);
   const enabled = !enabledProviderIds || enabledProviderIds.has(config.id);
@@ -1382,10 +1405,12 @@ export const detectProvider = async (config, enabledProviderIds = null) => {
   }
   const generation = config.id === 'antigravity' ? getAntigravityAuthGeneration() : null;
   // Onboarding detection also runs independently of the full update check.
-  const currentVersion = config.authMinVersion
-    ? await readCliVersion(config.command, config.versionPattern, config.versionEnv)
+  const probe = config.authMinVersion || config.id === 'codex'
+    ? await probeCliVersion(config.command, config.versionPattern, config.versionEnv)
     : null;
-  const auth = await getProviderAuthStatus(config, currentVersion);
+  const auth = probe?.blocked || probe?.timedOut
+    ? { authenticated: null, status: 'error', label: probe.blocked ? 'Does not run' : 'Version check timed out' }
+    : await getProviderAuthStatus(config, probe?.version);
   if (config.id === 'antigravity') {
     recordAntigravityAuthSnapshot(auth, generation);
   }
@@ -1396,6 +1421,11 @@ export const detectProvider = async (config, enabledProviderIds = null) => {
     enabled: true,
     installed: true,
     path: commandPath,
+    ...(probe && {
+      currentVersion: probe.version,
+      packageVersion: !probe.version && config.id === 'codex' ? await codexPackageVersion(commandPath) : null,
+      updateRequired: probe.blocked || isTooOldToSignIn(config, probe.version),
+    }),
     auth,
   };
 };
@@ -2284,12 +2314,18 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
   // an old one could take it for something else.
   const probeVersion = typeof options._probeVersion === 'function' ? options._probeVersion : probeCliVersion;
   const readLatest = typeof options._readLatestVersion === 'function' ? options._readLatestVersion : readLatestVersion;
-  const { version, blocked } = await probeVersion(config.command, config.versionPattern, config.versionEnv);
+  const { version, blocked, timedOut } = await probeVersion(config.command, config.versionPattern, config.versionEnv);
+  if (providerId === 'codex' && timedOut && !blocked) {
+    return { result: { ok: false, error: 'Codex did not respond to the version check. Try again or update Codex.' }, completion: null };
+  }
   if (blocked || isTooOldToSignIn(config, version)) {
-    return updateRequired({ currentVersion: version, latestVersion: await readLatest(config, commandPath) });
+    // A blocked Codex must never wait on two registry requests to offer repair.
+    return updateRequired({ currentVersion: version, latestVersion: providerId === 'codex' ? null : await readLatest(config, commandPath) });
   }
   const login = await startLogin(config, loginOptions);
-  if (login.result.ok || !login.result.stoppedEarly) return login;
+  // A failed Codex launch has its own recovery UI. Don't repeat the slow
+  // version and login status probes while the user waits for that UI.
+  if (login.result.ok || !login.result.stoppedEarly || providerId === 'codex') return login;
   // The CLI quit before offering a sign-in link. Unless it is outdated, an
   // update won't help.
   const state = await checkUpdate(config);

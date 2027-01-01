@@ -65,7 +65,7 @@ export const startProviderLogin = async (
     ownerId,
     onProgress,
     spawnLogin = defaultSpawnLogin,
-    linkTimeoutMs = LINK_TIMEOUT_MS,
+    linkTimeoutMs = config.id === 'codex' ? 10_000 : LINK_TIMEOUT_MS,
     earlyExitWindowMs = EARLY_EXIT_WINDOW_MS,
     loginTimeoutMs = LOGIN_TIMEOUT_MS,
   } = {}
@@ -108,6 +108,7 @@ export const startProviderLogin = async (
   const raced = logins.get(config.id);
   if (raced) stopLogin(raced, { superseded: true });
   logins.set(config.id, login);
+  if (config.id === 'codex') login.emit('starting');
 
   login.timer = setTimeout(() => {
     const error = `${config.label} sign-in timed out. Start it again.`;
@@ -175,6 +176,18 @@ export const startProviderLogin = async (
     }),
   ]);
   clearTimeout(waitTimer);
+  if (!early && !login.url && config.id === 'codex') {
+    // No callback link means there's no browser flow we can hand off.
+    // Don't leave a silent CLI holding the callback port for 15 minutes.
+    stopLogin(login, { silent: true });
+    return {
+      result: {
+        ok: false, attemptId, stoppedEarly: true,
+        error: 'Codex did not provide a sign-in link. Try again or run `codex login` in a terminal.',
+      },
+      completion: null,
+    };
+  }
   reported = true;
 
   if (early && !early.ok) {

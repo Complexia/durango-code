@@ -1,9 +1,36 @@
 import { claudeCodeCliModelId, type AgentModel, type AgentProviderId } from '../agentCatalog';
-import type { DetectedProviderItem } from './appTypes';
+import type { DetectedProviderItem, ProviderDetectionState } from './appTypes';
 import {
   isFxOnlyDurangoCredits,
   pickRecommendedDurangoValueModel,
 } from './durangoCreditsOnRamp';
+
+// A timeout or unreadable response is not a sign-out. A definitive result,
+// removal, or a different executable must still replace the old account.
+export const mergeProviderDetection = (
+  current: ProviderDetectionState | null,
+  next: ProviderDetectionState
+): ProviderDetectionState => ({
+  ...next,
+  providers: next.providers.map((item) => {
+    if (!item.installed || !item.enabled || item.auth.authenticated !== null || item.updateRequired) return item;
+    const previous = current?.providers.find((row) => row.id === item.id && row.path === item.path);
+    return previous?.auth.authenticated ? { ...item, auth: previous.auth } : item;
+  }),
+});
+
+export const confirmProviderSignIn = (current: ProviderDetectionState | null, providerId: string) => {
+  if (!current) return current;
+  return {
+    ...current,
+    checkedAt: new Date().toISOString(),
+    providers: current.providers.map((row): DetectedProviderItem =>
+      row.id === providerId && row.installed && row.enabled
+        ? { ...row, auth: { authenticated: true, status: 'authenticated', label: 'Authenticated' } }
+        : row
+    ),
+  };
+};
 
 // Preference order when choosing a first-time default model across multiple
 // active subscriptions on the user's machine.

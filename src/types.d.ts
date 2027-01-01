@@ -2909,6 +2909,9 @@ type OrionCodexBrowserIntegrationStatus = {
           enabled: boolean;
           installed: boolean;
           path?: string | null;
+          currentVersion?: string | null;
+          packageVersion?: string | null;
+          updateRequired?: boolean;
           auth: {
             authenticated: boolean | null;
             status: 'authenticated' | 'unauthenticated' | 'unknown' | 'missing' | 'error';
@@ -3129,7 +3132,7 @@ type OrionCodexBrowserIntegrationStatus = {
         }) => void
       ) => () => void;
       onProviderAuthenticated: (
-        callback: (event: { providerId: string }) => void
+        callback: (event: { providerId: string; verified?: boolean }) => void
       ) => () => void;
       getFxConnections: () => Promise<{
         ok: boolean;

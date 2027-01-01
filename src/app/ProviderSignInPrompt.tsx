@@ -5,6 +5,7 @@ import { Check, Copy, ExternalLink, Loader2 } from 'lucide-react';
 export type ProviderSignInState = {
   providerId: string;
   attemptId?: string;
+  starting?: boolean;
   /** The provider's sign-in page, when its CLI printed a link the app can offer. */
   url?: string;
   /** That page ends on a code the CLI accepts (Claude Code). */
@@ -22,7 +23,8 @@ export const ProviderSignInPrompt: React.FC<{
   providerLabel: string;
   onCancel: () => void;
   onRetry: () => void;
-}> = ({ signIn, providerLabel, onCancel, onRetry }) => {
+  onUpdate?: () => void;
+}> = ({ signIn, providerLabel, onCancel, onRetry, onUpdate }) => {
   const { providerId, attemptId, url, codeEntry, error } = signIn;
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -87,7 +89,12 @@ export const ProviderSignInPrompt: React.FC<{
           Sign in to {providerLabel}
         </h2>
 
-        {error ? (
+        {signIn.starting ? (
+          <div role="status" className="modal-subtitle flex items-center gap-2">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Starting browser sign-in…
+          </div>
+        ) : error ? (
           <p className="m-0 mb-4 mt-2 text-[12.5px] leading-[1.55] text-[var(--danger)]" role="alert">
             {error}
           </p>
@@ -153,6 +160,11 @@ export const ProviderSignInPrompt: React.FC<{
           <button type="button" className="btn secondary" onClick={onCancel}>
             {error ? 'Close' : 'Cancel'}
           </button>
+          {error && onUpdate && (
+            <button type="button" className="btn secondary" onClick={onUpdate}>
+              Update {providerLabel}
+            </button>
+          )}
           {error && (
             <button type="button" className="btn" data-testid="provider-sign-in-retry" onClick={onRetry}>
               Try again

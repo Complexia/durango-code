@@ -77,7 +77,7 @@ import { externalizeActivityHtmlBlobs, flushPendingLiveBlobsAsync, readThreadBlo
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
-import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, detectInstalledProviders, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
+import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, detectInstalledProviders, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerDetectPromises, providerUpdateCheckPromises, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
 import { cancelProviderLogin, disposeProviderLogins, submitProviderLoginCode } from './main/provider-login.js';
 import { activeAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForPendingAgentShutdowns } from './main/run-registry.js';
 import { disposeActiveProbeProcesses, runShellCommand, spawnInShell, startShellPathSync, waitForPendingProbeShutdowns } from './main/shell-env.js';
@@ -4199,7 +4199,8 @@ const runProviderUpdates = async (input = {}, { repairProviderId = null } = {}) 
     const needsUpdate = (id) => {
       const state = stateById.get(id);
       return state?.updateAvailable === true ||
-        (id === repairProviderId && state?.updateRequired === true);
+        (id === repairProviderId && (state?.updateRequired === true ||
+          (id === 'codex' && state?.installed && !state.currentVersion)));
     };
     const updateConfigs = providerUpdaterConfigs.filter((config) => needsUpdate(config.id));
     let completedUpdates = 0;
@@ -4442,8 +4443,12 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
       }
       invalidateAgentModelsCache();
       clearProviderUsageLimitsCache([providerId]);
+      // A focus scan may have sampled this CLI before the browser returned.
+      // Never let the post-login refresh join that in-flight snapshot.
+      providerDetectPromises.clear();
+      providerUpdateCheckPromises.clear();
+      sendToAllWindows('providers:authenticated', { providerId, verified: true });
       getAgentModels({ fresh: true }).catch(() => {});
-      sendToAllWindows('providers:authenticated', { providerId });
     });
   }
   return safeResult;

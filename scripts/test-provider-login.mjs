@@ -44,7 +44,7 @@ assert.equal(parseProviderLoginUrl(`docs https://auth.openai.com/help\n${codexUr
     { ok: true, waiting: true, url: codexUrl, codeEntry: false }
   );
   assert.equal((await login.completion).ok, true);
-  assert.deepEqual(login.statuses(), ['authenticated']);
+  assert.deepEqual(login.statuses(), ['starting', 'authenticated']);
 }
 
 // Claude takes a pasted code, and only from the window that started it.
@@ -105,14 +105,45 @@ if (process.platform !== 'win32') {
 {
   const login = await start(codex, `console.error('${codexUrl}\\n'); setTimeout(() => process.exit(1), 300);`);
   await login.completion;
-  assert.deepEqual(login.statuses(), ['failed']);
-  assert.match(login.events[0].error, /did not finish/);
+  assert.deepEqual(login.statuses(), ['starting', 'failed']);
+  assert.match(login.events.at(-1).error, /did not finish/);
 }
 {
   const login = await start(codex, `console.error('${codexUrl}\\n'); ${wait}`, { loginTimeoutMs: 400 });
   await login.completion;
-  assert.deepEqual(login.statuses(), ['failed']);
-  assert.match(login.events[0].error, /timed out/);
+  assert.deepEqual(login.statuses(), ['starting', 'failed']);
+  assert.match(login.events.at(-1).error, /timed out/);
+}
+
+// No browser link: the attempt is cancellable during startup and never
+// drops into the full browser callback wait. A retry can use the same port.
+{
+  const login = await start(codex, wait, { linkTimeoutMs: 150 });
+  assert.equal(login.result.ok, false);
+  assert.equal(login.result.stoppedEarly, true);
+  assert.match(login.result.error, /did not provide a sign-in link/);
+  assert.equal(login.completion, null);
+  assert.deepEqual(login.statuses(), ['starting']);
+  assert.equal(cancelProviderLogin({ providerId: 'codex', ownerId: 1 }).ignored, true);
+}
+{
+  const login = await start(codex, wait, {
+    onProgress: ({ status, attemptId }) => {
+      if (status === 'starting') setTimeout(() => cancelProviderLogin({ providerId: 'codex', ownerId: 1, attemptId }), 20);
+    },
+  });
+  assert.equal(login.result.cancelled, true);
+}
+for (const probe of [{ version: null, blocked: true }, { version: null, blocked: false, timedOut: true }]) {
+  const login = await authenticateProviderTool('codex', {
+    _resolveCommandPath: async () => '/fixture/codex',
+    _probeVersion: async () => probe,
+    _readLatestVersion: () => assert.fail('repair must not wait for npm'),
+    _startLogin: () => assert.fail('do not start another hung process'),
+  });
+  assert.equal(login.result.ok, false);
+  if (probe.blocked) assert.equal(login.result.updateRequired, true);
+  else assert.match(login.result.error, /did not respond/);
 }
 
 // CLIs without a known link still wait, and still report an immediate exit.

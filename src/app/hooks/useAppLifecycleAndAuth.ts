@@ -1,3 +1,4 @@
+import { confirmProviderSignIn, mergeProviderDetection } from '../onboarding';
 import { measureDesktop } from '../desktopPerformance';
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { toast } from 'sonner';
@@ -146,6 +147,13 @@ export function useAppLifecycleAndAuth({
   const [whatsNew, setWhatsNew] = useState<WhatsNewState | null>(null);
 
   const [authenticatingProviderId, setAuthenticatingProviderId] = useState<string | null>(null);
+  // The login process can exit before its new credentials are readable.
+  const [verifyingProviderId, setVerifyingProviderId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!verifyingProviderId) return;
+    const timer = window.setTimeout(() => setVerifyingProviderId(null), 15_000);
+    return () => window.clearTimeout(timer);
+  }, [verifyingProviderId]);
   // A sign-in that ends on a page showing a code to paste back (Antigravity).
   const [providerAuthCodePrompt, setProviderAuthCodePrompt] = useState<ProviderAuthCodePromptState | null>(null);
 
@@ -204,7 +212,7 @@ export function useAppLifecycleAndAuth({
           ...(force ? { force: true } : {}),
         });
         if (seq !== detectedProvidersSeqRef.current) return;
-        setDetectedProvidersState(nextState);
+        setDetectedProvidersState((current) => mergeProviderDetection(current, nextState));
       } catch {
         if (seq !== detectedProvidersSeqRef.current) return;
         setDetectedProvidersState((current) => current ?? { checkedAt: new Date().toISOString(), providers: [] });
@@ -503,9 +511,24 @@ export function useAppLifecycleAndAuth({
   useEffect(() => {
     if (!window.orion?.onProviderAuthenticated) return undefined;
     return window.orion.onProviderAuthenticated((event) => {
+      const verified = event?.verified && (event.providerId === 'claude' || event.providerId === 'codex');
+      if (verified) {
+        setVerifyingProviderId((id) => id === event.providerId ? null : id);
+        toast.success(`Signed in to ${providerLabel(event.providerId)}`);
+      }
       void refreshAgentModels(true);
       if (storeHydrated) {
-        if (!onboardingCompleted) void refreshDetectedProviders();
+        if (!onboardingCompleted) {
+          // File watchers also send this event on logout or config changes.
+          // Only the sign-in verifier can confirm a row without another scan.
+          if (verified) {
+            ++detectedProvidersSeqRef.current;
+            setDetectingProviders(false);
+            setDetectedProvidersState((current) => confirmProviderSignIn(current, event.providerId));
+          } else {
+            void refreshDetectedProviders();
+          }
+        }
         const isAntigravityAuth = !event?.providerId || event.providerId === 'antigravity';
         const needsProvidersInteractive =
           settingsOpen && settingsTab === 'providers' && !providerUpdatesInteractiveCheckedRef.current;
@@ -887,7 +910,17 @@ export function useAppLifecycleAndAuth({
     () =>
       window.orion?.onProviderAuthProgress?.((event) => {
         if (event.providerId === 'antigravity') return;
-        if (event.status === 'authenticated') toast.success(`Signed in to ${providerLabel(event.providerId)}`);
+        if (event.status === 'starting' && event.providerId === 'codex') {
+          setProviderSignIn({ providerId: event.providerId, attemptId: event.attemptId, starting: true });
+          return;
+        }
+        if (event.status === 'authenticated') {
+          if (event.providerId === 'claude' || event.providerId === 'codex') {
+            setVerifyingProviderId(event.providerId);
+          } else {
+            toast.success(`Signed in to ${providerLabel(event.providerId)}`);
+          }
+        }
         setProviderSignIn((current) => {
           if (!current || current.attemptId !== event.attemptId) return current;
           if (event.status === 'authenticated' || event.status === 'cancelled') return null;
@@ -916,6 +949,12 @@ export function useAppLifecycleAndAuth({
             ? { ...(methodId ? { methodId } : {}), ...(opts?.headless ? { headless: true } : {}) }
             : undefined;
         const result = await window.orion.authenticateProvider(providerId, authOptions);
+        if (providerId === 'codex' && !result.waiting) {
+          setProviderSignIn(!result.ok && !result.cancelled && !result.updateRequired
+            ? { providerId, attemptId: result.attemptId, error: result.error ?? 'Codex sign-in could not start.' }
+            : null);
+          if (!result.ok && !result.updateRequired) return;
+        }
         if (result.ok && result.codeRequired && result.url) {
           setProviderAuthCodePrompt({
             providerId,
@@ -933,7 +972,8 @@ export function useAppLifecycleAndAuth({
             codeEntry: result.codeEntry,
           });
         } else if (result.ok) {
-          toast.success(`Signed in to ${providerLabel(providerId)}`);
+          if (providerId === 'claude' || providerId === 'codex') setVerifyingProviderId(providerId);
+          else toast.success(`Signed in to ${providerLabel(providerId)}`);
         } else if (result.updateRequired) {
           setProviderUpdatePrompt({
             providerId,
@@ -944,6 +984,7 @@ export function useAppLifecycleAndAuth({
           toast.error(result.error ?? 'Could not start authentication');
         }
       } catch (error) {
+        if (providerId === 'codex') setProviderSignIn(null);
         toast.error(error instanceof Error ? error.message : 'Could not start authentication');
       } finally {
         setAuthenticatingProviderId(null);
@@ -1052,6 +1093,7 @@ export function useAppLifecycleAndAuth({
     restartToUpdateConfirmOpen,
     whatsNew,
     authenticatingProviderId,
+    verifyingProviderId,
     providerAuthCodePrompt,
     setProviderAuthCodePrompt,
     providerSignIn,

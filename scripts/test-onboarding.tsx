@@ -15,6 +15,8 @@ import {
 } from '../src/agentCatalog';
 import type { DetectedProviderItem } from '../src/app/appTypes';
 import {
+  confirmProviderSignIn,
+  mergeProviderDetection,
   getDetectedProviders,
   pickDefaultModelForProviders,
   resolveOnboardingCompletedOnMerge,
@@ -327,7 +329,39 @@ assert.match(outdatedHtml, /onboarding-provider-update-codex"/);
 assert.match(outdatedHtml, /onboarding-provider-version-kimi"[^>]*>1\.0\.0 · Update available</);
 assert.match(outdatedHtml, /onboarding-provider-update-kimi"/);
 assert.match(outdatedHtml, /onboarding-provider-auth-kimi"[^>]*>Authenticate</);
-assert.doesNotMatch(outdatedHtml, /onboarding-provider-(?:update|version)-grok"/);
+assert.doesNotMatch(outdatedHtml, /onboarding-provider-update-grok"/);
+assert.match(outdatedHtml, /onboarding-provider-version-grok"[^>]*>1\.0\.0</);
+
+const claudeRow = makeProvider('claude', 'Claude Code', {});
+const codexRow = makeProvider('codex', 'Codex', {});
+const signedIn = confirmProviderSignIn({ checkedAt: '', providers: [claudeRow, codexRow] }, 'claude');
+assert.equal(signedIn?.providers[0].auth.authenticated, true);
+assert.equal(signedIn?.providers[1].auth.authenticated, false);
+const uncertain = makeProvider('claude', 'Claude Code', { authenticated: null });
+const afterFocus = mergeProviderDetection(signedIn, { checkedAt: '', providers: [uncertain, codexRow] });
+assert.equal(afterFocus.providers[0].auth.authenticated, true);
+assert.equal(mergeProviderDetection(afterFocus, { checkedAt: '', providers: [claudeRow] }).providers[0].auth.authenticated, false);
+assert.equal(mergeProviderDetection(afterFocus, {
+  checkedAt: '', providers: [{ ...uncertain, path: '/new/claude' }],
+}).providers[0].auth.authenticated, null);
+
+const localHtml = renderToStaticMarkup(
+  <OnboardingModal
+    providers={[{ ...claudeRow, currentVersion: '2.1.358' }, { ...codexRow, currentVersion: null, packageVersion: '0.100.0' }]}
+    checking={false}
+    authenticatingProviderId={null}
+    onAuthenticateProvider={noop}
+    onUpdateProvider={noop}
+    onRecheck={noop}
+    onOpenProviderSettings={noop}
+    onContinue={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(localHtml, /2\.1\.358/);
+assert.match(localHtml, /0\.100\.0 · Version check failed/);
+assert.match(localHtml, /onboarding-provider-update-codex/);
+assert.match(localHtml, /onboarding-provider-auth-codex/);
 
 const updatingHtml = renderToStaticMarkup(
   <OnboardingModal
