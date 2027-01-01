@@ -38,6 +38,7 @@ export const providerUpdaterConfigs = [
     // dependencies finish uploading; wait until this platform's binary exists.
     readLatestVersion: () => readCodexLatestVersion(),
     updateCommands: [['update']],
+    requireListedUpdate: true,
     verifyAfterUpdate: true,
     authCommands: [['login']],
     authUrlHosts: ['auth.openai.com'],
@@ -55,6 +56,7 @@ export const providerUpdaterConfigs = [
     // readClaudeLatestVersion.
     readLatestVersion: (commandPath) => readClaudeLatestVersion(commandPath),
     updateCommands: [['update']],
+    requireListedUpdate: true,
     verifyAfterUpdate: true,
     authCommands: [['auth', 'login']],
     // Older releases have no `auth login`. They read it as a chat prompt.
@@ -924,7 +926,7 @@ export const parseProviderAuthStatusOutput = (
   };
 };
 
-export const getProviderAuthStatus = async (config) => {
+export const getProviderAuthStatus = async (config, currentVersion) => {
   const commandPath = await resolveCommandPath(config.command);
   if (!commandPath) {
     return {
@@ -949,6 +951,16 @@ export const getProviderAuthStatus = async (config) => {
       status: 'unknown',
       label: 'Unknown',
       detail: 'No status command is available.',
+    };
+  }
+
+  // Like login, `auth status` is a chat prompt on older Claude releases.
+  if (isTooOldToSignIn(config, currentVersion)) {
+    return {
+      authenticated: false,
+      status: 'unauthenticated',
+      label: 'Update required',
+      detail: `Update ${config.label} to sign in.`,
     };
   }
 
@@ -1194,7 +1206,7 @@ const readProviderUpdateState = async (config, enabledProviderIds = null, { back
       supportsLogout: latestCachedAcp.supportsLogout,
     };
   } else {
-    auth = await getProviderAuthStatus(config);
+    auth = await getProviderAuthStatus(config, currentVersion);
   }
   const base = {
     id: config.id,
@@ -1369,7 +1381,11 @@ export const detectProvider = async (config, enabledProviderIds = null) => {
     };
   }
   const generation = config.id === 'antigravity' ? getAntigravityAuthGeneration() : null;
-  const auth = await getProviderAuthStatus(config);
+  // Onboarding detection also runs independently of the full update check.
+  const currentVersion = config.authMinVersion
+    ? await readCliVersion(config.command, config.versionPattern, config.versionEnv)
+    : null;
+  const auth = await getProviderAuthStatus(config, currentVersion);
   if (config.id === 'antigravity') {
     recordAntigravityAuthSnapshot(auth, generation);
   }
@@ -1421,6 +1437,19 @@ export const detectInstalledProviders = (input = {}) => {
 export const resolveProviderUpdateCommand = async (config) => {
   if (config.probeUpdateCommand === false) return config.updateCommands[0] ?? null;
 
+  // Prompt-based CLIs can accept `update --help` as general help and
+  // then wait for an interactive chat on `update` (Claude Code 0.2.30).
+  // Only send the bare word when it's listed as a command.
+  if (config.requireListedUpdate) {
+    try {
+      const { stdout, stderr } = await runProviderCommand([config.command, '--help'], 8000);
+      return /^[ \t]{1,4}update(?:\|upgrade)?(?:[ \t]|$)/m.test(`${stdout}\n${stderr}`)
+        ? config.updateCommands[0] : null;
+    } catch {
+      return null;
+    }
+  }
+
   for (const args of config.updateCommands) {
     try {
       await runProviderCommand([config.command, ...args, '--help'], 8000);
@@ -1459,8 +1488,9 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
   // A package manager's upgrade is checked like a self-updater that is known
   // to exit 0 without updating: the version on PATH has to move.
   const verifyAfterUpdate = Boolean(config.verifyAfterUpdate || managedUpdateCommand);
-  const args = managedUpdateCommand || reinstall ? [] : await resolveProviderUpdateCommand(config);
-  if (!args) {
+  const args = managedUpdateCommand || reinstall ? null : await resolveProviderUpdateCommand(config);
+  const updateCommand = managedUpdateCommand ?? (args ? [config.command, ...args] : null);
+  if (!updateCommand && !config.fallbackInstallCommand && !config.packageName) {
     return {
       id: config.id,
       label: config.label,
@@ -1470,7 +1500,10 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
     };
   }
 
-  const updateCommand = managedUpdateCommand ?? [config.command, ...args];
+  // A registry outage must not turn a no-op repair into a successful update.
+  if (config.authMinVersion && (!expectedLatestVersion || isTooOldToSignIn(config, expectedLatestVersion))) {
+    expectedLatestVersion = config.authMinVersion;
+  }
   const updateEnv = miseTool ? { ...config.updateEnv, ...MISE_UPDATE_ENV } : config.updateEnv;
   const runUpdateCommand = (command) =>
     runStreamingShellCommand(command, { signal, onOutput, env: updateEnv });
@@ -1478,8 +1511,9 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
     readCliVersion(config.command, config.versionPattern, config.versionEnv);
 
   try {
+    // Missing and blocked self-updaters use the same installer as a failed one.
+    if (!updateCommand) throw new Error(`${config.label} has no usable self-updater.`);
     onPhase?.('updating');
-    if (reinstall && !managedUpdateCommand) throw new Error(`${config.label} does not run.`);
     const { stdout, stderr } = await runUpdateCommand(updateCommand);
     const outputParts = [`${stdout}\n${stderr}`.trim()].filter(Boolean);
     // A self-updater can move the CLI to a new bin dir (e.g. npm -> ~/.local/bin);
@@ -1598,10 +1632,11 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
     }
 
     // A package-manager install must not get a second copy from npm.
-    const fallbackCommand = managedUpdateCommand
-      ? null
-      : config.fallbackInstallCommand ??
-        (config.packageName ? ['npm', 'install', '-g', `${config.packageName}@latest`] : null);
+    let fallbackCommand = managedUpdateCommand ? null : config.fallbackInstallCommand;
+    if (!managedUpdateCommand && !fallbackCommand && config.packageName) {
+      const channel = config.id === 'claude' ? await readClaudeUpdateChannel() : 'latest';
+      fallbackCommand = ['npm', 'install', '-g', `${config.packageName}@${channel}`];
+    }
     if (fallbackCommand) {
       try {
         onPhase?.('installing');
@@ -1609,12 +1644,12 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
         const fallbackOutput = `${stdout}\n${stderr}`.trim();
         await resyncShellPath();
 
-        if (config.verifyAfterUpdate && expectedLatestVersion) {
+        if (config.verifyAfterUpdate && (expectedLatestVersion || reinstall)) {
           onPhase?.('verifying');
           const installedVersion = await readInstalledVersion();
           if (
             !installedVersion ||
-            compareVersionStrings(installedVersion, expectedLatestVersion) < 0
+            (expectedLatestVersion && compareVersionStrings(installedVersion, expectedLatestVersion) < 0)
           ) {
             return {
               id: config.id,

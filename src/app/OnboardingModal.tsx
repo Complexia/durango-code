@@ -2,7 +2,7 @@ import React, { useEffect, useId, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { agentProviders, type AgentModel } from '../agentCatalog';
-import type { DetectedProviderItem, ProviderUpdateItem } from './appTypes';
+import type { DetectedProviderItem, ProviderUpdateItem, ProviderUpdateProgress } from './appTypes';
 import { DurangoCreditsOnRampCard } from './DurangoCreditsBanner';
 import {
   durangoCreditsUrl,
@@ -22,6 +22,8 @@ export type OnboardingModalProps = {
   providerVersions?: readonly ProviderUpdateItem[] | null;
   updatingProviderId?: string | null;
   updatesRunning?: boolean;
+  updateProgress?: Pick<ProviderUpdateProgress, 'status' | 'phase' | 'percent'> | null;
+  onCancelUpdate?: () => void;
   onUpdateProvider?: (providerId: string) => void;
   onAuthenticateProvider: (providerId: string) => void;
   onRecheck: () => void;
@@ -41,6 +43,18 @@ export type OnboardingModalProps = {
   onDismissDurangoCredits?: () => void;
 };
 
+const updateLabel = (progress: OnboardingModalProps['updateProgress']) => {
+  if (progress?.status === 'cancelling') return 'Stopping…';
+  switch (progress?.phase) {
+    case 'checking': return 'Checking for updates…';
+    case 'installing': return 'Installing…';
+    case 'downloading': return progress.percent == null ? 'Downloading…' : `Downloading ${progress.percent}%`;
+    case 'verifying':
+    case 'complete': return 'Verifying…';
+    default: return 'Updating…';
+  }
+};
+
 // First-download onboarding modal: scans for supported provider CLIs on the
 // user's machine, shows which ones were detected and their auth status
 // (Authenticated vs Authenticate button), and lets the user confirm via the
@@ -52,6 +66,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   providerVersions = null,
   updatingProviderId = null,
   updatesRunning = false,
+  updateProgress,
+  onCancelUpdate,
   onUpdateProvider,
   onAuthenticateProvider,
   onRecheck,
@@ -220,7 +236,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
                           {provider.label}
                         </span>
-                        {canUpdate && (
+                        {isUpdating ? (
+                          <span role="status" className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                            <Loader2 size={12} className="animate-spin" aria-hidden />
+                            {updateLabel(updateProgress)}
+                          </span>
+                        ) : canUpdate && (
                           <span
                             data-testid={`onboarding-provider-version-${provider.id}`}
                             className={`truncate text-[11px] ${updateRequired ? 'text-[var(--warning)]' : 'text-[var(--text-muted)]'}`}
@@ -233,7 +254,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2">
-                      {canUpdate && (
+                      {isUpdating ? (
+                        <button
+                          type="button"
+                          data-testid={`onboarding-provider-stop-${provider.id}`}
+                          disabled={!onCancelUpdate || updateProgress?.status !== 'running' || updateProgress.phase === 'complete'}
+                          className={rowButtonClass}
+                          onClick={onCancelUpdate}
+                        >
+                          Stop
+                        </button>
+                      ) : canUpdate && (
                         <button
                           type="button"
                           data-testid={`onboarding-provider-update-${provider.id}`}
@@ -242,8 +273,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           className={rowButtonClass}
                           onClick={() => onUpdateProvider?.(provider.id)}
                         >
-                          {isUpdating && <Loader2 size={12} className="animate-spin" aria-hidden />}
-                          {isUpdating ? 'Updating…' : 'Update'}
+                          Update
                         </button>
                       )}
                       {/* An outdated CLI can't sign in, so Update stands in for it. */}

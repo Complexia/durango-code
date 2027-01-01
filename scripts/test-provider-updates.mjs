@@ -52,6 +52,7 @@ import {
   probeCliVersion,
   resolveAntigravityTerminalAuthArgs,
   resolveMiseTool,
+  resolveProviderUpdateCommand,
   startAntigravityLogin,
   submitAntigravityLoginCode,
   updateProviderTool,
@@ -349,6 +350,56 @@ sleep 2
     'the fixture should reject an unguarded version read'
   );
 
+  // Claude Code 0.2.30 accepts `update --help` but only prints general
+  // help. Any other unrecognised arguments would start interactive chat.
+  const legacyCommand = path.join(fixtureDir, 'legacy-claude');
+  const legacyLog = path.join(fixtureDir, 'legacy.log');
+  const versionFile = path.join(fixtureDir, 'legacy-version');
+  await writeFile(versionFile, '0.2.30');
+  await writeFile(legacyCommand, `#!/bin/sh
+echo "$*" >> '${legacyLog}'
+case "$*" in
+  --version) cat '${versionFile}' ;;
+  --help|"update --help") echo 'Commands:
+  config    Manage configuration
+  doctor    Check the health of the auto-updater' ;;
+  *) exit 42 ;;
+esac
+`, { mode: 0o755 });
+  const legacy = {
+    ...claudeConfig,
+    command: legacyCommand,
+    readLatestVersion: async () => null,
+    fallbackInstallCommand: `echo 2.1.358 > '${versionFile}'`,
+  };
+  assert.equal((await detectProvider(legacy)).auth.label, 'Update required');
+  const outdated = await checkProviderUpdate(legacy);
+  assert.equal(outdated.updateRequired, true);
+  const phases = [];
+  const repaired = await updateProviderTool(legacy, outdated.latestVersion, {
+    onPhase: (phase) => phases.push(phase),
+  });
+  assert.equal(repaired.ok, true);
+  assert.deepEqual(phases, ['installing', 'verifying']);
+  assert.deepEqual((await readFile(legacyLog, 'utf8')).trim().split(/\r?\n/),
+    ['--version', '--version', '--help', '--version'],
+    'neither detection nor repair should start an interactive Claude session');
+  await writeFile(versionFile, '0.2.30');
+  const stale = await updateProviderTool({ ...legacy, fallbackInstallCommand: 'exit 0' });
+  assert.equal(stale.ok, false);
+  assert.match(stale.error, /still on 0\.2\.30/, 'an offline no-op repair must not report success');
+
+  const modernCommand = path.join(fixtureDir, 'modern-cli');
+  for (const [config, name] of [[claudeConfig, 'update|upgrade'], [codexConfig, 'update']]) {
+    await writeFile(modernCommand, `#!/bin/sh
+[ "$*" = "--help" ] || exit 1
+echo 'Commands:
+  ${name}    Update the CLI'
+`, { mode: 0o755 });
+    assert.deepEqual(await resolveProviderUpdateCommand({ ...config, command: modernCommand }), ['update']);
+    assert.equal(await resolveProviderUpdateCommand({ ...config, command: legacyCommand }), null);
+  }
+
   const crashingCommand = path.join(fixtureDir, 'crashing-codex');
   await writeFile(
     crashingCommand,
@@ -364,6 +415,14 @@ exit 1
     null,
     'a crashing CLI must never be mistaken for an installed version via its Node.js stack trace'
   );
+
+  const blockedRepair = await updateProviderTool({
+    ...codexConfig,
+    command: crashingCommand,
+    fallbackInstallCommand: 'exit 0',
+  }, null, { reinstall: true });
+  assert.equal(blockedRepair.ok, false, 'a repaired Codex must run even when latest is unknown');
+  assert.match(blockedRepair.error, /Could not verify/);
 
   const disabledLog = path.join(fixtureDir, 'disabled-invoked.log');
   const disabledCommand = path.join(fixtureDir, 'disabled-provider');

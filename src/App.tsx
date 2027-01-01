@@ -2052,9 +2052,9 @@ const App: React.FC = () => {
   );
 
   const handleRecheckOnboardingProviders = useCallback(() => {
-    void refreshDetectedProviders(true);
+    void refreshDetectedProviders(true).then(() => refreshProviderUpdates({ background: true }));
     void refreshAgentModels(true);
-  }, [refreshAgentModels, refreshDetectedProviders]);
+  }, [refreshAgentModels, refreshDetectedProviders, refreshProviderUpdates]);
 
   const handleOnboardingOpenProviderSettings = useCallback(() => {
     setShowOnboardingSettingsHint(false);
@@ -14841,6 +14841,8 @@ const App: React.FC = () => {
             providerVersions={providerUpdateState?.providers}
             updatingProviderId={updatingProviderId}
             updatesRunning={providerUpdatesRunning}
+            updateProgress={providerUpdateProgress}
+            onCancelUpdate={() => void handleCancelProviderUpdate()}
             onUpdateProvider={(providerId) => void handleUpdateProvider(providerId)}
             onAuthenticateProvider={(providerId) => void handleAuthenticateProvider(providerId)}
             onRecheck={handleRecheckOnboardingProviders}

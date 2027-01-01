@@ -731,7 +731,19 @@ export function useAppLifecycleAndAuth({
           repairProviderId: providerId,
         });
         if (result.cancelled) return { ok: false, cancelled: true };
-        if (result.ok) return { ok: true };
+        if (result.ok) {
+          // Show the verified version immediately. Refreshing all the other
+          // providers can take long enough to invite a second Update click.
+          const updated = result.state.providers.find((item) => item.id === providerId);
+          if (updated) {
+            setProviderUpdateState((current) => {
+              if (!current) return current;
+              const providers = current.providers.map((item) => item.id === providerId ? updated : item);
+              return { ...current, providers, updatesAvailable: providers.filter((item) => item.updateAvailable).length };
+            });
+          }
+          return { ok: true };
+        }
         return { ok: false, error: result.error ?? `Could not update ${providerLabel(providerId)}.` };
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : `Could not update ${providerLabel(providerId)}.` };

@@ -329,6 +329,28 @@ assert.match(outdatedHtml, /onboarding-provider-update-kimi"/);
 assert.match(outdatedHtml, /onboarding-provider-auth-kimi"[^>]*>Authenticate</);
 assert.doesNotMatch(outdatedHtml, /onboarding-provider-(?:update|version)-grok"/);
 
+const updatingHtml = renderToStaticMarkup(
+  <OnboardingModal
+    providers={[makeProvider('claude', 'Claude Code', { installed: true, authenticated: false })]}
+    providerVersions={[versionItem('claude', { currentVersion: '0.2.30', updateRequired: true })]}
+    checking={false}
+    authenticatingProviderId={null}
+    updatingProviderId="claude"
+    updatesRunning
+    updateProgress={{ status: 'running', phase: 'downloading', percent: 35 }}
+    onCancelUpdate={noop}
+    onAuthenticateProvider={noop}
+    onUpdateProvider={noop}
+    onRecheck={noop}
+    onOpenProviderSettings={noop}
+    onContinue={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(updatingHtml, /Downloading 35%/);
+assert.match(updatingHtml, /onboarding-provider-stop-claude"[^>]*>Stop</);
+assert.doesNotMatch(updatingHtml, /onboarding-provider-(?:update|auth)-claude"|disabled=""/);
+
 const emptyHtml = renderToStaticMarkup(
   <OnboardingModal
     providers={[makeProvider('grok', 'Grok', { installed: false })]}
