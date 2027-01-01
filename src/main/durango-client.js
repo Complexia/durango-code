@@ -405,16 +405,15 @@ const normalizeConnector = (connector, baseUrl) => {
 };
 
 /** The models a bot can be set to (GET /api/v1/bots modelChoices / modelCatalog), or null when Durango sent none. */
-const normalizeBotModelChoices = (value, maxCount = 30) => {
+const normalizeBotModelChoices = (value) => {
   if (!Array.isArray(value)) return null;
   const choices = value
     .filter((choice) => choice && typeof choice.id === 'string' && choice.id && typeof choice.label === 'string')
-    .slice(0, maxCount)
     .map((choice) => ({
       id: choice.id,
       label: choice.label,
       note: typeof choice.note === 'string' ? choice.note : '',
-      claude: choice.claude === true,
+      claude: typeof choice.claude === 'boolean' ? choice.claude : undefined,
       ...(typeof choice.provider === 'string' && choice.provider ? { provider: choice.provider } : {}),
       ...(typeof choice.lab === 'string' && choice.lab ? { lab: choice.lab } : {}),
       ...(typeof choice.recommended === 'boolean' ? { recommended: choice.recommended } : {}),
@@ -630,6 +629,8 @@ export const createDurangoClient = ({
   const chatUrls = createChatUrlMemory();
   // Advertised by GET /api/v1/bots (`pendingAttachments: true`): null until known.
   let pendingBotAttachmentsSupported = null;
+  // Public model metadata only. The server validates the version on each roster poll.
+  let botCatalog = null;
   const request = async (method, apiPath, { query, body, form, timeout = timeoutMs, signal, headers: extraHeaders, account, pinAccount = false } = {}) => {
     const session = await readSession();
     if (!session?.token) throw notSignedIn();
@@ -1210,14 +1211,21 @@ export const createDurangoClient = ({
     },
     /** → `{ allowed, bots, projectOrder, modelChoices, modelCatalog, pendingAttachments }` (the primary first; modelChoices: null from an older Durango). */
     async listBots() {
-      const data = await request('GET', '/bots');
+      const cached = botCatalog;
+      const data = await request('GET', '/bots', { query: { catalogVersion: cached?.version } });
+      const catalog = cached && data.modelCatalogVersion === cached.version ? cached : {
+        version: data.modelCatalogVersion,
+        choices: normalizeBotModelChoices(data.modelChoices),
+        models: normalizeBotModelChoices(data.modelCatalog),
+      };
+      botCatalog = data.allowed && catalog.version && catalog.models ? catalog : null;
       pendingBotAttachmentsSupported = data.pendingAttachments === true;
       return {
         allowed: data.allowed === true,
         bots: Array.isArray(data.bots) ? data.bots : [],
         projectOrder: Array.isArray(data.projectOrder) ? data.projectOrder.filter((key) => typeof key === 'string') : [],
-        modelChoices: normalizeBotModelChoices(data.modelChoices),
-        modelCatalog: normalizeBotModelChoices(data.modelCatalog, 600),
+        modelChoices: catalog.choices,
+        modelCatalog: catalog.models,
         pendingAttachments: pendingBotAttachmentsSupported,
       };
     },

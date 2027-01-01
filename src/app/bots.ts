@@ -41,6 +41,7 @@ export type DesktopBot = {
   sortOrder?: number | null;
   job: string;
   model: string;
+  runOn?: string[] | null;
   /** Optional reasoning effort override ("none", "low", "medium", "high", "xhigh", "max"); null/absent = model default. */
   reasoningEffort?: string | null;
   /** The bot's current conversation id (rotates when cleared so cached threads reset). */
@@ -719,6 +720,7 @@ export const sameDesktopBot = (a: DesktopBot, b: DesktopBot): boolean => {
     a.sortOrder !== b.sortOrder ||
     a.job !== b.job ||
     a.model !== b.model ||
+    a.runOn?.join() !== b.runOn?.join() ||
     a.reasoningEffort !== b.reasoningEffort ||
     a.threadId !== b.threadId ||
     a.status !== b.status ||

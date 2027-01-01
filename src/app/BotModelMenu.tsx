@@ -153,12 +153,8 @@ const providerLabelOf = (choice: BotModelChoice): string => {
 };
 
 /**
- * A bot's reply model and reasoning effort, in the bot's header (Bots view).
- * Picking either only changes the setting: a reply already running finishes on
- * what it began on, and the next one runs on the new setting with the same
- * memory and messages. Prompt caches are per model, so switching models starts
- * the cache over once. Claude models can reply locally via Claude Code; models
- * from other providers reply from Durango's cloud.
+ * Reply model and reasoning controls. Keep a running reply on its current
+ * model by waiting for it to finish before switching.
  */
 export const BotModelMenu = ({
   model,
@@ -166,8 +162,7 @@ export const BotModelMenu = ({
   choices,
   catalog,
   local,
-  claudeAvailable = true,
-  localHarnessAvailable,
+  busy = false,
   machineReplies = true,
   placement = 'down',
   onPick,
@@ -179,10 +174,7 @@ export const BotModelMenu = ({
   catalog?: readonly BotModelChoice[] | null;
   /** A bot on this computer only (signed out): every reply runs here. */
   local: boolean;
-  /** Whether Claude Code is available on this machine to run local Claude replies. */
-  claudeAvailable?: boolean;
-  /** Whether any enabled local harness (Claude Code, Codex, Antigravity, Grok, Muse) is available here. */
-  localHarnessAvailable?: boolean;
+  busy?: boolean;
   /** Whether Settings → Durango "Answer your bots on this computer" is enabled. */
   machineReplies?: boolean;
   /** Popover direction: 'up' when anchored inside the composer toolbar, 'down' when in a top bar. */
@@ -190,7 +182,6 @@ export const BotModelMenu = ({
   /** → an error to show, or null when it was saved. */
   onPick: (update: { model?: string; reasoningEffort?: string | null }) => Promise<string | null>;
 }) => {
-  const hasLocalHarness = local ? claudeAvailable : (localHarnessAvailable ?? claudeAvailable);
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<BotModelPickerTab>('recommended');
   const [query, setQuery] = useState('');
@@ -266,7 +257,7 @@ export const BotModelMenu = ({
     if (!open) return undefined;
     setQuery('');
     setShowLegacy(false);
-    setTab('recommended');
+    setTab(recommendedChoicesRef.current.some(item => item.id === modelRef.current) ? 'recommended' : 'all');
     const selectedIdx = recommendedChoicesRef.current.findIndex((item) => item.id === modelRef.current);
     setActiveIndex(selectedIdx >= 0 ? selectedIdx : 0);
     const frame = window.requestAnimationFrame(() => searchInputRef.current?.focus());
@@ -321,8 +312,10 @@ export const BotModelMenu = ({
     } else if (rowBottom > list.scrollTop + list.clientHeight) {
       list.scrollTop = rowBottom - list.clientHeight;
     }
-  }, [open, activeIndex]);
+  }, [open, activeIndex, tab, query]);
 
+  const selected = allChoices.find(item => item.id === model);
+  const cloud = !local && selected && (!machineReplies || selected.local === false);
   const efforts = botModelEfforts(model, allChoices);
   const effectiveEffort = effectiveBotReasoningEffort(model, reasoningEffort, allChoices);
   const defaultEffort = defaultBotReasoningEffort(model, allChoices);
@@ -332,6 +325,10 @@ export const BotModelMenu = ({
     if (savingKey) return;
     if (id === model) {
       setOpen(false);
+      return;
+    }
+    if (busy && !local) {
+      setError('Wait for this reply to finish before switching models.');
       return;
     }
     setSavingKey(`model:${id}`);
@@ -401,7 +398,7 @@ export const BotModelMenu = ({
       <button
         type="button"
         title="The model and reasoning level this bot replies to you with"
-        aria-haspopup="listbox"
+        aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => {
           setError(null);
@@ -420,13 +417,18 @@ export const BotModelMenu = ({
             <span className="shrink-0 opacity-75">{effortLabel}</span>
           </>
         )}
+        {cloud && (
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-sky-300" title="Replies use Durango credits">
+            <Cloud size={12} /> Credits
+          </span>
+        )}
         <ChevronDown size={12} className={`shrink-0 opacity-60 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
       {open && (
         <div
           role="dialog"
           aria-label="Reply model and reasoning"
-          className={`absolute z-[100] w-[356px] max-w-[calc(100vw-32px)] overflow-hidden rounded-xl border border-[#3a3a40] bg-[#1c1c1f] shadow-2xl ${
+          className={`absolute z-[100] flex max-h-[calc(100vh-170px)] w-[384px] flex-col max-w-[calc(100vw-32px)] overflow-hidden rounded-xl border border-[#3a3a40] bg-[#1c1c1f] shadow-2xl ${
             placement === 'up' ? 'bottom-[calc(100%+8px)] left-0' : 'right-0 top-[calc(100%+6px)]'
           }`}
         >
@@ -504,18 +506,16 @@ export const BotModelMenu = ({
             <div className="flex items-start gap-1.5 border-b border-white/[0.06] bg-emerald-500/[0.06] px-3 py-1.5 text-[11px] leading-snug text-neutral-400">
               <Laptop size={11} className="mt-0.5 shrink-0 text-emerald-400/90" />
               <span>
-                {!machineReplies
-                  ? 'Machine replies are off in Settings → Durango — these will reply from Durango’s cloud until turned on.'
-                  : hasLocalHarness
-                    ? 'Runs locally on this machine with your enabled harnesses (Claude Code, Codex, Antigravity, Grok, or Muse) — falls back to the cloud if unavailable.'
-                    : 'No enabled local harness is available on this machine right now — replies will run in Durango’s cloud.'}
+                {machineReplies
+                  ? 'These models use the providers enabled on this computer.'
+                  : 'This bot is set to use the cloud. Replies use Durango credits.'}
               </span>
             </div>
           )}
           {!local && tab === 'cloud' && (
             <div className="flex items-start gap-1.5 border-b border-white/[0.06] bg-sky-500/[0.06] px-3 py-1.5 text-[11px] leading-snug text-neutral-400">
               <Cloud size={11} className="mt-0.5 shrink-0 text-sky-400/90" />
-              <span>Replies from Durango’s cloud: no harness on this machine runs these models.</span>
+              <span>Cloud replies use Durango credits and can’t access files on this computer.</span>
             </div>
           )}
 
@@ -525,7 +525,7 @@ export const BotModelMenu = ({
             id="bot-model-listbox"
             role="listbox"
             aria-label="Reply models"
-            className="relative max-h-[352px] overflow-y-auto py-1"
+            className="relative min-h-0 max-h-[352px] overflow-y-auto py-1"
           >
             {filtered.items.length === 0 ? (
               <div className="px-4 py-6 text-center text-[12px] text-neutral-500">
@@ -548,11 +548,7 @@ export const BotModelMenu = ({
                 const selected = choice.id === model;
                 const highlighted = index === activeIndex;
                 const isLocalChoice = isLocalBotModelChoice(choice, local);
-                // A machine takes a bot only when it runs both its reply model and its
-                // routine model (Claude Haiku by default): without Claude Code here,
-                // a bot on another harness's model still replies from the cloud
-                // unless its routine model runs here too, so the pill isn't shown as active.
-                const choiceActive = local || (machineReplies && hasLocalHarness);
+                const choiceActive = local || machineReplies;
                 const via = choice.localVia || (choice.claude ? 'Claude Code' : 'its harness');
                 const provider = providerLabelOf(choice);
                 const groupLabel = groupLabelOf(choice);
@@ -600,15 +596,7 @@ export const BotModelMenu = ({
                       </span>
                       {!local && (
                         <span
-                          title={
-                            isLocalChoice
-                              ? choiceActive
-                                ? `Replies locally on this machine via ${via} (cloud fallback)`
-                                : !machineReplies
-                                  ? `Can reply locally via ${via}; machine replies are off, so it replies from Durango’s cloud`
-                                  : `Runs here via ${via}, but Claude Code isn’t installed: a bot whose routine model is Claude (the default) replies from Durango’s cloud`
-                              : 'Replies from Durango’s cloud'
-                          }
+                          title={isLocalChoice && choiceActive ? `Replies on this computer via ${via}` : 'Uses Durango credits'}
                           className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
                             isLocalChoice
                               ? choiceActive
@@ -617,8 +605,8 @@ export const BotModelMenu = ({
                               : 'bg-sky-500/10 text-sky-300/85 ring-1 ring-sky-500/20'
                           }`}
                         >
-                          {isLocalChoice ? <Laptop size={9} /> : <Cloud size={9} />}
-                          {isLocalChoice ? 'Local' : 'Cloud'}
+                          {isLocalChoice && choiceActive ? <Laptop size={9} /> : <Cloud size={9} />}
+                          {isLocalChoice && choiceActive ? 'Local' : 'Cloud'}
                         </span>
                       )}
                       {savingKey === `model:${choice.id}` ? (
@@ -687,7 +675,9 @@ export const BotModelMenu = ({
             {error ? (
               <span className="text-red-400">{error}</span>
             ) : (
-              'From the next reply; one running now finishes on its model. Memory and messages carry over. The first reply after a switch reads the conversation without the prompt cache.'
+              local
+                ? 'Switching models keeps your messages and memory.'
+                : 'Switching keeps your messages and memory. Cloud replies use Durango credits.'
             )}
           </div>
         </div>

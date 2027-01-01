@@ -33,6 +33,7 @@ export function mergeDesktopBotModelCatalog({
   modelCatalog,
   localClaudeModels = [],
   localHarnessModels = new Map(),
+  claudeEnabled = true,
 }) {
   const harnessFor = (id) => (localHarnessModels instanceof Map ? localHarnessModels.get(id) : localHarnessModels?.[id]) ?? null;
   const discovered = (Array.isArray(localClaudeModels) ? localClaudeModels : []).filter((item) =>
@@ -86,7 +87,7 @@ export function mergeDesktopBotModelCatalog({
     if (!choice.claude) return Boolean(harnessFor(choice.id));
     // Align strictly with server routeLane (`isClaudeBotModel` in botPolicy.ts):
     // every Claude 5+ non-fast model routes to local Claude Code; `-fast` and legacy 4.x route to Cloud.
-    return LOCAL_CLAUDE_DURANGO_ID.test(choice.id);
+    return claudeEnabled && LOCAL_CLAUDE_DURANGO_ID.test(choice.id);
   };
 
   const out = [];
@@ -117,7 +118,7 @@ export function mergeDesktopBotModelCatalog({
 
   // Include any Claude model installed locally that isn't in the cloud snapshot yet.
   for (const [durangoId, item] of discoveredByDurangoId.entries()) {
-    if (seen.has(durangoId)) continue;
+    if (!claudeEnabled || seen.has(durangoId)) continue;
     seen.add(durangoId);
     out.push({
       id: durangoId,

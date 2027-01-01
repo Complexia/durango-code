@@ -8,7 +8,7 @@ import { createBotThreadRequestsBridge } from '../bot-thread-requests.js';
 import { resolveAttachmentMimeType } from '../acp-prompt-blocks.js';
 import { SUPPORTED_IMAGE_MIME_TYPES, validateImageBuffer, validateImageFile } from '../image-validation.js';
 import { mergeDesktopBotModelCatalog } from '../bot-models.js';
-import { localBotModelHarnesses } from '../bot-harness-models.js';
+import { availableLocalBotProviders, localBotModelHarnesses } from '../bot-harness-models.js';
 import { localProjectKey } from '../local-bots.js';
 import { SHIP_VIA_THREAD_MESSAGE } from '../bot-thread-tools.js';
 import { createProjectFileReader, createProjectNotesReader, setProjectFileReader, setProjectNotesReader } from '../project-notes-tool.js';
@@ -123,11 +123,16 @@ export function registerBotsIpc({
       const [list, localClaudeModels, dispatchModels] = await Promise.all([
         durangoClient.listBots(),
         localClaudePromise,
-        listDispatchModels().catch(() => []),
+        // An inventory error must not turn a local selection into a paid cloud send.
+        listDispatchModels(),
       ]);
       const after = durangoMock ? 'mock' : await durangoAccountKey();
       if (!before || before !== after) return { ok: false, code: 'account_changed', error: 'The Durango account changed. Try again.' };
       const account = crypto.createHash('sha256').update(before).digest('hex').slice(0, 16);
+      const routing = {
+        down: isBotHarnessDown,
+        allowedProviders: typeof getBotAllowedProviders === 'function' ? getBotAllowedProviders() : null,
+      };
       const modelCatalog =
         list.modelChoices?.length || list.modelCatalog?.length
           ? mergeDesktopBotModelCatalog({
@@ -137,10 +142,8 @@ export function registerBotsIpc({
               localClaudeModels,
               // Models this machine's enabled Codex, Antigravity, Grok or Muse answer with
               // (the picker says when machine replies are off).
-              localHarnessModels: localBotModelHarnesses(dispatchModels, {
-                down: isBotHarnessDown,
-                allowedProviders: typeof getBotAllowedProviders === 'function' ? getBotAllowedProviders() : null,
-              }),
+              claudeEnabled: availableLocalBotProviders(dispatchModels, routing).includes('claude'),
+              localHarnessModels: localBotModelHarnesses(dispatchModels, routing),
             })
           : null;
       return { ok: true, ...list, modelCatalog, projectKeys: await botProjectKeys({ local: false }), account };
@@ -766,10 +769,11 @@ export function registerBotsIpc({
       if (!account) return { ok: false, error: 'Sign in to Durango first.' };
       const timeZone = typeof input?.timeZone === 'string' ? input.timeZone.slice(0, 64) : undefined;
       const machineId = await getDurangoDeviceId().catch(() => null);
+      const cloudModel = typeof input?.cloudModel === 'string' ? input.cloudModel : undefined;
       // Stage files locally and send the message immediately without blocking on
       // cloud upload; upload in the background for phone/web/other machines/history.
       // Falls back to upload-before-send only unless the server advertised `pendingAttachments` in GET /api/v1/bots.
-      if (files.length && durangoClient.supportsPendingBotAttachments() === true) {
+      if (!cloudModel && files.length && durangoClient.supportsPendingBotAttachments() === true) {
         const staged = await botAttachments.stageFiles({ botId, messageId, files });
         const pendingAttachments = staged.map((item) => ({
           id: item.pendingId,
@@ -814,6 +818,7 @@ export function registerBotsIpc({
             messageId,
             content,
             ...(assets.length ? { assets } : {}),
+            ...(cloudModel ? { cloudModel } : {}),
             ...(timeZone ? { timeZone } : {}),
             ...(machineId ? { machineId } : {}),
           },

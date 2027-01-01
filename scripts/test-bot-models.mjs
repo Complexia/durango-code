@@ -127,4 +127,33 @@ const localOnly = mergeDesktopBotModelCatalog({
 assert.deepEqual(localOnly.map((m) => m.id), ['claude-opus-5-5', 'claude-opus-5']);
 assert.equal(localOnly.every((m) => m.local === true && m.claude === true), true);
 
+// A compatible server returns the catalogue once and a version on subsequent roster polls.
+{
+  const { createDurangoClient } = await import('../src/main/durango-client.js');
+  const models = Array.from({ length: 650 }, (_, i) => ({ id: 'lab/model-' + i, label: 'Model ' + i }));
+  const paths = [];
+  const client = createDurangoClient({
+    readSession: async () => ({ token: 'fixture' }),
+    credentials: { get: async () => ({ baseUrl: 'https://example.invalid', key: 'fixture' }) },
+    fetchImpl: async url => {
+      paths.push(new URL(url).search);
+      return Response.json({
+        allowed: true,
+        modelCatalogVersion: 'catalog1',
+        ...(paths.length === 1 ? {
+          modelCatalog: [...models, ...RECOMMENDED],
+          modelChoices: [{ id: RECOMMENDED[0].id, label: RECOMMENDED[0].label }],
+        } : {}),
+      });
+    },
+  });
+  const first = await client.listBots();
+  const second = await client.listBots();
+  assert.deepEqual(paths, ['', '?catalogVersion=catalog1']);
+  assert.equal(second.modelCatalog.length, models.length + RECOMMENDED.length);
+  assert.equal(second.modelCatalog, first.modelCatalog);
+  assert.equal(mergeDesktopBotModelCatalog({ ...second, mode: 'durango' })[0].local, true);
+  assert.equal(mergeDesktopBotModelCatalog({ ...second, mode: 'durango', claudeEnabled: false })[0].local, false);
+}
+
 console.log('✓ bot model catalog & picker tests passed');

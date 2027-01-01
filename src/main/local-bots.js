@@ -46,8 +46,8 @@ import { COMPACTION_PROMPT, SEARCH_HISTORY_TOOL, compactionInput, memorySection,
 // the files aside, so nothing is uploaded twice or deleted.
 
 export const LOCAL_BOT_PLACE = 'machine:local';
-export const LOCAL_BOT_DEFAULT_MODEL = 'claude-opus-5-5';
-export const LOCAL_PRIMARY_BOT_MODEL = 'claude-opus-5-5';
+export const LOCAL_BOT_DEFAULT_MODEL = 'claude-opus-5-6';
+export const LOCAL_PRIMARY_BOT_MODEL = LOCAL_BOT_DEFAULT_MODEL;
 /** What bots other than the primary started on before 2026-11-19: a bot still on it that nobody chose moves to the default. */
 const LOCAL_BOT_PREVIOUS_DEFAULT_MODEL = 'claude-sonnet-5-5';
 /**
@@ -60,9 +60,9 @@ export const LOCAL_BOT_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'm
 const LOCAL_BOT_EFFORT_SET = new Set(LOCAL_BOT_REASONING_EFFORTS);
 /** Models a local bot can be set to (its Claude Code on this machine). */
 export const LOCAL_BOT_MODEL_CHOICES = [
-  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', note: 'Smartest (the default)', provider: 'Anthropic', lab: 'anthropic', claude: true, local: true, recommended: true, efforts: LOCAL_BOT_REASONING_EFFORTS, defaultEffort: 'high' },
+  { id: LOCAL_BOT_DEFAULT_MODEL, label: 'Claude Opus 5.6', note: 'Default for new bots', provider: 'Anthropic', lab: 'anthropic', claude: true, local: true, recommended: true, efforts: LOCAL_BOT_REASONING_EFFORTS, defaultEffort: 'high' },
   { id: 'claude-fable-5-2', label: 'Claude Fable 5.2', note: 'Deep reasoning', provider: 'Anthropic', lab: 'anthropic', claude: true, local: true, recommended: true, efforts: LOCAL_BOT_REASONING_EFFORTS, defaultEffort: 'high' },
-  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', note: 'Fast and capable', provider: 'Anthropic', lab: 'anthropic', claude: true, local: true, recommended: true, efforts: LOCAL_BOT_REASONING_EFFORTS, defaultEffort: 'high' },
+  { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6', note: 'Fast and capable', provider: 'Anthropic', lab: 'anthropic', claude: true, local: true, recommended: true, efforts: LOCAL_BOT_REASONING_EFFORTS, defaultEffort: 'high' },
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', note: 'Cheapest', provider: 'Anthropic', lab: 'anthropic', claude: true, local: true, recommended: true, efforts: LOCAL_BOT_REASONING_EFFORTS, defaultEffort: 'medium' },
 ];
 

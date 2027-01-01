@@ -124,7 +124,7 @@ test('list creates the primary bot in the desktop shape', async () => {
   assert.equal(bot.name, 'Durango');
   assert.equal(bot.emoji, '✨');
   assert.equal(bot.role, 'primary');
-  assert.equal(bot.model, 'claude-opus-5-5');
+  assert.equal(bot.model, 'claude-opus-5-6');
   assert.equal(bot.status, 'idle');
   assert.deepEqual(bot.replies, []);
   assert.equal(bot.unread, 0);
@@ -150,7 +150,7 @@ test('a message while idle starts a reply; live progress and the stored reply', 
   await waitFor(() => runner.lanes.length === 1, { label: 'reply started' });
   const [run] = runner.lanes;
   assert.equal(run.lane.botId, primary.id);
-  assert.equal(run.lane.model, 'claude-opus-5-5');
+  assert.equal(run.lane.model, 'claude-opus-5-6');
   assert.equal(run.ctx.accessMode, 'auto-edit');
   assert.match(run.lane.systemPrompt, /You are a Durango bot/);
   assert.match(run.lane.systemPrompt, /Your name is Durango\./);
@@ -177,7 +177,7 @@ test('a message while idle starts a reply; live progress and the stored reply', 
     { messageId: run.lane.laneId, seq: 2, firstSeq: null, place: LOCAL_BOT_PLACE, content: 'Checking SF weather now.', activeTool: 'WebSearch' },
   ]);
 
-  run.finish({ text: 'Checking SF weather now.\n\n18°C and sunny.', modelId: 'anthropic/claude-opus-5.5' });
+  run.finish({ text: 'Checking SF weather now.\n\n18°C and sunny.', modelId: 'anthropic/claude-opus-5.6' });
   await engine.idle();
   thread = await engine.thread(primary.id);
   assert.deepEqual(thread.live, []);
@@ -528,15 +528,15 @@ test('models: bots on the old default move to Opus, chosen ones stay; switching 
   const { engine, runner } = makeEngine({ dir });
   const listed = await engine.list();
   const model = (id) => listed.bots.find((bot) => bot.id === id).model;
-  assert.equal(model('lbolddefault'), 'claude-opus-5-5', 'the old default follows the new one');
+  assert.equal(model('lbolddefault'), 'claude-opus-5-6', 'the old default follows the new one');
   assert.equal(model('lbchosen'), 'claude-sonnet-5-5', 'a chosen model stays');
   assert.equal(model('lbhaiku'), 'claude-haiku-5-5');
-  assert.deepEqual(listed.modelChoices.map((choice) => choice.id), ['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
+  assert.deepEqual(listed.modelChoices.map((choice) => choice.id), ['claude-opus-5-6', 'claude-fable-5-2', 'claude-sonnet-5-6', 'claude-haiku-5-5']);
 
   // A reply running when the person switches finishes on its model; the next one runs on the new one.
   await engine.send('lbolddefault', { messageId: 'm1', content: 'Hi' });
   await waitFor(() => runner.lanes.length === 1);
-  assert.equal(runner.lanes[0].lane.model, 'claude-opus-5-5');
+  assert.equal(runner.lanes[0].lane.model, 'claude-opus-5-6');
   const switched = await engine.setModel('lbolddefault', 'claude-sonnet-5-5');
   assert.equal(switched.model, 'claude-sonnet-5-5');
   runner.lanes[0].finish({ text: 'Hello.' });
@@ -596,7 +596,7 @@ test("models: only replies to the person moved to Opus; a bot's background runs 
   await engine.send('lbwork', { messageId: 'w1', content: 'Plan my week' });
   await waitFor(() => runner.lanes.length === 1);
   const work = runner.lanes[0];
-  assert.equal(work.lane.model, 'claude-opus-5-5', 'replies to the person: Opus');
+  assert.equal(work.lane.model, 'claude-opus-5-6', 'replies to the person: Opus');
   const call = (name, input) => work.ctx.callTool({ name, input, toolCallId: `t-${name}` }).then((out) => out.result);
   assert.equal((await call('delegate_task', { title: 'Research', instructions: 'Look things up.' })).ok, true);
   await waitFor(() => runner.lanes.length === 2, { label: 'task started' });
@@ -636,7 +636,7 @@ test("models: a choice that can't be saved is reported and not kept", async () =
   } finally {
     await fs.chmod(dir, 0o700);
   }
-  assert.equal((await engine.list()).bots[0].model, 'claude-opus-5-5');
+  assert.equal((await engine.list()).bots[0].model, 'claude-opus-5-6');
   await engine.stop();
 });
 
@@ -1707,7 +1707,7 @@ test('exportForSync maps models and markSynced moves the data aside', async () =
   assert.equal(durangoModelForLocalBot('claude-opus-5-5'), 'anthropic/claude-opus-5.5');
   assert.equal(durangoModelForLocalBot('claude-sonnet-5-5'), 'anthropic/claude-sonnet-5.5');
   assert.equal(durangoModelForLocalBot('claude-haiku-5-5'), 'anthropic/claude-haiku-5.5');
-  assert.equal(durangoModelForLocalBot('weird'), 'anthropic/claude-opus-5.5');
+  assert.equal(durangoModelForLocalBot('weird'), 'anthropic/claude-opus-5.6');
 
   const { engine, runner, dir } = makeEngine();
   const [primary] = (await engine.list()).bots;
@@ -1728,7 +1728,7 @@ test('exportForSync maps models and markSynced moves the data aside', async () =
   const [main, gym] = payload.bots;
   assert.deepEqual(
     { localId: main.localId, name: main.name, emoji: main.emoji, role: main.role, model: main.model, summary: main.summary },
-    { localId: primary.id, name: 'Durango', emoji: '✨', role: 'primary', model: 'anthropic/claude-opus-5.5', summary: null }
+    { localId: primary.id, name: 'Durango', emoji: '✨', role: 'primary', model: 'anthropic/claude-opus-5.6', summary: null }
   );
   assert.deepEqual(main.messages.map(({ role, content, authorLabel }) => ({ role, content, authorLabel })), [
     { role: 'user', content: 'hello', authorLabel: null },
@@ -1736,7 +1736,7 @@ test('exportForSync maps models and markSynced moves the data aside', async () =
   ]);
   assert.equal(typeof main.messages[0].createdAt, 'number');
   assert.equal(gym.localId, created.botId);
-  assert.equal(gym.model, 'anthropic/claude-opus-5.5');
+  assert.equal(gym.model, 'anthropic/claude-opus-5.6');
   assert.equal(gym.job, 'You plan workouts.');
   assert.deepEqual(gym.routines, [{ title: 'Plan', instructions: 'Plan the week.', schedule: { kind: 'daily', localTime: '06:00', days: [1], timeZone: 'Australia/Sydney' } }]);
 

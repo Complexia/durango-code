@@ -170,10 +170,6 @@ type BotPaneProps = {
   modelCatalog: BotModelChoice[] | null;
   /** The bots are this computer's own (signed out). */
   local: boolean;
-  /** Whether Claude Code is available on this machine. */
-  claudeAvailable: boolean;
-  /** Whether any enabled local harness (Claude Code, Codex, Antigravity, Grok, Muse) is available here. */
-  localHarnessAvailable?: boolean;
   /** Whether this machine is configured to answer bots locally. */
   machineReplies: boolean;
   onChanged: () => void;
@@ -206,8 +202,6 @@ export const BotPane = React.memo(function BotPane({
   modelChoices,
   modelCatalog,
   local,
-  claudeAvailable,
-  localHarnessAvailable,
   machineReplies,
   onChanged,
   onTogglePause,
@@ -590,6 +584,11 @@ export const BotPane = React.memo(function BotPane({
     return () => window.clearTimeout(timer);
   }, [jumpTarget, range.start, range.end]);
 
+  const selectedBot = thread?.bot;
+  const selectedChoice = modelCatalog?.find(choice => choice.id === selectedBot?.model);
+  const forceCloud = !machineReplies || selectedBot?.runOn?.[0] === 'cloud';
+  // Pin the paid route to the model shown in the composer. Never retry a local failure as a cloud send.
+  const cloudModel = !local && selectedChoice && (forceCloud || selectedChoice.local === false) ? selectedChoice.id : undefined;
   const send = useCallback(
     async (text: string, files: BotAttachmentFile[] = [], id = newBotMessageId(), replyTo: BotReplyTarget | null = null) => {
       const typed = text.trim();
@@ -609,6 +608,7 @@ export const BotPane = React.memo(function BotPane({
       const result = await window.orion?.sendBotMessage?.({
         botId,
         messageId: id,
+        ...(cloudModel ? { cloudModel } : {}),
         content,
         // Paths only: thumbnails stay in this window.
         ...(files.length ? { files: files.map(({ path, name, size }) => ({ path, name, size })) } : {}),
@@ -636,7 +636,7 @@ export const BotPane = React.memo(function BotPane({
       void poll();
       onChanged();
     },
-    [botId, poll, onChanged, toLatest]
+    [botId, poll, onChanged, toLatest, cloudModel]
   );
 
   const dismissAsk = useCallback(
@@ -918,7 +918,7 @@ export const BotPane = React.memo(function BotPane({
           : bot.waiting && !live.length ? 'Queued…' : 'Working…'
       : bot.needsYou
         ? 'Waiting on you'
-        : modelChoices?.length
+        : (modelCatalog?.length || modelChoices?.length)
           ? null
           : botModelLabel(bot.model, modelChoices);
 
@@ -1239,16 +1239,15 @@ export const BotPane = React.memo(function BotPane({
             onClearReply={() => setReplyTarget(null)}
             onJumpTo={jumpToMessage}
             leadingControl={
-              modelChoices?.length ? (
+              modelCatalog?.length || modelChoices?.length ? (
                 <BotModelMenu
                   model={bot.model}
                   reasoningEffort={bot.reasoningEffort}
-                  choices={modelChoices}
+                  choices={modelChoices ?? []}
                   catalog={modelCatalog}
                   local={local}
-                  claudeAvailable={claudeAvailable}
-                  localHarnessAvailable={localHarnessAvailable}
-                  machineReplies={machineReplies}
+                  busy={working}
+                  machineReplies={!forceCloud}
                   placement="up"
                   onPick={pickModel}
                 />

@@ -3658,6 +3658,7 @@ type OrionCodexBrowserIntegrationStatus = {
       ) => Promise<{ ok: boolean; error?: string; duplicate?: boolean; added?: string[] }>;
       sendBotMessage: (input: {
         botId: string;
+        cloudModel?: string;
         messageId: string;
         content: string;
         timeZone?: string;

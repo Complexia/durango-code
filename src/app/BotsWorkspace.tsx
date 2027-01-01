@@ -203,10 +203,6 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   const [projectKeys, setProjectKeys] = useState<Record<string, string>>(() => botCacheState.list?.projectKeys ?? {});
   const [modelChoices, setModelChoices] = useState<BotModelChoice[] | null>(() => botCacheState.list?.modelChoices ?? null);
   const [modelCatalog, setModelCatalog] = useState<BotModelChoice[] | null>(() => botCacheState.list?.modelCatalog ?? null);
-  const [claudeAvailable, setClaudeAvailable] = useState<boolean>(() => botCacheState.list?.claudeAvailable ?? true);
-  const [localHarnessAvailable, setLocalHarnessAvailable] = useState<boolean>(
-    () => botCacheState.list?.localHarnessAvailable ?? botCacheState.list?.claudeAvailable ?? true
-  );
   const workerState = useBotWorkerState();
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -287,8 +283,6 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     if (modeResult) {
       setMode(nextMode);
       setCloudOnly(nextCloudOnly);
-      setClaudeAvailable(nextClaudeAvailable);
-      setLocalHarnessAvailable(nextLocalHarnessAvailable);
     }
     if (!result) return;
     if (!result.ok) {
@@ -1603,8 +1597,6 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               modelChoices={modelChoices}
               modelCatalog={modelCatalog}
               local={mode === 'local'}
-              claudeAvailable={claudeAvailable}
-              localHarnessAvailable={localHarnessAvailable}
               machineReplies={!cloudOnly}
               onChanged={loadBots}
               onTogglePause={handleTogglePauseBot}
