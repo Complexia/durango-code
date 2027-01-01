@@ -15,7 +15,7 @@ Use the Durango connector in the workspace that owns the media. In Durango Code,
 
 ## Produce within the approved budget
 
-Quote shots, export and optional audio separately. For music or speech, request `quote_only` first. Explain that speech delivery and duration can raise the final cost above the estimate. After approval, pass `quoted_credits` as `max_credits` for the preflight check and use `save_to_studio` for reusable audio. Update the remaining budget using `credits_used`. Set `music_id` or `voiceover_id` on the brief.
+Quote shots, export and optional audio separately. For music or speech, request `quote_only` first. Only token-billed Gemini speech allows an estimate up to 5% above a positive `max_credits` at preflight. Explain that speech delivery and duration can raise the final cost above the estimate. After approval, pass `quoted_credits` as `max_credits` for the preflight check and use `save_to_studio` for reusable audio. Update the remaining budget using `credits_used`. Set `music_id` or `voiceover_id` on the brief.
 
 Call `studio_produce` with the approved campaign, phase (`shots` or `export`) and `max_credits` for that phase. Scene numbers start at 1. A timeout can leave work running. Check `wait_for_campaign` or `studio_campaigns` action `get` before retrying. Keep retries within the approved total.
 
