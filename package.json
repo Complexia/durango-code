@@ -115,6 +115,7 @@
     "test:bot-reply-quote": "bun scripts/test-bot-reply-quote.ts",
     "test:composer-drafts": "bun scripts/test-composer-drafts.ts && bun scripts/test-composer-drafts.ts --failed-backfill && bun scripts/test-composer-drafts.ts --cleared-backfill && bun scripts/test-composer-draft-controller.ts",
     "test:turn-changes": "node --no-warnings scripts/test-turn-changes.mjs",
+    "test:fleet-snapshot": "node --no-warnings scripts/test-fleet-snapshot.mjs",
     "test:changed-files": "bun scripts/test-changed-files.tsx",
     "test:work-log": "bun scripts/test-work-log.tsx",
     "test:mid-turn-model-picker": "bun scripts/test-mid-turn-model-picker.tsx",
