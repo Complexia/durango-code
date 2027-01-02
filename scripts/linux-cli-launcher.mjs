@@ -10,6 +10,13 @@ export const LINUX_CLI_BOOTSTRAP_RELATIVE = path.join('resources', 'cli-launcher
 export const cliRuntimePrelude = `import { createRequire, syncBuiltinESMExports } from 'node:module';
 
 delete process.env.ELECTRON_RUN_AS_NODE;
+// A Fleet host starts its worker as [execPath, argv[1], 'job', 'worker'].
+// Keep the JavaScript bootstrap in argv[1] for this invocation. The public
+// alias can be a shell script, a Windows launcher or a symlink to either.
+if (['connect', 'remote'].includes(process.argv[2]) && process.argv.includes('--fleet')) {
+  delete process.env.DURANGO_CODE_INVOKED_PATH;
+  delete process.env.DURANGO_CODE_INVOKED_AS;
+}
 const require = createRequire(import.meta.url);
 const childProcess = require('node:child_process');
 const spawn = childProcess.spawn;

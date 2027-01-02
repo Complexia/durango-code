@@ -17,6 +17,7 @@ import {
 const exe = '/usr/lib/durango-code/durango-code';
 const cliCases = [
   ['remote', 'machines'], ['connect', '.'],
+  ['fleet', 'status', '--json'], ['job', 'run', '--', 'echo', 'two words'],
   ...Array.from(CLI_COMMANDS, (cmd) => [cmd]),
   ...['sl', 'smartlog', 'log', 'show', 'history', 'blame', 'revert', 'commit'].map((cmd) => ['--json', cmd]),
   ...['--version', '-v', '--help', '-h'].map((flag) => [flag]),
@@ -54,6 +55,7 @@ const cliVersion = JSON.parse(readFileSync(path.join(cliDir, 'package.json'), 'u
 const testRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'orion-cli-argv-test-')));
 const userData = path.join(testRoot, 'userData');
 const fixture = path.join(codeRoot, 'scripts', `.orion-cli-argv-${process.pid}.mjs`);
+const fleetHost = path.join(testRoot, 'fleet-host');
 await fs.writeFile(
   path.join(testRoot, 'entry.mjs'),
   `import { app } from 'electron';
@@ -68,15 +70,26 @@ try {
   await build({ entryPoints: [path.join(testRoot, 'entry.mjs')], outfile: fixture, bundle: true, platform: 'node', format: 'esm', packages: 'external' });
   const electron = createRequire(import.meta.url)('electron');
   await fs.mkdir(path.join(testRoot, 'home'));
+  // A headless host starts its dependency and check subprocesses with
+  // Electron in Node mode and the script path from its own argv.
+  await fs.mkdir(path.join(fleetHost, 'dist'), { recursive: true });
+  await fs.writeFile(path.join(fleetHost, 'package.json'), '{"type":"module"}');
+  await fs.writeFile(path.join(fleetHost, 'dist', 'index.js'), `
+    import { execFileSync } from 'node:child_process';
+    if (process.argv[2] === 'job') console.log(process.argv.slice(2).join(' '));
+    else process.stdout.write(execFileSync(process.execPath, [process.argv[1], 'job', 'worker'], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 15000,
+    }));
+  `);
   if (process.platform === 'linux') await testLinuxLauncher(electron);
-  const run = (args) => {
+  const run = (args, bundle = cliDir) => {
     const result = spawnSync(electron, [fixture, ...args], {
       encoding: 'utf8',
       timeout: 60_000,
       env: {
         ...process.env,
         HOME: path.join(testRoot, 'home'),
-        ORION_BUNDLED_CLI_DIR: cliDir,
+        ORION_BUNDLED_CLI_DIR: bundle,
         DURANGO_CODE_TOKEN: '',
         ELECTRON_RUN_AS_NODE: '',
         ORION_DEV_USER_DATA: '',
@@ -98,6 +111,19 @@ try {
     assert.ok(existsSync(path.join(devBin, name)), `${name} in the dev profile`);
   }
   assert.equal(existsSync(path.join(userData, 'bin')), false);
+
+  for (const command of ['fleet', 'job']) {
+    const status = run([command, 'status', '--json']);
+    assert.equal(status.status, 0, status.stderr);
+    assert.doesNotMatch(status.stdout, /APP-STARTED/);
+    const result = JSON.parse(status.stdout);
+    assert.equal(result.enabled, false);
+    assert.deepEqual(result.jobs, []);
+  }
+
+  const worker = run(['connect', '.', '--exec', '--fleet'], fleetHost);
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.equal(worker.stdout.trim(), 'job worker');
 
   // Options before the command.
   const leading = run(['--json', 'ws', 'list']);
@@ -219,6 +245,13 @@ for arg do printf '%s\\0' "$arg"; done
   await fs.unlink(binary);
   await fs.symlink(electron, binary);
   assert.equal(run('durango-code', ['--version']).trim(), cliVersion);
+  for (const command of ['fleet', 'job']) {
+    const status = JSON.parse(run('durango-code', [command, 'status', '--json']));
+    assert.equal(status.enabled, false);
+    assert.deepEqual(status.jobs, []);
+  }
+  const worker = run('durango-code', ['remote', 'host', '--exec', '--fleet'], { ORION_BUNDLED_CLI_DIR: fleetHost });
+  assert.equal(worker.trim(), 'job worker');
   const list = JSON.parse(run('./bin/durango-code', ['--json', 'ws', 'list']));
   assert.ok(Array.isArray(list.workspaces));
 
