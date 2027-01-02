@@ -15,6 +15,9 @@ const RETAIN = 7 * 86400_000;
 const MAX_ACTIVE = 64;
 const local = { ok: true, local: true };
 
+// Compare like checks without retaining commands in completed receipts.
+const checkKey = (repo, task) => digest(JSON.stringify([repo.key, task.targets, task.command, task.toolchains]));
+
 function view(job) {
   const { id, label, status, machineName, reason, createdAt, threadId, exitCode, error, treeOid, outputsDir, finishedAt } = job;
   return { id, label, status, machineName, reason, createdAt, threadId, exitCode, error, treeOid, outputsDir, finishedAt };
@@ -132,6 +135,7 @@ export class FleetController {
       if (!m.local && !repo.folder && !m.projectId && !m.canClone) m.reason ||= 'Repository unavailable';
       if (task.kind === 'agent' && (m.local || !m.agent)) m.reason ||= 'Agent workspace unavailable';
       const runs = [...this.jobs.values()].filter(job => job.status === 'succeeded' && job.machineId === m.id &&
+        job.task.kind === task.kind && job.repo.key === repo.key &&
         job.label === task.label && job.finishedAt > job.startedAt).slice(-6);
       if (runs.length) m.durationMs = runs.reduce((n, j) => n + j.finishedAt - j.startedAt, 0) / runs.length;
     }
@@ -144,6 +148,24 @@ export class FleetController {
       if (other) reason += '. Pinned to this machine. ' + other.name + ' could run an unpinned job now.';
     }
     return { ranked, pin, reason: reason || 'No automatic workers. Add a machine or choose a worker explicitly.' };
+  }
+
+  checkLocally(ranked, key) {
+    if (!ranked.length || ranked[0].local) return true;
+    const here = ranked.find(m => m.local);
+    if (!here || here.preference === 'spare' || here.capacity.freeSlots !== here.capacity.slots ||
+        here.capacity.idleCores < 2) return false;
+    // Only the check path can run directly in the caller's checkout. A fast
+    // worker otherwise wins more often precisely when setup dominates the run.
+    let latest;
+    for (const job of this.jobs.values()) {
+      if (job.checkKey === key && job.machineId === ranked[0].id && job.status === 'succeeded' &&
+          job.finishedAt > (latest?.finishedAt ?? 0)) latest = job;
+    }
+    // On battery, keep just the very small checks for which transferring
+    // and monitoring would cost several times the check itself.
+    const ratio = here.capacity.onBattery ? 4 : 2;
+    return !!latest && latest.workerMs < 3000 && latest.workerMs * ratio < latest.finishedAt - latest.createdAt;
   }
 
   views(parentId) {
@@ -184,7 +206,8 @@ export class FleetController {
     if (!delegated) await checkedCwd(repo.root, task.cwd);
     if (check && (!repo.key || !input.treeOid || !input.baseOid || !Object.keys(task.toolchains).length)) return local;
     const { ranked, pin, reason } = await this.candidates(repo, task, input.machine);
-    if (check && (!ranked.length || ranked[0].local)) return local;
+    const key = check ? checkKey(repo, task) : undefined;
+    if (check && this.checkLocally(ranked, key)) return local;
     if (kind === 'agent' && !ranked.length) throw new Error(reason);
     let snapshot;
     try {
@@ -199,7 +222,7 @@ export class FleetController {
     const { treeOid, input: data, hash } = snapshot;
     task.treeOid = treeOid;
     const job = {
-      id, task, label: task.label, status: 'queued', pin, treeOid, bytes: data.length, hash, repo,
+      id, task, label: task.label, status: 'queued', pin, treeOid, bytes: data.length, hash, repo, checkKey: key,
       baseOid: snapshot.baseOid, parentId: delegated?.parent.id,
       threadId: typeof input.threadId === 'string' ? input.threadId.slice(0, 200) : undefined,
       createdAt: Date.now(), reason: ranked.length ? 'Waiting for a worker' : reason,
@@ -336,6 +359,9 @@ export class FleetController {
         throw error;
       }
     }
+    // Compute the interval on one clock. The controller and worker can disagree on wall time.
+    if (job.checkKey && Number.isSafeInteger(remote.startedAt) && Number.isSafeInteger(remote.finishedAt) &&
+        remote.finishedAt >= remote.startedAt) job.workerMs = remote.finishedAt - remote.startedAt;
     job.exitCode = Number.isInteger(remote.exitCode) ? remote.exitCode : null;
     job.startedAt ||= job.createdAt;
     await this.finish(job, job.cancelRequested && remote.status === 'succeeded' ? 'cancelled' : remote.status,

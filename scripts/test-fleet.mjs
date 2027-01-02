@@ -134,12 +134,45 @@ try {
   assert.equal((await worker.request(owner, { op: 'upload', id, data: 'eA==', offset: 1 })).ok, false);
   assert.equal((await worker.request(owner, { op: 'cancel', id })).job.status, 'cancelled');
   assert.equal((await worker.capacity()).freeSlots, 1);
+  // A host with completed receipts wakes only hourly when idle. The next
+  // reservation must switch it back to its active timer, even if the
+  // controller disconnects without ever sending another request.
+  await worker.close();
+  worker = createWorker();
+  await worker.ready;
+  const idleSweep = worker.timer;
+  assert.ok(idleSweep);
+  const resumed = randomUUID();
+  assert.equal((await worker.request(owner, { ...request, id: resumed })).ok, true);
+  assert.notEqual(worker.timer, idleSweep, 'An idle worker must resume polling for expired offers');
+  assert.equal((await worker.request(owner, { op: 'cancel', id: resumed })).job.status, 'cancelled');
   peerAllowed = false;
   assert.equal((await worker.request(owner, { op: 'capacity' })).ok, false);
   peerAllowed = true;
 
   controller = createController();
   await controller.ready;
+  // A quick check pays more for worktree setup than for its command. Only
+  // switch to in-place execution when the same check has an idle local slot.
+  const sampleCheck = { checkKey: 'suite', machineId: member.id, createdAt: 100, finishedAt: 4100,
+    workerMs: 300, status: 'succeeded' };
+  controller.jobs.set('history', sampleCheck);
+  assert.equal(controller.checkLocally([member, local], 'suite'), true);
+  assert.equal(controller.checkLocally([member, local], 'other'), false);
+  assert.equal(controller.checkLocally([member], 'suite'), false);
+  assert.equal(controller.checkLocally([member, { ...local, preference: 'spare' }], 'suite'), false);
+  for (const pressure of [{ idleCores: 0.5 }, { freeSlots: 1 }]) {
+    assert.equal(controller.checkLocally([member, { ...local, capacity: { ...capacity, ...pressure } }], 'suite'), false);
+  }
+  const battery = { ...local, capacity: { ...capacity, onBattery: true } };
+  assert.equal(controller.checkLocally([member, battery], 'suite'), true);
+  controller.jobs.set('newer', { ...sampleCheck, finishedAt: 4200, workerMs: 1500 });
+  assert.equal(controller.checkLocally([member, battery], 'suite'), false);
+  assert.equal(controller.checkLocally([member, local], 'suite'), true);
+  controller.jobs.set('newer', { ...sampleCheck, finishedAt: 6100, workerMs: 4500 });
+  assert.equal(controller.checkLocally([member, local], 'suite'), false);
+  controller.jobs.delete('newer');
+  controller.jobs.delete('history');
   heldBack = true;
   const waiting = await run();
   assert.match(waiting.reason, /Offline.*Here could run/);

@@ -70,13 +70,19 @@ const lost = (startedAt) => ({
   error: 'The Fleet supervisor stopped reporting. The command may still be running.',
 });
 
-async function openRegular(file) {
+async function openRegular(file, retries = 0) {
   // Windows lacks O_NOFOLLOW. On other platforms also refuse to block on
   // something that has replaced the file (such as a pipe).
   if (process.platform === 'win32' && !(await fs.lstat(file)).isFile()) throw new Error('Invalid Fleet file.');
   const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
+    // A supervisor replaces its state atomically. If it did so between
+    // open and fstat, read the new receipt and discard the unlinked inode.
+    if (stat.nlink === 0 && retries > 0) {
+      await handle.close();
+      return openRegular(file, retries - 1);
+    }
     if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid Fleet file.');
     return { handle, size: stat.size };
   } catch (error) {
@@ -97,7 +103,7 @@ async function readState(root) {
   if (!dir.isDirectory()) return lost(startedAt);
   let file;
   try {
-    file = await openRegular(path.join(root, 'state.json'));
+    file = await openRegular(path.join(root, 'state.json'), 2);
     if (file.size > 2 * MiB) return lost(startedAt);
     const state = JSON.parse(await file.handle.readFile('utf8'));
     if (!Number.isSafeInteger(state?.startedAt) || (!pending(state) && !DONE.has(state?.status))) return lost(startedAt);

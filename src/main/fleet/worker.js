@@ -86,9 +86,13 @@ export class FleetWorker {
   }
 
   schedule() {
-    if (this.closed || this.timer) return;
+    if (this.closed || (this.timer && !this.idleSweep)) return;
     const pending = [...this.jobs.values()].some(j => !DONE.has(j.status));
-    if (!pending && !this.jobs.size) return;
+    if (!pending && (this.timer || !this.jobs.size)) return;
+    // The first reservation after an idle period must replace the hourly
+    // cleanup timer. Its submitter might disconnect before the next status.
+    clearTimeout(this.timer);
+    this.idleSweep = !pending;
     this.timer = setTimeout(async () => {
       this.timer = null;
       try {

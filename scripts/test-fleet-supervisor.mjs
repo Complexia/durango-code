@@ -40,6 +40,34 @@ try {
   assert.equal(await fleetProcessStatus(dir('new')), null);
   assert.equal(await cancelFleetProcess(dir('new')), null);
   assert.deepEqual(await readFleetLog(dir('new')), { text: '', next: 0 });
+
+  // Race an atomic receipt update with an open file descriptor. The old
+  // inode now has zero links. A valid terminal receipt must still win.
+  if (process.platform !== 'win32') {
+    const changing = path.join(dir('changing'), 'process');
+    const file = path.join(changing, 'state.json');
+    const next = path.join(changing, 'state.next');
+    const startedAt = Date.now();
+    await fs.mkdir(changing, { recursive: true });
+    await fs.writeFile(file, JSON.stringify({ status: 'starting', startedAt }));
+    await fs.writeFile(next, JSON.stringify({ status: 'succeeded', startedAt, finishedAt: startedAt + 10, exitCode: 0 }));
+    const open = fs.open;
+    let replaced = false;
+    fs.open = async (...args) => {
+      const handle = await open(...args);
+      if (args[0] === file && !replaced) {
+        replaced = true;
+        await fs.rename(next, file);
+      }
+      return handle;
+    };
+    try {
+      assert.equal((await fleetProcessStatus(dir('changing'))).status, 'succeeded');
+      assert.equal(replaced, true);
+    } finally { fs.open = open; }
+    await fs.link(file, next);
+    assert.equal((await fleetProcessStatus(dir('changing'))).status, 'lost', 'An additional hard link is still invalid');
+  }
   for (const file of [
     '../escape', 'conout$', 'x\uD800', '.aws/credentials', '/etc/passwd', 'sub/../../file', 'sub/./x', '.git/config', '.env.local', 'sub/.durango/keys',
     'C:/escape', 'a\\b', 'x:n', 'aux.log', 'a//b', 'foo\0x', 'x '.repeat(10), '', 0,

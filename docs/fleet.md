@@ -36,7 +36,7 @@ provision a VM for you.
 
 - **New thread** — Use **Best available** in the machine picker on a fresh thread. Durango checks project, model availability and capacity and shows the choice. Existing threads stay where they are until you explicitly hand them over.
 - **Agent work** — Full access agents can use `machine_job` for jobs and `machine_run_agent` with `machine: "auto"` for a new remote agent. Automatic placement sends a verified copy of the current Git workspace by default. For a named machine, request `include_changes: true`. The agent's workspace job can return a `changes.patch` file after the turn. Inspect it before applying it. Durango never applies it to your local files automatically.
-- **Checks** — With **Distribute checks automatically** on, eligible Source fast checks can run on another worker after local secret scanning. The CLI checks the submitted tree and required tool versions. An incompatible toolchain, unsupported command or lack of capacity before acceptance keeps a check local. Use `DURANGO_NO_FLEET=1` to opt out for one CLI process.
+- **Checks** — With **Distribute checks automatically** on, eligible Source fast checks can run on another worker after local secret scanning. The CLI checks the submitted tree and required tool versions. An incompatible toolchain, unsupported command or lack of capacity before acceptance keeps a check local. On an idle computer, short checks can stay local when a previous run spent more time on setup and transfers than on the check itself. Use `DURANGO_NO_FLEET=1` to opt out for one CLI process.
 
 Set each machine to **Prefer**, **Normal**, **Spare** or **Manual only**.
 Preferences influence placement after checking resources, tool versions
