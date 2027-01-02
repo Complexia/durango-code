@@ -17,12 +17,12 @@ export const resolvedCliSpec = (binary, args, { platform = process.platform, env
   // quoted and expand it once so spaces, &, parentheses and % stay literal.
   // Batch files can forward arguments through another round of cmd parsing.
   if (!/\.(cmd|bat)$/i.test(binary) || /["\r\n]/.test(binary) ||
-      args.some((arg) => !/^[\w@./:+-]+$/.test(arg))) {
+      args.some((arg) => arg !== '' && !/^[\w@./:+-]+$/.test(arg))) {
     throw new Error('Unsupported Windows provider command or argument.');
   }
   return {
     command: env.ComSpec || env.COMSPEC || process.env.ComSpec || 'cmd.exe',
-    args: ['/d', '/v:off', '/s', '/c', `""%DURANGO_CLI_SHIM%" ${args.join(' ')}"`],
+    args: ['/d', '/v:off', '/s', '/c', `""%DURANGO_CLI_SHIM%" ${args.map((arg) => arg === '' ? '""' : arg).join(' ')}"`],
     options: {
       env: { ...env, DURANGO_CLI_SHIM: binary },
       windowsHide: true,

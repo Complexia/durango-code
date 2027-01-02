@@ -114,7 +114,7 @@ export interface UseAppLifecycleAndAuthParams {
   setNoProjectPath: (path: string) => void;
   setWorkspaceSyncSettings: (patch: Partial<WorkspaceSyncSettings>) => void;
   setTypedDraftThreadIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
-  refreshAgentModels: (force?: boolean) => Promise<void>;
+  refreshAgentModels: (force?: boolean, refreshClaude?: boolean) => Promise<void>;
 }
 
 export function useAppLifecycleAndAuth({
@@ -516,7 +516,7 @@ export function useAppLifecycleAndAuth({
         setVerifyingProviderId((id) => id === event.providerId ? null : id);
         toast.success(`Signed in to ${providerLabel(event.providerId)}`);
       }
-      void refreshAgentModels(true);
+      void refreshAgentModels(true, event.providerId === 'claude');
       if (storeHydrated) {
         if (!onboardingCompleted) {
           // File watchers also send this event on logout or config changes.
@@ -777,7 +777,7 @@ export function useAppLifecycleAndAuth({
         setUpdatingProviderId(null);
         // `result.state` covers only this provider, so read them all again.
         void refreshProviderUpdates({ background: true });
-        void refreshAgentModels(true);
+        void refreshAgentModels(true, providerId === 'claude');
         if (!onboardingCompletedRef.current) void refreshDetectedProviders();
       }
     },

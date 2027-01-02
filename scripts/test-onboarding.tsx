@@ -143,7 +143,7 @@ assert.equal(
     ],
     models: fallbackAgentModels,
   }),
-  'claude:claude-fable-5-1',
+  'claude:claude-fable-5-2',
   'Claude is picked first when Claude, Codex, and Antigravity are all active'
 );
 

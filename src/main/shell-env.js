@@ -1,3 +1,4 @@
+import { preferredProviderInstall } from './provider-installs.js';
 import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -288,7 +289,12 @@ export const spawnSpecForArgv = (
   // a custom shell was requested, sync hasn't completed, or the target is a
   // shell builtin/alias/relative path/un-bypassed mise lazy wrapper.
   if (!shell && direct !== false && (direct === true || shellPathSynced) && list.length > 0) {
-    const resolved = findExecutableInPathSync(list[0], env, platform, { allowMiseWrapper: false });
+    // Use the same verified installation as detection and login, but never
+    // override a caller-supplied PATH or a newly replaced first launcher.
+    const first = findExecutableInPathSync(list[0], env, platform, { allowMiseWrapper: false });
+    const cached = commandPathCache.get(list[0]);
+    const resolved = first && cached?.shadowed === first && cached.searchPath === env?.PATH && cached.path
+      ? cached.path : first;
     if (resolved) {
       return {
         command: resolved,
@@ -896,6 +902,17 @@ export const findExecutableInPath = async (
   return miseWrapperFallback;
 };
 
+const verifyProviderInstall = async (file, version) => {
+  try {
+    const { stdout } = await execFileAsync(file, ['--version'], {
+      cwd: os.tmpdir(), timeout: 5000, env: withLoginShellEnv(),
+    });
+    return stdout.trim().split(/\s+/).includes(version);
+  } catch {
+    return false;
+  }
+};
+
 export const resolveCommandPath = (command) => {
   const cached = commandPathCache.get(command);
   if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.path);
@@ -928,10 +945,15 @@ export const resolveCommandPath = (command) => {
     })
     .catch(() => null);
   const sharedLookup = lookup
-    .then((resolvedPath) => {
+    .then(async (first) => {
+      const searchPath = process.env.PATH || '';
+      const resolvedPath = process.platform === 'win32'
+        ? first
+        : await preferredProviderInstall(command, first, searchPath, verifyProviderInstall);
       if (epoch === commandPathCacheEpoch) {
         commandPathCache.set(command, {
           path: resolvedPath,
+          ...(first !== resolvedPath ? { shadowed: first, searchPath } : {}),
           expiresAt:
             Date.now() +
             (resolvedPath ? COMMAND_PATH_CACHE_TTL_MS : COMMAND_PATH_MISS_CACHE_TTL_MS),

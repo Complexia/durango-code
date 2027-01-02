@@ -2404,7 +2404,7 @@ app.whenReady().then(async () => {
         }
         invalidateAgentModelsCache();
         clearProviderUsageLimitsCache(providerIds);
-        getAgentModels({ fresh: true }).catch(() => {});
+        getAgentModels({ fresh: true, refreshClaude: providerIds.includes('claude') }).catch(() => {});
         for (const providerId of providerIds) sendToAllWindows('providers:authenticated', { providerId });
       },
     });
@@ -4463,7 +4463,7 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
       providerDetectPromises.clear();
       providerUpdateCheckPromises.clear();
       sendToAllWindows('providers:authenticated', { providerId, verified: true });
-      getAgentModels({ fresh: true }).catch(() => {});
+      getAgentModels({ fresh: true, refreshClaude: providerId === 'claude' }).catch(() => {});
     });
   }
   return safeResult;

@@ -171,6 +171,8 @@ for (const [error, blocked] of [
   [{ code: null, signal: 'SIGTERM', killed: true }, false],
   [{ code: 127, signal: null }, false],
   [{ code: 1, signal: null }, false],
+  [{ code: 1, stderr: 'Error: spawn /home/test/node_modules/@openai/codex/vendor/aarch64-apple-darwin/codex/codex ENOENT' }, true],
+  [{ code: 1, stderr: 'Error: Missing optional dependency @openai/codex-darwin-arm64' }, true],
 ]) {
   const probed = await probeCliVersion('codex', undefined, undefined, {
     run: async () => {

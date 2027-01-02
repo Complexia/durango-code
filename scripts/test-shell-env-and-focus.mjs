@@ -946,4 +946,52 @@ process.exit(1);
   }
 }
 
+
+// A Bun global link can shadow the successful npm update. Detection, login
+// and subsequent app-server spawns must agree, without rewriting PATH.
+if (process.platform !== 'win32') {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'provider-prefixes-'));
+  const savedPath = process.env.PATH;
+  try {
+    const bun = path.join(root, '.bun/bin');
+    const npm = path.join(root, 'brew/bin');
+    const wrapper = path.join(root, 'wrapper/bin');
+    const broken = path.join(root, 'broken/bin');
+    for (const dir of [bun, npm, wrapper, broken]) await mkdir(dir, { recursive: true });
+    for (const [command, pkg, old, current] of [
+      ['claude', '@anthropic-ai/claude-code', '2.1.22', '2.1.358'],
+      ['codex', '@openai/codex', '0.64.0', '0.180.0'],
+    ]) {
+      const install = async (dir, version, script) => {
+        const base = dir === bun ? root : path.join(dir, '../lib');
+        const module = path.join(base, 'node_modules', pkg);
+        const target = path.join(module, dir === bun ? 'cli.js' : 'bin/' + command);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(path.join(module, 'package.json'), JSON.stringify({ name: pkg, version }));
+        await writeFile(target, '#!/bin/sh\n' + script, { mode: 0o755 });
+        await symlink(target, path.join(dir, command));
+      };
+      await install(bun, old, 'exit 1');
+      await install(broken, '9.0.0', 'exit 1');
+      await install(npm, current, 'echo "' + command + ' ' + current + '"');
+      await writeFile(path.join(wrapper, command), '#!/bin/sh\nexit 2', { mode: 0o755 });
+      const lookup = async (...dirs) => {
+        commandPathCache.delete(command);
+        process.env.PATH = dirs.join(':');
+        return resolveCommandPath(command);
+      };
+      assert.equal(await lookup(wrapper, npm), path.join(wrapper, command), 'respect custom wrappers');
+      assert.equal(await lookup(bun, broken), path.join(bun, command), 'require a working newer release');
+      assert.equal(await lookup(bun, broken, npm), path.join(npm, command));
+      assert.equal(spawnSpecForArgv([command, '--version'], { direct: true }).command, path.join(npm, command));
+      assert.equal(spawnSpecForArgv([command], { direct: true, env: { PATH: bun } }).command, path.join(bun, command));
+    }
+  } finally {
+    process.env.PATH = savedPath;
+    commandPathCache.delete('claude');
+    commandPathCache.delete('codex');
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 console.log('Shell env and focus cooldown tests passed.');

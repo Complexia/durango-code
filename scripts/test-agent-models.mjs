@@ -26,6 +26,7 @@ import {
   invalidateAgentModelsCache,
   listAntigravityModels,
   listCodexModels,
+  listClaudeModels,
   onAgentModelsChanged,
   cursorFrontierModelSlugs,
   cursorFallbackModels,
@@ -37,6 +38,7 @@ import {
   parseOpenCodeModelsOutput,
   resolveLegacyAntigravityModelId,
 } from '../src/main/models.js';
+import { commandPathCache } from '../src/main/shell-env.js';
 import { validateAgentWorkspace } from '../src/main/agent-run-preflight.js';
 import { buildAntigravityModelsFromAcpProbe } from '../src/main/antigravity-models-probe.js';
 
@@ -144,16 +146,18 @@ const claudeModels = agentModels.filter((model) => model.providerId === 'claude'
 assert.deepEqual(
   claudeModels.map(({ slug, shortcut }) => ({ slug, shortcut })),
   [
-    { slug: 'claude-fable-5-1', shortcut: '⌘1' },
+    { slug: 'claude-fable-5-2', shortcut: '⌘1' },
     { slug: 'claude-opus-5-6', shortcut: '⌘2' },
-    { slug: 'claude-opus-5-5', shortcut: undefined },
-    { slug: 'claude-sonnet-5-5', shortcut: '⌘3' },
+    { slug: 'claude-sonnet-5-6', shortcut: '⌘3' },
     { slug: 'claude-haiku-5-5', shortcut: '⌘4' },
     { slug: 'claude-fable-5', shortcut: '⌘5' },
     { slug: 'claude-opus-5', shortcut: '⌘6' },
+    { slug: 'claude-fable-5-1', shortcut: undefined },
+    { slug: 'claude-opus-5-5', shortcut: undefined },
+    { slug: 'claude-sonnet-5-5', shortcut: undefined },
     { slug: 'claude-code-cli', shortcut: undefined },
   ],
-  'the Claude provider should lead with Fable 5.1, Opus 5.6, Opus 5.5, Sonnet 5.5, Haiku 5.5 and drop Sonnet 5, Haiku 4.5 and the 4.x Opus/Sonnet models'
+  'the Claude fallback should offer current models before older choices'
 );
 assert.ok(
   claudeOneMillionContextModels.has('claude-opus-5-5'),
@@ -1622,6 +1626,65 @@ assert.equal(
     assert.deepEqual(chosen.map((m) => m.slug), ['grok-4.7'], 'fresher agent-host cache should win over stale legacy cache');
   } finally {
     await rm(grokHome, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+
+// A clean profile can be signed in without ever having run a Claude turn.
+if (process.platform !== 'win32') {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'claude-discovery-'));
+  const original = process.env.CLAUDE_CONFIG_DIR;
+  const binary = path.join(home, 'claude');
+  const dir = path.join(home, 'cache/model-catalog');
+  const calls = path.join(home, 'calls');
+  const catalog = (id, staleAt) => JSON.stringify({
+    fetchedAt: Date.now(), staleAt, catalog: { config: { models: [{ id, section: 'main' }] } },
+  });
+  try {
+    process.env.CLAUDE_CONFIG_DIR = home;
+    commandPathCache.set('claude', { path: binary, expiresAt: Date.now() + 60_000 });
+    await writeFile(binary, `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo '2.1.358 (Claude Code)'; exit 0; fi
+[ "$*" = "--print --output-format stream-json --input-format stream-json --verbose --no-session-persistence --strict-mcp-config --tools " ]
+read -r request
+echo "$request" >> "$CLAUDE_CONFIG_DIR/calls"
+mkdir -p "$CLAUDE_CONFIG_DIR/cache/model-catalog"
+echo '${catalog('claude-fable-5-2', Date.now() + 3600_000)}' > "$CLAUDE_CONFIG_DIR/cache/model-catalog/live.json"
+`, { mode: 0o755 });
+    invalidateAgentModelsCache();
+    assert.deepEqual(await listClaudeModels(), [], 'passive reads never launch Claude');
+    let otherCalls = 0;
+    await configureAgentModelsCache(path.join(home, 'models.json'), {
+      discoverers: { claude: listClaudeModels, codex: async () => { otherCalls++; return []; } },
+    });
+    await getAgentModels({ fresh: true });
+    assert.equal(otherCalls, 1);
+    await assert.rejects(readFile(calls), { code: 'ENOENT' }, 'unrelated provider refresh reads only the Claude disk cache');
+    otherCalls = 0;
+    const picker = await getAgentModels({ refreshClaude: true });
+    assert.equal(otherCalls, 0, 'opening Claude does not force other providers');
+    assert.equal(picker.find(m => m.providerId === 'claude').slug, 'claude-fable-5-2');
+    assert.equal(picker.some(m => m.id === 'claude:claude-fable-5-1'), false, 'live data replaces the fallback');
+    const fresh = () => listClaudeModels({ fresh: true });
+    invalidateAgentModelsCache();
+    await fresh();
+    const requests = async () => (await readFile(calls, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(await requests(), [{ type: 'control_request', request_id: 'catalog', request: { subtype: 'initialize' } }]);
+    await writeFile(path.join(dir, 'live.json'), catalog('claude-fable-5-1', 1));
+    const refreshed = await Promise.all([fresh(), fresh()]);
+    assert.ok(refreshed.every(rows => rows[0].slug === 'claude-fable-5-2'));
+    assert.equal((await requests()).length, 2, 'stale catalog probes are shared');
+    await writeFile(path.join(dir, 'live.json'), catalog('claude-fable-5-1', 1));
+    await writeFile(binary, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 2.1.22; else echo bad >> "$CLAUDE_CONFIG_DIR/calls"; fi\n');
+    invalidateAgentModelsCache();
+    assert.equal((await fresh())[0].slug, 'claude-fable-5-1', 'failed initialization retains the readable list');
+    assert.equal((await requests()).length, 2, 'legacy CLIs receive no protocol requests');
+  } finally {
+    commandPathCache.delete('claude');
+    if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = original;
+    await rm(home, { recursive: true, force: true });
   }
 }
 

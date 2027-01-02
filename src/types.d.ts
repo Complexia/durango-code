@@ -2914,7 +2914,7 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       /** @deprecated Restart compatibility for legacy renderer/main pairs. */
       saveImageAttachment: NonNullable<Window['orion']>['saveAttachment'];
-      listAgentModels: (input?: { force?: boolean }) => Promise<Array<{
+      listAgentModels: (input?: { force?: boolean; refreshClaude?: boolean }) => Promise<Array<{
         id: string;
         providerId: 'grok' | 'codex' | 'claude' | 'cursor' | 'kimi' | 'antigravity' | 'fx' | 'muse' | 'opencode';
         providerLabel: string;

@@ -150,7 +150,7 @@ export function registerAgentTurnIpc({
 
   ipcMain.handle('agent:listModels', async (_event, input) => {
     const fresh = input?.force === true;
-    return listAgentModelsWithAvailability({ fresh });
+    return listAgentModelsWithAvailability({ fresh, refreshClaude: input?.refreshClaude === true });
   });
 
   ipcMain.handle('agent:supportsThreadReader', async (_event, providerId) =>

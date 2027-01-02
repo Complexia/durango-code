@@ -1,3 +1,4 @@
+import { claudeOneMillionContextModels } from '../shared/claude-catalog.js';
 import {
   getEffectiveCodexReasoningEffort,
   providerFollowUpSupport,
@@ -152,15 +153,7 @@ export const activeCodexGoalRunId = (
   activeRunMeta: Pick<ActiveRunTracking, 'isCodexGoal'> | null | undefined
 ): string | null => (activeRunId && activeRunMeta?.isCodexGoal === true ? activeRunId : null);
 
-export const claudeOneMillionOnlyModelSlugs = new Set([
-  'claude-fable-5-1',
-  'claude-opus-5-6',
-  'claude-opus-5-5',
-  'claude-sonnet-5-5',
-  'claude-haiku-5-5',
-  'claude-fable-5',
-  'claude-opus-5',
-]);
+export const claudeOneMillionOnlyModelSlugs = claudeOneMillionContextModels;
 
 export const getEffectiveClaudeContextWindow = (
   model: AgentModel | undefined,

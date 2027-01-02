@@ -100,7 +100,7 @@ import {
   summarizePlanProgress,
 } from './stream-adapters.js';
 import { extractMcpAppFromToolResult, issueMcpAppResourceHandle, parseMcpQualifiedToolName } from './mcp-apps.js';
-import { createClaudeRuntime, readClaudeRuntimeManifest } from './claude-runtime.js';
+import { createClaudeRuntime, readClaudeRuntimeManifest, supportsClaudeSdkRuntime } from './claude-runtime.js';
 import { claudeTaskOutputCandidates, createSubagentTracker, handleClaudeSubagentLine } from './subagent-trackers.js';
 
 export let claudeSdkModulePromise = null;
@@ -115,14 +115,7 @@ export const loadZod = () => {
   return zodModulePromise;
 };
 
-// Prefer an up-to-date user CLI; an older install must not shadow the SDK's
-// own runtime and prevent Fable 5.1 or current SDK controls from working.
-export const supportsClaudeSdkRuntime = (version) => {
-  const match = String(version).trim().match(/^(\d+)\.(\d+)\.(\d+)/);
-  if (!match) return false;
-  const [major, minor, patch] = match.slice(1).map(Number);
-  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 261)));
-};
+export { supportsClaudeSdkRuntime };
 const isUsableClaudeBinary = async (binary, timeout = 5000) => {
   try {
     const { stdout } = await execFileAsync(binary, ['--version'], { timeout });

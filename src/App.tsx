@@ -1872,10 +1872,10 @@ const App: React.FC = () => {
   );
   const enabledProviderIdSet = useMemo(() => new Set(enabledProviderIds), [enabledProviderIds]);
 
-  const refreshAgentModels = useCallback(async (force = false) => {
+  const refreshAgentModels = useCallback(async (force = false, refreshClaude = force && enabledProviderIdSet.has('claude')) => {
     if (!window.orion?.listAgentModels) return;
     try {
-      const models = await window.orion.listAgentModels({ force });
+      const models = await window.orion.listAgentModels({ force, refreshClaude });
       if (models.length > 0) {
         setAgentModels(withResolvedModelDescriptions(models));
         setAgentModelsLoaded(true);
@@ -1883,7 +1883,7 @@ const App: React.FC = () => {
     } catch {
       // The fallback catalog remains usable when the bridge is unavailable.
     }
-  }, []);
+  }, [enabledProviderIdSet]);
 
   const {
     storeHydrated,
@@ -3908,12 +3908,13 @@ const App: React.FC = () => {
 
   // A long-lived renderer may outlast the main process catalog TTL.
   // A normal read serves cached rows and refreshes expired providers in the background.
-  const lastPickerModelRead = useRef(0);
+  const lastPickerModelRead = useRef({ fx: 0, claude: 0 });
   useEffect(() => {
-    if (!modelPickerOpen || activeProviderTab !== 'fx') return;
-    if (Date.now() - lastPickerModelRead.current < 5 * 60_000) return;
-    lastPickerModelRead.current = Date.now();
-    void refreshAgentModels();
+    if (!modelPickerOpen || (activeProviderTab !== 'fx' && activeProviderTab !== 'claude')) return;
+    const claude = activeProviderTab === 'claude';
+    if (Date.now() - lastPickerModelRead.current[activeProviderTab] < (claude ? 60_000 : 5 * 60_000)) return;
+    lastPickerModelRead.current[activeProviderTab] = Date.now();
+    void refreshAgentModels(false, claude);
   }, [activeProviderTab, modelPickerOpen, refreshAgentModels]);
 
   useEffect(() => {

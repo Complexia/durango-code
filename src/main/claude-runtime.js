@@ -23,6 +23,13 @@ export const CLAUDE_RUNTIME_MANIFEST = 'claude-runtime.json';
 /** Give up when the download delivers nothing for this long. */
 const STALL_TIMEOUT_MS = 60_000;
 
+export const supportsClaudeSdkRuntime = (version) => {
+  const match = String(version).trim().match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return false;
+  const [major, minor, patch] = match.slice(1).map(Number);
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 261)));
+};
+
 const validManifest = (value) =>
   typeof value?.version === 'string' &&
   /^\d+\.\d+\.\d+$/.test(value.version) &&

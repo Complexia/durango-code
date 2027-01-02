@@ -1,3 +1,4 @@
+import { claudeFallbackModels } from '../shared/claude-catalog.js';
 import { branchFamilyThreadIds, createBtwBranch, createThreadBranchFamily } from '../thread-branching';
 import { summarizeThreadMessages } from '../thread-shell.js';
 import { preferredCodexEffort } from '../app/modelPrefs';
@@ -259,11 +260,11 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
         .sort((a, b) => threadActivityTime(b) - threadActivityTime(a))[0];
 
     // Claude Code CLI is a terminal-hosted pseudo-model; it must be picked
-    // deliberately per thread, so new threads fall back to Claude Fable 5.1
+    // deliberately per thread, so new threads fall back to the first Claude model
     // instead of inheriting it.
     const inheritedModelId =
       lastProjectThread?.modelId === 'claude:claude-code-cli'
-        ? 'claude:claude-fable-5-1'
+        ? claudeFallbackModels[0].id
         : lastProjectThread?.modelId;
 
     const modelId = options?.modelId ?? inheritedModelId ?? get().defaultModelId ?? defaultAgentModelId;

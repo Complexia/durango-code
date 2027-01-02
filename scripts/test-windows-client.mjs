@@ -43,6 +43,8 @@ for (const arg of ['two words', 'a&b', '%TEMP%', 'x"y', 'a\nb']) {
   assert.throws(() => resolvedCliSpec(shim, ['view', arg], win), /Unsupported/);
 }
 
+assert.equal(resolvedCliSpec(shim, ['--tools', ''], win).args.at(-1), '""%DURANGO_CLI_SHIM%" --tools """');
+
 const npmCalls = [];
 assert.equal(await readCodexLatestVersion({
   platform: 'win32',

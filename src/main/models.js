@@ -1,10 +1,12 @@
+import { claudeFallbackModels, claudeOneMillionContextModels } from '../shared/claude-catalog.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { codexFallbackDefault, codexFallbackEfforts, codexFallbackModels } from '../shared/codex-catalog.js';
 import { checkCommandAvailable, resolveCommandPath, shellPathSyncPromise, terminateProcessGroup, trackActiveProbeChild, withLoginShellEnv } from './shell-env.js';
-import { execResolvedCli } from './provider-cli.js';
+import { supportsClaudeSdkRuntime } from './claude-runtime.js';
+import { execResolvedCli, resolvedCliSpec } from './provider-cli.js';
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
 import { probeAntigravityModelsOverAcp } from './antigravity-models-probe.js';
 import { codexAppServerManager } from './codex-app-server-manager.js';
@@ -62,15 +64,7 @@ export const defaultAntigravityReasoningEffort = 'high';
 // Matches the muse CLI's own --reasoning-effort default.
 export const defaultMuseReasoningEffort = 'high';
 export const defaultClaudeContextWindow = '200k';
-export const claudeOneMillionContextModels = new Set([
-  'claude-fable-5-1',
-  'claude-opus-5-6',
-  'claude-opus-5-5',
-  'claude-sonnet-5-5',
-  'claude-haiku-5-5',
-  'claude-fable-5',
-  'claude-opus-5',
-]);
+export { claudeOneMillionContextModels };
 
 // Cursor's CLI catalog is account-backed, but its raw order currently starts
 // with legacy Codex 5.3 variants. Pin one representative from each current
@@ -665,68 +659,7 @@ export const agentModels = [
     shortcut: '⌘4',
   },
   ...codexFallbackModels.map((model) => ({ ...model, command: 'codex' })),
-  {
-    id: 'claude:claude-fable-5-1',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Fable 5.1',
-    slug: 'claude-fable-5-1',
-    command: 'claude',
-    shortcut: '⌘1',
-  },
-  {
-    id: 'claude:claude-opus-5-6',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Opus 5.6',
-    slug: 'claude-opus-5-6',
-    command: 'claude',
-    shortcut: '⌘2',
-  },
-  {
-    id: 'claude:claude-opus-5-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Opus 5.5',
-    slug: 'claude-opus-5-5',
-    command: 'claude',
-  },
-  {
-    id: 'claude:claude-sonnet-5-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Sonnet 5.5',
-    slug: 'claude-sonnet-5-5',
-    command: 'claude',
-    shortcut: '⌘3',
-  },
-  {
-    id: 'claude:claude-haiku-5-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Haiku 5.5',
-    slug: 'claude-haiku-5-5',
-    command: 'claude',
-    shortcut: '⌘4',
-  },
-  {
-    id: 'claude:claude-fable-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Fable 5',
-    slug: 'claude-fable-5',
-    command: 'claude',
-    shortcut: '⌘5',
-  },
-  {
-    id: 'claude:claude-opus-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Opus 5',
-    slug: 'claude-opus-5',
-    command: 'claude',
-    shortcut: '⌘6',
-  },
+  ...claudeFallbackModels.map((model) => ({ ...model, command: 'claude' })),
   claudeCodeCliModel,
   ...kimiFallbackModels,
   ...antigravityFallbackModels,
@@ -1532,7 +1465,7 @@ export const listGrokModels = async () => {
 // on purpose).
 export const claudeModelCatalogDir = () =>
   path.join(
-    process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
+    withLoginShellEnv().CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
     'cache',
     'model-catalog'
   );
@@ -1580,12 +1513,19 @@ let claudeModelsCatalogCache = { dir: null, stamp: null, at: 0, models: [] };
 // Initialize the CLI's catalog without a user turn. A version check alone
 // never refreshes it. Only do this on an explicit refresh, with no project,
 // tools, session persistence or MCP servers.
-let lastClaudeCatalogProbe = 0;
+let claudeCatalogProbe = null;
 export const refreshClaudeCatalog = async (binary) => {
-  const child = spawn(binary, [
+  const env = withLoginShellEnv();
+  const cwd = os.tmpdir();
+  // Old CLIs can treat unknown flags as prompts. Use the same minimum as
+  // the SDK driver before sending its initialization protocol.
+  const { stdout } = await execResolvedCli(binary, ['--version'], { env, cwd, timeout: 5000 });
+  if (!supportsClaudeSdkRuntime(stdout)) return;
+  const spec = resolvedCliSpec(binary, [
     '--print', '--output-format', 'stream-json', '--input-format', 'stream-json',
     '--verbose', '--no-session-persistence', '--strict-mcp-config', '--tools', '',
-  ], { cwd: os.tmpdir(), env: withLoginShellEnv(), stdio: ['pipe', 'ignore', 'ignore'], detached: true });
+  ], { env });
+  const child = spawn(spec.command, spec.args, { ...spec.options, cwd, stdio: ['pipe', 'ignore', 'ignore'], detached: true });
   trackActiveProbeChild(child);
   await new Promise((resolve) => {
     const finish = () => { clearTimeout(close); clearTimeout(timeout); resolve(); };
@@ -1631,16 +1571,17 @@ export const listClaudeModels = async ({ fresh = false } = {}) => {
         latest = parsed;
       }
     }
-    // A stale catalog replaces the entire fallback list, hiding new models.
-    // Re-read it once after initialization, including newly created files.
-    if (fresh && process.platform === 'linux' && !(Number(latest?.staleAt) > Date.now()) &&
-        Date.now() - lastClaudeCatalogProbe > 60_000) {
-      lastClaudeCatalogProbe = Date.now();
-      await refreshClaudeCatalog(binary).catch(() => {});
-      claudeModelsCatalogCache.stamp = null;
+    const models = claudeModelsFromCatalog(latest);
+    if (fresh && (!models.length || !(Number(latest?.staleAt) > Date.now()))) {
+      // Share initialization across windows and overlapping refreshes. A
+      // sign-in or upgrade invalidates the cooldown, including a failed probe.
+      const key = JSON.stringify([binary, catalogDir]);
+      if (claudeCatalogProbe?.key !== key || Date.now() - claudeCatalogProbe.at >= 60_000) {
+        claudeCatalogProbe = { key, at: Date.now(), promise: refreshClaudeCatalog(binary).catch(() => {}) };
+      }
+      await claudeCatalogProbe.promise;
       return listClaudeModels();
     }
-    const models = claudeModelsFromCatalog(latest);
     const result = models.length > 0 ? [...models, claudeCodeCliModel] : [];
     claudeModelsCatalogCache = { dir: catalogDir, stamp, at: Date.now(), models: result };
     return result;
@@ -1747,11 +1688,7 @@ export const spliceProviderModels = (models, providerId, replacements) => {
   ];
 };
 
-// One live reader per provider. Codex, Grok, Claude and Muse parse the
-// catalog their CLI already caches on disk (no spawn, no auth); Cursor, Kimi,
-// Antigravity and OpenCode have to spawn their CLI; fx lists Durango's chat catalog. A
-// reader returns [] when it cannot discover anything, which keeps that
-// provider's previous block.
+// Each reader returns [] when discovery fails, retaining its previous block.
 export const agentModelDiscoverers = {
   grok: listGrokModels,
   codex: listCodexModels,
@@ -1795,6 +1732,9 @@ export const discoverAgentModels = async (discoverers = agentModelDiscoverers, o
         providerId,
         await discover({
           ...options,
+          // Explicit Claude requests can initialize the CLI. An unrelated
+          // sign-in or forced refresh should only read its disk catalog.
+          fresh: providerId === 'claude' ? options.refreshClaude : options.fresh,
           previousModels: options.previousProviderModels?.[providerId],
         }).catch(() => []),
       ])
@@ -1822,7 +1762,7 @@ let agentModelsCacheFile = null;
 let activeAgentModelDiscoverers = agentModelDiscoverers;
 let agentModelsDiskCacheLoad = Promise.resolve();
 let agentModelsDiscoveryPromise = null;
-let agentModelsDiscoveryIsFresh = false;
+let discoveryScope = null;
 let discoveredProviderModels = {};
 let discoveredProviderModelsAt = {};
 let cachedAgentModels = null;
@@ -1971,10 +1911,11 @@ export const configureAgentModelsCache = (filePath, { discoverers = agentModelDi
 // it: the next request still answers from it while a fresh discovery runs,
 // and a discovery already in flight is not committed.
 export const invalidateAgentModelsCache = () => {
+  claudeCatalogProbe = null;
   claudeModelsCatalogCache = { dir: null, stamp: null, at: 0, models: [] };
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
-  agentModelsDiscoveryIsFresh = false;
+  discoveryScope = null;
   cachedAgentModelsAt = 0;
   discoveredProviderModelsAt = {};
 };
@@ -1989,7 +1930,7 @@ export const clearDiscoveredProviderModels = (providerIds) => {
   if (ids.length === 0) return;
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
-  agentModelsDiscoveryIsFresh = false;
+  discoveryScope = null;
   cachedAgentModelsAt = 0;
   let removedAny = false;
   for (const providerId of ids) {
@@ -2032,23 +1973,34 @@ const selectDueDiscoverers = (discoverers, { fresh = false, now = Date.now() } =
   );
 };
 
-const refreshAgentModels = ({ fresh = false } = {}) => {
+const refreshAgentModels = ({ fresh = false, refreshClaude = false } = {}) => {
+  const claudeOnly = refreshClaude && !fresh;
   if (agentModelsDiscoveryPromise) {
     // Non-fresh callers share any in-flight discovery; fresh callers only share
     // an already-running `fresh: true` discovery (e.g. main-process auth refresh
     // + renderer `agent:listModels({ force: true })`). A `fresh: true` request
     // must supersede a `fresh: false` discovery because providers like Codex
     // can otherwise answer from disk without checking the live catalog.
-    if (!fresh || agentModelsDiscoveryIsFresh) return agentModelsDiscoveryPromise;
+    if (claudeOnly && !discoveryScope.refreshClaude) {
+      // Let passive discovery commit its other providers first.
+      return agentModelsDiscoveryPromise.then(() => refreshAgentModels({ refreshClaude: true }));
+    }
+    if (!fresh || (discoveryScope.fresh && (!refreshClaude || discoveryScope.refreshClaude))) {
+      return agentModelsDiscoveryPromise;
+    }
+    refreshClaude ||= discoveryScope.refreshClaude;
     agentModelsCacheGeneration += 1;
     agentModelsDiscoveryPromise = null;
-    agentModelsDiscoveryIsFresh = false;
+    discoveryScope = null;
   }
   const cacheGeneration = agentModelsCacheGeneration;
-  const dueDiscoverers = selectDueDiscoverers(activeAgentModelDiscoverers, { fresh });
+  const dueDiscoverers = claudeOnly
+    ? { claude: activeAgentModelDiscoverers.claude }
+    : selectDueDiscoverers(activeAgentModelDiscoverers, { fresh });
   const queriedProviders = Object.keys(dueDiscoverers);
   const discovery = discoverAgentModels(dueDiscoverers, {
     fresh,
+    refreshClaude,
     previousProviderModels: discoveredProviderModels,
   }).then((blocks) => {
     const providers = { ...discoveredProviderModels };
@@ -2065,7 +2017,7 @@ const refreshAgentModels = ({ fresh = false } = {}) => {
       discoveredProviderModelsAt[providerId] = now;
     }
     cachedAgentModels = models;
-    cachedAgentModelsAt = now;
+    if (!claudeOnly) cachedAgentModelsAt = now;
     if (changed || updatedSlowProvider) {
       void saveAgentModelsDiskCache(providers);
     }
@@ -2081,23 +2033,26 @@ const refreshAgentModels = ({ fresh = false } = {}) => {
   const sharedDiscovery = discovery.finally(() => {
     if (agentModelsDiscoveryPromise === sharedDiscovery) {
       agentModelsDiscoveryPromise = null;
-      agentModelsDiscoveryIsFresh = false;
+      discoveryScope = null;
     }
   });
   agentModelsDiscoveryPromise = sharedDiscovery;
-  agentModelsDiscoveryIsFresh = Boolean(fresh);
+  discoveryScope = { fresh, refreshClaude };
   return sharedDiscovery;
 };
 
-export const getAgentModels = async ({ fresh = false } = {}) => {
+export const getAgentModels = async ({ fresh = false, refreshClaude = false } = {}) => {
   await agentModelsDiskCacheLoad;
+  if (refreshClaude && !fresh && activeAgentModelDiscoverers.claude) {
+    return refreshAgentModels({ refreshClaude: true });
+  }
   if (cachedAgentModels && !fresh) {
     if (Date.now() - cachedAgentModelsAt >= AGENT_MODELS_CACHE_TTL_MS) {
       refreshAgentModels().catch(() => {});
     }
     return cachedAgentModels;
   }
-  return refreshAgentModels({ fresh });
+  return refreshAgentModels({ fresh, refreshClaude });
 };
 
 const probeCommandAvailability = async (commands) => {
@@ -2120,8 +2075,8 @@ const probeCommandAvailability = async (commands) => {
 // startup answers from the last launch's availability (saved with the model
 // cache) and probes in the background, telling windows to refetch if a CLI
 // appeared or went away.
-export const listAgentModelsWithAvailability = async ({ fresh = false } = {}) => {
-  const models = await getAgentModels({ fresh });
+export const listAgentModelsWithAvailability = async ({ fresh = false, refreshClaude = false } = {}) => {
+  const models = await getAgentModels({ fresh, refreshClaude });
   const uniqueCommands = [...new Set(models.map((model) => model.command).filter(Boolean))];
   let availability;
   if (!fresh && !availabilityProbedOnce && uniqueCommands.every((command) => lastKnownCommandAvailability.has(command))) {

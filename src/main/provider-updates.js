@@ -347,9 +347,13 @@ export const probeCliVersion = async (command, versionPattern, env, { run = runP
     // A crashed CLI often prints a runtime version in its stack trace
     // (e.g. `Node.js v22.23.2` when an optional platform binary is missing);
     // never mistake a non-zero exit for an installed CLI version.
+    // Older Codex npm launchers exit 1 when the platform executable was
+    // never installed. Offer repair without running login through that shim.
+    const missingCodex = command === 'codex' && error?.code === 1 &&
+      /Missing optional dependency @openai\/codex-|spawn [^\r\n]*[\\/]codex(?:\.exe)? ENOENT/i.test(error.stderr || '');
     return {
       version: null,
-      blocked: error?.signal === 'SIGKILL' || error?.code === 137 || error?.code === 126,
+      blocked: missingCodex || error?.signal === 'SIGKILL' || error?.code === 137 || error?.code === 126,
       ...(error?.timedOut && { timedOut: true }),
     };
   }

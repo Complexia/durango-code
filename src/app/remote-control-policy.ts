@@ -1,3 +1,4 @@
+import { claudeOneMillionContextModels } from '../shared/claude-catalog.js';
 import { codexFallbackEfforts } from '../shared/codex-catalog.js';
 
 // Kept free of agentCatalog / store imports so node --experimental-strip-types
@@ -63,15 +64,7 @@ const CLAUDE_REASONING = new Set([
 ]);
 // Durango Code's Ultracode and Ultrathink run Claude at Extra High and High.
 const CLAUDE_CLI_EFFORT: Record<string, string> = { ultracode: 'xhigh', ultrathink: 'high' };
-const CLAUDE_1M_ONLY_SLUGS = new Set([
-  'claude-fable-5-1',
-  'claude-opus-5-6',
-  'claude-opus-5-5',
-  'claude-sonnet-5-5',
-  'claude-haiku-5-5',
-  'claude-fable-5',
-  'claude-opus-5',
-]);
+const CLAUDE_1M_ONLY_SLUGS = claudeOneMillionContextModels;
 
 type RemoteAgentSettingsThread = {
   modelId?: string;

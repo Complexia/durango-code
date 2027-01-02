@@ -1,3 +1,4 @@
+import { claudeFallbackModels } from './shared/claude-catalog.js';
 import { fxFallbackRows } from './shared/fx-catalog.js';
 import { codexFallbackDefault, codexFallbackEfforts, codexFallbackModels, gpt56CodexModelSlugs } from './shared/codex-catalog.js';
 import {
@@ -921,61 +922,7 @@ const rawFallbackAgentModels: AgentModel[] = [
     shortcut: '⌘4',
   },
   ...codexFallbackModels,
-  {
-    id: 'claude:claude-fable-5-1',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Fable 5.1',
-    slug: 'claude-fable-5-1',
-    shortcut: '⌘1',
-  },
-  {
-    id: 'claude:claude-opus-5-6',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Opus 5.6',
-    slug: 'claude-opus-5-6',
-    shortcut: '⌘2',
-  },
-  {
-    id: 'claude:claude-opus-5-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Opus 5.5',
-    slug: 'claude-opus-5-5',
-  },
-  {
-    id: 'claude:claude-sonnet-5-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Sonnet 5.5',
-    slug: 'claude-sonnet-5-5',
-    shortcut: '⌘3',
-  },
-  {
-    id: 'claude:claude-haiku-5-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Haiku 5.5',
-    slug: 'claude-haiku-5-5',
-    shortcut: '⌘4',
-  },
-  {
-    id: 'claude:claude-fable-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Fable 5',
-    slug: 'claude-fable-5',
-    shortcut: '⌘5',
-  },
-  {
-    id: 'claude:claude-opus-5',
-    providerId: 'claude',
-    providerLabel: 'Claude',
-    label: 'Claude Opus 5',
-    slug: 'claude-opus-5',
-    shortcut: '⌘6',
-  },
+  ...claudeFallbackModels,
   {
     id: 'claude:claude-code-cli',
     providerId: 'claude',
