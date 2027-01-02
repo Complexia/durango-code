@@ -1,4 +1,4 @@
-import { ipcMain } from 'electron';
+import { ipcMain, shell } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { verifyPendingSourceTarget } from '../source-branches.js';
@@ -21,7 +21,7 @@ import {
   decodeHandoverBundle,
   encodeHandoverBundle,
 } from '../thread-handover-git.js';
-import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, fetchRemoteTurnDiff, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, remoteBtw, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote, handoverPreflightRemote, handoverExportFromRemote, handoverImportToRemote, handoverFinalizeRemote } from '../remote-control.js';
+import { fleet, cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, fetchRemoteTurnDiff, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, remoteBtw, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote, handoverPreflightRemote, handoverExportFromRemote, handoverImportToRemote, handoverFinalizeRemote } from '../remote-control.js';
 import { remoteThreadSpawner } from '../machine-tools.js';
 
 export function registerRemoteIpc({
@@ -85,7 +85,7 @@ export function registerRemoteIpc({
     const project = [...(state.noProject ? [state.noProject] : []), ...(Array.isArray(state.projects) ? state.projects : [])].find(
       (candidate) => candidate?.id === thread.projectId
     );
-    const workingDir = thread.durangoWorkspace?.workingDir ?? thread.durangoWorkspace?.path ?? project?.path;
+    const workingDir = thread.fleetWorkingDir ?? thread.durangoWorkspace?.workingDir ?? thread.durangoWorkspace?.path ?? project?.path;
     if (!workingDir) return { ok: true, branch: null, detachedHead: null, workspaceName: null, dirty: false };
     try {
       const gitRoot = await getGitRoot(workingDir);
@@ -240,6 +240,19 @@ export function registerRemoteIpc({
     await getRemoteControlReady();
     return configureRemoteControl(value);
   });
+  ipcMain.handle('remote:fleetStatus', afterRemoteControlInit(() => fleet.panel({ action: 'fleet' })));
+  ipcMain.handle('remote:fleetCancel', afterRemoteControlInit((_event, id) => fleet.panel({ action: 'cancel', id })));
+  ipcMain.handle('remote:fleetLogs', afterRemoteControlInit((_event, id, offset) => fleet.panel({ action: 'logs', id, offset })));
+  ipcMain.handle('remote:fleetClean', afterRemoteControlInit(() => fleet.panel({ action: 'clean' })));
+  ipcMain.handle('remote:fleetOpenOutputs', afterRemoteControlInit(async (_event, id) => {
+    const response = await fleet.panel({ action: 'outputs', id });
+    if (!response.ok) return response;
+    const error = await shell.openPath(response.directory);
+    return error ? { ok: false, error } : { ok: true };
+  }));
+  ipcMain.handle('remote:fleetChoose', afterRemoteControlInit((_event, input) => fleet.choose({
+    projectPath: input?.projectPath, modelId: input?.modelId,
+  })));
   ipcMain.handle('remote:startPairing', afterRemoteControlInit(() => startRemotePairing()));
   ipcMain.handle('remote:cancelPairing', afterRemoteControlInit(() => cancelRemotePairing()));
   ipcMain.handle('remote:revokeDevice', afterRemoteControlInit((_event, input) => revokeRemoteDevice(input)));

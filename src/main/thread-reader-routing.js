@@ -111,6 +111,7 @@ export const ORION_MACHINE_READ_TOOL_NAMES = Object.freeze(['machine_list', 'mac
 export const ORION_MACHINE_TOOL_NAMES = Object.freeze([
   ...ORION_MACHINE_READ_TOOL_NAMES,
   'machine_exec',
+  'machine_job',
   'machine_run_agent',
   'machine_steer_agent',
   'machine_stop_agent',

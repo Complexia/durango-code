@@ -302,6 +302,8 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
         : {}),
       hiddenFromRecent: options?.hiddenFromRecent,
       subagent: options?.subagent,
+      ...((options?.fleetWorkingDir ?? parentThread?.fleetWorkingDir) && options?.durangoWorkspace === undefined
+        ? { fleetWorkingDir: options?.fleetWorkingDir ?? parentThread?.fleetWorkingDir } : {}),
       // Subagents work in their driver's directory. A workspace the driver's
       // agent made itself is their run directory outright: their sessions
       // are new, so nothing was recorded elsewhere.

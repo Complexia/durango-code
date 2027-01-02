@@ -28,7 +28,8 @@
 - Browse and edit the code on Durango Code web (Monaco); web edits are real git commits you pull back
 - See [docs/orion-cloud-repos.md](docs/orion-cloud-repos.md)
 
-### Remote control
+### Remote control and Fleet
+- Open **Settings → Fleet** to pair computers, choose a worker for a new thread or share tests, builds and renders with [Fleet](docs/fleet.md)
 - Pair two Durango Code instances and drive one from the other's sidebar (Machines section)
 - End-to-end encrypted connection, either direct over LAN/VPN or through Durango Cloud's internet relay; both machines must be signed in to the same account
 - See [docs/remote-control.md](docs/remote-control.md)

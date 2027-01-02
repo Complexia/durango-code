@@ -112,7 +112,7 @@ export const managedThreadDurangoWorkspace = (
 
 /** A resumed session must keep the directory in which it was recorded. */
 export const canStartSourceWorkspace = (thread: Thread) =>
-  !thread.remote && !thread.parentThreadId && !thread.branchedFromThreadId && !thread.subagent &&
+  !thread.remote && !thread.fleetWorkingDir && !thread.parentThreadId && !thread.branchedFromThreadId && !thread.subagent &&
   !managedThreadDurangoWorkspace(thread) && !Object.values(thread.agentSessionIds ?? {}).some(Boolean) &&
   (!thread.summary.lastAgentRun || Boolean(thread.durangoWorkspaceRemovedAt));
 

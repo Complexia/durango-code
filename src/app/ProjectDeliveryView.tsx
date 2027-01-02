@@ -308,7 +308,7 @@ export const ProjectDeliveryTabs: React.FC<{
                 <>
                   <div className="text-[13.5px] font-medium text-[var(--text-primary)]">Runs on another machine</div>
                   <p className="mt-1 text-[12.5px] text-[var(--text-muted)]">
-                    No mirrored threads from that machine are synced here right now. Message {projectBots[0]?.name ?? 'its bot'} above, or pair the machine in Settings → Remote Control to mirror live threads.
+                    No mirrored threads from that machine are synced here right now. Message {projectBots[0]?.name ?? 'its bot'} above, or pair the machine in Settings → Fleet to mirror live threads.
                   </p>
                 </>
               ) : (

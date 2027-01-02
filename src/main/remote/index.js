@@ -5,7 +5,8 @@
 // session exists — signing out tears the server and every connection down
 // immediately.
 
-import { remoteState } from './state.js';
+import { remoteState, getRemoteControlState } from './state.js';
+import { bindFleet } from '../fleet/runtime.js';
 import {
   cancelPendingRendererCommands,
   handleInboundConnection,
@@ -18,6 +19,8 @@ import {
 } from './host-uploads.js';
 import {
   clientRequest,
+  fetchRemoteModels,
+  checkoutRemoteSource,
   closeClientSession,
   ensureClientSession,
   probeClientSessionsOnResume,
@@ -41,6 +44,11 @@ remoteState.hooks.cancelHostUploadTransfers = cancelHostUploadTransfers;
 remoteState.hooks.probeClientSessionsOnResume = probeClientSessionsOnResume;
 
 bindControllerUploadTransport({ ensureClientSession, clientRequest });
+
+export const fleet = bindFleet(remoteState, {
+  getState: getRemoteControlState, clientRequest, fetchModels: fetchRemoteModels, checkoutRemoteSource,
+});
+remoteState.hooks.fleet = fleet;
 
 export {
   DEFAULT_REMOTE_PORT,

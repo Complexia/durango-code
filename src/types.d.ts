@@ -1159,6 +1159,43 @@ export type RemoteUploadProgress = {
 };
 
 /** Engine state pushed from main over remote:state. */
+export type FleetMachine = {
+  id: string;
+  name: string;
+  local?: boolean;
+  reason?: string;
+  capacity?: {
+    platform: string;
+    arch: string;
+    cores: number;
+    idleCores: number;
+    availableBytes: number;
+    totalBytes: number;
+    diskBytes: number;
+    gpus: string[];
+    running: number;
+    slots: number;
+    freeSlots: number;
+    gpuBusy?: boolean;
+    activeThreads?: number;
+    onBattery?: boolean;
+  };
+};
+
+export type FleetJob = {
+  id: string;
+  incoming?: boolean;
+  label: string;
+  status: string;
+  machineName?: string;
+  reason?: string;
+  createdAt: number;
+  threadId?: string;
+  treeOid?: string;
+  error?: string;
+  outputsDir?: string;
+};
+
 export type RemoteControlState = {
   available: boolean;
   /** Set when pairings cannot be read or persisted at all on this machine. */
@@ -1322,6 +1359,8 @@ export type RemoteCommandRequest = {
       | 'deleteThread'
       | 'importHandoverThread'
       | 'finalizeHandoverThread';
+    /** Resolved locally by the host for a verified Fleet input. */
+    fleetWorkingDir?: string;
     /** stopTurn: when set, thread is being handed over to this machine name. */
     handoverTargetName?: string;
     /** importHandoverThread: source machine name & serialized thread payload. */
@@ -3897,9 +3936,20 @@ type OrionCodexBrowserIntegrationStatus = {
       computerTakeOver: () => Promise<OrionComputerStatus>;
       computerResume: () => Promise<OrionComputerStatus>;
       onComputerState: (cb: (state: OrionComputerStatus) => void) => () => void;
-      // Remote control (Settings > Remote Control, sidebar Machines section)
+      // Remote control and shared jobs (Settings > Fleet)
+      fleetStatus: () => Promise<{
+        ok: boolean; error?: string; machines?: FleetMachine[]; jobs?: FleetJob[];
+        storage?: { bytes: number; reclaimableBytes: number; completed: number };
+      }>;
+      fleetLogs: (id: string, offset: number) => Promise<{ ok: boolean; error?: string; text?: string; next?: number }>;
+      fleetClean: () => Promise<{ ok: boolean; error?: string; removed?: number }>;
+      fleetOpenOutputs: (id: string) => Promise<{ ok: boolean; error?: string }>;
+      fleetCancel: (jobId: string) => Promise<{ ok: boolean; error?: string }>;
+      fleetChoose: (input: { projectPath?: string; modelId?: string }) =>
+        Promise<{ ok: boolean; machineId?: string; reason?: string; error?: string }>;
       remoteControlGetState: () => Promise<RemoteControlState>;
       remoteControlConfigure: (settings: {
+        fleet?: import('./store').RemoteControlSettings['fleet'];
         enabled: boolean;
         allowIncoming: boolean;
         port: number;

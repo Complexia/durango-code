@@ -122,6 +122,7 @@ import {
 } from './main/durango-workspaces.js';
 import { verifyPendingSourceTarget } from './main/source-branches.js';
 import { configureMachineTools } from './main/machine-tools.js';
+import { bundledCliCommand, bundledCliEntry } from './main/bundled-cli.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
 import { configureWorkspaceSync, initWorkspaceSync, notifyAccountChanged as notifyWorkspaceSyncAccountChanged, notifyWorkspaceChanged, resumeWorkspaceSync, shutdownWorkspaceSync, suspendWorkspaceSync, workspaceSyncNow } from './main/workspace-sync.js';
@@ -2210,6 +2211,20 @@ app.whenReady().then(async () => {
     };
 
     return initRemoteControl({
+      fleetCli: () => {
+        if (!bundledCliEntry()) return null;
+        const cli = bundledCliCommand();
+        return { argv: [cli.command, ...cli.args], env: cli.env };
+      },
+      fleetAgent: true,
+      fleetActiveThreads: () => activeAgentRuns.size + startingAgentRuns.size,
+      fleetAgentState: async id => {
+        for (const run of activeAgentRuns.values()) if (run.threadId === id) return 'running';
+        for (const run of startingAgentRuns.values()) if (run.threadId === id) return 'running';
+        const { entries } = await readThreadsIndex();
+        const entry = entries.find(row => (row.shell ?? row).id === id);
+        return (entry?.shell ?? entry)?.status;
+      },
       readSession: () => readAccountSession(),
       readStoreState: () => readPersistedStoreState(),
       readThreadsIndex,

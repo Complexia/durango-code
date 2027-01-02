@@ -1291,9 +1291,9 @@ const remoteUnreachableNote = (reason: RemoteMachineUnreachable, machineName: st
   reason === 'signed_out'
     ? `${machineName} is signed out of Durango Code. Sign in there to load this thread.`
     : reason === 'disabled'
-    ? `Remote control is off. Turn it on in Settings → Remote Control to load this thread from ${machineName}.`
+    ? `Remote control is off. Turn it on in Settings → Fleet to load this thread from ${machineName}.`
     : reason === 'unpaired'
-      ? `${machineName} isn't paired with this machine any more. Pair it again in Settings → Remote Control to load this thread.`
+      ? `${machineName} isn't paired with this machine any more. Pair it again in Settings → Fleet to load this thread.`
       : `Waiting for ${machineName} to come online. This thread loads when it reconnects.`;
 
 export type ChatTranscriptProps = {

@@ -444,6 +444,12 @@ const orionApi: OrionBridgeApi = {
 
   // Remote control (Settings > Remote Control, sidebar Machines section)
   remoteControlGetState: () => ipcRenderer.invoke(IPC_CHANNELS.remote.getState),
+  fleetStatus: () => ipcRenderer.invoke(IPC_CHANNELS.remote.fleetStatus),
+  fleetLogs: (id, offset) => ipcRenderer.invoke(IPC_CHANNELS.remote.fleetLogs, id, offset),
+  fleetClean: () => ipcRenderer.invoke(IPC_CHANNELS.remote.fleetClean),
+  fleetOpenOutputs: (id) => ipcRenderer.invoke(IPC_CHANNELS.remote.fleetOpenOutputs, id),
+  fleetCancel: (jobId) => ipcRenderer.invoke(IPC_CHANNELS.remote.fleetCancel, jobId),
+  fleetChoose: (input) => ipcRenderer.invoke(IPC_CHANNELS.remote.fleetChoose, input),
   remoteControlConfigure: (settings) => ipcRenderer.invoke(IPC_CHANNELS.remote.configure, settings),
   remoteStartPairing: () => ipcRenderer.invoke(IPC_CHANNELS.remote.startPairing),
   remoteCancelPairing: () => ipcRenderer.invoke(IPC_CHANNELS.remote.cancelPairing),

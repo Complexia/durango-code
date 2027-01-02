@@ -2468,13 +2468,26 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: error?.message ?? String(error) });
           return;
         }
+        // A peer can name a prepared job, never supply a working path.
+        let fleetClaim;
+        if (message.fleetJobId !== undefined) {
+          if (targetThreadId || message.fromAgent !== true || !message.projectId || !requestedAccessMode) {
+            throw new Error('A Fleet snapshot can only start a new agent.');
+          }
+          fleetClaim = await remoteState.hooks.fleet.claimAgent(
+            currentHostSessionDevice(session), message.fleetJobId, message.projectId
+          );
+          if (!currentHostSessionDevice(session)) throw new Error('The controller disconnected.');
+        }
         const onRunClaim = (completionTimeoutMs, claimedThreadId = null) => {
+          if (claimedThreadId && fleetClaim) void fleetClaim.link(claimedThreadId).catch(() => {});
           if (claimedThreadId) trackDeviceActiveTurn(session.deviceId, claimedThreadId);
           acknowledgeClaim(completionTimeoutMs, claimedThreadId);
         };
         const result = await requestRendererCommand(
           {
             kind: 'runTurn',
+            ...(fleetClaim ? { fleetWorkingDir: fleetClaim.workingDir } : {}),
             prompt: prompt.slice(0, 200_000),
             ...(attachments.length > 0 ? { attachments } : {}),
             // Context the agent gets but the transcript doesn't show: the
@@ -2522,6 +2535,7 @@ const handleHostRequest = async (session, message) => {
         );
         if (result?.ok === true && typeof result.threadId === 'string' && result.threadId) {
           trackDeviceActiveTurn(session.deviceId, result.threadId);
+          if (fleetClaim) await fleetClaim.link(result.threadId);
         }
         settleUploadedAttachments(session, attachments, result?.ok === true);
         respond(result);
@@ -2633,6 +2647,15 @@ const handleHostRequest = async (session, message) => {
         // the agent may be reading those uploads already.
         settleUploadedAttachments(session, attachments, result?.ok === true || result?.deliveryUnconfirmed === true);
         respond(result);
+        return;
+      }
+      case 'fleet': {
+        const device = currentHostSessionDevice(session);
+        if (!device || !remoteState.hooks.fleet?.enabled()) {
+          respond({ ok: false, error: 'Enable Fleet in Settings on the worker.' });
+          return;
+        }
+        respond(await remoteState.hooks.fleet.request(device, message.request));
         return;
       }
       case 'exec': {

@@ -253,7 +253,7 @@ import {
   startDurangoDispatchReporter,
 } from './app/durangoDispatch';
 import { pendingInputCardText, recordBotThreadRequestResolution, startBotThreadRequestSync } from './app/botThreadRequests';
-import MachinePicker from './app/MachinePicker';
+import MachinePicker, { canChooseBestMachine } from './app/MachinePicker';
 import RemoteBranchPill from './app/RemoteBranchPill';
 import {
   classifyRemoteStopOutcome,
@@ -10522,6 +10522,7 @@ const App: React.FC = () => {
             ...(command.spawnedBy ? { spawnedBy: command.spawnedBy, hiddenFromRecent: true } : {}),
             ...(initialRemoteHopDepth !== undefined ? { remoteHopDepth: initialRemoteHopDepth } : {}),
             ...(initialRemoteOriginChain ? { remoteOriginChain: initialRemoteOriginChain } : {}),
+            ...(command.fleetWorkingDir ? { fleetWorkingDir: command.fleetWorkingDir } : {}),
             select: false,
           });
           createdThread = true;
@@ -12998,12 +12999,36 @@ const App: React.FC = () => {
   // agents run on. A thread on another machine shows its branch there instead
   // of this machine's.
   const showMachinePicker = Boolean(selectedThread && (remoteMachinesAvailable || selectedThread.remote));
+  const bestAvailable = selectedThread && selectedThreadProject && remoteMachinesAvailable &&
+    !selectedThreadWorkspaceUnavailable && !repositoryOperationBusy &&
+    canChooseBestMachine(selectedThread, remoteControlSettings, remoteMachines)
+    ? {
+        thread: selectedThread,
+        settings: remoteControlSettings,
+        projectPath: isNoProjectId(selectedThread.projectId) ? undefined : selectedThreadProject.path,
+        draft: composerDraft,
+        currentMachines: () => {
+          // Compare immutable store snapshots again after the capacity probe.
+          // A send can already be reserved before its first message is visible.
+          const state = useOrionStore.getState();
+          const live = remoteControlStateRef.current;
+          const id = selectedThread.id;
+          if (!live?.authenticated || state.selectedThreadId !== id || findThread(state.threads, id) !== selectedThread ||
+              state.remoteControlSettings !== remoteControlSettings ||
+              findProjectById(state, selectedThread.projectId)?.path !== selectedThreadProject.path ||
+              pendingTurnStartsRef.current.has(id) || activeRunsByThreadRef.current[id] ||
+              workspaceSetupThreadIdsRef.current.has(id) || workspaceRemovalThreadIdsRef.current.has(id)) return;
+          return live.machines;
+        },
+      }
+    : undefined;
   const showLocalGitControls = Boolean(activeThreadProject && !activeIsNoProject && !selectedThread?.remote);
   const composerGitBar =
     activeTab === 'agents' && selectedThread && (showMachinePicker || showLocalGitControls) ? (
       <div className="composer-git-bar">
         {showMachinePicker && (
           <MachinePicker
+            bestAvailable={bestAvailable}
             localName={localMachineName}
             machines={remoteMachines}
             localAntigravityVersion={

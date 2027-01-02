@@ -91,6 +91,7 @@ export const HOST_FEATURES = [
   'uploads32',
   'threadGzip',
   'threadDelta',
+  'fleet1',
 ];
 // The controller's connection that carries uploads, separate from the one
 // that carries the thread, closes after this long unused.
@@ -913,6 +914,7 @@ const applyAccountSession = (session) => {
   else clearAccountExpiryTimer();
   if (remoteState.currentUserId !== previousUserId) {
     teardownForAccountChange();
+    remoteState.hooks.fleet?.changed();
   } else if (remoteState.currentUserId && expiresAt !== previousExpiresAt) {
     // Renewed session: register again so Durango records the new expiry and
     // keeps telling controllers this machine is signed in, not signed out.
@@ -1171,6 +1173,7 @@ export const configureRemoteControl = async (value) => {
     : DEFAULT_REMOTE_PORT;
   remoteState.settings = {
     enabled: value?.enabled === true,
+    fleet: remoteState.hooks.fleet?.preferences(value?.fleet),
     allowIncoming: value?.allowIncoming === true,
     port,
     // Anything but an explicit 'relay' means LAN/VPN only. Defaulting the
@@ -1178,6 +1181,7 @@ export const configureRemoteControl = async (value) => {
     // machine into being reachable from outside its network.
     connectionMode: value?.connectionMode === 'relay' ? 'relay' : 'direct',
   };
+  remoteState.hooks.fleet?.changed();
   // Settings change synchronously, while account reconciliation has an await.
   // Enforce inbound opt-outs at that boundary so no listener, handshake, or
   // established controller survives until readSession happens to finish.
@@ -1229,6 +1233,7 @@ export const handleRemoteControlSystemResume = () => {
 
 export const shutdownRemoteControl = () => {
   remoteState.shuttingDown = true;
+  remoteState.hooks.fleet?.changed();
   clearAccountExpiryTimer();
   remoteState.hooks.removeUnusedUploadFilesSync();
   remoteState.hooks.cancelHostUploadTransfers('Shutting down.');
@@ -1300,7 +1305,7 @@ const applyPendingUserIdMigrations = async () => {
 
 /** Drain credential mutations before Electron is allowed to terminate. */
 export const waitForRemoteControlPersistence = () =>
-  remoteState.persistedStateQueue.then(
+  Promise.all([remoteState.persistedStateQueue, remoteState.hooks.fleet?.settle()]).then(
     () => undefined,
     () => undefined
   );

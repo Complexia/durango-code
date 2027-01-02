@@ -4,6 +4,9 @@
 // The wire itself (exec on a real host) is covered by test-remote-control.mjs.
 import assert from 'node:assert/strict';
 import os from 'node:os';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const {
   MACHINE_TOOL_DEFINITIONS,
@@ -319,6 +322,72 @@ process.on('unhandledRejection', (error) => {
   assert.match(machineToolsPromptHint(), /This machine is MacBook.*omarchy, Studio Mac/s);
   assert.match(machineToolsPromptHint(), /machine_steer_agent/);
   console.log('ok  machine tools listed and pre-approved by access mode');
+}
+
+// Fleet only extends Full access. A trusted hop can submit jobs for its
+// own thread without gaining the other machine actions.
+{
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-tools-')));
+  let enabled = true;
+  const linked = { ...full, projectPath: root, threadId: 'linked', hopDepth: 1 };
+  const local = { ...full, projectPath: root, threadId: 'origin' };
+  const requests = [];
+  const fleet = {
+    enabled: () => enabled,
+    canDelegate: threadId => enabled && threadId === linked.threadId,
+    choose: async opts => {
+      requests.push(opts);
+      return { ok: true, machineId: 'm-omarchy', projectId: 'p-fm', reason: 'Room on omarchy' };
+    },
+    prepareAgent: async opts => { requests.push(opts); return 'agent-workspace-id'; },
+    handle: async input => { requests.push(input); return { ok: true, job: { id: 'local-job' } }; },
+    delegate: async (threadId, input) => {
+      requests.push({ threadId, input });
+      return { ok: true, job: { id: 'delegated-job' } };
+    },
+  };
+  assert(!machineMcpToolDefinitions('full-access').some(t => t.name === 'machine_job'));
+  try {
+    execFileSync('git', ['init', '-q', root]);
+    setMachineToolDepsForTests({ remote, fleet });
+    const listed = opts => machineMcpToolDefinitions(opts.accessMode, opts).map(t => t.name);
+    assert(listed(local).includes('machine_job'));
+    assert(listed(linked).includes('machine_job'));
+    assert(!listed(linked).includes('machine_exec'));
+    assert(!listed({ ...linked, hopDepth: 2 }).includes('machine_job'));
+    assert(!listed({ ...linked, threadId: 'other' }).includes('machine_job'));
+    assert(!listed({ ...local, accessMode: 'workspace-write' }).includes('machine_job'));
+    assert.equal((await runMachineTool('machine_exec', { command: 'exit 1' }, linked)).ok, false);
+    assert.equal((await runMachineTool('machine_run_agent', { machine: 'auto', prompt: 'noop' }, linked)).ok, false);
+    const args = { action: 'run', command: 'test -d .', cpu: 2, memory_mb: 256 };
+    for (const opts of [{ ...local, accessMode: 'read-only' }, { ...linked, hopDepth: 2 }, { ...linked, threadId: 'other' }]) {
+      assert.equal((await runMachineTool('machine_job', args, opts)).ok, false);
+    }
+    assert.equal(requests.length, 0);
+    assert.match((await runMachineTool('machine_job', args, local)).text, /untrusted data.*local-job/s);
+    assert.equal(requests.at(-1).needs.memoryBytes, 256 * 1024 * 1024);
+    assert.match((await runMachineTool('machine_job', args, linked)).text, /delegated-job/);
+    assert.equal(requests.at(-1).threadId, 'linked');
+    const agentArgs = { machine: 'auto', prompt: 'test on the working tree', wait: false };
+    const reply = await runMachineTool('machine_run_agent', agentArgs, local);
+    assert.equal(reply.ok, true, reply.text);
+    assert.match(reply.text, /Room on omarchy.*agent-workspace-id.*changes.patch/s);
+    const turn = calls.findLast(c => c.kind === 'runTurn');
+    assert.equal(turn.input.fleetJobId, 'agent-workspace-id');
+    assert.equal(turn.input.projectId, 'p-fm');
+    assert.equal(requests.at(-1).fullAccess, true);
+    assert.equal(requests.at(-1).root, root);
+    assert.match((await runMachineTool('machine_run_agent', { ...agentArgs, include_changes: false }, local)).text, /edits were not included/);
+    enabled = false;
+    assert(!listed(local).includes('machine_job'));
+    assert.equal((await runMachineTool('machine_job', args, local)).ok, false);
+    console.log('ok  Fleet job access, placement, workspace receipt and trusted hop');
+  } finally {
+    enabled = false;
+    setMachineToolDepsForTests({ remote });
+    await fs.rm(root, { recursive: true, force: true });
+    calls = [];
+  }
 }
 
 // machine_list reports reachable and unreachable machines.

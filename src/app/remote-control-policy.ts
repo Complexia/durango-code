@@ -313,3 +313,18 @@ export const persistSuccessfulRemoteCommand = async (
     error: 'The remote command changed the host, but its thread state could not be saved.',
   };
 };
+
+// A plain-text invitation can be pasted in a field without giving the app
+// clipboard read access. It only pre-fills the form. Pairing still requires
+// the user's explicit action and the existing host handshake.
+export const remotePairingInvitation = (address: string, port: number, code: string) =>
+  `Durango ${address}:${port} ${code}`;
+
+export function parseRemotePairingInvitation(value: string) {
+  const match = /^Durango +((?:\d{1,3}\.){3}\d{1,3}):(\d{4,5}) +([a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})$/i.exec(value.trim());
+  if (!match) return null;
+  const [, host, portText, code] = match;
+  const port = parseRemotePortDraft(portText);
+  if (!port || host.split('.').some((part) => Number(part) > 255 || String(Number(part)) !== part)) return null;
+  return { host, port, code: code.toUpperCase() };
+}

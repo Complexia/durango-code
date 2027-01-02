@@ -356,6 +356,7 @@ export const defaultRemoteControlSettings: RemoteControlSettings = {
   allowIncoming: false,
   port: 47615,
   connectionMode: 'direct',
+  fleet: { enabled: false, machines: {} },
 };
 
 export const defaultBrowserSettings: BrowserSettings = {

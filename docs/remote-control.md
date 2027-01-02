@@ -10,28 +10,23 @@ Off by default. While it is off, nothing listens and nothing connects.
 
 ## Using it
 
-**On the machine to be controlled (the host):** Settings → Remote Control →
-enable *Remote control*. Press **Generate code** and note the 10-character code
-(on your own network only, also the address and port shown next to it).
-Enabling remote control implies the machine may be controlled — there
-is no separate "allow incoming" switch in the UI; pairing codes are what gate
-every actual connection. (The engine still honors
-`remoteControlSettings.allowIncoming`, which the UI keeps in lockstep with
-`enabled`.)
+On both computers, open **Settings → Fleet** and enable **Remote control**.
+On the machine to be controlled, choose **Generate code**. For LAN or
+VPN pairing, copy the invitation with its address, port and single-use
+code. When both computers use the internet relay, copy just the code.
 
-**On the controlling machine:** Settings → Remote Control → enable *Remote
-control*, then under "Machines you can control" enter the pairing code and
-press **Pair**. Over the internet the code is all it takes: the controller asks
-Durango Cloud for this account's machines that are online at the relay
-(`GET /api/relay/devices`) and offers the code to each until one accepts
-(`pairByCode` in `remote-control.js`; machines it hasn't paired with first).
-A machine without an active code fails the handshake at no cost to it. On
-your own network only, enter the host's address and port as well.
+On the controlling computer, paste the invitation or code and press Enter
+to pair. You can also enter the address and port manually. Relay pairing
+asks Durango Cloud for this account's online machines and tries the code
+on each. A machine without an active code skips the handshake.
+
+Remote control works independently of the optional **Enable Fleet**
+switch. To distribute jobs or select the best available machine, see
+[the Fleet guide](fleet.md).
 
 **Running agents there.** Once a machine is paired, a machine picker appears
-above the prompt box, left of the branch picker. Pick the machine before a
-thread's first message; the thread then runs there for good (the picker only
-shows where). The thread stays in this machine's sidebar like any other, with
+above the prompt box, left of the branch picker. Pick a machine for the first message.
+Use handover to move an existing thread. The thread stays in this machine's sidebar like any other, with
 the machine's name on its third line and in its hover card. Its first turn
 finds the project on the host: its Durango Source repository there (cloned if
 the host lacks it, `checkoutSource`), else a project of the same name or
@@ -138,6 +133,7 @@ thread itself runs on:
 | `machine_list` | The paired machines, whether each is reachable, its projects and running threads |
 | `machine_threads` | A machine's threads, most recent first |
 | `machine_read_thread` | One of its transcripts (same pages as `read_thread`) |
+| `machine_job` | Submit a [Fleet job](fleet.md), check its status, read logs or cancel it. Requires Fleet and Full access. |
 | `machine_exec` | A shell command there (`exec`, `src/main/remote-exec.js`): exit code, stdout, stderr; optional project folder, cwd, stdin, timeout (120 s default, 600 s max) |
 | `machine_run_agent` | An agent turn there: a new thread (the caller's project there by default, resolved like the machine picker's, cloning a Durango Source repository if needed) or a follow-up (`thread_id`). Waits for the turn's end (the host's pushed `done`/`error` event, with a slow poll as a fallback) and returns the final reply, unless `wait: false` |
 | `machine_steer_agent` | Steers a running agent turn there mid-flight without stopping it (`steerTurn`). Returns once delivered by default; `wait: true` waits for the steered turn's end and returns its reply |
@@ -269,8 +265,7 @@ can't succeed), so mistyped codes don't lock machines out. Projects are matched 
 match never overrides two different repositories, and the first turn says
 which project it runs in there.
 
-**Pairing.** The host shows a single-use 10-character code (`XXXXX-XXXXX`,
-~49 bits over a 30-symbol unambiguous alphabet), short enough to type. It is one of two
+**Pairing.** The host shows a single-use 12-character code (`XXXX-XXXX-XXXX`), short enough to type. It is one of two
 factors: the host also requires a fresh Durango account proof for its own
 account (below), so a code alone pairs nothing. Both sides run an ephemeral
 X25519 exchange and derive keys with HKDF-SHA256 over `ECDH-shared-secret || PSK`, salted with

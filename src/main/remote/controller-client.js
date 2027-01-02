@@ -2023,6 +2023,7 @@ export const runRemoteTurn = async ({
   grokServiceTier,
   claudeContextWindow,
   suppressPromptSuggestions,
+  fleetJobId,
   spawnedBy,
   fromAgent,
   hopDepth,
@@ -2056,6 +2057,7 @@ export const runRemoteTurn = async ({
         targetMachineId,
         {
           t: 'runTurn',
+          ...(fleetJobId ? { fleetJobId } : {}),
           ...(threadId ? { threadId: String(threadId) } : {}),
           ...(projectId ? { projectId: String(projectId) } : {}),
           ...(modelId ? { modelId: String(modelId) } : {}),

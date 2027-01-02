@@ -51,7 +51,7 @@ import {
   ORION_MACHINE_TOOL_NAMES,
   ORION_PROJECT_NOTES_TOOL_NAMES,
 } from './thread-reader-routing.js';
-import { machineToolsAvailable, machineToolsForAccessMode, machineToolsPromptHint, runMachineTool } from './machine-tools.js';
+import { canDelegateFleetJobs, machineToolsAvailable, machineToolsForAccessMode, machineToolsPromptHint, runMachineTool } from './machine-tools.js';
 import { browserModeFor, browserToolsForAccessMode, builtinBrowserTips, hasBuiltinBrowser, isChromeBridgeConnected, runBrowserTool, signedInBrowserFor } from './browser-tools.js';
 import { DEVICE_TOOL_DESCRIPTIONS, DEVICE_TOOL_INPUT_SCHEMAS, DEVICE_TOOLS_PROMPT_HINT, runDeviceTool } from './device-tools.js';
 import { agentDeviceAccessAllowed, getCachedDeviceSettings } from './devices/device-settings.js';
@@ -878,7 +878,7 @@ const claudeMovieTools = (tool, z, session) =>
 // The user's other machines (machine-tools.js holds the schemas; the bridge
 // lists the same ones), registered while remote control can reach one.
 const claudeMachineTools = (tool, z, session) =>
-  machineToolsForAccessMode(session.accessMode, { hopDepth: session.hopDepth }).map((definition) => {
+  machineToolsForAccessMode(session.accessMode, { hopDepth: session.hopDepth, threadId: session.threadId }).map((definition) => {
     const required = new Set(definition.inputSchema.required ?? []);
     const shape = {};
     for (const [key, property] of Object.entries(definition.inputSchema.properties ?? {})) {
@@ -3223,6 +3223,7 @@ export const createClaudeSdkSession = ({
                 ...orionMovieToolNamesForAccessMode(sdkOptions.accessMode),
                 ...(devicesEnabled ? orionDeviceToolNamesForAccessMode(sdkOptions.accessMode) : []),
                 ...(machinesEnabled ? orionMachineToolNamesForAccessMode(sdkOptions.accessMode, { hopDepth: session.hopDepth }) : []),
+                ...(machinesEnabled && canDelegateFleetJobs(session) ? ['machine_job'] : []),
                 'wait_for_background_tasks',
                 'load_tools',
                 ...(builtinBrowser
@@ -3304,7 +3305,7 @@ export const createClaudeSdkSession = ({
             ...(chromeEnabled ? [CLAUDE_CHROME_BROWSER_TIPS] : []),
             ...(builtinBrowser ? [builtinBrowserTips(signedInBrowserFor(sdkOptions.browser))] : []),
             ...(devicesEnabled ? [DEVICE_TOOLS_PROMPT_HINT] : []),
-            ...(machinesEnabled ? [machineToolsPromptHint({ accessMode: sdkOptions.accessMode, hopDepth: session.hopDepth })] : []),
+            ...(machinesEnabled ? [machineToolsPromptHint({ accessMode: sdkOptions.accessMode, hopDepth: session.hopDepth, threadId: session.threadId })] : []),
             ...(desktopControl.enabled
               ? [
                   computerToolTips(desktopControl, {

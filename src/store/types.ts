@@ -296,6 +296,20 @@ export type DurangoSettings = {
   chatInference?: DurangoChatInferenceSettings;
 };
 
+export type FleetPreference = 'prefer' | 'normal' | 'spare' | 'manual';
+
+export type FleetSettings = {
+  enabled: boolean;
+  /** A paired host joins Fleet only after the user adds it here. */
+  machines: Record<string, FleetPreference>;
+  /** Enrolled hosts whose snapshot agents can submit jobs back through this computer. */
+  trustedAgents?: string[];
+  /** Paired controllers that may still use Remote, but can't submit jobs here. */
+  blockedDevices?: string[];
+  local?: FleetPreference;
+  autoChecks?: boolean;
+};
+
 /**
  * Remote control between paired Orion instances signed in to the same
  * account. `enabled` is the master switch: it shows the sidebar Machines
@@ -319,6 +333,7 @@ export type RemoteControlSettings = {
    * `'direct'` — being reachable from outside is always an explicit choice.
    */
   connectionMode: 'direct' | 'relay';
+  fleet?: FleetSettings;
 };
 
 /**
@@ -1048,6 +1063,8 @@ export type Thread = {
    * means the thread works in its project directory and never gets one.
    */
   durangoWorkspace?: ThreadDurangoWorkspace | null;
+  /** An isolated worktree owned by Fleet. Never applied to unrelated threads. */
+  fleetWorkingDir?: string;
   /**
    * All Durango workspaces associated with this thread (e.g. parallel subagents
    * or swarm workers created during a turn), deduplicated by path.
@@ -1468,6 +1485,7 @@ export interface OrionState {
       durangoWorkspace?: ThreadDurangoWorkspace | null;
       /** false = don't switch the UI to the new thread (background spawns). */
       select?: boolean;
+      fleetWorkingDir?: string;
       /** Started by an agent on a paired machine (machine_run_agent). */
       spawnedBy?: ThreadSpawnedBy;
       /** Persisted remote multi-hop delegation depth. */

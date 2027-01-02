@@ -367,6 +367,12 @@ export const IPC_CHANNELS = {
   },
   remote: {
     getState: 'remote:getState',
+    fleetStatus: 'remote:fleetStatus',
+    fleetLogs: 'remote:fleetLogs',
+    fleetClean: 'remote:fleetClean',
+    fleetOpenOutputs: 'remote:fleetOpenOutputs',
+    fleetCancel: 'remote:fleetCancel',
+    fleetChoose: 'remote:fleetChoose',
     configure: 'remote:configure',
     startPairing: 'remote:startPairing',
     cancelPairing: 'remote:cancelPairing',

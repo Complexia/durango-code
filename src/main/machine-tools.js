@@ -1,7 +1,9 @@
+import { isAbsolute } from 'node:path';
 import {
   addRemoteEventListener,
   canControlRemoteMachines,
   execOnRemoteMachine,
+  fleet,
   fetchRemoteModels,
   fetchRemoteSnapshot,
   fetchRemoteThread,
@@ -11,12 +13,14 @@ import {
   steerRemoteTurn,
   stopRemoteTurn,
 } from './remote-control.js';
+import { fleetAgentTool, fleetTool, runFleetTool } from './fleet/tools.js';
+import { gitRootAndRepo } from './fleet/storage.js';
 import { formatThreadForAgent } from './thread-reader.js';
 import { ORION_MACHINE_READ_TOOL_NAMES, ORION_MACHINE_TOOL_NAMES } from './thread-reader-routing.js';
 
 // The user's other machines, for agents: tools on Durango Code's built-in
 // `orion` MCP server that reach every machine this one controls through
-// remote control (Settings → Remote Control, "Machines you can control").
+// remote control (Settings → Fleet, "Machines you can control").
 // They ride the same end-to-end encrypted sessions as the machine picker and
 // the sidebar's threads of other machines (remote-control.js), so a thread
 // can run commands and agents on any paired machine, whichever machine the
@@ -75,6 +79,7 @@ const REMOTE_OUTPUT_DATA_NOTE =
 // resolution (main.js `resolveRemoteProject`, which may clone a Durango
 // Source repository there). Swappable in tests.
 let deps = {
+  fleet,
   ready: Promise.resolve(),
   resolveCallerProject: async () => ({ ok: false, error: 'Unavailable.' }),
   waitPollMs: WAIT_POLL_MS,
@@ -107,7 +112,7 @@ export const setMachineToolDepsForTests = (overrides = {}) => {
 /** Whether runs starting now get the machine tools. */
 export const machineToolsAvailable = () => {
   try {
-    return deps.remote.canControlRemoteMachines();
+    return deps.remote.canControlRemoteMachines() || deps.fleet.enabled();
   } catch {
     return false;
   }
@@ -123,7 +128,7 @@ export const MACHINE_TOOL_DEFINITIONS = Object.freeze([
     name: 'machine_list',
     readOnly: true,
     description:
-      "List the user's other computers this Durango Code can reach (machines paired in Settings → Remote Control): name, id, whether each is connected, and the projects on it. Use the machine_* tools to work on them: run shell commands (machine_exec), start or continue agent threads there (machine_run_agent), steer running turns mid-flight (machine_steer_agent), and read their threads. Call it first when the user mentions another machine by name (\"on omarchy\", \"my Linux box\") or when work has to happen where a file, service or device lives. These tools work whether or not this thread itself runs on another machine.",
+      "List the user's other computers this Durango Code can reach (machines paired in Settings → Fleet): name, id, whether each is connected, and the projects on it. Use the machine_* tools to work on them: run shell commands (machine_exec), start or continue agent threads there (machine_run_agent), steer running turns mid-flight (machine_steer_agent), and read their threads. Call it first when the user mentions another machine by name (\"on omarchy\", \"my Linux box\") or when work has to happen where a file, service or device lives. These tools work whether or not this thread itself runs on another machine.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -298,25 +303,36 @@ const normalizeOriginChain = (chain) =>
 
 /**
  * Tools listed for a run:
- * - Remote-spawned turns (hopDepth >= 1) get read-only tools only.
+ * - Remote turns only read. The single exception is a Full access agent
+ *   with explicit permission to submit jobs on its own Fleet snapshot.
  * - Read only gets read-only tools only.
  * - Workspace write excludes `machine_exec` (arbitrary remote shell execution requires Full access).
  * - Full access gets all tools.
  */
-export const machineToolsForAccessMode = (accessMode, { hopDepth = 0 } = {}) => {
+export const canDelegateFleetJobs = ({ accessMode, hopDepth, threadId } = {}) =>
+  normalizeHopDepth(hopDepth) === 1 && accessMode === 'full-access' && !!threadId && Boolean(deps.fleet.canDelegate?.(threadId));
+
+export const machineToolsForAccessMode = (accessMode, { hopDepth = 0, threadId } = {}) => {
   if (normalizeHopDepth(hopDepth) >= 1) {
-    return MACHINE_TOOL_DEFINITIONS.filter((tool) => tool.readOnly);
+    const tools = MACHINE_TOOL_DEFINITIONS.filter((tool) => tool.readOnly);
+    if (canDelegateFleetJobs({ accessMode, hopDepth, threadId })) tools.push({
+      ...fleetTool, description: fleetTool.description + ' Only jobs in this agent workspace are available. Your original controller keeps the results.',
+    });
+    return tools;
   }
-  if (accessMode === 'full-access') return [...MACHINE_TOOL_DEFINITIONS];
+  if (accessMode === 'full-access') {
+    if (!deps.fleet.enabled()) return [...MACHINE_TOOL_DEFINITIONS];
+    return [...MACHINE_TOOL_DEFINITIONS.map(def => def.name === 'machine_run_agent' ? fleetAgentTool(def) : def), fleetTool];
+  }
   if (accessMode === 'workspace-write') {
     return MACHINE_TOOL_DEFINITIONS.filter((tool) => tool.name !== 'machine_exec');
   }
   return MACHINE_TOOL_DEFINITIONS.filter((tool) => tool.readOnly);
 };
 
-/** MCP tool definitions (the bridge's `__tools`): action tools only in Full access and hopDepth === 0. */
-export const machineMcpToolDefinitions = (accessMode, { hopDepth = 0 } = {}) =>
-  machineToolsForAccessMode(accessMode === 'full-access' ? accessMode : 'read-only', { hopDepth }).map(
+/** The MCP bridge cannot ask for approval of individual tools. */
+export const machineMcpToolDefinitions = (accessMode, options = {}) =>
+  machineToolsForAccessMode(accessMode === 'full-access' ? accessMode : 'read-only', options).map(
     ({ name, description, inputSchema, readOnly }) => ({
       name,
       description,
@@ -326,11 +342,14 @@ export const machineMcpToolDefinitions = (accessMode, { hopDepth = 0 } = {}) =>
   );
 
 /** System-prompt hint for Claude runs that have the tools. */
-export const machineToolsPromptHint = ({ accessMode, hopDepth = 0 } = {}) => {
+export const machineToolsPromptHint = ({ accessMode, hopDepth = 0, threadId } = {}) => {
   const state = deps.remote.getRemoteControlState();
   const names = (state?.machines ?? []).map((machine) => machine.name).filter(Boolean);
   const peerList = names.length ? ` (${names.join(', ')})` : '';
   if (normalizeHopDepth(hopDepth) >= 1) {
+    if (canDelegateFleetJobs({ accessMode, hopDepth, threadId })) {
+      return "Use machine_job for independent heavy work on this Fleet workspace. Your original controller keeps the outputs. Other machine tools are read only.";
+    }
     return [
       '# Other machines (Durango Code)',
       `This machine is ${state?.machineName ?? 'this computer'}. You can inspect the user's other machines${peerList} with read-only mcp__orion__machine_* tools (machine_list, machine_threads, machine_read_thread); remote machine actions are disabled on remote-spawned turns.`,
@@ -339,6 +358,9 @@ export const machineToolsPromptHint = ({ accessMode, hopDepth = 0 } = {}) => {
   const execHint = accessMode && accessMode !== 'full-access' ? '' : 'run shell commands there (machine_exec), ';
   return [
     '# Other machines (Durango Code)',
+    ...(deps.fleet.enabled() && accessMode === 'full-access'
+      ? ['Fleet is enabled. Use machine_job to schedule independent heavy tests, builds and renders. For new agents on your current project, machine_run_agent with machine="auto" gives an available worker a snapshot of your changes.']
+      : []),
     `This machine is ${state?.machineName ?? 'this computer'}. You can also reach the user's other machines${peerList} with the mcp__orion__machine_* tools: ${execHint}run or steer agent threads there (machine_run_agent, machine_steer_agent), and read their threads. When work belongs on another machine, do it there with these tools instead of saying you cannot reach it.`,
   ].join('\n');
 };
@@ -370,9 +392,9 @@ const unavailableText = () => {
   if (!state?.available) return 'Remote control is not available on this machine right now.';
   if (!state.authenticated) return 'Sign in to Durango Code to reach your other machines.';
   if (!(state.machines ?? []).length) {
-    return 'No other machine is paired with this one. The user pairs one in Settings → Remote Control (generate a code on that machine, enter it here).';
+    return 'No other machine is paired with this one. The user pairs one in Settings → Fleet (generate a code on that machine, enter it here).';
   }
-  return 'Remote control is turned off in Settings → Remote Control.';
+  return 'Remote control is turned off in Settings → Fleet.';
 };
 
 /** The paired machine `ref` names (name or id, case-insensitive; unique prefix). */
@@ -485,6 +507,7 @@ const checkTargetThreadAccessCeiling = async ({
 const refuseRemoteHop = (name, context) => {
   const hopDepth = normalizeHopDepth(context?.hopDepth);
   if (hopDepth >= 1) {
+    if (name === 'machine_job' && canDelegateFleetJobs(context)) return null;
     return fail(
       `${name} is disabled in remote-spawned turns (hop depth ${hopDepth}). Only read-only machine tools are allowed on remote hops.`
     );
@@ -1141,7 +1164,29 @@ const machineRunAgent = async (args, context) => {
   if (hopRefused) return hopRefused;
   const refused = refuseReadOnly('machine_run_agent', context);
   if (refused) return refused;
-  const { machine, error } = resolveMachine(args.machine);
+  const automatic = args.machine === 'auto' && deps.fleet.enabled();
+  const snapshot = args.include_changes === true || (automatic && args.include_changes !== false);
+  if ((snapshot || automatic) && (effectiveCallerAccessMode(context) !== 'full-access' || !deps.fleet.enabled())) {
+    return fail('Sharing workspace changes requires Fleet and Full access.');
+  }
+  if ((snapshot || automatic) && (args.thread_id || args.project)) {
+    return fail('Use Fleet placement for a new agent on the current project. Omit project and thread_id.');
+  }
+  let placement;
+  let root;
+  if (snapshot || automatic) {
+    const directory = args.workspace || context.projectPath;
+    if (typeof directory !== 'string' || !isAbsolute(directory)) return fail('Specify an absolute Git workspace for Fleet placement.');
+    root = (await gitRootAndRepo(directory)).root;
+    const explicit = !automatic ? resolveMachine(args.machine) : null;
+    if (explicit?.error) return fail(explicit.error);
+    placement = await deps.fleet.choose({
+      projectPath: root, modelId: args.model || context.modelId, remoteOnly: true,
+      includeChanges: snapshot, machineId: explicit?.machine?.id,
+    });
+    if (!placement.ok) return fail(placement.error);
+  }
+  const { machine, error } = resolveMachine(placement?.machineId ?? args.machine);
   if (!machine) return fail(error);
   const { existingChain, nextHopDepth, nextOriginChain } = buildOutboundHopMetadata(context);
   if (existingChain.includes(machine.id) || nextOriginChain.includes(machine.id)) {
@@ -1157,7 +1202,10 @@ const machineRunAgent = async (args, context) => {
   let projectId;
   let projectName;
   if (!threadId) {
-    if (args.project) {
+    if (placement?.projectId) {
+      projectId = placement.projectId;
+      projectName = basename(root);
+    } else if (args.project) {
       const { snapshot, error: snapshotError } = await snapshotOf(machine);
       if (!snapshot) return fail(snapshotError);
       const match = matchProject(snapshot.projects ?? [], args.project);
@@ -1165,7 +1213,7 @@ const machineRunAgent = async (args, context) => {
       projectId = match.project.id;
       projectName = projectLabel(match.project);
     } else {
-      const resolved = await deps.resolveCallerProject({ machineId: machine.id, projectPath: context?.projectPath });
+      const resolved = await deps.resolveCallerProject({ machineId: machine.id, projectPath: root || context?.projectPath });
       if (!resolved.ok) {
         return fail(
           `${resolved.error ?? 'Could not find this project there.'} Pass project (see machine_list) to pick one, or "No project".`
@@ -1213,6 +1261,23 @@ const machineRunAgent = async (args, context) => {
   }
   if (context?.signal?.aborted) return fail('This run was stopped; nothing was started there.');
 
+  const fleetJobId = snapshot
+    ? await deps.fleet.prepareAgent({
+      root, machine: machine.id, threadId: context.threadId,
+      fullAccess: capAccessMode(args.access_mode, context.accessMode) === 'full-access',
+    }, context.signal)
+    : null;
+  if (context?.signal?.aborted) {
+    if (fleetJobId) await deps.fleet.handle({ action: 'cancel', id: fleetJobId });
+    return fail('This run was stopped; nothing was started there.');
+  }
+
+  const notice = placement ? [
+    placement.reason,
+    fleetJobId ? 'Agent workspace job ' + fleetJobId + '. Use machine_job status with this id for the returned changes.patch, if any. Local files are unchanged.'
+      : 'Local edits were not included.',
+  ].join('\n') + '\n' : '';
+
   // Ends of turns and user-input signals there, collected from before the
   // turn starts so a quick one is not missed.
   const ended = new Set();
@@ -1227,6 +1292,7 @@ const machineRunAgent = async (args, context) => {
   try {
     const started = await deps.remote.runRemoteTurn({
       machineId: machine.id,
+      ...(fleetJobId ? { fleetJobId } : {}),
       ...(threadId ? { threadId } : { projectId }),
       prompt,
       ...(modelId ? { modelId } : {}),
@@ -1250,7 +1316,7 @@ const machineRunAgent = async (args, context) => {
         threadId && /already running/i.test(String(errorText))
           ? ' Use machine_steer_agent to steer the running turn mid-flight, or machine_stop_agent to stop it.'
           : '';
-      return fail(`Could not start the turn on ${machine.name}: ${errorText}${hint}`);
+      return fail(notice + `Could not start the turn on ${machine.name}: ${errorText}${hint}`);
     }
     if (!threadId && typeof context?.threadId === 'string' && context.threadId) {
       spawnedRemoteThreads.set(spawnKey(machine.id, started.threadId), context.threadId);
@@ -1261,7 +1327,7 @@ const machineRunAgent = async (args, context) => {
         ok: true,
         text: frameRemoteMachineOutput(
           machine,
-          `Started a turn on ${machine.name} in ${where}.${threadId ? '' : ' It shows here as a subagent of this thread.'} Check on it with machine_read_thread (machine: "${machine.name}", thread_id: "${started.threadId}"), or steer it mid-turn with machine_steer_agent.`
+          notice + `Started a turn on ${machine.name} in ${where}.${threadId ? '' : ' It shows here as a subagent of this thread.'} Check on it with machine_read_thread (machine: "${machine.name}", thread_id: "${started.threadId}"), or steer it mid-turn with machine_steer_agent.`
         ),
       };
     }
@@ -1280,7 +1346,7 @@ const machineRunAgent = async (args, context) => {
     if (outcome.stopped) {
       return {
         ok: false,
-        text: `${outcome.stopped} Started on ${machine.name} in ${where}; check on it with machine_read_thread.`,
+        text: notice + `${outcome.stopped} Started on ${machine.name} in ${where}; check on it with machine_read_thread.`,
       };
     }
     if (outcome.waitingForUser) {
@@ -1289,7 +1355,7 @@ const machineRunAgent = async (args, context) => {
         status: 'waiting_for_user',
         text: frameRemoteMachineOutput(
           machine,
-          formatWaitingForUserResult(machine, started.threadId, outcome.waitingForUser)
+          notice + formatWaitingForUserResult(machine, started.threadId, outcome.waitingForUser)
         ),
       };
     }
@@ -1297,13 +1363,13 @@ const machineRunAgent = async (args, context) => {
       return {
         ok: false,
         status: 'timeout',
-        text: `Timed out waiting for the turn on ${machine.name} after ${Math.max(1, Math.round(timeoutMs / 1000))}s (thread ${started.threadId}, current status: ${outcome.thread?.status ?? 'running'}). The turn there may still be running; check on it with machine_read_thread (machine: "${machine.name}", thread_id: "${started.threadId}").`,
+        text: notice + `Timed out waiting for the turn on ${machine.name} after ${Math.max(1, Math.round(timeoutMs / 1000))}s (thread ${started.threadId}, current status: ${outcome.thread?.status ?? 'running'}). The turn there may still be running; check on it with machine_read_thread (machine: "${machine.name}", thread_id: "${started.threadId}").`,
       };
     }
     // `stopped`: the turn there was stopped (by the user), not finished.
     return {
       ok: true,
-      text: formatTurnResult(machine, outcome.thread, prompt, fromIndex),
+      text: notice + formatTurnResult(machine, outcome.thread, prompt, fromIndex),
       ...(turnWasStopped(outcome.thread, prompt, fromIndex) ? { stopped: true } : {}),
     };
   } finally {
@@ -1463,6 +1529,19 @@ const HANDLERS = {
   machine_threads: machineThreads,
   machine_read_thread: machineReadThread,
   machine_exec: machineExec,
+  machine_job: async (args, context) => {
+    const response = await runFleetTool(deps.fleet, args, context);
+    if (response.jobs) {
+      // Preserve parseable JSON and log cursors, even on a busy fleet.
+      const count = response.jobs.length;
+      while (response.jobs.length && JSON.stringify(response).length > MAX_OUTPUT_CHARS - 64) response.jobs.pop();
+      if (response.jobs.length !== count) response.moreJobs = count - response.jobs.length;
+    }
+    return {
+      ok: response.ok,
+      text: frameRemoteMachineOutput({ name: 'Fleet' }, truncateMiddle(JSON.stringify(response), MAX_OUTPUT_CHARS)),
+    };
+  },
   machine_run_agent: machineRunAgent,
   machine_steer_agent: machineSteerAgent,
   machine_stop_agent: machineStopAgent,
@@ -1482,6 +1561,7 @@ export const runMachineTool = async (name, rawArgs, context = {}) => {
     const readOnlyRefused = refuseReadOnly(name, context);
     if (readOnlyRefused) return readOnlyRefused;
     const callerAccessMode = effectiveCallerAccessMode(context);
+    if (name === 'machine_job' && callerAccessMode !== 'full-access') return fail('machine_job needs Full access.');
     if (name === 'machine_exec' && callerAccessMode !== 'full-access') {
       return fail(
         'machine_exec needs Full access. Running shell commands on another machine is not allowed in Workspace write or Read only. The user can switch this thread to Full access.'

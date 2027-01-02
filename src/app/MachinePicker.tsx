@@ -1,13 +1,16 @@
 import React from 'react';
-import { ArrowRightLeft, Check, ChevronDown, Loader2, Monitor, MonitorSmartphone, Settings } from 'lucide-react';
-import type { ThreadRemote } from '../store';
+import { ArrowRightLeft, Check, ChevronDown, Loader2, Monitor, MonitorSmartphone, Network, Settings } from 'lucide-react';
+import { toast } from 'sonner';
+import type { RemoteControlSettings, Thread, ThreadRemote } from '../store';
 import type { RemoteMachineEntry } from '../types';
+import type { ComposerDraftController } from './composerDraft';
+import { remoteThreadRunError } from './remote-control-policy';
 import {
   evaluateAntigravityVersionLag,
   formatRemoteAntigravityBackupDetail,
   formatRemoteAntigravityStorageSummary,
 } from '../remote-antigravity-health.js';
-import { resolvePendingHandoverTarget, type PendingHandoverTarget } from './threadHandover';
+import { hasThreadHandoverState, resolvePendingHandoverTarget, type PendingHandoverTarget } from './threadHandover';
 
 // Above the prompt box, left of the branch picker: which machine the thread's
 // agents run on. This machine, or any machine paired under Remote control.
@@ -59,7 +62,113 @@ const machineTooltip = (
   return parts.length > 0 ? parts.join(' · ') : undefined;
 };
 
+function automaticMember(settings: RemoteControlSettings, id: string) {
+  const preference = settings.fleet?.machines?.[id];
+  return preference === 'prefer' || preference === 'normal' || preference === 'spare';
+}
+
+// Placement is a one-shot suggestion for a fresh thread. Started threads and
+// explicit source choices must keep using the existing handover path.
+export function canChooseBestMachine(thread: Thread, settings: RemoteControlSettings, machines: RemoteMachineEntry[]) {
+  const fleet = settings.fleet;
+  if (!settings.enabled || !fleet?.enabled || thread.status !== 'idle' || hasThreadHandoverState(thread)) return false;
+  if (
+    thread.remote?.threadId || thread.parentThreadId || thread.subagent || thread.spawnedBy ||
+    thread.importedFrom || thread.branchedFromThreadId || thread.handedOverTo || thread.queuedMessages?.length ||
+    thread.summary.lastAgentRun || thread.pendingResumeContext || Object.keys(thread.agentSessionIds ?? {}).length ||
+    remoteThreadRunError(thread.modelId)
+  ) return false;
+  return machines.some(({ id }) => automaticMember(settings, id));
+}
+
+type FleetPlacement = {
+  thread: Thread;
+  settings: RemoteControlSettings;
+  projectPath?: string;
+  draft: ComposerDraftController;
+  // Undefined if the thread, project, settings, or current selection changed.
+  currentMachines: () => RemoteMachineEntry[] | undefined;
+};
+
+function draftAllowsPlacement({ thread, draft }: FleetPlacement) {
+  const snapshot = draft.getSnapshot();
+  return snapshot.key === thread.id && snapshot.attachments.length === 0 && !snapshot.starting.has(thread.id);
+}
+
+export async function chooseBestMachine(
+  context: FleetPlacement,
+  choose: Window['orion']['fleetChoose'],
+  active: () => boolean
+) {
+  const available = () => {
+    const hosts = active() && draftAllowsPlacement(context) ? context.currentMachines() : undefined;
+    return hosts && canChooseBestMachine(context.thread, context.settings, hosts) ? hosts : undefined;
+  };
+  if (!available()?.length) return;
+  const result = await choose({ projectPath: context.projectPath, modelId: context.thread.modelId }).catch(
+    (error: unknown): Awaited<ReturnType<typeof choose>> => ({
+      ok: false, error: error instanceof Error ? error.message : 'Could not choose a machine.',
+    })
+  );
+  const machines = available();
+  if (!machines?.length) return;
+  if (!result.ok || !result.machineId) throw new Error(result.error || 'No available machine found.');
+  const machine = result.machineId === 'local'
+    ? null
+    : machines.find((host) =>
+        host.id === result.machineId && host.status === 'connected' && automaticMember(context.settings, host.id)
+      );
+  if (machine === undefined) throw new Error('The selected machine is no longer available.');
+  return { machine, reason: result.reason };
+}
+
+function BestAvailable({ context, localName, onSelect }: {
+  context: FleetPlacement;
+  localName: string;
+  onSelect: (machine: RemoteMachineEntry | null) => void;
+}) {
+  const [busy, setBusy] = React.useState(false);
+  const active = React.useRef(true);
+  // Closing the menu (including a manual choice) discards the request.
+  React.useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  // Keep draft subscriptions out of the app shell and the closed picker.
+  const ready = React.useSyncExternalStore(context.draft.subscribe, () => draftAllowsPlacement(context));
+  if (!ready) return null;
+
+  const selectBest = async () => {
+    setBusy(true);
+    try {
+      const selection = await chooseBestMachine(context, window.orion.fleetChoose, () => active.current);
+      if (!selection || !active.current) return;
+      onSelect(selection.machine);
+      toast.success(`Selected ${selection.machine?.name ?? localName}`, { description: selection.reason });
+    } catch (error) {
+      if (active.current) toast.error(error instanceof Error ? error.message : 'Could not choose a machine.');
+    } finally {
+      if (active.current) setBusy(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      className="branch-picker-item"
+      title="Choose a machine for this thread based on available capacity, project and model"
+      disabled={busy}
+      onClick={() => void selectBest()}
+    >
+      {busy ? <Loader2 size={13} className="machine-picker-spinner" /> : <Network size={13} />}
+      <span className="truncate">{busy ? 'Checking machines…' : 'Best available'}</span>
+      <span className="machine-picker-hint">Fleet</span>
+    </button>
+  );
+}
+
 type Props = {
+  bestAvailable?: FleetPlacement;
   localName: string;
   machines: RemoteMachineEntry[];
   /** Local machine's `agy` CLI version, used as version-lag baseline parity with Settings. */
@@ -92,6 +201,7 @@ type Props = {
 };
 
 const MachinePicker = React.memo(function MachinePicker({
+  bestAvailable,
   localName,
   machines,
   localAntigravityVersion = null,
@@ -208,6 +318,18 @@ const MachinePicker = React.memo(function MachinePicker({
       {open && !effectiveLocked && (
         <div className="shell-branch-picker machine-picker-menu" role="menu">
           <div className="branch-picker-note">{headerNote}</div>
+
+          {bestAvailable && !isStarted && !pendingTarget && (
+            <BestAvailable
+              key={bestAvailable.thread.id}
+              context={bestAvailable}
+              localName={localName}
+              onSelect={(machine) => {
+                setOpen(false);
+                onChange(machine);
+              }}
+            />
+          )}
 
           {/* Local machine ("This machine") row */}
           {isRunning && !isActualLocal ? (

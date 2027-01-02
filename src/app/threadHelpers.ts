@@ -173,9 +173,10 @@ export const cloudBillingUrl = (repoWebUrl: string | null | undefined) => {
 // project. A workspace the agent made itself mid-thread is not a run
 // directory — the thread's sessions were recorded in the project directory.
 export const threadWorkingDir = (
-  thread: Pick<Thread, 'durangoWorkspace' | 'durangoWorkspaces'> | undefined,
+  thread: Pick<Thread, 'durangoWorkspace' | 'durangoWorkspaces' | 'fleetWorkingDir'> | undefined,
   project: Project
 ) => {
+  if (thread?.fleetWorkingDir) return thread.fleetWorkingDir;
   const managed = managedThreadDurangoWorkspace(thread);
   return managed ? managed.workingDir : project.path;
 };
@@ -458,6 +459,7 @@ export const threadShellSignature = (thread: Thread): string => {
     (thread.mcpServerIds ?? []).join(','),
     // The header's workspace pill and run directory; an agent can attach its
     // own workspace when a turn ends, after every other field has settled.
+    thread.fleetWorkingDir,
     JSON.stringify(thread.sourceTarget ?? null),
     JSON.stringify(thread.durangoWorkspace ?? null),
     JSON.stringify(thread.durangoWorkspaces ?? null),

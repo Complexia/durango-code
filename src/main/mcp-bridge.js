@@ -500,7 +500,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
       tools: [
         ...(hasBuiltinBrowser(session.browserMode) ? browserMcpToolDefinitions(session.accessMode) : []),
         // The user's other machines, while remote control can reach one.
-        ...(session.machinesEnabled ? machineMcpToolDefinitions(session.accessMode, { hopDepth: session.hopDepth }) : []),
+        ...(session.machinesEnabled ? machineMcpToolDefinitions(session.accessMode, { hopDepth: session.hopDepth, threadId: session.threadId }) : []),
         // The run's MCP servers load on demand (mcp-on-demand.js).
         ...onDemandMcpToolDefinitions(session.onDemandMcps?.names() ?? [], {
           durangoHint: session.onDemandMcps?.durangoHint,

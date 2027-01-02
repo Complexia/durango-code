@@ -12,7 +12,6 @@ import { setSteerByDefault, useSteerByDefault } from './followUpBehavior';
 keepThemeStylesLastInHead();
 import {
   ChartColumn,
-  Cast,
   Check,
   ChevronDown,
   Cloud,
@@ -24,6 +23,7 @@ import {
   LogIn,
   LogOut,
   MousePointerClick,
+  Network,
   Palette,
   PawPrint,
   Play,
@@ -335,9 +335,9 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
       },
       {
         id: 'remote-control',
-        label: 'Remote Control',
-        Icon: Cast,
-        keywords: ['remote', 'machines', 'relay', 'pairing', 'phone', 'web'],
+        label: 'Fleet',
+        Icon: Network,
+        keywords: ['remote control', 'machines', 'relay', 'pairing', 'phone', 'web', 'jobs', 'compute', 'load balancing'],
       },
     ],
   },
@@ -977,7 +977,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
           {settingsTab === 'account' && 'ACCOUNT'}
           {settingsTab === 'cloud-sync' && 'DURANGO'}
           {settingsTab === 'deployments' && 'DEPLOYMENTS'}
-          {settingsTab === 'remote-control' && 'REMOTE CONTROL'}
+          {settingsTab === 'remote-control' && 'FLEET'}
           {settingsTab === 'general' && 'GENERAL'}
           {settingsTab === 'providers' && 'PROVIDERS'}
           {settingsTab === 'instructions' && 'INSTRUCTIONS'}

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -16,8 +16,12 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const nulList = (items) => items.map((item) => item + '\0').join('');
 const splitList = (output) => output ? output.slice(0, -1).split('\0') : [];
 
-function git(cwd, args, { env, input, allowMissing = false } = {}) {
+function gitEnv(env) {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  return { ...clean, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', ...env };
+}
+
+function git(cwd, args, { env, input, allowMissing = false, raw = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = execFile('git', [
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.splitIndex=false',
@@ -25,14 +29,15 @@ function git(cwd, args, { env, input, allowMissing = false } = {}) {
       ...args,
     ], {
       cwd, windowsHide: true, encoding: 'buffer', maxBuffer: MAX_JSON, timeout: 120_000,
-      env: { ...clean, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', ...env },
+      env: gitEnv(env),
     }, (error, stdout) => {
       if (error && !(allowMissing && error.code === 1)) {
         // Fetch diagnostics can contain the remote URL and credentials.
-        reject(new Error(`Fleet git ${args[0]} failed (${error.code})`));
+        reject(new Error(raw && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+          ? 'Fleet patch exceeds 64 MiB.' : `Fleet git ${args[0]} failed (${error.code})`));
         return;
       }
-      try { resolve(decoder.decode(stdout)); } catch (err) { reject(err); }
+      try { resolve(raw ? stdout : decoder.decode(stdout)); } catch (err) { reject(err); }
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
@@ -71,7 +76,7 @@ function checkPath(file) {
   }
 }
 
-function sensitive(file) {
+export function sensitive(file) {
   const name = path.posix.basename(file);
   if (/^(?:\.?secrets?|\.?tokens?|\.?credentials?|service[-_]?account)(?:\.(?:json|toml|ya?ml|txt|ini|env))?$/i.test(name)) return true;
   return file.split('/').some((part) =>
@@ -173,7 +178,7 @@ function fileMode(stat, tracked) {
 
 // Hash raw bytes for dirty/untracked files, or verify every restored file.
 // Quoted stdin paths keep spaces and leading quotes unambiguous.
-async function hashFiles(root, files, restoring = false) {
+async function hashFiles(root, files, restoring = false, env) {
   const names = [...files.keys()].filter((file) => restoring || !files.get(file).blob);
   if (!names.length) return;
   for (let i = 0; restoring && i < names.length; i += 64) {
@@ -183,7 +188,8 @@ async function hashFiles(root, files, restoring = false) {
       if (!stat.isFile() || fileMode(stat, mode) !== mode) throw new Error(`Fleet mode mismatch: ${file}`);
     }));
   }
-  const output = await git(root, ['hash-object', '--no-filters', '--stdin-paths', ...(restoring ? ['-w'] : [])], {
+  const output = await git(root, ['hash-object', '--no-filters', '--stdin-paths', ...(restoring || env ? ['-w'] : [])], {
+    env,
     input: names.map((name) => JSON.stringify(name) + '\n').join(''),
   });
   const blobs = output.trim().split('\n');
@@ -209,7 +215,7 @@ function checkedJson(snapshot) {
   return json;
 }
 
-function checkContent(bytes) {
+export function checkContent(bytes) {
   const text = bytes.toString('latin1');
   if (/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|sk-[A-Za-z0-9_-]{32,})\b/.test(text) ||
       /^[ \t]*(?:export[ \t]+)?[\w-]*(?:API_KEY|ACCESS_TOKEN|SECRET_KEY|PASSWORD)\s*=\s*["']?[A-Za-z0-9+/_=-]{12,}/im.test(text)) {
@@ -376,4 +382,106 @@ export async function removeFleetWorkspace(repoRoot, destination) {
     throw new Error('Refusing to remove a non-Fleet worktree');
   }
   await git(repoRoot, ['worktree', 'remove', '--force', top]);
+}
+
+// Scan both sides, including content that Git will subsequently encode as
+// binary patches. Use a stream so a small edit to a large file stays bounded.
+async function scanAgentBlobs(root, env, blobs) {
+  const child = spawn('git', ['cat-file', '--batch'], {
+    cwd: root, env: gitEnv(env), timeout: 120_000, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const done = new Promise(resolve => {
+    child.once('error', () => resolve(1));
+    child.once('close', resolve);
+  });
+  child.stdin.on('error', () => {});
+  child.stdin.end([...blobs].join('\n') + '\n');
+  let remaining = MAX_EXPANDED * 2;
+  let tail = Buffer.alloc(0);
+  try {
+    for await (const chunk of child.stdout) {
+      remaining -= chunk.length;
+      if (remaining < 0) throw new Error('Fleet agent edits are too large to verify.');
+      const bytes = Buffer.concat([tail, chunk]);
+      checkContent(bytes);
+      tail = bytes.subarray(Math.max(0, bytes.length - 4096));
+    }
+    if (await done !== 0) throw new Error('Could not check the agent changes.');
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await done;
+  }
+}
+
+// The caller's snapshot may already contain commits and local edits. Diff
+// against its exact tree, never HEAD or the agent's current index. Write all
+// new Git objects, indexes and attributes in a disposable repository.
+export async function captureFleetAgentPatch(root, originalTreeOid) {
+  checkOid(originalTreeOid);
+  const { common } = await repository(root);
+  if ((await git(root, ['cat-file', '-t', originalTreeOid])).trim() !== 'tree') {
+    throw new Error('Expected the original Fleet snapshot tree.');
+  }
+  const base = await baseFiles(root, originalTreeOid);
+  const files = await workingFiles(root, await indexFiles(root));
+  // The agent may have force-added a generated or ignored local file.
+  // Keep existing input files even if the agent changes their ignore rules.
+  const extras = [...files.keys()].filter(file => !base.has(file));
+  if (extras.length) {
+    const ignored = await git(root, ['check-ignore', '--no-index', '-z', '--stdin'], {
+      input: nulList(extras), allowMissing: true,
+    });
+    for (const name of splitList(ignored)) files.delete(name);
+  }
+  let remaining = MAX_EXPANDED;
+  for (const [file, entry] of files) {
+    if (entry.blob) continue;
+    const stat = await fs.lstat(path.join(root, file));
+    if (!stat.isFile() || stat.nlink !== 1 || (remaining -= stat.size) < 0) throw new Error('Invalid or oversized agent input.');
+  }
+
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-patch-'));
+  try {
+    const format = originalTreeOid.length === 64 ? 'sha256' : 'sha1';
+    await git(temp, ['init', '--quiet', '--template=', '--object-format=' + format]);
+    const env = {
+      GIT_DIR: path.join(temp, '.git'), GIT_INDEX_FILE: path.join(temp, '.git', 'index'),
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(common, 'objects'), GIT_ATTR_NOSYSTEM: '1',
+    };
+    await hashFiles(root, files, false, { ...env, GIT_WORK_TREE: root });
+    const tree = await writeTree(temp, files, env);
+    if (tree === originalTreeOid) return Buffer.alloc(0);
+    const blobs = new Set();
+    for (const file of changes(base, files)) {
+      if (base.has(file)) blobs.add(base.get(file).blob);
+      if (files.has(file)) blobs.add(files.get(file).blob);
+    }
+    await scanAgentBlobs(temp, env, blobs);
+    const diff = () => git(temp, [
+      'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color',
+      '--src-prefix=a/', '--dst-prefix=b/', '--find-renames=100%', originalTreeOid, tree, '--',
+    ], { env, raw: true });
+    let patch = await diff();
+    // Git normally identifies binary data by NULs. A non-UTF8 text file
+    // without a NUL still needs a binary patch to survive text transports.
+    if (!validPatchText(patch)) {
+      await fs.mkdir(path.join(temp, '.git/info'), { recursive: true });
+      await fs.writeFile(path.join(temp, '.git/info/attributes'), '* -diff\n');
+      patch = await diff();
+      if (!validPatchText(patch)) throw new Error('Invalid Fleet patch encoding.');
+    }
+    if (patch.length > MAX_JSON) throw new Error('Fleet patch exceeds 64 MiB.');
+    await git(temp, ['read-tree', originalTreeOid], { env });
+    await git(temp, ['apply', '--binary', '--cached', '--whitespace=nowarn', '-'], { env, input: patch });
+    const actual = (await git(temp, ['write-tree'], { env })).trim();
+    if (tree !== actual) throw new Error('Fleet patch did not reproduce the agent tree.');
+    return patch;
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+
+function validPatchText(bytes) {
+  if (bytes.includes(0)) return false;
+  try { decoder.decode(bytes); return true; } catch { return false; }
 }

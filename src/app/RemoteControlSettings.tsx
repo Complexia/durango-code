@@ -1,6 +1,6 @@
 import React from 'react';
-import { AlertTriangle, Cast, HardDrive, KeyRound, Link2, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import type { RemoteControlSettings as RemoteControlSettingsValue } from '../store';
+import { AlertTriangle, HardDrive, Link2, Minus, Plus, Trash2 } from 'lucide-react';
+import { useOrionStore, type FleetSettings, type RemoteControlSettings as RemoteControlSettingsValue } from '../store';
 import type { RemoteControlState, RemoteMachineEntry } from '../types';
 import type { OrionAccountState } from './appTypes';
 import { formatStorageBytes } from '../antigravity-storage-helpers.js';
@@ -12,10 +12,61 @@ import {
   resolveRemoteAntigravityStorageThresholdBytes,
 } from '../remote-antigravity-health.js';
 import {
-  canGenerateRemotePairingCode,
   parseRemotePortDraft,
   remoteControlIsAuthenticated,
 } from './remote-control-policy';
+import { FleetCapacity, FleetJobs, FleetPriority, useFleetStatus } from './FleetActivity';
+import { allowFleetJobs, setFleetAgentTrust, setFleetMember } from './fleet-preferences';
+import { RemotePairing } from './RemotePairing';
+
+const emptyFleet: FleetSettings = { enabled: false, machines: {} };
+
+// Unpair requests can finish together before React renders (or after this
+// tab closes). Read the live store so a later reply never restores a grant.
+export function forgetUnpairedMachine(machineId: string) {
+  const state = useOrionStore.getState();
+  const fleet = state.remoteControlSettings.fleet;
+  if (fleet && (fleet.machines?.[machineId] || fleet.trustedAgents?.includes(machineId))) {
+    state.setRemoteControlSettings({ fleet: setFleetMember(fleet, machineId) });
+  }
+}
+
+function Toggle({ label, checked, disabled, title, describedBy, onChange }: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  title?: string;
+  describedBy?: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="provider-toggle" title={title ?? label}>
+      <input type="checkbox" role="switch" aria-label={label} aria-describedby={describedBy} checked={checked} disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)} />
+      <span />
+    </label>
+  );
+}
+
+function AgentTrust({ name, checked, onChange }: {
+  name: string;
+  checked: boolean;
+  onChange: (allow: boolean) => void;
+}) {
+  const descriptionId = React.useId();
+  const label = `Allow jobs from my agents on ${name}`;
+  return (
+    <div className="fleet-agent-trust">
+      <div className="setting-label">
+        <div className="setting-label-title">{label}</div>
+        <div id={descriptionId} className="setting-label-desc">
+          Full-access agents you start on {name} with a Fleet snapshot can run commands on this computer and other Fleet members.
+        </div>
+      </div>
+      <Toggle label={label} describedBy={descriptionId} checked={checked} onChange={onChange} />
+    </div>
+  );
+}
 
 // The engine (server, pairing, sessions) lives in main; this panel mirrors its
 // state over remote:state and only mounts while the tab is open, so it owns
@@ -120,11 +171,7 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
   localAntigravityStorageThresholdBytes = null,
 }: RemoteControlSettingsProps) {
   const [remoteState, setRemoteState] = React.useState<RemoteControlState | null>(null);
-  const [pairHost, setPairHost] = React.useState('');
-  const [pairPort, setPairPort] = React.useState(String(remoteControlSettings.port));
   const [portDraft, setPortDraft] = React.useState(String(remoteControlSettings.port));
-  const [pairCode, setPairCode] = React.useState('');
-  const [pairing, setPairing] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
@@ -138,19 +185,25 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
   }, []);
 
   React.useEffect(() => {
+    let useInitialState = true;
     void window.orion?.remoteControlGetState?.()
       .then((state) => {
-        if (mountedRef.current) setRemoteState(state);
+        if (useInitialState) setRemoteState(state);
       })
       .catch((cause) => {
-        if (mountedRef.current) {
+        if (useInitialState) {
           setError(remoteControlErrorMessage(cause, 'Could not load remote control state.'));
         }
       });
     const unsubscribe = window.orion?.onRemoteState?.((state) => {
+      // A delayed initial request mustn't overwrite a newer pairing update.
+      useInitialState = false;
       if (mountedRef.current) setRemoteState(state);
     });
-    return () => unsubscribe?.();
+    return () => {
+      useInitialState = false;
+      unsubscribe?.();
+    };
   }, []);
 
   React.useEffect(() => {
@@ -186,14 +239,15 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
   const machines = remoteState?.machines ?? [];
   const effectiveLocalAntigravityVersion =
     remoteState?.antigravity?.cliVersion ?? localAntigravityVersion ?? null;
-  const activePairing = host?.pairing ?? null;
   const overInternet = settings.connectionMode === 'relay';
   const relay = host?.relay;
-  const canGeneratePairingCode = canGenerateRemotePairingCode({
-    connectionMode: settings.connectionMode,
-    hostListening: Boolean(host?.listening),
-    relayOnline: Boolean(relay?.online),
-  });
+  const fleet = settings.fleet ?? emptyFleet;
+  const canManage = settings.enabled && engineReady && !engineStarting;
+  const canConnect = authenticated && canManage;
+  const fleetActive = canConnect && fleet.enabled === true;
+  const activity = useFleetStatus(fleetActive ? fleet : null);
+  const changeFleet = (updates: Partial<FleetSettings>) =>
+    setRemoteControlSettings({ fleet: { ...fleet, ...updates } });
 
   const commitPortDraft = () => {
     const port = parseRemotePortDraft(portDraft);
@@ -203,50 +257,6 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
     }
     setPortDraft(String(port));
     if (port !== settings.port) setRemoteControlSettings({ port });
-  };
-
-  const handleStartPairing = async () => {
-    setError(null);
-    try {
-      const result = await window.orion?.remoteStartPairing?.();
-      if (!mountedRef.current) return;
-      if (!result?.ok) setError(result?.error ?? 'Could not create a pairing code.');
-    } catch (cause) {
-      if (mountedRef.current) {
-        setError(remoteControlErrorMessage(cause, 'Could not create a pairing code.'));
-      }
-    }
-  };
-
-  const handlePair = async () => {
-    setError(null);
-    const directPort = overInternet ? null : parseRemotePortDraft(pairPort);
-    if (!overInternet && directPort === null) {
-      setError('Enter a port from 1024 to 65535.');
-      return;
-    }
-    setPairing(true);
-    try {
-      const result = await window.orion?.remotePair?.(
-        overInternet
-          ? { code: pairCode }
-          : { host: pairHost.trim(), port: directPort as number, code: pairCode }
-      );
-      if (!mountedRef.current) return;
-      if (result?.ok) {
-        setNotice(
-          `Paired with ${result.machine?.name ?? (overInternet ? 'your machine' : pairHost.trim())}. Pick it from the machine menu above the prompt box to run agents there.`
-        );
-        setPairHost('');
-        setPairCode('');
-      } else {
-        setError(result?.error ?? 'Pairing failed.');
-      }
-    } catch (cause) {
-      if (mountedRef.current) setError(remoteControlErrorMessage(cause, 'Pairing failed.'));
-    } finally {
-      if (mountedRef.current) setPairing(false);
-    }
   };
 
   const handleRelayDeregister = async () => {
@@ -293,6 +303,7 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
     try {
       const result = await window.orion?.remoteRemoveMachine?.({ machineId });
       if (!result?.ok && mountedRef.current) setError(result?.error ?? 'Could not remove this machine.');
+      if (result?.ok) forgetUnpairedMachine(machineId);
     } catch (cause) {
       if (mountedRef.current) {
         setError(remoteControlErrorMessage(cause, 'Could not remove this machine.'));
@@ -315,231 +326,204 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
     }
   };
 
-  const handleCancelPairing = async () => {
-    setError(null);
-    try {
-      const result = await window.orion?.remoteCancelPairing?.();
-      if (!result?.ok && mountedRef.current) {
-        setError('Could not cancel the pairing code.');
-      }
-    } catch (cause) {
-      if (mountedRef.current) {
-        setError(remoteControlErrorMessage(cause, 'Could not cancel the pairing code.'));
-      }
-    }
-  };
+  const pairing = canManage && (
+    <RemotePairing
+      key={settings.connectionMode}
+      host={host}
+      overInternet={overInternet}
+      port={settings.port}
+      authenticated={authenticated}
+      fleetEnabled={fleetActive}
+    />
+  );
 
   return (
-    <>
-      <div className="settings-group-label">Remote control</div>
+    <div className="fleet-panel">
+      <div className="settings-group-label">Connections</div>
       <div className="settings-group">
         <div className="setting-row">
           <div className="setting-label">
-            <div className="setting-label-title">Enable remote control</div>
+            <div className="setting-label-title">Remote control</div>
             <div className="setting-label-desc">
-              Off by default. When enabled, this machine can drive the Durango Code instances it is
-              paired with — and devices you pair with a code generated here can drive this one.
-              Everything is end-to-end encrypted and requires your own Durango account on both ends;
-              nothing can connect without a pairing code.
-              {!accountState.authenticated && !settings.enabled && ' Sign in on the Account tab to enable.'}
+              Pair your devices to run agents and control them remotely. Connections are encrypted end to end.
+              {!accountState.authenticated && ' Sign in to the same Durango account on both devices.'}
             </div>
           </div>
-          <label
-            className="provider-toggle"
-            title={
-              settings.enabled || !enableBlockedReason
-                ? 'Enable remote control between your machines'
-                : enableBlockedReason
-            }
-          >
-            <input
-              type="checkbox"
-              checked={settings.enabled}
-              disabled={Boolean(enableBlockedReason) && !settings.enabled}
-              onChange={(e) =>
-                // One switch: being controllable is what remote control means
-                // here. Pairing codes still gate every actual connection.
-                setRemoteControlSettings({ enabled: e.target.checked, allowIncoming: e.target.checked })
-              }
-            />
-            <span />
-          </label>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-label">
-            <div className="setting-label-title">Connect over the internet</div>
-            <div className="setting-label-desc">
-              On: Durango Cloud relays the encrypted connection, so your other machines and{' '}
-              <code>app.durango.sh</code> can reach this machine from anywhere — no port
-              forwarding. The relay cannot read your traffic.
-              <br />
-              Off: your own network only — same Wi-Fi or a VPN like Tailscale — and nothing
-              contacts Durango Cloud&apos;s relay. Turning this off keeps the machine in your web
-              machine list, shown as offline.
-              {overInternet && settings.enabled && (
-                <>
-                  {' '}
-                  {relay?.online
-                    ? 'This machine is online at Durango Cloud right now.'
-                    : `This machine is not reachable over the internet right now${relay?.error ? `: ${relay.error}` : '.'}`}
-                </>
-              )}
-            </div>
-          </div>
-          <label
-            className="provider-toggle"
-            title={
-              overInternet
-                ? 'Go back to your own network only (the machine stays listed at Durango Cloud as offline)'
-                : 'Let your machines and the web app reach this machine from anywhere'
-            }
-          >
-            <input
-              type="checkbox"
-              checked={overInternet}
-              disabled={!settings.enabled}
-              onChange={(e) =>
-                setRemoteControlSettings({ connectionMode: e.target.checked ? 'relay' : 'direct' })
-              }
-            />
-            <span />
-          </label>
-        </div>
-
-        {settings.enabled && authenticated && (
-          <div className="setting-row">
-            <div className="setting-label">
-              <div className="setting-label-title">Remove from Durango Cloud</div>
-              <div className="setting-label-desc">
-                Deletes this machine from your machine list at <code>app.durango.sh</code> and
-                turns off the internet connection. Pairings are unaffected; enabling
-                “Connect over the internet” again re-registers it.
-              </div>
-            </div>
-            <button
-              type="button"
-              className="btn secondary small"
-              disabled={busyId === 'relay-deregister'}
-              title="Remove this machine from your Durango Cloud machine list"
-              onClick={() => void handleRelayDeregister()}
-            >
-              <Trash2 size={13} />
-              Remove
-            </button>
-          </div>
-        )}
-
-        <div className="setting-row">
-          <div className="setting-label">
-            <div className="setting-label-title">Port</div>
-            <div className="setting-label-desc">
-              {host?.listening
-                ? `Listening on port ${host.port}${host.addresses.length > 0 ? ` (${host.addresses.join(', ')})` : ''}.`
-                : host?.error
-                  ? `Not listening: ${host.error}`
-                  : 'TCP port other machines connect to while incoming control is on.'}
-              {overInternet && ' Machines on your own network keep using this port; the internet route needs no port at all.'}
-              {host?.firewall && (
-                <div className="remote-firewall-notice">
-                  This machine’s firewall ({host.firewall.tool}) blocks port {host.firewall.port}, so your other
-                  machines on this network reach it through the internet instead, which is much slower for large
-                  files. To let them connect directly, run <code>{host.firewall.command}</code> in a terminal here.
-                </div>
-              )}
-            </div>
-          </div>
-          <input
-            type="number"
-            className="remote-port-input"
-            min={1024}
-            max={65535}
-            value={portDraft}
-            disabled={!settings.enabled}
-            onChange={(e) => setPortDraft(e.target.value)}
-            onBlur={commitPortDraft}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') e.currentTarget.blur();
-              if (e.key === 'Escape') {
-                setPortDraft(String(settings.port));
-                e.currentTarget.blur();
-              }
-            }}
+          <Toggle
+            label="Remote control"
+            checked={settings.enabled}
+            title={enableBlockedReason ?? undefined}
+            disabled={Boolean(enableBlockedReason) && !settings.enabled}
+            onChange={(enabled) => setRemoteControlSettings({
+              enabled,
+              allowIncoming: enabled,
+              ...(!enabled && fleet.enabled ? { fleet: { ...fleet, enabled: false } } : {}),
+            })}
           />
         </div>
-      </div>
-
-      {remoteState?.error && <div className="skills-message error">{remoteState.error}</div>}
-      {(error || notice) && <div className={`skills-message${error ? ' error' : ''}`}>{error || notice}</div>}
-
-      {engineReady && settings.enabled && (
-        <>
-          <div className="settings-group-label">Pair a new device</div>
-          <div className="settings-group">
-            <div className="setting-row">
-              <div className="setting-label">
-                <div className="setting-label-title">Pairing code</div>
-                <div className="setting-label-desc">
-                  {activePairing ? (
-                    overInternet ? (
-                      <>
-                        Enter this single-use code on the other machine (signed in to the same
-                        Durango account, with an up-to-date Durango Code). Expires{' '}
-                        {formatCheckedTime(activePairing.expiresAt)}.
-                      </>
-                    ) : (
-                      <>
-                        Enter this single-use code on the other machine within 10 minutes, together
-                        with this machine’s address
-                        {host && host.addresses.length > 0 ? ` (${host.addresses.join(' or ')})` : ''} and
-                        port {host?.port}. Expires {formatCheckedTime(activePairing.expiresAt)}.
-                      </>
-                    )
-                  ) : (
-                    'Generate a single-use code, then enter it on the machine that should control this one.'
-                  )}
-                </div>
-                {activePairing && <div className="remote-pairing-code">{activePairing.code}</div>}
+        {settings.enabled && (
+          <div className="setting-row">
+            <div className="setting-label">
+              <div className="setting-label-title">Connect over the internet</div>
+              <div className="setting-label-desc">
+                {overInternet
+                  ? relay?.online
+                    ? 'Online via Durango Cloud. Your devices and app.durango.sh can reach this machine.'
+                    : relay?.error || 'Connecting to Durango Cloud…'
+                  : 'Currently limited to your local network or VPN. Turn on to use the Durango Cloud relay and web app.'}
               </div>
-              {activePairing ? (
-                <button type="button" className="btn secondary small" onClick={() => void handleCancelPairing()}>
-                  Cancel
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn small"
-                  disabled={!canGeneratePairingCode}
-                  title={canGeneratePairingCode ? 'Generate a pairing code' : 'No incoming route is available'}
-                  onClick={() => void handleStartPairing()}
-                >
-                  <KeyRound size={13} />
-                  Generate code
-                </button>
-              )}
+            </div>
+            <Toggle label="Connect over the internet" checked={overInternet}
+              onChange={(enabled) => setRemoteControlSettings({ connectionMode: enabled ? 'relay' : 'direct' })} />
+          </div>
+        )}
+        <div className="setting-row">
+          <div className="setting-label">
+            <div className="setting-label-title">Enable Fleet</div>
+            <div className="setting-label-desc">
+              {!settings.enabled
+                ? 'Share builds, tests and other jobs across machines. Turn on Remote control to get started.'
+                : fleet.enabled
+                  ? 'Add machines below to share jobs. Turning Fleet off keeps Remote control and your pairings.'
+                  : 'Enable Fleet on both machines to share jobs with paired devices. Manual remote control works with Fleet off.'}
             </div>
           </div>
+          <Toggle label="Enable Fleet" checked={settings.enabled && fleet.enabled === true}
+            disabled={!settings.enabled || (!canConnect && !fleet.enabled)}
+            onChange={(enabled) => changeFleet({ enabled })} />
+        </div>
+        {fleetActive && (
+          <div className="setting-row">
+            <div className="setting-label">
+              <div className="setting-label-title">Distribute checks automatically</div>
+              <div className="setting-label-desc">Run eligible checks on machines with available capacity.</div>
+            </div>
+            <Toggle label="Distribute checks automatically" checked={fleet.autoChecks !== false}
+              onChange={(autoChecks) => changeFleet({ autoChecks })} />
+          </div>
+        )}
+      </div>
 
-          <div className="settings-group-label">Devices allowed to control this machine</div>
-          <div className="settings-group">
-            {(host?.devices.length ?? 0) === 0 && (
-              <div className="setting-row">
+      {remoteState?.error && <div className="skills-message error" role="alert">{remoteState.error}</div>}
+      {(error || notice) && <div role="status" className={error ? 'skills-message error' : 'skills-message'}>{error || notice}</div>}
+
+      {canManage && (machines.length > 0 || fleetActive) && (
+        <>
+          <div className="settings-group-label">{fleetActive ? 'Machines' : 'Machines you can control'}</div>
+          <div className="settings-group settings-group-overflowing">
+            {fleetActive && (
+              <div className="setting-row fleet-flex-row">
                 <div className="setting-label">
-                  <div className="setting-label-desc">No paired devices yet. Generate a pairing code above.</div>
+                  <div className="setting-label-title">
+                    {remoteState?.machineName || 'This machine'}
+                    {remoteState?.machineName && <span className="remote-status-chip">This machine</span>}
+                  </div>
+                  <FleetCapacity machine={activity.status?.machines?.find((entry) => entry.local || entry.id === 'local')} />
                 </div>
+                <FleetPriority local name="this machine" value={fleet.local ?? 'normal'} onChange={(local) => changeFleet({ local })} />
               </div>
             )}
-            {host?.devices.map((device) => (
-              <div key={device.id} className="setting-row">
+            {machines.map((machine) => {
+              const preference = Object.hasOwn(fleet.machines ?? {}, machine.id) ? fleet.machines[machine.id] : undefined;
+              const member = fleetActive && !!preference;
+              return (
+                <div key={machine.id} className="setting-row fleet-flex-row">
+                  <div className="setting-label">
+                    <div className="setting-label-title">
+                      {machine.name}
+                      <span className={`remote-status-chip ${machine.status}`}>
+                        {machine.status === 'connected'
+                          ? 'Connected'
+                          : machine.status === 'connecting'
+                            ? 'Connecting…'
+                            : machine.reason === 'signed_out'
+                              ? 'Signed out'
+                              : machine.status === 'error' && machine.reason !== 'offline'
+                                ? 'Error'
+                                : 'Offline'}
+                      </span>
+                      {machine.status === 'connected' && (machine.protocolVersion === 2 || Boolean(machine.pqSuite)) && (
+                        <span className="remote-status-chip connected" title={machine.pqSuite ?? 'X25519+ML-KEM-1024'}>
+                          PQ-E2EE
+                        </span>
+                      )}
+                    </div>
+                    <div className="setting-label-desc">
+                      {machine.status === 'connected' && machine.route === 'lan'
+                        ? 'Connected over your local network'
+                        : machine.status === 'connected' && machine.route === 'relay'
+                          ? 'Connected over the internet'
+                          : machine.host
+                            ? `${machine.host}:${machine.port}`
+                            : 'Internet or local network'}
+                      {machine.error && ` — ${machine.error}`}
+                    </div>
+                    {member && <FleetCapacity machine={activity.status?.machines?.find((entry) => entry.id === machine.id)} />}
+                    <RemoteMachineAntigravityHealth
+                      machine={machine}
+                      localAntigravityVersion={effectiveLocalAntigravityVersion}
+                      localStorageThresholdBytes={localAntigravityStorageThresholdBytes}
+                      formatCheckedTime={formatCheckedTime}
+                    />
+                  </div>
+                  <div className="setting-row-actions">
+                    {member && (
+                      <FleetPriority name={machine.name} value={preference}
+                        onChange={(next) => changeFleet(setFleetMember(fleet, machine.id, next))} />
+                    )}
+                    {fleetActive && (
+                      <button
+                        type="button"
+                        className="btn secondary small"
+                        aria-label={member ? `Remove ${machine.name} from Fleet` : `Add ${machine.name} to Fleet`}
+                        title={member ? 'Remove from Fleet and keep paired for remote control' : 'Add this machine to Fleet'}
+                        onClick={() => changeFleet(setFleetMember(fleet, machine.id, member ? undefined : 'normal'))}
+                      >
+                        {member ? <><Minus size={13} /> Remove from Fleet</> : <><Plus size={13} /> Add to Fleet</>}
+                      </button>
+                    )}
+                    {machine.status !== 'connected' && (
+                      <button type="button" className="settings-item-action" title="Connect now"
+                        aria-label={`Connect to ${machine.name}`} disabled={busyId === machine.id}
+                        onClick={() => void handleConnectMachine(machine.id)}>
+                        <Link2 size={13} />
+                      </button>
+                    )}
+                    <button type="button" className="settings-item-action danger" title="Unpair this machine"
+                      aria-label={`Unpair ${machine.name}`} disabled={busyId === machine.id}
+                      onClick={() => void handleRemoveMachine(machine.id)}>
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                  {member && (
+                    <AgentTrust
+                      name={machine.name}
+                      checked={fleet.trustedAgents?.includes(machine.id) === true}
+                      onChange={(allow) => changeFleet(setFleetAgentTrust(fleet, machine.id, allow))}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {fleetActive && <FleetJobs {...activity} formatCheckedTime={formatCheckedTime} />}
+      {pairing}
+
+      {canManage && host && host.devices.length > 0 && (
+        <>
+          <div className="settings-group-label">Devices allowed to control this machine</div>
+          <div className="settings-group">
+            {host.devices.map((device) => (
+              <div key={device.id} className="setting-row fleet-flex-row">
                 <div className="setting-label">
                   <div className="setting-label-title">
                     {device.name}
                     {device.connected && <span className="remote-status-chip connected">Connected</span>}
                     {device.connected && (device.protocolVersion === 2 || Boolean(device.pqSuite)) && (
-                      <span
-                        className="remote-status-chip connected"
-                        title={device.pqSuite ?? 'X25519+ML-KEM-1024'}
-                      >
+                      <span className="remote-status-chip connected" title={device.pqSuite ?? 'X25519+ML-KEM-1024'}>
                         PQ-E2EE
                       </span>
                     )}
@@ -549,178 +533,82 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
                     {device.lastSeenAt ? ` Last seen ${formatCheckedTime(device.lastSeenAt)}.` : ''}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="settings-item-action danger"
-                  title="Revoke this device — it can no longer control this machine"
-                  disabled={busyId === device.id}
-                  onClick={() => void handleRevokeDevice(device.id)}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            ))}
-          </div>
-        </>
-      )}
-
-      {engineReady && settings.enabled && (
-        <>
-          <div className="settings-group-label">Machines you can control</div>
-          <div className="settings-group">
-            {machines.length === 0 && (
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-desc">
-                    No machines yet. On the other machine, enable remote control and generate a
-                    pairing code, then add it below.
-                  </div>
-                </div>
-              </div>
-            )}
-            {machines.map((machine) => (
-              <div key={machine.id} className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-title">
-                    {machine.name}
-                    <span className={`remote-status-chip ${machine.status}`}>
-                      {machine.status === 'connected'
-                        ? 'Connected'
-                        : machine.status === 'connecting'
-                          ? 'Connecting…'
-                          : machine.reason === 'signed_out'
-                            ? 'Signed out'
-                            : machine.status === 'error' && machine.reason !== 'offline'
-                              ? 'Error'
-                              : 'Offline'}
-                    </span>
-                    {machine.status === 'connected' && (machine.protocolVersion === 2 || Boolean(machine.pqSuite)) && (
-                      <span
-                        className="remote-status-chip connected"
-                        title={machine.pqSuite ?? 'X25519+ML-KEM-1024'}
-                      >
-                        PQ-E2EE
-                      </span>
-                    )}
-                  </div>
-                  <div className="setting-label-desc">
-                    {machine.status === 'connected' && machine.route === 'lan'
-                      ? 'Connected over your local network'
-                      : machine.status === 'connected' && machine.route === 'relay'
-                        ? 'Connected over the internet'
-                        : machine.host
-                          ? `${machine.host}:${machine.port}`
-                          : 'Reached over the internet, or directly when on the same network'}
-                    {machine.error ? ` — ${machine.error}` : ''}
-                  </div>
-                  <RemoteMachineAntigravityHealth
-                    machine={machine}
-                    localAntigravityVersion={effectiveLocalAntigravityVersion}
-                    localStorageThresholdBytes={localAntigravityStorageThresholdBytes}
-                    formatCheckedTime={formatCheckedTime}
-                  />
-                </div>
-                {/* Paired machines stay connected while remote control is on
-                    (their threads are listed in the sidebar); an offline one
-                    is retried every minute, or now from here. */}
-                {machine.status !== 'connected' && (
-                  <button
-                    type="button"
-                    className="settings-item-action"
-                    title="Connect now"
-                    disabled={busyId === machine.id}
-                    onClick={() => void handleConnectMachine(machine.id)}
-                  >
-                    <Link2 size={13} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="settings-item-action danger"
-                  title="Remove this machine"
-                  disabled={busyId === machine.id}
-                  onClick={() => void handleRemoveMachine(machine.id)}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            ))}
-
-            <div className="setting-row remote-pair-form">
-              <div className="setting-label">
-                <div className="setting-label-title">Add a machine</div>
-                <div className="setting-label-desc">
-                  {overInternet
-                    ? 'The pairing code shown on the machine you want to control. It must be signed in to this Durango account.'
-                    : 'Address, port, and the pairing code shown on the machine you want to control.'}
-                </div>
-                <div className="remote-pair-inputs">
-                  {!overInternet && (
+                <div className="setting-row-actions">
+                  {fleetActive && (
                     <>
-                      <input
-                        type="text"
-                        placeholder="Host or IP (e.g. 192.168.1.20)"
-                        value={pairHost}
-                        onChange={(e) => setPairHost(e.target.value)}
-                      />
-                      <input
-                        type="text"
-                        className="remote-pair-port"
-                        placeholder="Port"
-                        value={pairPort}
-                        onChange={(e) => setPairPort(e.target.value)}
-                      />
+                      <span className="setting-label-desc">Accept jobs</span>
+                      <Toggle label={`Accept Fleet jobs from ${device.name}`}
+                        checked={!fleet.blockedDevices?.includes(device.id)}
+                        onChange={(allow) => changeFleet(allowFleetJobs(fleet, device.id, allow))} />
                     </>
                   )}
-                  <input
-                    type="text"
-                    className="remote-pair-code-input"
-                    placeholder="Pairing code"
-                    autoCapitalize="characters"
-                    spellCheck={false}
-                    maxLength={24}
-                    value={pairCode}
-                    onChange={(e) => setPairCode(e.target.value.toUpperCase())}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && pairCode.trim() && (overInternet || pairHost.trim()) && !pairing) {
-                        void handlePair();
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn small"
-                    disabled={
-                      pairing ||
-                      !authenticated ||
-                      !pairCode.trim() ||
-                      (!overInternet && !pairHost.trim())
-                    }
-                    onClick={() => void handlePair()}
-                  >
-                    {pairing ? <RefreshCw size={13} className="spinning" /> : <Plus size={13} />}
-                    {pairing ? 'Pairing…' : 'Pair'}
+                  <button type="button" className="settings-item-action danger"
+                    title="Revoke access to this machine" aria-label={`Revoke access for ${device.name}`}
+                    disabled={busyId === device.id} onClick={() => void handleRevokeDevice(device.id)}>
+                    <Trash2 size={13} />
                   </button>
                 </div>
               </div>
-            </div>
+            ))}
           </div>
         </>
       )}
 
-      {!settings.enabled && (
-        <div className="settings-group">
-          <div className="setting-row">
-            <div className="setting-label">
-              <div className="setting-label-desc">
-                <Cast size={13} className="remote-inline-icon" /> Remote control is off. Nothing
-                listens, nothing connects, and the prompt box offers only this machine.
+      {settings.enabled && (
+        <>
+          <div className="settings-group-label">Connection details</div>
+          <div className="settings-group">
+            <div className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-title">Local port</div>
+                <div className="setting-label-desc">
+                  {host?.listening
+                    ? `Listening on port ${host.port}${host.addresses.length ? ` (${host.addresses.join(', ')})` : ''}.`
+                    : host?.error || 'The TCP port other machines use on your network.'}
+                  {host?.firewall && (
+                    <div className="remote-firewall-notice">
+                      This machine’s firewall ({host.firewall.tool}) blocks port {host.firewall.port}.
+                      To allow direct connections, run <code>{host.firewall.command}</code> in a terminal here.
+                    </div>
+                  )}
+                </div>
               </div>
+              <input
+                type="number"
+                aria-label="Local port"
+                className="remote-port-input"
+                min={1024}
+                max={65535}
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value)}
+                onBlur={commitPortDraft}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                  if (e.key === 'Escape') {
+                    setPortDraft(String(settings.port));
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
             </div>
+            {authenticated && (
+              <div className="setting-row">
+                <div className="setting-label">
+                  <div className="setting-label-title">Remove from Durango Cloud</div>
+                  <div className="setting-label-desc">
+                    Removes this machine from app.durango.sh and turns off internet connections. Pairings stay intact.
+                  </div>
+                </div>
+                <button type="button" className="btn secondary small" disabled={busyId === 'relay-deregister'}
+                  title="Remove this machine from Durango Cloud" onClick={() => void handleRelayDeregister()}>
+                  <Trash2 size={13} /> Remove
+                </button>
+              </div>
+            )}
           </div>
-        </div>
+        </>
       )}
-    </>
+    </div>
   );
 });
 
